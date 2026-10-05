@@ -12,6 +12,9 @@ release builds take ~10–15 min instead of ~1.5h for the CUDA jobs.
 The separate [RunPod image workflow](../../.github/workflows/runpod-image.yml) publishes
 a Linux container to GHCR after relevant changes on `master` or a manual run. It does
 not create a release or deploy a Pod; see the [RunPod guide](runpod.md).
+The [RunPod release image workflow](../../.github/workflows/runpod-release-image.yml)
+wraps a pinned published Linux archive in a CUDA runtime image. It is a separate,
+faster path that uses the release's binaries rather than compiling `master`.
 
 ## Prerequisites
 

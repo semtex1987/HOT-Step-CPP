@@ -8,7 +8,7 @@ on:
       - '.github/workflows/runpod-image.yml'
       - '.dockerignore'
       - 'Dockerfile'
-      - 'docker/**'
+      - 'docker/entrypoint.sh'
       - 'engine/**'
       - 'server/**'
       - 'ui/**'
