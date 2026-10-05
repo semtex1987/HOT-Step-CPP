@@ -117,13 +117,23 @@ function longestLoop(bars: string[]): { bars: number; period: number } {
   return best;
 }
 
+const LYRIC_SECTION_TAG = /^\s*\[([^\]\n]+)\]/gm;
+
+export function lyricSectionTags(lyrics: string): string[] {
+  return [...lyrics.matchAll(LYRIC_SECTION_TAG)].map(match => match[1].trim());
+}
+
+export function withoutLyricSectionTags(lyrics: string): string {
+  return lyrics.replace(LYRIC_SECTION_TAG, '');
+}
+
 export function scoreLegibility(voices: { vocal: string[]; ins: string[] }, chords: Set<string>, sections: number, lyrics?: string, exempt: ReadonlySet<Yue2Check> = new Set()): Yue2ScoreLegibility {
   const norm = (bars: string[]) => bars.map(b => stripChords(b).replace(/\s+/g, '')).filter(b => hasNote(b));
   const vocal = norm(voices.vocal);
   const ins = norm(voices.ins);
   const pitches = new Set<string>();
   for (const b of vocal) for (const m of b.matchAll(/[_^=]*[A-Ga-g][,']*/g)) pitches.add(m[0]);
-  const lyricSections = lyrics === undefined ? undefined : (lyrics.match(/^\s*\[[^\]\n]+\]/gm) ?? []).length;
+  const lyricSections = lyrics === undefined ? undefined : lyricSectionTags(lyrics).length;
   const out: Yue2ScoreLegibility = {
     vocalPhraseVariety: round3(phraseVariety(vocal)), insPhraseVariety: round3(phraseVariety(ins)),
     vocalSoundingBars: vocal.length, insSoundingBars: ins.length,
@@ -165,12 +175,37 @@ function hasNote(bar: string): boolean {
 }
 
 /** Number of bars a segment stands for: `Z4` is four whole-bar rests. */
-function barsIn(segment: string): number {
+export function barsIn(segment: string): number {
   const s = stripChords(segment).trim();
   const multi = s.match(/^Z(\d+)?$/);
   if (multi) return multi[1] ? Math.max(1, parseInt(multi[1], 10)) : 1;
   return 1;
 }
+
+/** Shared SheetSage voice and bar reading for health checks and section offsets. */
+export function isVocalVoice(line: string): boolean {
+  return /vocal/i.test(line.slice(2).split(/\s+/).filter(Boolean)[0] ?? '') || /name="Vocal/i.test(line);
+}
+
+export function scoreBarSegments(line: string): string[] {
+  return line.split('|').filter(segment => segment.trim());
+}
+
+/** A cover needs at least one audible melody bar. Unvoiced ABC is a single
+ * melody voice; an explicit Ins voice never counts toward this check. */
+export function hasSoundingVocalBar(abc: string): boolean {
+  let inVocal = true;
+  for (const raw of abc.split('\n')) {
+    const line = raw.trim();
+    if (!line || line.startsWith('%')) continue;
+    if (/^V:/.test(line)) { inVocal = isVocalVoice(line); continue; }
+    if (/^[A-Za-z]:/.test(line) || !inVocal) continue;
+    if (scoreBarSegments(line).some(hasNote)) return true;
+  }
+  return false;
+}
+
+export const EMPTY_COVER_SCORE_ERROR = 'The transcriber heard no melody in this source';
 
 export function classifyYue2Score(abc: string, endReason?: string, lyrics?: string, norms?: Yue2StyleNorms | null): Yue2ScoreHealth {
   const exempt = new Set<Yue2Check>(norms?.exempt ?? []);
@@ -197,18 +232,17 @@ export function classifyYue2Score(abc: string, endReason?: string, lyrics?: stri
     }
     if (/^M:/.test(line)) { meter = line.slice(2).trim(); continue; }
     if (/^V:/.test(line)) {
-      inVocal = /vocal/i.test(line.slice(2).split(/\s+/).filter(Boolean)[0] ?? '') || /name="Vocal/i.test(line);
+      inVocal = isVocalVoice(line);
       continue;
     }
     if (/^[A-Za-z]:/.test(line)) continue;  // any other header field (X:, T:, L:, K:...)
     for (const m of line.matchAll(/"([^"]*)"/g)) if (m[1].trim()) chords.add(m[1].trim());
     if (!inVocal) {
-      for (const segment of line.split('|')) if (segment.trim()) voices.ins.push(segment);
+      for (const segment of scoreBarSegments(line)) voices.ins.push(segment);
       continue;
     }
 
-    for (const segment of line.split('|')) {
-      if (!segment.trim()) continue;
+    for (const segment of scoreBarSegments(line)) {
       voices.vocal.push(segment);
       const n = barsIn(segment);
       const sings = hasNote(segment);

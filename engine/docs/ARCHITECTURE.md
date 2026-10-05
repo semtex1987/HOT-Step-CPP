@@ -79,11 +79,7 @@ straight to `/synth` or `ace-synth`.
     "lm_adapter_scale":     1.0,
     "postprocess_plugin":   "",
     "pp_vae_reencode":      false,
-    "get_lrc":              false,
-    "use_ort_vae":          false,
-    "stream_mode":          false,
-    "stream_depth":         8,
-    "stream_chunk_dir":     ""
+    "get_lrc":              false
 }
 ```
 
@@ -245,8 +241,9 @@ noise and the clean source latents instead of pure noise, when the task uses a
 source context. `1.0` starts close to the source.
 
 **`cover_noise_method`** (string, default `""`). How the schedule is shortened for
-`cover_noise_strength`. `""` truncates the early steps. `"rescale"` keeps the full
-step count and rescales the schedule into the reduced range.
+`cover_noise_strength`. `""` truncates the early steps. `"rescale"` runs the same
+number of steps as truncate, rebuilding the selected scheduler's schedule across the
+reduced range. With `custom_timesteps` set, `"rescale"` truncates.
 
 **`repainting_start`**, **`repainting_end`** (float seconds, defaults 0 and -1).
 Region for `repaint` and `lego`. A negative start outpaints before the source; an
@@ -273,13 +270,6 @@ VAE decode instead of the built-in tiled decoder.
 
 **`pp_vae_reencode`** (bool, default false). Round-trips the audio through the
 post-processing VAE when a PP-VAE model is installed.
-
-**`use_ort_vae`** (bool, default false). Decodes through the ONNX Runtime VAE when
-ace-server was started with `--onnx-dir` and a `vae_decoder.onnx` was found.
-
-**`stream_mode`** (bool, default false), **`stream_depth`** (int, default 8),
-**`stream_chunk_dir`** (string). Routes the DiT through the ring-buffer streaming
-pipeline. Needs an ONNX DiT.
 
 ### Models and adapters
 
@@ -326,7 +316,7 @@ only the first object's sideband fields are read.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `vae_model` | `""` | VAE from the registry. An `.onnx` VAE routes decode through ONNX Runtime and encodes with the first non-ONNX VAE |
+| `vae_model` | `""` | VAE from the registry. An unavailable `.onnx` VAE is rejected |
 | `emb_model` | `""` | Text encoder from the registry |
 | `infer_method` | `"euler"` | Solver plugin name. Unknown names fall back to `euler` |
 | `scheduler` | `""` | Scheduler plugin name. Empty uses the shift schedule |
@@ -336,7 +326,7 @@ only the first object's sideband fields are read.
 | `stork_substeps`, `beat_stability`, `frequency_damping`, `temporal_smoothing` | 10, 0.25, 0.4, 0.13 | Copied into the solver state |
 | `cfg_cutoff_ratio` | 1.0 | Fraction of DiT steps that run CFG |
 | `cache_ratio` | 0.0 | Fraction of middle steps that reuse the previous velocity instead of a forward pass |
-| `custom_timesteps` | `""` | Same as the request field; the sampler reads this copy |
+| `custom_timesteps` | `""` | Same as the request field; `ops_build_schedule` reads this copy |
 | `dcw_enabled`, `dcw_mode`, `dcw_scaler`, `dcw_high_scaler` | false, `"low"`, 0.1, 0.0 | Wavelet-domain sampler correction. `dcw_mode` is `low`, `high`, `double` or `pix` |
 | `latent_shift`, `latent_rescale` | 0.0, 1.0 | Same as the request fields |
 | `denoise_strength`, `denoise_smoothing`, `denoise_mix` | 0.0, 0.7, 0.25 | Post-VAE spectral denoiser. Uses the `--noise-profile` noise profile when one was loaded |
@@ -638,9 +628,6 @@ Memory control:
   --vae-chunk <N>         Latent frames per tile (default: 256)
   --vae-overlap <N>       Overlap frames per side (default: 64)
 
-ONNX/TensorRT:
-  --onnx-dir <dir>        Directory with ONNX models (e.g. vae_decoder.onnx)
-
 Speculative decoding:
   --draft-lm <path>       Path to 0.6B draft LM (auto-discovers if omitted)
   --no-draft              Disable draft model auto-discovery
@@ -670,7 +657,6 @@ Notes the usage text does not cover:
 - `--max-batch` is clamped to 1..9.
 - `--models` is scanned at startup, and its `onnx/` subfolder too. `--adapters` is
   scanned for DiT adapters and its `lm/` subfolder for planner-LM adapters.
-- `--onnx-dir` looks for `vae/vae_decoder.onnx`, then `vae_decoder.onnx`.
 - The app starts ace-server on port 8085.
 
 | Pipeline | Needs | Enables |
@@ -750,9 +736,10 @@ Post-processing endpoints. These run synchronously on the HTTP thread, except
 SuperSep, which has its own job table.
 
 ```
-POST /pp-vae-reencode[?blend=0..1][&backend=onnx|gguf][&out_fmt=s16|s24|f32]
-                                 Body: WAV. PP-VAE round trip. blend 0 is fully
-                                 re-encoded, 1 is the original.
+POST /pp-vae-reencode[?blend=0..1][&backend=gguf][&out_fmt=s16|s24|f32]
+                                 Body: WAV. PP-VAE round trip on GGML. blend 0 is
+                                 fully re-encoded, 1 is the original.
+                                 backend=onnx is retired and returns 400.
 POST /sa3-refine?...             Body: WAV or MP3. Stable Audio 3 refine. Query
                                  parameters are documented above the handler in
                                  hot-step-server.cpp (tokens, n_tokens, strength,
@@ -760,6 +747,8 @@ POST /sa3-refine?...             Body: WAV or MP3. Stable Audio 3 refine. Query
                                  band_blend, band_freq, band_width, out_sr,
                                  backend, adapters, solver, scheduler,
                                  guidance_mode, guidance_scale, plugin_params).
+                                 backend is gguf or auto (both GGML);
+                                 backend=onnx returns 400.
 POST /supersep/separate?level=0..4
                                  Body: audio. Starts stem separation, returns {"id"}.
 GET  /supersep/progress?id=      Progress.

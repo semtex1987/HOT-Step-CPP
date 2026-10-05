@@ -26,7 +26,7 @@ toolchains, see [building.md](building.md).
 | `engine/patches/` | Patches applied to the `engine/ggml` submodule (see [The ggml patch stack](#the-ggml-patch-stack)) |
 | `engine/ggml/` | ggml submodule |
 | `engine/vendor/` | yyjson, Lua 5.4, cpp-httplib, pocketfft, VST3 SDK |
-| `engine/deps/` | Optional vendored SDKs: `tensorrt/`, `onnxruntime/` |
+| `engine/deps/` | Optional vendored SDK: `tensorrt/` |
 
 ## Binaries
 
@@ -53,8 +53,9 @@ All targets are defined in `engine/CMakeLists.txt`.
 not compiled. The shipped `ace-server` is built from `hot-step-server.cpp`.
 
 The Node server starts `ace-server` with `--models`, `--host` and `--port`, and adds
-`--adapters`, `--keep-loaded`, `--noise-profile` and `--onnx-dir` when they are
-configured (`server/src/services/aceEngineProcess.ts`). The app's default port is
+`--adapters`, `--keep-loaded` and `--noise-profile` when they are configured
+(`server/src/services/aceEngineProcess.ts`). `--onnx-dir` is still accepted for older
+launchers and ignored. The app's default port is
 8085; the binary's own default is 8080.
 
 ## How ace-server is organised
@@ -90,12 +91,13 @@ the per-request switch; it refuses when `--keep-loaded` came from the command li
               -> enriched request JSON
 
 /synth      request JSON (+ source / reference audio or latents)
-              -> text encoder (qwen3-enc.h, or text-enc-ort.h)
-              -> condition encoder (cond-enc.h, or cond-enc-ort.h)
+              -> text encoder (qwen3-enc.h)
+              -> condition encoder (cond-enc.h; for an ONNX DiT, loaded from the
+                 safetensors XL DiT folder the graph was exported from)
               -> FSQ detokenizer: codes -> 25 Hz source latents (fsq-detok.h)
               -> DiT flow matching (dit.h, dit-graph.h) driven by hot-step-sampler.h
                  or, for an ONNX DiT, hot-step-sampler-trt.h + dit-trt.h
-              -> VAE decode (vae.h, or vae-ort.h when use_ort_vae is set)
+              -> VAE decode (vae.h)
               -> optional LRC alignment (lrc-alignment.h), denoiser, PP-VAE
               -> MP3 or WAV, 48 kHz stereo
 
@@ -142,6 +144,12 @@ style + lyrics (+ optional ABC) -> tokenizer and prompt assembly (yue2-tokenizer
   -> stitch and clamp -> 16-bit WAV (yue2-pipeline.h, yue2-job.h)
 ```
 
+YuE2 loads its weights itself, outside `model-store.h`. Under the default policy a
+YuE2 job first evicts every unreferenced store module (`store_evict_all`), as MM3 does,
+because the store keeps 0-byte entries resident after use and their real VRAM would
+make the YuE2 load run out of memory (#160, #195; the ONNX Runtime SA3 refiner was the
+case that hit it).
+
 The AR and NAR halves live in one `yue2-lm-<type>.gguf` and are resident together;
 the VAE is a separate `yue2-vae-{standard,legacy}-<type>.gguf` (`yue2-model.h`). The
 NAR stage can use Lua solvers and schedulers through `infer_method` and
@@ -180,6 +188,17 @@ Other modules in `yue2/` serve training and analysis: MERT and the
 tokenizer head (`yue2-mert.h`, `yue2-tok-head.h`), MMS_FA forced alignment
 (`yue2-mmsfa.h`, `yue2-ctc-align.h`, also behind `POST /yue2/align`), and
 SheetSage2 (`sheetsage-*.h`).
+
+YuE2 Cover Studio uses SheetSage2 for inference transcription through
+`ace-train yue2-sheet --melody-only`, not through a `/yue2/` engine route.
+The Node cover boundary creates a private one-source manifest and runs the
+existing queued training job with progress and cancellation. It accepts only
+a non-empty ABC result with no `abc_error`, then returns that score for user
+review. An ABC supplied by the user skips this transcriber and its optional
+GGUF. YuE2 generation captures the approved score as `yue2Abc` and source
+identity as `yue2Cover`; the engine composes from the score rather than
+conditioning its audio renderer on the recording. Without `--melody-only`,
+`yue2-sheet` retains its full-score training default.
 
 ## HOT-Step hook files
 
@@ -235,6 +254,10 @@ to guidance plugins.
   in `plugin_params` as `{"pluginName:key": value}`.
 - Aliases: solver `ode` is `euler`, scheduler `karras` is `sgm_uniform`. A scheduler
   named `name:args` falls back to the plugin `name`.
+- The DiT schedule, including the scheduler plugin and `custom_timesteps`, is built
+  once in `ops_build_schedule` (`pipeline-synth-ops.cpp`). Cover's source preservation
+  then picks its start step from that schedule, and the GGML and TRT samplers run it
+  as given; they no longer rebuild it. Rescale keeps truncate's step count (#124).
 - An unknown solver falls back to `euler` and an unknown guidance mode to `apg`,
   with an error line in the log.
 - MM3's flow stage (`mm3-plugins.h`), YuE2's NAR stage and `/sa3-refine` use the same
@@ -278,10 +301,10 @@ Other adapter paths:
 
 The `adapter-system` skill in `.claude/skills/` covers failure modes.
 
-## TensorRT and ONNX paths
+## TensorRT paths
 
-Two integrations exist and neither has a switch of its own; the model path picks
-the backend.
+Native TensorRT is the only non-GGML runtime; it has no switch of its own, the model
+path picks it.
 
 - Native TensorRT (raw NvInfer) for the ACE-Step DiT and LM, and for the MM3 DiT. It
   was chosen over ONNX Runtime's TensorRT provider because adapter switching needs
@@ -295,10 +318,16 @@ the backend.
   - MM3 DiT: `"dit_backend": "tensorrt"` on `/mm3/synth` uses `mm3-dit-trt.h`, which
     builds a base engine per GPU under `<models>/mm3/mm3-trt-cache/` and refits it
     per DiT GGUF and adapter stack.
-- ONNX Runtime, with its TensorRT or CUDA provider, for models that need no refit:
-  the VAE decoder (`vae-ort.h`, used when a request sets `use_ort_vae` and the server
-  was started with `--onnx-dir`), the text and condition encoders, and the SA3
-  refiner's ONNX backend.
+ONNX Runtime is gone from the engine: no build links it, and there is no CMake option
+for it. What used to run on it:
+
+- SA3 refine (StableStep) runs on GGML only. `backend=onnx` on `/sa3-refine` or
+  `/pp-vae-reencode` returns 400.
+- An ONNX DiT's text and condition encoders run on GGML. The condition encoder loads
+  from the safetensors XL DiT folder the FSQ fallback finds; without one the request
+  fails with a message naming the folder.
+- ONNX VAEs and ONNX text encoders are no longer registered. `/synth` with an `.onnx`
+  `vae_model` returns 400. Requests for the removed ACE preview pipeline also return 400.
 
 TensorRT support is compiled in when the SDK is found in `engine/deps/tensorrt/`
 (Windows) or installed system-wide (Linux), which defines `HOT_STEP_TRT`. On Windows,
@@ -337,7 +366,7 @@ usage. `ace-train --help` prints the full option list.
 | `yue2-preprocess` | Audio folder to cached YuE2 VAE latents and a manifest. Skips `*.engine.wav` (old server conversion-cache leftovers, duplicates of real tracks), as the dataset scanner does |
 | `yue2-tokenize` | Fill a YuE2 manifest's codec ids |
 | `yue2-align` | Fill word timings for the AR lyric-cursor loss |
-| `yue2-sheet` | Fill the ABC lead sheet with SheetSage2 |
+| `yue2-sheet` | Fill the ABC lead sheet with SheetSage2; `--melody-only` serves cover inference, while training keeps full score by default |
 | `yue2-nar-train` | Train a YuE2 NAR LoRA |
 | `yue2-ar-train` | Train a YuE2 AR (composer) LoRA |
 | `yue2-prepare-aitk`, `yue2-import-aitk-cache` | Build or import caches for joint training |

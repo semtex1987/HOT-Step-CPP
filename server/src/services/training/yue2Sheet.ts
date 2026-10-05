@@ -28,9 +28,62 @@
 
 import fs from 'fs';
 import path from 'path';
+import crypto from 'node:crypto';
 
 import { config } from '../../config.js';
 import { yue2ModelDir } from './yue2Train.js';
+import { readAbcSidecar, writeAbcSidecar } from './abcSidecar.js';
+
+interface SheetManifestSource { name?: unknown; source?: unknown; abc?: unknown; abc_error?: unknown }
+
+function manifestSources(manifestPath: string): { manifest: Record<string, unknown>; sources: SheetManifestSource[] } {
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+  if (!Array.isArray(manifest.sources)) throw new Error('Lead-sheet manifest has no sources');
+  return { manifest, sources: manifest.sources as SheetManifestSource[] };
+}
+
+function sourceAudio(row: SheetManifestSource): string | null {
+  if (typeof row.source !== 'string' || typeof row.name !== 'string'
+      || path.basename(row.source) !== row.name) return null;
+  return row.source;
+}
+
+/** Restore scores from the source folder before the transcriber selects rows. */
+export function seedAbcManifestFromSidecars(manifestPath: string): number {
+  const { manifest, sources } = manifestSources(manifestPath);
+  let count = 0;
+  for (const row of sources) {
+    const audio = sourceAudio(row);
+    if (!audio || (typeof row.abc === 'string' && row.abc.trim())) continue;
+    const abc = readAbcSidecar(audio);
+    if (!abc) continue;
+    row.abc = abc;
+    delete row.abc_error;
+    count++;
+  }
+  if (count) {
+    const tmp = path.join(path.dirname(manifestPath), `.abc_manifest_${crypto.randomBytes(6).toString('hex')}.tmp`);
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(manifest), 'utf8');
+      fs.renameSync(tmp, manifestPath);
+    } finally { try { fs.unlinkSync(tmp); } catch { /* renamed */ } }
+  }
+  return count;
+}
+
+/** Copy successful manifest scores to permanent per-track sidecars. */
+export function saveAbcManifestSidecars(manifestPath: string): number {
+  const { sources } = manifestSources(manifestPath);
+  let count = 0;
+  for (const row of sources) {
+    const audio = sourceAudio(row);
+    if (audio && typeof row.abc === 'string' && row.abc.trim()
+        && !(typeof row.abc_error === 'string' && row.abc_error.trim())) {
+      if (writeAbcSidecar(audio, row.abc)) count++;
+    }
+  }
+  return count;
+}
 
 // ── Model files ─────────────────────────────────────────────────────────────
 
@@ -238,6 +291,8 @@ export interface ResolvedYue2SheetOptions {
   force: boolean;
   /** `--fast`: skip the exact-load precision fix. See YUE2_SHEET_DEFAULTS. */
   fast: boolean;
+  /** Cover transcription asks for melody without SheetSage harmony. */
+  melodyOnly?: boolean;
   /** Carried for the runner's own log lines and the run record. */
   datasetSlug: string;
 }
@@ -251,10 +306,31 @@ export function buildYue2SheetArgs(o: ResolvedYue2SheetOptions): string[] {
   if (o.only) args.push('--only', o.only);
   if (o.force) args.push('--force');
   if (o.fast) args.push('--fast');
+  if (o.melodyOnly) args.push('--melody-only');
   // Deliberately NOT emitted: --model, --threads. `--models` lets the
   // engine's quant ranking pick (and it prints which file it chose, same
   // reasoning as buildYue2TokenizeArgs skipping --tok); --threads has no
   // server-side opinion, and the engine's own default is fine for an offline
   // cache stage.
   return args;
+}
+
+/** A cover gets a private, single-source manifest; the trainer rewrites it in place. */
+export function writeYue2CoverSheetManifest(audioPath: string, jobDir: string): { manifest: string; name: string } {
+  const source = path.resolve(audioPath);
+  if (!fs.statSync(source).isFile()) throw new Error('Cover source is not a file');
+  fs.mkdirSync(jobDir, { recursive: true });
+  const name = path.basename(source);
+  const manifest = path.join(jobDir, 'cover-sheet.json');
+  fs.writeFileSync(manifest, JSON.stringify({ sources: [{ name, source }] }), { encoding: 'utf8', mode: 0o600 });
+  return { manifest, name };
+}
+
+/** Cover rendering needs usable ABC; the training stage's abc_error is not success here. */
+export function readYue2CoverAbc(manifest: string, name: string): string {
+  const source = readYue2SheetSource(manifest, name);
+  if (!source) throw new Error('The cover lead-sheet manifest could not be read');
+  if (source.abc_error) throw new Error(`Cover lead-sheet transcription failed: ${source.abc_error.trim() || 'unknown notation error'}`);
+  if (!source.abc.trim()) throw new Error('Cover lead-sheet transcription returned no ABC');
+  return source.abc;
 }

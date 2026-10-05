@@ -4,9 +4,13 @@
 
 import fs from 'fs';
 import path from 'path';
+import { createHash } from 'crypto';
 import { trainingBaseDir } from './paths.js';
 import { archiveYue2TrainLogs } from './datasetProfile.js';
 import { runStamp } from './adapterLayout.js';
+import { config } from '../../config.js';
+import { listDatasets, updateDataset } from './datasetsRepo.js';
+import { uniqueDatasetTrigger } from './datasetTrigger.js';
 
 export function yue2JointOutputDirectory(adaptersRoot: string, trigger: string, when = new Date()): string {
   const name = trigger.trim().replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^[. ]+|[. ]+$/g, '').slice(0, 120) || 'dataset';
@@ -16,6 +20,13 @@ export function yue2JointOutputDirectory(adaptersRoot: string, trigger: string, 
 const INDEX = path.join(trainingBaseDir, 'yue2-aitk-runs.json');
 const MAX_RECORDS = 256;
 const MAX_INDEX_BYTES = 4 * 1024 * 1024;
+const warnedRunFiles = new Set<string>();
+
+function warnRunFile(output: string, err: unknown): void {
+  if (warnedRunFiles.has(output)) return;
+  warnedRunFiles.add(output);
+  console.warn(`[YuE2] Could not write run.json in ${output}: ${String(err)}`);
+}
 
 export interface Yue2AitkCheckpointRecord {
   step: number;
@@ -50,6 +61,8 @@ export interface Yue2AitkRunRecord {
   updatedAt: number;
   error?: string;
   checkpoints: Yue2AitkCheckpointRecord[];
+  /** Stable, server-assigned labels keyed by canonical checkpoint step. */
+  blindLabels?: Record<string, string>;
 }
 
 function readIndex(): Yue2AitkRunRecord[] {
@@ -70,7 +83,7 @@ function readIndex(): Yue2AitkRunRecord[] {
       relocated = true;
       return { ...r, output: moved, updatedAt: Date.now() };
     });
-    if (relocated) { try { writeIndex(healed); } catch { /* next read heals again */ } }
+    if (relocated) { try { writeIndex(healed, healed.filter((r, i) => r !== records[i])); } catch { /* next read heals again */ } }
     return healed;
   } catch { return []; }
 }
@@ -93,6 +106,8 @@ function isRunRecord(value: unknown): value is Yue2AitkRunRecord {
     && r.method === 'aitk' && typeof r.output === 'string' && r.output.length <= 32768
     && ['running', 'done', 'failed', 'cancelled', 'interrupted'].includes(r.status)
     && Number.isFinite(r.createdAt) && Number.isFinite(r.updatedAt)
+    && (r.blindLabels === undefined || (r.blindLabels !== null && typeof r.blindLabels === 'object'
+      && Object.entries(r.blindLabels).every(([step, label]) => /^\d+$/.test(step) && typeof label === 'string' && /^[A-Z]+$/.test(label))))
     && Array.isArray(r.checkpoints) && r.checkpoints.length <= 1024
     && r.checkpoints.every(c => !!c && Number.isInteger(c.step) && c.step >= 0
       && typeof c.dir === 'string' && c.dir.length <= 32768
@@ -103,11 +118,17 @@ function isRunRecord(value: unknown): value is Yue2AitkRunRecord {
       }));
 }
 
-function writeIndex(records: Yue2AitkRunRecord[]): void {
+function writeIndex(records: Yue2AitkRunRecord[], changedRecords: Yue2AitkRunRecord[]): void {
   fs.mkdirSync(path.dirname(INDEX), { recursive: true });
   const tmp = `${INDEX}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(records.slice(-MAX_RECORDS), null, 2), 'utf8');
+  const persisted = records.slice(-MAX_RECORDS);
+  fs.writeFileSync(tmp, JSON.stringify(persisted, null, 2), 'utf8');
   fs.renameSync(tmp, INDEX);
+  const changed = new Set(changedRecords);
+  for (const record of persisted.filter(r => changed.has(r))) {
+    try { fs.writeFileSync(path.join(record.output, 'run.json'), JSON.stringify(record, null, 2), 'utf8'); }
+    catch (err) { warnRunFile(record.output, err); }
+  }
 }
 
 export function aitkRunIndexPath(): string { return INDEX; }
@@ -156,9 +177,14 @@ export function checkpointRecords(output: string): Yue2AitkCheckpointRecord[] {
     try { meters = JSON.parse(fs.readFileSync(path.join(dir, 'meters.json'), 'utf8')) as Record<string, unknown>; } catch { /* older checkpoints have none */ }
     const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : undefined;
     const kl = num(meters.kl_reading) ?? num(meters.ar_kl_mean20);
+    const step = Number(match[1]);
+    const recent = [...losses].filter(([s]) => s <= step)
+      .sort(([a], [b]) => b - a).slice(0, 20);
+    const meanLoss = recent.length
+      ? recent.reduce((sum, [, loss]) => sum + loss, 0) / recent.length : undefined;
     rows.push({
-      step: Number(match[1]), dir,
-      ...(losses.has(Number(match[1])) ? { loss: losses.get(Number(match[1])) } : {}),
+      step, dir,
+      ...(meanLoss !== undefined ? { loss: meanLoss } : {}),
       ...(kl !== undefined ? { kl } : {}),
       ...(num(meters.nar_recon) !== undefined ? { recon: num(meters.nar_recon) } : {}),
       ...(num(meters.nar_drift) !== undefined ? { drift: num(meters.nar_drift) } : {}),
@@ -174,8 +200,12 @@ export function checkpointRecords(output: string): Yue2AitkCheckpointRecord[] {
 
 export function recordYue2AitkRun(record: Yue2AitkRunRecord): void {
   try {
-    const prior = readIndex().filter(r => r.jobId !== record.jobId);
-    writeIndex([...prior, { ...record, checkpoints: checkpointRecords(record.output) }]);
+    const index = readIndex();
+    const prior = index.find(r => r.jobId === record.jobId);
+    const updated = { ...record,
+      blindLabels: record.blindLabels ?? prior?.blindLabels,
+      checkpoints: checkpointRecords(record.output) };
+    writeIndex([...index.filter(r => r.jobId !== record.jobId), updated], [updated]);
   } catch { /* a catalogue failure must never change the training result */ }
 }
 
@@ -190,7 +220,7 @@ export function deleteYue2AitkRun(jobId: string): { output: string } {
   try { archiveYue2TrainLogs(run.datasetSlug, run.jobId, output); }
   catch (err: any) { throw new Error(`Could not archive the loss log of run ${jobId}, refusing to delete: ${err?.message || err}`); }
   fs.rmSync(output, { recursive: true, force: true });
-  writeIndex(readIndex().filter(r => r.jobId !== jobId));
+  writeIndex(readIndex().filter(r => r.jobId !== jobId), []);
   return { output };
 }
 
@@ -206,7 +236,136 @@ export function moveYue2AitkRun(jobId: string, newOutput: string): void {
   if (fs.existsSync(target)) throw new Error(`Refusing to move onto an existing path: ${target}`);
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.renameSync(oldOutput, target);
-  writeIndex(readIndex().map(r => r.jobId === jobId ? { ...r, output: target, updatedAt: Date.now() } : r));
+  const updated = readIndex().map(r => r.jobId === jobId ? { ...r, output: target, updatedAt: Date.now() } : r);
+  writeIndex(updated, updated.filter(r => r.jobId === jobId));
+}
+
+const skippedFolders = new Set<string>();
+let lastFolderSet: string | null = null;
+let lastDatasetSet: string | null = null;
+
+function migrateSharedTriggers(): void {
+  let datasets: ReturnType<typeof listDatasets>;
+  try { datasets = listDatasets(); }
+  catch (err) {
+    if (err instanceof Error && err.message === 'Database not initialized. Call initDb() first.') return;
+    throw err;
+  }
+  const groups = new Map<string, typeof datasets>();
+  const taken = new Set(datasets.map(ds => ds.customTag.toLowerCase()));
+  for (const ds of datasets) {
+    if (!ds.customTag) continue;
+    const key = ds.customTag.toLowerCase();
+    groups.set(key, [...(groups.get(key) ?? []), ds]);
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const ordered = group.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+    const owner = ordered.find(ds => ds.slug === ds.customTag) ?? ordered[0];
+    for (const ds of ordered) {
+      if (ds.id === owner.id) continue;
+      const trigger = uniqueDatasetTrigger(ds.customTag, ds.slug, taken);
+      updateDataset(ds.id, { customTag: trigger });
+      taken.add(trigger.toLowerCase());
+    }
+  }
+}
+
+function datasetSetForSkipped(): string | null {
+  if (!skippedFolders.size) return null;
+  try { return listDatasets().map(ds => `${ds.id}:${ds.slug}:${ds.customTag}`).join('\n'); }
+  catch { return null; }
+}
+
+function jointFolders(): string[] | null {
+  const root = path.join(config.aceServer.adapters, 'yue2-joint-adapters');
+  try {
+    const direct = fs.readdirSync(root, { withFileTypes: true });
+    const refined = direct.some(e => e.isDirectory() && e.name === 'refined')
+      ? fs.readdirSync(path.join(root, 'refined'), { withFileTypes: true }) : [];
+    return [
+      ...direct.filter(e => e.isDirectory() && e.name !== 'refined').map(e => path.join(root, e.name)),
+      ...refined.filter(e => e.isDirectory()).map(e => path.join(root, 'refined', e.name)),
+    ].sort();
+  } catch { return null; } // An unavailable adapter drive must not erase the index.
+}
+
+function inferredDataset(output: string): { id: string; slug: string } | null {
+  const match = /^(.*)_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d$/.exec(path.basename(output));
+  if (!match) return null;
+  const datasets = listDatasets();
+  const exact = datasets.find(ds => ds.slug === match[1]);
+  if (exact) return { id: exact.id, slug: exact.slug };
+  const matches = datasets.filter(ds => {
+    const trigger = ds.customTag || ds.slug;
+    const folder = path.basename(yue2JointOutputDirectory(config.aceServer.adapters, trigger));
+    return folder.slice(0, -20) === match[1];
+  });
+  const owner = matches.length === 1 ? matches[0] : null;
+  return owner ? { id: owner.id, slug: owner.slug } : null;
+}
+
+function importedRun(output: string): Yue2AitkRunRecord | null {
+  const file = path.join(output, 'run.json');
+  if (fs.existsSync(file)) {
+    try {
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+      if (!isRunRecord(saved)) throw new Error('invalid run record');
+      return { ...saved, output, status: saved.status === 'running' || saved.status === 'interrupted' ? 'done' : saved.status,
+        checkpoints: checkpointRecords(output) };
+    } catch (err) {
+      if (!skippedFolders.has(output)) console.warn(`[YuE2] Skipping ${output}: ${String(err)}`);
+      skippedFolders.add(output);
+      return null;
+    }
+  }
+  const dataset = inferredDataset(output);
+  if (!dataset) {
+    if (!skippedFolders.has(output)) console.warn(`[YuE2] Skipping unrecognised joint run folder ${output}`);
+    skippedFolders.add(output);
+    return null;
+  }
+  const checkpoints = checkpointRecords(output);
+  if (!checkpoints.some(c => c.arPath && c.narPath)) return null;
+  const stamp = fs.statSync(output).mtimeMs;
+  return { version: 1, jobId: `import-${createHash('sha256').update(path.resolve(output).toLowerCase()).digest('hex').slice(0, 24)}`,
+    datasetId: dataset.id, datasetSlug: dataset.slug, method: 'aitk', output,
+    options: checkpoints.some(c => c.rung) ? {} : { method: 'base-matched' }, status: 'done',
+    createdAt: stamp, updatedAt: stamp, checkpoints };
+}
+
+function reconcileFromDisk(force = false): void {
+  migrateSharedTriggers();
+  const folders = jointFolders();
+  if (!folders) return;
+  for (const skipped of skippedFolders) if (!folders.includes(skipped)) skippedFolders.delete(skipped);
+  const folderSet = folders.join('\n');
+  const datasetSet = datasetSetForSkipped();
+  if (!force && folderSet === lastFolderSet && datasetSet === lastDatasetSet) return;
+  const index = readIndex();
+  const onDisk = new Set(folders.map(p => path.resolve(p).toLowerCase()));
+  const retained = index.filter(r => r.status === 'running' || r.status === 'interrupted'
+    || onDisk.has(path.resolve(r.output).toLowerCase()) || fs.existsSync(r.output));
+  const known = new Set(retained.map(r => path.resolve(r.output).toLowerCase()));
+  const jobs = new Set(retained.map(r => r.jobId));
+  const imported: Yue2AitkRunRecord[] = [];
+  for (const folder of folders) {
+    if (known.has(path.resolve(folder).toLowerCase())) continue;
+    try {
+      const run = importedRun(folder);
+      if (!run || jobs.has(run.jobId)) continue;
+      skippedFolders.delete(folder);
+      retained.push(run);
+      imported.push(run);
+      jobs.add(run.jobId);
+    } catch (err) {
+      if (!skippedFolders.has(folder)) console.warn(`[YuE2] Skipping ${folder}: ${String(err)}`);
+      skippedFolders.add(folder);
+    }
+  }
+  if (retained.length !== index.length || retained.some((r, i) => r !== index[i])) writeIndex(retained, imported);
+  lastFolderSet = folderSet;
+  lastDatasetSet = datasetSetForSkipped();
 }
 
 /** At server start nothing is training, so every 'running' entry was killed
@@ -215,17 +374,21 @@ export function reconcileYue2AitkRunsAtStartup(): number {
   try {
     const index = readIndex();
     const stale = index.filter(r => r.status === 'running');
-    if (stale.length) writeIndex(index.map(r => r.status === 'running' ? { ...r, status: 'interrupted' as const, updatedAt: Date.now() } : r));
+    if (stale.length) {
+      const updated = index.map(r => r.status === 'running' ? { ...r, status: 'interrupted' as const, updatedAt: Date.now() } : r);
+      writeIndex(updated, updated.filter(r => r.status === 'interrupted' && stale.some(s => s.jobId === r.jobId)));
+    }
+    reconcileFromDisk(true);
     return stale.length;
   } catch { return 0; }
 }
-reconcileYue2AitkRunsAtStartup();
 
 /** Per dataset: the newest joint run holding a checkpoint with both native
  *  AR and NAR weights. One index read for the whole list, and only two stats
  *  per checkpoint dir (no train.jsonl or meters parse) so the dataset grid can
  *  call it on every list request. */
 export function findYue2JointAdaptersFor(rows: Array<{ id: string; slug: string }>): Map<string, { dir: string; trainedAt: string }> {
+  reconcileFromDisk();
   const out = new Map<string, { dir: string; trainedAt: string }>();
   const bySlug = new Map(rows.map(r => [r.slug, r.id]));
   const ids = new Set(rows.map(r => r.id));
@@ -261,14 +424,63 @@ const FINISHED_MARKER = 'finished';
 export function yue2RunFinished(output: string): boolean {
   return /[\\/]refined[\\/]/i.test(path.resolve(output)) || fs.existsSync(path.join(output, FINISHED_MARKER));
 }
-export function setYue2RunFinished(output: string): void {
-  fs.writeFileSync(path.join(output, FINISHED_MARKER), `${new Date().toISOString()}\n`, 'utf8');
+export interface Yue2FinishedPick { pickedStep: number; pickedBlind: boolean; pickedLabel: string; at: string }
+export function setYue2RunFinished(output: string, pick: Omit<Yue2FinishedPick, 'at'>): Yue2FinishedPick {
+  const marker = { ...pick, at: new Date().toISOString() };
+  fs.writeFileSync(path.join(output, FINISHED_MARKER), JSON.stringify(marker) + '\n', 'utf8');
+  return marker;
 }
 
 export function listYue2AitkRuns(datasetId: string, datasetSlug?: string): Yue2AitkRunRecord[] {
-  return readIndex().filter(r => r.datasetId === datasetId || (!!datasetSlug && r.datasetSlug === datasetSlug))
-    .map(r => ({ ...r, checkpoints: rungsOf(r, checkpointRecords(r.output)) }))
+  reconcileFromDisk();
+  const index = readIndex();
+  const changed: Yue2AitkRunRecord[] = [];
+  const runs = index.filter(r => r.datasetId === datasetId || (!!datasetSlug && r.datasetSlug === datasetSlug))
+    .map(r => {
+      const checkpoints = rungsOf(r, checkpointRecords(r.output));
+      if (assignBlindLabels(r, checkpoints)) changed.push(r);
+      return { ...r, checkpoints };
+    })
     .sort((a, b) => b.updatedAt - a.updatedAt);
+  if (changed.length) writeIndex(index, changed);
+  return runs;
+}
+
+function blindLetter(index: number): string {
+  let value = index + 1;
+  let label = '';
+  while (value > 0) { value--; label = String.fromCharCode(65 + value % 26) + label; value = Math.floor(value / 26); }
+  return label;
+}
+
+/** Assign new checkpoints together so directory order and reloads cannot move a label. */
+function assignBlindLabels(run: Yue2AitkRunRecord, checkpoints: Yue2AitkCheckpointRecord[]): boolean {
+  const labels = run.blindLabels ?? {};
+  const missing = checkpoints.filter(c => !labels[c.step]);
+  if (!missing.length) return false;
+  const firstAssignment = Object.keys(labels).length === 0;
+  missing.sort((a, b) => {
+    const hash = (step: number) => createHash('sha256').update(`${run.jobId}:${step}`).digest('hex');
+    return hash(a.step).localeCompare(hash(b.step));
+  });
+  const used = new Set(Object.values(labels));
+  let next = 0;
+  for (const checkpoint of missing) {
+    while (used.has(blindLetter(next))) next++;
+    labels[checkpoint.step] = blindLetter(next);
+    used.add(labels[checkpoint.step]);
+    next++;
+  }
+  if (firstAssignment && missing.length >= 3) {
+    const byStep = [...missing].sort((a, b) => a.step - b.step);
+    if (byStep.every((checkpoint, i) => labels[checkpoint.step] === blindLetter(i))) {
+      const first = labels[byStep[0].step];
+      for (let i = 0; i < byStep.length - 1; i++) labels[byStep[i].step] = labels[byStep[i + 1].step];
+      labels[byStep[byStep.length - 1].step] = first;
+    }
+  }
+  run.blindLabels = labels;
+  return true;
 }
 
 /** A base-matched run (2026-09-27) has no KL rungs: its ladder is every
@@ -284,6 +496,7 @@ function rungsOf(run: Yue2AitkRunRecord, checkpoints: Yue2AitkCheckpointRecord[]
  * index and checkpoint scanner as Training Studio rather than walking a second
  * directory tree. */
 export function listAllYue2AitkRuns(): Yue2AitkRunRecord[] {
+  reconcileFromDisk();
   return readIndex()
     .map(r => ({ ...r, checkpoints: checkpointRecords(r.output) }))
     .sort((a, b) => b.updatedAt - a.updatedAt);

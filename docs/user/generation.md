@@ -39,6 +39,16 @@ model pickers, planner controls and adapter panels, and a section the backend ha
 for says so instead of showing ACE-Step controls that would do nothing. Everything below
 describes the ACE-Step 1.5 layout. For the others, see [Backends](backends.md).
 
+In Create with YuE2 selected, the Caption source picker can use tracks from a linked
+training dataset. The tags below it come from those captions; clicking one switches
+to Custom and adds or removes that phrase from your style description.
+
+YuE2 Cover Studio uses the same generation queue but starts from an approved ABC
+lead sheet. SheetSage2 can transcribe the source recording, or you can supply the
+score yourself. The recording is not fed to the audio renderer. The score,
+source identity and AR/NAR adapter pair are
+captured with the job. See [Cover Studio](studios/cover-studio.md).
+
 ## Models
 
 | Control | What it does |
@@ -285,7 +295,7 @@ the chain, or alongside it when Parallel Cover Art is on in Settings.
 | Lyric Timestamps (LRC) | on | Synchronised lyric timing for karaoke-style playback, taken from the DiT's lyric attention during the render. Hidden on backends that cannot provide it. |
 | Whisper Lyrics | off | Transcribes the sung lyrics with word-level timestamps, using your lyrics as a spelling guide. Model (Auto-detect, Large v3 Turbo, Large v3, Medium, Base), Language, Beam Size (1 to 10, default 5) and "Isolate vocals first". Needs a Whisper model from the Model Manager. |
 | Tiled Decoder | off | Replaces the built-in VAE decode with a tiled decode plugin (overlap crossfading, optional dual-pass merge, channel suppression and a small DSP chain). Only shown when a postprocess plugin is installed; its settings come from the plugin. |
-| PP-VAE Re-encode | off | Runs the decoded audio through a second, higher-fidelity autoencoder to clean up fizz and high-frequency noise. Adds roughly 1 to 2 seconds. Original Blend (0 to 1, default 0) mixes the unprocessed audio back in. The ONNX (ORT/TRT) switch, on by default, uses ONNX Runtime with TensorRT and falls back to GGUF when the ONNX files are missing. Only shown when the PP-VAE model is installed. |
+| PP-VAE Re-encode | off | Runs the decoded audio through a second, higher-fidelity autoencoder to clean up fizz and high-frequency noise. Adds roughly 1 to 2 seconds. Original Blend (0 to 1, default 0) mixes the unprocessed audio back in. It runs on GGML and is shown when the PP-VAE model is installed. |
 | StableStep | off | Re-renders the instrumental through Stable Audio 3 to replace VAE fizz with real detail. See [StableStep](#stablestep). |
 | Spectral Lifter | off | Removes AI shimmer, reduces spectral noise and can extend the high end. Denoise Strength (default 0.3), Noise Floor (0.1), HF Extension (0), Transient Boost (0), Shimmer Reduction (6 dB, applied to the 10 to 14 kHz band). |
 | Vocal Naturalizer | off | Experimental. Five DSP stages that pull back robotic and auto-tune artefacts: vibrato, formant variation, metallic cut (6 to 10 kHz), quantization masking and transition smoothing, with a master Amount (default 0.5). It processes the whole mix, so A/B it against the same render with it off. |
@@ -305,14 +315,14 @@ StableStep and the Final Normalizer work with any backend.
 StableStep splits a vocal track into vocals and instrumental, refines only the
 instrumental through Stable Audio 3, then mixes the vocal back in at the balance the
 original had. An instrumental track is refined whole. It needs its own models from the
-Model Manager's StableStep tab (GGML about 5.8 GB, or ONNX about 12 GB); until they are
+Model Manager's StableStep tab (the GGML set, about 5.8 GB); until they are
 installed the panel says "not installed" and explains what is missing.
 
 | Control | Default | What it does |
 |---|---|---|
 | Refine strength | 30% | 10% to 60%. How much of the instrumental is re-rendered. Higher re-interprets the instrumentation more. |
-| Backend | Auto | Auto, ONNX (TensorRT) or GGML. The ONNX backend builds a TensorRT engine the first time each song-length bucket is used, which is slow once and then cached. |
-| Adapters | none | StableStep adapters from `models/sa3-adapters/`, each with its own strength (0 to 200%). Any active adapter switches the refine to the GGML backend. |
+| Backend | Auto | Auto and GGML both run the GGML backend. Old saved backend choices load as Auto. |
+| Adapters | none | StableStep adapters from `models/sa3-adapters/`, each with its own strength (0 to 200%). |
 | Preserve source dynamics | on | The refined audio follows the original's loudness envelope, so adapters trained on heavily mastered material cannot brickwall the result. |
 | Re-encode vocals through PP-VAE | off | Smooths fizzy vocals at the cost of about 5 dB of air above 10 kHz. Off leaves the vocal stem untouched. |
 | Vocal level | 0 dB | -6 to +6 dB trim of the vocal against the refined instrumental. 0 keeps the original balance. |
@@ -351,6 +361,10 @@ download of about 5.9 GB from this panel; progress and a cancel button show whil
 downloads. Cover art only runs while the Post-Processing master switch is on. Auto-Gen can
 override the subject for a single song.
 
+When both the prompt and subject are blank, the selected Caption LLM writes one short
+visual scene for the image. If it is unavailable or slow, cover art uses the existing
+lyric keywords instead.
+
 ## Adapters
 
 The Adapters section loads LoRA and LoKr adapters onto the DiT, sets their strength, and
@@ -367,6 +381,7 @@ are stored by the server.
   Custom-Gen content fields: caption, lyrics, negative prompt, instrumental, BPM, duration,
   key, time signature, vocal language and trigger word.
 - Apply loads a profile immediately, content included, without reloading the page.
+  Older profiles that name removed ONNX VAE or StableStep choices load the current defaults.
 - Click a profile's name to expand a grouped list of every value it holds.
 - The row icons rename, overwrite with the current settings, export as JSON and delete.
   Overwrite and delete ask first.
@@ -432,17 +447,20 @@ the bar's settings apply to all of them.
 | Task mode | What it does | Used by |
 |---|---|---|
 | text2music | A new song from a caption and lyrics. | [Custom-Gen](studios/create.md), [Auto-Gen](studios/insta-gen.md), [Lyric Studio](studios/lyric-studio.md), [STORM](studios/storm.md), the first section in [Song Builder](studios/song-builder.md) |
-| cover | Re-renders source audio through the quantised plan, a free reinterpretation. | [Cover Studio](studios/cover-studio.md) |
-| cover-nofsq | Cover from the clean source latents, closer to a faithful remix. | [Cover Studio](studios/cover-studio.md) |
+| cover | ACE-Step re-renders source audio through the quantised plan. | [Cover Studio](studios/cover-studio.md) |
+| cover-nofsq | ACE-Step covers from clean source latents. | [Cover Studio](studios/cover-studio.md) |
 | repaint | Regenerates a time region of existing audio, keeping the rest. | [Repaint](studios/repaint-studio.md) |
 | extend | Not a separate engine mode. Song Builder extends or prepends a song with a repaint whose region runs past the start or end. | [Song Builder](studios/song-builder.md) |
 | lego | Generates a new instrument track layered over an existing backing track. | [Stem Builder](studios/stem-builder.md) |
 | extract | Isolates one instrument track from a mix. | [Stem Separator](studios/stem-studio.md) |
 | complete | Fills in a mix around a single stem. | No studio uses it yet. |
 
-HOT-Step skips the LM stage for cover, cover-nofsq, repaint, lego and extract; the caption
-and lyrics go to the DiT as written. lego, extract and complete need a base or SFT DiT, not
-a turbo model.
+These task names describe ACE-Step engine modes. YuE2 Cover Studio submits an ordinary
+YuE2 generation with `yue2Cover` source identity and an approved `yue2Abc` score;
+the AR composer follows that score instead of planning a new one. It does not run
+ACE-Step's `cover` or `cover-nofsq` mode. ACE-Step skips the LM stage for cover,
+cover-nofsq, repaint, lego and extract; the caption and lyrics go to the DiT as
+written. lego, extract and complete need a base or SFT DiT, not a turbo model.
 <!-- TODO(verify): whether Stem Separator's extract jobs use any Generation-bar settings. They are submitted by the Stem Separator's own route, not the shared generation queue path. -->
 
 ## Related

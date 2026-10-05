@@ -8,10 +8,9 @@ For a GPU Pod deployment and its GitHub Actions image build, see the [RunPod tem
 
 ## Prerequisites
 
-Every platform needs Git and Node.js 18 to 22 LTS. Node 24 and later is not supported:
-`server/package.json` and `ui/package.json` both declare `"node": ">=18.0.0 <24.0.0"`, and
-native dependencies such as better-sqlite3 break on it. CMake 3.21 or later is required
-(`engine/CMakeLists.txt`).
+Every platform needs Git and Node.js 20 to 24 LTS. Node 24 is recommended:
+`server/package.json` and `ui/package.json` both declare `"node": ">=20.0.0 <25.0.0"`.
+CMake 3.21 or later is required (`engine/CMakeLists.txt`).
 
 ### Windows
 
@@ -20,7 +19,7 @@ native dependencies such as better-sqlite3 break on it. CMake 3.21 or later is r
 | [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) | "Desktop development with C++" workload. CI pins VS 2022 because newer MSVC versions are rejected by CUDA 12.8 and 13.1 `nvcc` |
 | [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) 12.x or 13.x | For NVIDIA GPUs. Select "Visual Studio Integration" during install |
 | CMake 3.21+ | Usually included with the VS Build Tools |
-| Node.js 18 to 22 LTS | Use nvm to install 22 LTS if your system Node is newer |
+| Node.js 20 to 24 LTS | Use nvm to install 24 LTS |
 | Git | Must be on `PATH`; CMake uses it to apply the ggml patches |
 | Python with pip (optional) | `engine\build.cmd` uses it to fetch cuDNN 9 for CUDA-accelerated SuperSep |
 | Vulkan SDK (optional) | Only for Vulkan builds |
@@ -31,7 +30,7 @@ native dependencies such as better-sqlite3 break on it. CMake 3.21 or later is r
 |---|---|
 | Xcode Command Line Tools 16+ | `xcode-select --install`. Provides the Metal SDK and compiler |
 | CMake 3.21+ | `brew install cmake` |
-| Node.js 18 to 22 LTS | `brew install node@22` |
+| Node.js 20 to 24 LTS | `brew install node@24` |
 | Essentia (optional) | BPM and key detection. `bash tools/essentia/build-macos.sh Essentia`, or set `ESSENTIA_BIN` |
 
 ### Linux (x86_64)
@@ -40,7 +39,7 @@ native dependencies such as better-sqlite3 break on it. CMake 3.21 or later is r
 |---|---|
 | GCC 11+ or Clang | `sudo apt install build-essential` |
 | CMake 3.21+ | |
-| Node.js 18 to 22 LTS | |
+| Node.js 20 to 24 LTS | |
 | CUDA Toolkit 12.x+ (optional) | NVIDIA GPUs |
 | Vulkan SDK (optional) | AMD, Intel or NVIDIA through Vulkan |
 | ROCm 6.1+ (optional) | AMD through HIP, built with `engine/buildhip.sh` |
@@ -72,16 +71,14 @@ engine\build.cmd
 
 1. Finds `vcvars64.bat` through `vswhere` and sources it, unless `VSCMD_VER` shows the VS
    environment is already loaded.
-2. Downloads the ONNX Runtime GPU SDK (1.25.1) into `engine/deps/onnxruntime` if it is
-   missing. Set `ONNXRUNTIME_ROOT` to use your own copy. Without ORT, SuperSep is not built.
-3. Installs `nvidia-cudnn-cu12` with pip and copies `cudnn64_9.dll` into
+2. Installs `nvidia-cudnn-cu12` with pip and copies `cudnn64_9.dll` into
    `engine/build/Release/` if it is missing.
-4. Runs `cmake ..` only when `engine/build/CMakeCache.txt` does not exist. The default flags
+3. Runs `cmake ..` only when `engine/build/CMakeCache.txt` does not exist. The default flags
    are `-DGGML_CUDA=ON -DGGML_CUDA_GRAPHS=ON -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90;120a"
    -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON -DGGML_BACKEND_DL=ON`. `HOT_STEP_CMAKE_FLAGS`
    replaces the backend flags when set (`update.bat` sets it for auto-detected backends).
-5. Runs `engine\verify-hooks.ps1` and stops if a fork hook or ggml patch is missing.
-6. Builds with `cmake --build . --config Release`.
+4. Runs `engine\verify-hooks.ps1` and stops if a fork hook or ggml patch is missing.
+5. Builds with `cmake --build . --config Release`.
 
 Binaries land in `engine/build/Release/`. With the Ninja generator they land in
 `engine/build/` instead; the server looks in both.
@@ -92,7 +89,7 @@ Other Windows scripts in `engine/`:
 |---|---|---|
 | `buildcuda.cmd` | `cmake .. -DGGML_CUDA=ON`, every run | Rarely; `build.cmd` supersedes it |
 | `buildvulkan.cmd` | `cmake .. -DGGML_VULKAN=ON`, every run | Vulkan backend work |
-| `buildall.cmd` | CUDA, Vulkan and all CPU variants, every run, plus the ORT download | Release-style build. `install.bat` calls this one |
+| `buildall.cmd` | CUDA, Vulkan and all CPU variants, every run | Release-style build. `install.bat` calls this one |
 
 All of them build into the same `engine/build/` folder. The scripts that reconfigure on
 every run change the CMake cache, and switching between them can force a large part of the
@@ -314,11 +311,11 @@ Layout of a Windows package, as assembled by `release.yml`:
 
 | Path | Contents |
 |---|---|
-| `runtime/node.exe` | Portable Node 22 |
+| `runtime/node.exe` | Portable Node 24.18.0 |
 | `server/server.mjs` | The server bundled with esbuild (`release/esbuild.config.mjs`) |
 | `server/ffmpeg.exe` | From the `ffmpeg-static` package |
 | `server/data/` | Everything from `server/src/data/`, copied whole |
-| `engine/` | `ace-server`, `ace-train`, `ace-caption`, `ace-midi`, `mastering`, `mp3-codec`, `neural-codec`, `quantize`, `vst-host`, the ggml DLLs for the variant, ONNX Runtime DLLs, and `engine/plugins/` |
+| `engine/` | `ace-server`, `ace-train`, `ace-caption`, `ace-midi`, `mastering`, `mp3-codec`, `neural-codec`, `quantize`, `vst-host`, the ggml DLLs for the variant, and `engine/plugins/` |
 | `plugins/` | The repo-root plugin overlay |
 | `VERSION` | The release version, shown by the app |
 | `.env.example` | Copied from the repo root |

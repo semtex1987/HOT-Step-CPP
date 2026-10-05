@@ -4,7 +4,7 @@
   "private": true,
   "version": "1.0.2",
   "engines": {
-    "node": ">=18.0.0 <24.0.0"
+    "node": ">=20.0.0 <25.0.0"
   },
   "type": "module",
   "scripts": {
@@ -16,8 +16,9 @@
   },
   "dependencies": {
     "@lenml/tokenizers": "^3.7.2",
+    "abcjs": "^6.7.0",
     "archiver": "^7.0.1",
-    "better-sqlite3": "^11.8.1",
+    "better-sqlite3": "^12.11.1",
     "cheerio": "^1.2.0",
     "cmu-pronouncing-dictionary": "^3.0.0",
     "cors": "^2.8.5",

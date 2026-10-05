@@ -46,10 +46,33 @@ import { readSafetensorsMeta } from '../../training/yue2Runs.js';
 import { jointRunForAdapter } from '../../training/yue2AitkRuns.js';
 import { yue2AdapterTrigger } from './jointAdapterContext.js';
 import type { Yue2AdapterScales, Yue2FinalDetail } from './client.js';
-import { yue2Align, yue2Synth, yue2FinalDetail, yue2Props, yue2PropsCached, splitMultipartMixed, type Yue2SynthRequest, type Yue2TrackDetail } from './client.js';
+import { yue2Align, yue2Synth, yue2FinalDetail, yue2Props, yue2PropsCached, splitMultipartMixed, yue2AdapterWire, type Yue2SynthRequest, type Yue2TrackDetail } from './client.js';
 import { yue2LyricsJson } from './align.js';
 import { classifyYue2Score, type Yue2ScoreHealth, yue2PlanUsable, yue2PickPlan, yue2PlanDraws, readYue2StyleNorms, type Yue2StyleNorms } from './scoreHealth.js';
-import { yue2PersistedSelection } from './index.js';
+import {
+  yue2PickFromModels, yue2ResolvePick, yue2StackFrom, yue2CoverFromSubmission,
+  type Yue2PersistedSelection, type Yue2CoverSubmission,
+} from './index.js';
+
+/** The pick a queued job renders with (#204): captured at submit into
+ *  envelope.models, never the live picker. */
+function jobPick(job: GenerationJob): Yue2PersistedSelection {
+  return yue2PickFromModels(job.envelope.models as Record<string, string>);
+}
+
+/** A cover job's provenance and rendered score, captured into
+ *  envelope.options.yue2 at submit (index.ts's resolveRequest already
+ *  rejected a blank ABC or cot=off there). The only source the render and
+ *  its metadata read for these fields — job.params is the raw request body
+ *  and is never read for them. undefined for an ordinary (non-cover) job. */
+export function jobCover(job: GenerationJob): { cover: Yue2CoverSubmission; abc: string } | undefined {
+  const opts = job.envelope.options?.[job.envelope.backendId] as Record<string, unknown> | undefined;
+  if (!opts) return undefined;
+  const cover = yue2CoverFromSubmission(opts);
+  if (!cover) return undefined;
+  const abc = typeof opts.yue2Abc === 'string' ? opts.yue2Abc : '';
+  return { cover, abc };
+}
 import { applyYue2StyleTemplate, splitYue2Tail, type Yue2StyleTemplate } from './style.js';
 import type { GenerationJob, StageTiming } from '../../generation/jobTypes.js';
 import type { GenerationAttempt } from '../types.js';
@@ -104,11 +127,9 @@ export interface Yue2ParamMapping {
  * template x adapter x seed grid of 2026-09-14 pinned it. Every good render in
  * that campaign used a hand-composed string; this composes the same one.
  *
- * The adapter is ENGINE STATE on this backend rather than a request field
- * (index.ts, lmAdapterSelectable), so where mapMinimaxParams reads
- * params.mm3LmAdapter this reads the persisted pick the picker writes and
- * reconcileSelection replays — the one source that says what is merged into
- * the resident weights.
+ * The adapters are the JOB's pick (#204), captured when it was submitted and
+ * sent to the engine with the request, which merges them before this job
+ * renders. The live picker only sets the default for jobs submitted later.
  */
 /** What each merged half is addressed by, for the run log. One render sends ONE
  *  style sentence, so these are not two prompts — they are the two triggers the
@@ -120,10 +141,9 @@ export interface Yue2StyleHalves {
 }
 
 function yue2StyleForAdapter(
-  caption: string, params: any,
+  caption: string, params: any, picked: Yue2PersistedSelection['adapters'],
 ): { style: string; notes: string[]; halves: Yue2StyleHalves; trainedCot: string } {
   const notes: string[] = [];
-  const picked = yue2PersistedSelection().adapters;
   const halfOf = (slot: { path: string; scales: Yue2AdapterScales }) => ({
     path: slot.path,
     trigger: yue2AdapterTrigger(slot.path).trigger,
@@ -145,24 +165,9 @@ function yue2StyleForAdapter(
 
   const name = path.basename(adapter);
   const meta = readSafetensorsMeta(adapter);
-  // Legacy exports record cot directly. Joint exports currently omit it, but
-  // their prepared dataset records which sources could draw full with the
-  // native trainer's 50% ABC dropout. Do not call a joint run "off only"
-  // merely because its safetensors header lacks the legacy field.
-  const jointRun = meta?.cot ? undefined : jointRunForAdapter(adapter);
-  let trainedCot = meta?.cot ?? (jointRun ? '' : 'off');
-  if (jointRun) {
-    const manifest = jointRun.options.dataset;
-    if (typeof manifest === 'string') {
-      try {
-        if (fs.statSync(manifest).size <= 16 * 1024 * 1024) {
-          const data = JSON.parse(fs.readFileSync(manifest, 'utf8')) as { items?: Array<{ abc_ids?: unknown[] }> };
-          if (Array.isArray(data.items)) trainedCot = data.items.some(item => Array.isArray(item.abc_ids) && item.abc_ids.length > 0)
-            ? 'off,full' : 'off';
-        }
-      } catch { /* missing prepared data leaves joint CoT capability unknown */ }
-    }
-  }
+  // The adapter's own header is the only source. A file that does not record
+  // its CoT modes (joint exports do not yet) is unknown, never guessed as "off".
+  const trainedCot = meta?.cot ?? '';
   if (other) {
     const otherTrigger = yue2AdapterTrigger(other).trigger;
     const thisTrigger = yue2AdapterTrigger(adapter).trigger;
@@ -256,7 +261,9 @@ function yue2StyleForAdapter(
  * (translateParams.ts / mapMinimaxParams) on purpose: one "what to generate"
  * text field, read the same way regardless of active backend.
  */
-export function mapYue2Params(params: any): Yue2ParamMapping {
+/** `pick` is the job's own (jobPick); callers without a job (the score
+ *  preview) resolve one from the params exactly as a submit would. */
+export function mapYue2Params(params: any, pick: Yue2PersistedSelection = yue2ResolvePick(params)): Yue2ParamMapping {
   const notes: string[] = [];
 
   const rawCaption: string =
@@ -265,40 +272,26 @@ export function mapYue2Params(params: any): Yue2ParamMapping {
   // must match what the engine-side BPE wrapper expects
   // (docs/plans/yue2/06-engine-port-plan.md §2 — NFC before pre-tokenization).
   const caption = rawCaption.normalize('NFC');
-  const styled = yue2StyleForAdapter(caption, params);
+  const styled = yue2StyleForAdapter(caption, params, pick.adapters);
   const style = styled.style;
   notes.push(...styled.notes);
 
   const lyricsRaw: string = params.instrumental ? '' : (params.lyrics || '');
   const lyrics = lyricsRaw.normalize('NFC');
 
-  const cotExplicit = typeof params.yue2Cot === 'string';
-  const cotRaw = cotExplicit ? params.yue2Cot : 'full';
-  let cot: Yue2SynthRequest['cot'] =
+  const cotRaw = typeof params.yue2Cot === 'string' ? params.yue2Cot : 'full';
+  const cot: Yue2SynthRequest['cot'] =
     cotRaw === 'off' || cotRaw === 'melody' || cotRaw === 'full' ? cotRaw : 'full';
   if (cotRaw !== cot) notes.push(`Invalid yue2Cot "${cotRaw}" — falling back to "full"`);
 
-  // doc 19 decision 4 / phase 5: default the request's mode to one the
-  // selected adapter actually trained, rather than always "full" — "off" is
-  // NOT the fast mode (its default CFG 1.01 doubles the semantic decode, see
-  // index.ts's Chain of Thought hint), so silently sending an untrained
-  // adapter into "full" is exactly as wrong as silently sending it into
-  // "off" would be. `styled.trainedCot` is '' only when no adapter is
-  // selected, in which case there is nothing to check against.
+  // The mode shown in the picker is the mode rendered: an unset yue2Cot is the
+  // picker's "full" default, never rewritten to suit the adapter. A mismatch
+  // with what the adapter's header says it trained is only reported.
   if (styled.trainedCot) {
     const trainedModes = styled.trainedCot.split(',').map(s => s.trim()).filter(Boolean);
     if (trainedModes.length && !trainedModes.includes(cot)) {
-      if (!cotExplicit) {
-        const fallbackRaw = trainedModes[0];
-        const fallback: Yue2SynthRequest['cot'] =
-          fallbackRaw === 'off' || fallbackRaw === 'melody' || fallbackRaw === 'full' ? fallbackRaw : cot;
-        notes.push(`Chain of Thought defaulted to "${fallback}" — the selected LM adapter trained `
-          + `${trainedModes.join('/')}, not "${cot}".`);
-        cot = fallback;
-      } else {
-        notes.push(`Chain of Thought "${cot}" requested, but the selected LM adapter trained only `
-          + `${trainedModes.join('/')} — rendering "${cot}" anyway since it was set explicitly.`);
-      }
+      notes.push(`Chain of Thought "${cot}" requested, but the selected LM adapter trained only `
+        + `${trainedModes.join('/')} — rendering "${cot}" anyway.`);
     }
   }
 
@@ -372,8 +365,9 @@ export function mapYue2Params(params: any): Yue2ParamMapping {
   const chunkRaw = Number(params.yue2NarChunkSeconds);
   const nar_chunk_frames = Number.isFinite(chunkRaw) && chunkRaw > 0 ? Math.round(Math.min(chunkRaw, 600) * 25) : undefined;
 
-  const vaeRaw = typeof params.yue2VaeVariant === 'string' ? params.yue2VaeVariant : 'standard';
-  const vae_variant: Yue2SynthRequest['vae_variant'] = vaeRaw === 'legacy' ? 'legacy' : 'standard';
+  // From the job's pick (#204), which already folded in the per-request
+  // yue2VaeVariant select at submit. '' (never chosen) renders standard.
+  const vae_variant: Yue2SynthRequest['vae_variant'] = pick.vae_variant === 'legacy' ? 'legacy' : 'standard';
 
   // ── Duration: model-ended, same story as MM3 ──────────────────────────────
   // core.duration.auto = true / editable = false: the AR plan/semantic stages
@@ -443,6 +437,10 @@ export function mapYue2Params(params: any): Yue2ParamMapping {
   if (Object.keys(lmOverrides).length) notes.push(`LM overrides: ${Object.entries(lmOverrides).map(([k, v]) => `${k}=${v}`).join(', ')}`);
 
   const req: Yue2SynthRequest = {
+    // The pick travels with the request; the engine applies it when the job
+    // starts. null clears: no adapter in the pick means the base model.
+    lm_type: pick.lm,
+    lm_adapter: yue2AdapterWire(yue2StackFrom(pick.adapters)),
     style,
     lyrics: lyrics || undefined,
     cot,
@@ -537,6 +535,9 @@ interface Yue2PreparedJob {
   /** Set on the lead only; a follower's attempt is filled in when its own
    *  lane turn returns the already-finished job (index.ts generate()). */
   attempt?: GenerationAttempt;
+  /** Cover provenance captured into the envelope at submit, undefined for an
+   *  ordinary job. */
+  cover?: Yue2CoverSubmission;
 }
 
 async function prepareYue2Job(job: GenerationJob, attempt?: GenerationAttempt): Promise<Yue2PreparedJob> {
@@ -544,7 +545,13 @@ async function prepareYue2Job(job: GenerationJob, attempt?: GenerationAttempt): 
   const timing: StageTiming[] = [];
   const log: Yue2Log = (level, msg) => logGeneration(job.id, level, msg);
 
-  const { req, notes, caption, halves } = mapYue2Params(job.params);
+  // A cover job's ABC and identity come from the envelope captured at
+  // submit, never from job.params (the raw request body) — index.ts's
+  // resolveRequest already validated it there.
+  const captured = jobCover(job);
+  const params = captured ? { ...job.params, yue2Abc: captured.abc,
+    ...(captured.cover.cfgScale !== undefined ? { yue2CfgScale: captured.cover.cfgScale } : {}) } : job.params;
+  const { req, notes, caption, halves } = mapYue2Params(params, jobPick(job));
 
   startGenerationLog(job.id, 'yue2-text2music');
   logGenerationParams(job.id, req as unknown as Record<string, unknown>);
@@ -573,7 +580,7 @@ async function prepareYue2Job(job: GenerationJob, attempt?: GenerationAttempt): 
     throw new Error('YuE2 needs a caption — the Style Description field is empty');
   }
 
-  return { job, req, caption, halves, timing, pipelineStart, log, attempt };
+  return { job, req, caption, halves, timing, pipelineStart, log, attempt, cover: captured?.cover };
 }
 
 // ── Auto-replan ──
@@ -588,13 +595,20 @@ async function prepareYue2Job(job: GenerationJob, attempt?: GenerationAttempt): 
 // pass: the plan stage decodes its songs in lockstep, so eight scores cost
 // about what one does (2026-09-28; one at a time, ten tries of a weak
 // adapter took three minutes before the batch could start composing).
-/** The style norms of the selected planner adapter's joint run (saved in its
- *  folder by the run's previews), or null for the base model or an adapter
- *  with none. Checks the training sheets themselves fail are not held against
- *  its plans. */
-function activeStyleNorms(): Yue2StyleNorms | null {
-  const { ar, nar } = yue2PersistedSelection().adapters;
-  return readYue2StyleNorms(jointRunForAdapter(ar.path || nar.path)?.output);
+/** The style norms of the selected planner adapter, read from its own header
+ *  (style_norms, written by the joint trainer), or null for the base model or
+ *  an adapter with none. Checks the training sheets themselves fail are not
+ *  held against its plans. */
+function activeStyleNorms(pick: Yue2PersistedSelection): Yue2StyleNorms | null {
+  const { ar, nar } = pick.adapters;
+  const adapter = ar.path || nar.path;
+  if (!adapter) return null;
+  const fromHeader = readSafetensorsMeta(adapter)?.raw.style_norms;
+  if (fromHeader) {
+    try { const j = JSON.parse(fromHeader) as Yue2StyleNorms; if (Array.isArray(j.exempt)) return j; } catch { /* fall through */ }
+  }
+  // Adapters exported before the header carried them: the run folder's copy.
+  return readYue2StyleNorms(jointRunForAdapter(adapter)?.output);
 }
 
 async function planYue2Jobs(members: Yue2PreparedJob[]): Promise<void> {
@@ -619,7 +633,8 @@ async function planYue2Jobs(members: Yue2PreparedJob[]): Promise<void> {
   }
   if (!pending.length) return;
 
-  const norms = activeStyleNorms();
+  // Members of one batch share one pick (it is part of the coalescing key).
+  const norms = activeStyleNorms(jobPick(pending[0].m.job));
   const props = yue2PropsCached() ?? (await yue2Props()).props;
   const slots = Math.max(1, Number(props?.max_plan_batch ?? props?.max_lm_batch) || 1);
   const randomSeed = () => Math.floor(Math.random() * 2 ** 32);
@@ -696,7 +711,7 @@ async function planYue2Jobs(members: Yue2PreparedJob[]): Promise<void> {
 /** Everything about a request except the song itself. Two queued jobs whose
  *  keys match can share one AR batch: same cot, guidance, samplers, NAR
  *  settings and adapters, differing only in prompt, score and seeds. */
-function yue2CoalesceKey(job: GenerationJob, req: Yue2SynthRequest): string {
+export function yue2CoalesceKey(job: GenerationJob, req: Yue2SynthRequest): string {
   const shared: Record<string, unknown> = { ...req };
   for (const k of ['style', 'lyrics', 'abc', 'seed', 'noise_seed', 'lm_batch_size', 'songs']) delete shared[k];
   const ordered = Object.fromEntries(Object.keys(shared).sort().map(k => [k, shared[k]]));
@@ -805,7 +820,7 @@ export async function runYue2Generation(job: GenerationJob, deps: Yue2Generation
       if (songsSoFar >= maxSongs) break;
       if (cand.status !== 'pending' || cand.coalescedInto || cand.params?.yue2Coalesce === false) continue;
       let mapped: Yue2ParamMapping;
-      try { mapped = mapYue2Params(cand.params); } catch { continue; }
+      try { mapped = mapYue2Params(cand.params, jobPick(cand)); } catch { continue; }
       if (yue2CoalesceKey(cand, mapped.req) !== key) continue;
       const need = Math.max(1, mapped.req.lm_batch_size ?? 1);
       if (songsSoFar + need > maxSongs) continue;
@@ -1073,13 +1088,13 @@ function yue2FinishNeedsGpu(params: any): boolean {
 async function finishYue2Job(
   p: Yue2PreparedJob, parts: Buffer[], trackDetails: Yue2TrackDetail[], finalDetail: Yue2FinalDetail,
 ): Promise<void> {
-  const { job, req, caption, halves, autoReplan, timing, pipelineStart, log } = p;
+  const { job, req, caption, halves, autoReplan, timing, pipelineStart, log, cover } = p;
   const instrumental = !req.lyrics;
   const saveStart = performance.now();
   {
     // Healthy-but-long vs runaway: the score says which, when there is one
     // (cot=off renders have no plan stage and no score to read).
-    const scoreHealth = finalDetail.abc ? classifyYue2Score(finalDetail.abc, finalDetail.end_reason, req.lyrics ?? '', activeStyleNorms()) : undefined;
+    const scoreHealth = finalDetail.abc ? classifyYue2Score(finalDetail.abc, finalDetail.end_reason, req.lyrics ?? '', activeStyleNorms(jobPick(job))) : undefined;
     if (scoreHealth) {
       log(scoreHealth.verdict === 'runaway' ? 'WARNING' : 'INFO',
         `[YuE2] Score: ${scoreHealth.verdict} — ${scoreHealth.reason}`);
@@ -1194,7 +1209,7 @@ async function finishYue2Job(
         const { reconcileLyrics } = await import('../../lyricsReconcile.js');
 
         if (!(await ensureWhisperCli())) {
-          log('WARNING', '[Whisper] whisper-cli unavailable and auto-download failed — skipping');
+          log('WARNING', '[Whisper] whisper-cli unavailable — skipping');
         } else if (!findWhisperModel(job.params.whisperModel)) {
           log('WARNING', '[Whisper] no Whisper model installed — skipping');
         } else {
@@ -1276,6 +1291,12 @@ async function finishYue2Job(
         // and the gp.lmAdapter sitting beside it belongs to ACE-Step's 4B
         // planner, which is what the details panel used to show.
         ...(halves.ar.path || halves.nar.path ? { yue2Adapters: halves } : {}),
+        // Overwrites whatever job.params.yue2Cover/yue2Abc held: req.abc is
+        // what was actually rendered (resolved from the envelope capture in
+        // prepareYue2Job), and cover's provenance is the envelope's own copy
+        // — the only sources the metadata reads for these fields.
+        ...(cover ? { yue2Cover: cover } : {}),
+        ...(req.abc ? { yue2Abc: req.abc } : {}),
         yue2Request: { ...req, seed: td.seed, noise_seed: td.noise_seed, lm_batch_size: undefined, synth_batch_size: undefined },
         yue2: {
           ode_steps: req.ode_steps,
@@ -1392,7 +1413,8 @@ export interface Yue2PlanPreview {
 }
 
 export async function runYue2PlanPreview(params: any, signal?: AbortSignal): Promise<Yue2PlanPreview> {
-  const { req, notes } = mapYue2Params(params);
+  const pick = yue2ResolvePick(params);
+  const { req, notes } = mapYue2Params(params, pick);
   if (!req.style.trim()) throw new Error('YuE2 needs a caption — the Style Description field is empty');
   if (req.cot === 'off') throw new Error('Score preview needs Chain of Thought "melody" or "full" — cot=off has no lead sheet to preview');
   // params.semantic: run the semantic stage too and return its codec ids
@@ -1413,7 +1435,7 @@ export async function runYue2PlanPreview(params: any, signal?: AbortSignal): Pro
     if (!body.ok) throw new Error(`YuE2 semantic result fetch failed (${body.status})`);
     semantic_ids = await body.json() as number[];
   }
-  return { abc, seed: detail.tracks?.[0]?.seed ?? planReq.seed ?? -1, end_reason, stage_end_reasons: detail.stage_end_reasons, health: classifyYue2Score(abc, end_reason, planReq.lyrics ?? '', activeStyleNorms()), notes, ...(semantic_ids ? { semantic_ids } : {}) };
+  return { abc, seed: detail.tracks?.[0]?.seed ?? planReq.seed ?? -1, end_reason, stage_end_reasons: detail.stage_end_reasons, health: classifyYue2Score(abc, end_reason, planReq.lyrics ?? '', activeStyleNorms(pick)), notes, ...(semantic_ids ? { semantic_ids } : {}) };
 }
 
 async function waitYue2PlanJob(jobId: string, signal?: AbortSignal): Promise<void> {

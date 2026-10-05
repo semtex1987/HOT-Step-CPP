@@ -17,6 +17,7 @@
 // every route below spells its own full sub-path.
 
 import { Router } from 'express';
+import { trackBackendRelease } from '../services/generation/backendRelease.js';
 import {
   getBackend,
   listBackends,
@@ -54,11 +55,13 @@ router.get('/backends', (_req, res) => {
 // POST /api/backends/active { id } — switch the active backend
 //
 // VRAM arbitration (plan §4.4): both families live in the one ace-server
-// process, so switching is model RESIDENCY, not process switching. The
-// outgoing backend's weights are released fire-and-forget — the switch itself
-// is a settings write and must answer instantly, and a slow/hung engine must
-// never be able to wedge the toggle. Nothing here branches on backend id: it
-// calls the optional `releaseVram()` the outgoing backend declares.
+// process, so switching is model RESIDENCY, not process switching. The switch
+// itself is a settings write and answers at once; the outgoing backend's
+// `releaseVram()` runs in the background, and the next render waits for it to
+// confirm before loading weights (services/generation/backendRelease.ts,
+// awaited by the generation runner). A YuE2 unload can take minutes: it
+// waits engine-side for the renders already queued on its NAR lane (#204).
+// Nothing here branches on backend id.
 router.post('/backends/active', (req, res) => {
   const id = req.body?.id;
   if (typeof id !== 'string' || !id.trim()) {
@@ -75,10 +78,8 @@ router.post('/backends/active', (req, res) => {
   if (previousId !== id) {
     const outgoing = getBackend(previousId);
     if (outgoing?.releaseVram) {
-      void outgoing.releaseVram().catch(err => {
-        // Log and move on — the user asked to switch backends, not to
-        // guarantee an eviction.
-        console.warn(`[backends] releaseVram failed for outgoing '${previousId}':`, err?.message || err);
+      trackBackendRelease(previousId, () => outgoing.releaseVram!()).catch(err => {
+        console.warn(`[backends] releaseVram not confirmed for outgoing '${previousId}':`, err?.message || err);
       });
     }
     console.log(`[backends] active backend: ${previousId} → ${id}`);

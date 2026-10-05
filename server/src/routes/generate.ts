@@ -19,6 +19,7 @@ import { engineReady, engineBootStatus } from '../engineState.js';
 import { isEngineSuspended } from '../services/aceEngineProcess.js';
 import { pushLog } from './logs.js';
 import { getBackend, getActiveBackendId } from '../services/backends/registry.js';
+import { awaitBackendRelease } from '../services/generation/backendRelease.js';
 import { mm3StreamUrl } from '../services/backends/minimax/client.js';
 import {
   runOnGpuLane, gpuLaneBusy, gpuLaneDepth, gpuLaneOwner, gpuLaneNextFamily, releaseGpuLane, resetGpuLane,
@@ -126,6 +127,9 @@ async function runGeneration(
   const backend = backendId ? getBackend(backendId) : undefined;
   if (!backend) throw new Error(`Captured generation backend '${backendId ?? '(missing)'}' is not registered`);
   if (!lease.isCurrent()) return emptyOutcome(job, 'reset');
+  // A backend switch evicts the outgoing family in the background; no family
+  // loads weights until that eviction is confirmed.
+  await awaitBackendRelease();
   return backend.generate(job, {
     envelope: job.envelope,
     attempt,
@@ -548,100 +552,6 @@ router.post('/reset-queue', (_req, res) => {
     cancelled,
     drained,
   });
-});
-
-// GET /api/generate/stream/:id — SSE endpoint for streaming preview audio
-// Frontend connects via EventSource. Receives:
-//   event: status   — job status/stage/progress updates
-//   event: preview  — new preview WAV file available for playback
-//   event: done     — generation complete, final audio URL
-//   event: error    — generation failed
-router.get('/stream/:id', (req, res) => {
-  const job = jobs.get(req.params.id);
-  if (!job) { res.status(404).json({ error: 'Job not found' }); return; }
-
-  // SSE headers
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');  // nginx compatibility
-  res.flushHeaders();
-
-  let lastPreviewIdx = 0;
-  let lastStage = '';
-  let lastProgress = -1;
-  let closed = false;
-
-  const sendSSE = (event: string, data: unknown) => {
-    if (closed) return;
-    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-  };
-
-  // Poll interval — check for new previews and status changes
-  const interval = setInterval(() => {
-    if (closed) return;
-
-    // Send status updates when changed
-    if (job.stage !== lastStage || job.progress !== lastProgress) {
-      lastStage = job.stage || '';
-      lastProgress = job.progress || 0;
-      sendSSE('status', {
-        status: job.status,
-        stage: job.stage,
-        progress: job.progress,
-      });
-    }
-
-    // Send new preview events
-    const previews = job.streamPreviews;
-    if (previews && previews.length > lastPreviewIdx) {
-      for (let i = lastPreviewIdx; i < previews.length; i++) {
-        // Convert filesystem path to a URL relative to /audio/
-        // Preview WAVs live in data/audio/stream/ → served at /audio/stream/
-        const p = previews[i];
-        const audioDir = config.data.audioDir.replace(/\\/g, '/');
-        const filePath = (p.path || '').replace(/\\/g, '/');
-        let url = p.path;
-        if (filePath.startsWith(audioDir)) {
-          url = '/audio' + filePath.substring(audioDir.length);
-        } else {
-          // Fallback: extract filename only
-          const filename = path.basename(p.path);
-          url = `/audio/stream/${filename}`;
-        }
-        sendSSE('preview', {
-          url,
-          step: p.step,
-          totalSteps: p.totalSteps,
-          slot: p.slot,
-        });
-      }
-      lastPreviewIdx = previews.length;
-    }
-
-    // Terminal states — send final event and close
-    if (job.status === 'succeeded') {
-      sendSSE('done', {
-        result: job.result,
-      });
-      cleanup();
-    } else if (job.status === 'failed' || job.status === 'cancelled') {
-      sendSSE('error', {
-        status: job.status,
-        error: job.error,
-      });
-      cleanup();
-    }
-  }, 250);  // 4Hz polling — fast enough for audio preview updates
-
-  const cleanup = () => {
-    closed = true;
-    clearInterval(interval);
-    res.end();
-  };
-
-  // Client disconnect
-  req.on('close', cleanup);
 });
 
 // ═══════════════════════════════════════════════════════════════════════════

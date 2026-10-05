@@ -16,13 +16,14 @@ An external agent (Claude Code, Codex) can also drive the dataset and training p
 ## Workflow
 
 1. Click **New dataset**, pick a source folder (recursively scanned by default), and confirm the auto-filled name, trigger word, and lyric language. HOT-Step scans the folder and shows a preview (file count, extensions, whether a `dataset.json` already exists) before anything is created.
+   If another dataset already uses that trigger, HOT-Step appends this dataset's slug suffix; the resulting trigger appears on its card so the two datasets stay distinct.
 2. On the **Label** step, run local analysis: Essentia for BPM/key, Genius for lyrics, and an AI caption (local MOSS, or a configured cloud provider) for style and genre. Scope the run to unlabeled tracks, all tracks, or a grid selection, and choose a merge policy for tracks that already have partial data.
 3. On the **Review** step, check and hand-edit every track in a spreadsheet-style grid: caption, genre, BPM, key, time signature, language, instrumental flag, lyrics, per-track trigger tag, and an exclude checkbox. Select rows for bulk edits or a scoped re-label.
 4. On the **Build** step, set the trigger word's position in the caption (prepend, append, replace) and a genre-mix ratio, then build. This writes `dataset.json` next to the audio, in the same format Side-Step's own dataset builder produces.
 5. Move to **Preprocess** (ACE) or **Codes** (MiniMax-Music3): pick the base DiT/VAE/text-encoder models and how much of each track to encode, then start. This runs in the standalone `ace-train` binary, which needs the GPU to itself, so the app stops the local engine for the duration and restarts it afterward. Under YuE2 this phase is **Prepare**: the latent cache, semantic codes, lead sheets and (with lyric timing on) the vocal stems and alignment, with a **Perform all stages** button that runs whichever are missing.
 6. YuE2 only: **Optimise** takes optional measurements of the prepared album before training, saved in the dataset folder as `_hotstep-optimisation.json` (see [YuE2 training](../training/yue2.md#optimise-optional)).
 7. Move to **Train** and start a run. ACE offers two adapter cards, a planner LoRA (LM) and a sound LoRA (DiT); MiniMax-Music3 trains a single planner LoRA from RVQ codes; YuE2 trains the planner and decoder adapters together; its **Perform all stages** button runs any missing preparation first, then training. Each form shows only the handful of settings that change what gets trained; everything else sits behind an Advanced drawer.
-8. Watch the run: a live loss chart and stats update as it trains, and periodic milestone checkpoints appear as badges once the run has enough epochs behind it.
+8. Watch the run: a live loss chart and stats update as it trains, and periodic milestone checkpoints appear as badges once the run has enough epochs behind it. YuE2 checkpoint loss labels show the mean of up to 20 logged steps through that checkpoint.
 9. Use **Audition** to A/B the trained planner against the base model on identical caption, lyrics, and seed, decoded straight through without the DiT. Optionally render both sides through the DiT too for a fuller comparison. Click a milestone badge to audition that checkpoint directly.
 10. For YuE2 only, every run's checkpoint ladder is previewed and scored on the Train page (see [YuE2 training](../training/yue2.md#picking-the-adapter)), and **Review** lists every dataset with a ladder still to score. The older **Refine** phase (KL-rung refinement of the earlier recipe) is hidden; Review still opens its ladders.
 11. Use **Import multiple…** from the dataset list to queue several source folders through label, build, and (for ACE) preprocess and train in one unattended run; the **Monitor** phase shows its progress as a queue of datasets, each with a chip per pipeline stage. This is separate from YuE2's own **Train multiple…**, which runs preparation, joint training and refinement over several already-created datasets instead.
@@ -62,6 +63,12 @@ recipe, an untouched field keeps following it and only fields you actually chang
 | Monitor queue | Read-only view of the batch pipeline: one row per dataset, a status chip per stage, live progress on whichever stage is currently running. |
 
 ## Tips and limits
+
+YuE2 lead sheets are also saved as plain-text `<stem>.abc` files next to the
+dataset audio and its metadata sidecar. A later lead-sheet stage reuses these
+scores instead of transcribing those tracks again; a forced transcription
+replaces a score only when it produces usable ABC. Clearing prepared caches or
+starting a fresh batch does not remove these source files.
 
 Trained adapters are written under the app's adapters folder, split by base architecture and size (for example a 4B ACE-Step planner LoRA lands under `lm-4b/<name>/<run>/`, a DiT LoRA under `dit-<base>/<name>/<run>/`), with a timestamped subfolder per run so retraining never overwrites an earlier adapter. They show up in the adapter pickers used elsewhere in the app (Create, Custom-Gen, the audition card here) without any extra step; see [Adapters](../adapters.md) for how adapters are selected, scaled, and stacked at generation time.
 

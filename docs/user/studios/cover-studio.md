@@ -1,22 +1,20 @@
 # Cover Studio
 
-Turn an existing track into a new version: upload a reference song, HOT-Step reads
-its BPM, key and tags, and you generate a re-styled cover from it, optionally in a
-trained artist's voice and production style. Reach for it when you have a source
-recording to reinterpret, rather than a caption and lyrics to generate from scratch.
+Make a new version of a recording. ACE-Step conditions its audio renderer on the
+source; YuE2 transcribes the source into a lead sheet and composes from the
+reviewed score. Both use your caption and lyrics or an Instrumental choice.
 
 ![Cover Studio](../../images/hot-step-cover-studio.webp)
 
 ## Where to find it
 
 Sidebar: **Cover Studio**. You need to be signed in to upload a source track, and
-the active backend must support covers. Only the ACE backend does today; switching
-the [backend](../backends.md) to MiniMax-Music3 or YuE2 replaces the studio with a
-"not supported" notice. The backend switcher itself only appears once a second
+the active backend must support covers. ACE and YuE2 offer different cover workflows;
+MiniMax-Music3 shows a "not supported" notice. The [backend switcher](../backends.md) appears once a second
 backend is registered, so on a single-backend install this is not a decision you
 have to make.
 
-## Workflow
+## ACE workflow
 
 1. Drop a source track into the upload zone (MP3, WAV, FLAC, OGG, M4A, Opus, AAC),
    or send one over from [Library](library.md) with "Send to Cover Studio". A
@@ -43,7 +41,57 @@ have to make.
 7. Set Structure Fidelity, Source Preservation, Tempo Scale and Pitch Shift, and
    optionally a Timbre Reference track, then generate.
 
-## Controls
+## YuE2 workflow
+
+1. Upload a source recording of at most 100 MB and 10 minutes, or send a song
+   from Library. Detected BPM and key
+   are shown for reference; they do not change the YuE2 cover request. Advanced
+   Mode can split and mix stems before transcription.
+2. Click **Transcribe full score**. SheetSage2 writes the melody and detected
+   chords into ABC. The score panel shows queue and transcription
+   progress, with Cancel and Retry. SheetSage2 must be registered for automatic
+   transcription; if it is missing, the panel shows the model setup guidance.
+   You can paste ABC in the editor instead, without SheetSage2. Neither path
+   uses the source audio as an inference conditioning signal after approval.
+   A score with no sounding Vocal bar fails transcription or submission with "The transcriber heard no melody in this source"; add a melody note before approving or generating.
+3. Preview the full ABC, correct it in the editor, and click **Approve score**. Editing
+   the score or changing the source audio or stem mix withdraws approval. The
+   Generate button stays disabled until the current source has an approved score.
+4. Paste lyrics or search by artist and title; choose **Instrumental** to render
+   without lyrics. Write a YuE2 style caption. With an adapter pair, you can
+   choose a caption from its training tracks or the nearest detected BPM.
+   The score's section strip shows each transcribed label and its starting bar.
+   A warning compares these sections with `[Tag]` headers in your lyrics, but
+   never blocks Generate. **Insert tags from score** puts the score labels in
+   order and keeps your lyric lines under the first tag for you to arrange;
+   replacing existing tags asks for confirmation.
+5. Choose **Base YuE2** or an explicit AR composer and NAR renderer pair.
+   **Score to render** defaults to vocal melody only, no chord symbols, free
+   tempo and source key. Keep the instrumental line or chords to preserve more
+   of the original arrangement; retain or set tempo, or shift the key by up to
+   six semitones. Advanced **Condition strength** tightens style, lyrics and
+   score together. The reviewed full score stays available. Click
+   **Generate YuE2 cover**; queued renders keep all five choices, selected
+   pair, score and settings from that click
+   even if the picker changes later.
+
+YuE2 does not use ACE's fidelity, source-preservation/noise, NoFSQ, timbre,
+latent or BPM/key correction controls. The YuE2 score tempo and pitch controls
+change ABC before composition, rather than source audio. A completed YuE2 cover
+uses the ordinary generation queue and appears in Library. Its saved job records
+the source identity, the reviewed full score, the five render choices and the ABC
+actually rendered.
+
+When a source exactly matches a dataset track, Cover Studio reads that track's
+sidecar lyrics, BPM and key. It labels these values **from dataset**, skips the
+Genius lookup and audio analysis, and lets you edit them. An instrumental
+sidecar selects Instrumental. If the sidecar is absent or incomplete, the
+usual lookup and analysis path applies. Dataset lyrics are recorded as such in
+the cover's generation parameters until you edit them. A saved `<stem>.abc`
+beside the dataset audio opens in the score editor without a transcription job;
+**Retry transcription** replaces that saved score after a successful run.
+
+## ACE-Step controls
 
 | Control | What it does |
 |---|---|
@@ -60,7 +108,7 @@ have to make.
 | Style Description | Free-text caption for genre, instruments, vocal style, production and mood. Auto-filled from the target artist, always editable. Its Generate button redrafts it with the selected Caption LLM provider on demand; the same provider fills it automatically on artist selection when no existing caption is found. |
 | Instrumental | Skips the lyrics requirement and sends the track as instrumental. |
 | Structure Fidelity | 0 to 1, default 0.5. How closely the output follows the source's arrangement. |
-| Source Preservation | 0 to 1, default 0. "0 = fresh generation from noise, 1 = closely preserve the original." Above 0, a Noise Method choice (Classic/Truncate or Full Denoise/Rescale) appears. |
+| Source Preservation | 0 to 1, default 0. "0 = fresh generation from noise, 1 = closely preserve the original." Above 0, a Noise Method choice appears. Classic (Truncate), the default, drops the early steps and runs the rest. Full Denoise (Rescale) runs the same number of steps, spaced by the selected scheduler across the remaining range. |
 | NoFSQ Mode | Toggle. Skips FSQ quantization for a result closer to the source. |
 | Tempo Scale | 0.5x to 2.0x, default 1.0. Scales the target BPM from the (corrected) source BPM. |
 | Pitch Shift | -12 to +12 semitones, default 0. Shows the transposed target key live. |
@@ -71,12 +119,12 @@ its value has moved from the default; click it to snap that one field back.
 
 ## Tips and limits
 
-- Cover generation needs the ACE backend active. On MiniMax-Music3 or YuE2, the
-  studio body is replaced with a not-supported notice until you switch back.
+- Cover generation needs ACE or YuE2 active. MiniMax-Music3 replaces the studio
+  with a not-supported notice.
 - Splitting into stems is step one of two. The split by itself does not change the
   render; the mixer is where muting or lowering a stem actually removes it from
   the cover.
-- BPM/key detection depends on the bundled Essentia analyzer. If it returns a
+- For ACE-Step, BPM/key detection depends on the bundled Essentia analyzer. If it returns a
   wrong value, use the tempo-fix and key-fix controls above to correct it. If it
   fails outright, the source loads with no detected-BPM/key panel at all and
   generation falls back to a default of 120 BPM.
@@ -85,7 +133,7 @@ its value has moved from the default; click it to snap that one field back.
   cache.
 - Covers queue rather than block the UI: you can adjust settings and start another
   cover while one is still rendering.
-- If Whisper lyric transcription is enabled in [generation](../generation.md)
+- For ACE-Step, if Whisper lyric transcription is enabled in [generation](../generation.md)
   settings, generated covers get the same LRC-synced lyrics as any other track.
 - Finished covers save to the library tagged with their source, alongside every
   other generation; open [Library](library.md) to find, play or export one.

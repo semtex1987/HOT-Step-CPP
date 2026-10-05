@@ -13,9 +13,11 @@ import { StyledSelect } from '../shared/StyledSelect';
 import { ParamLabel } from '../shared/ParamLabel';
 
 interface SourcePanelProps {
+  yue2Mode?: boolean;
   sourceFileName: string;
   metadata: AudioMetadata | null;
   analysis: AudioAnalysis | null;
+  fromDataset?: boolean;
   isUploading: boolean;
   isAnalyzing: boolean;
   onFileSelected: (file: File) => void;
@@ -55,7 +57,8 @@ interface SourcePanelProps {
 }
 
 export const SourcePanel: React.FC<SourcePanelProps> = ({
-  sourceFileName, metadata, analysis, isUploading, isAnalyzing,
+  yue2Mode = false,
+  sourceFileName, metadata, analysis, fromDataset = false, isUploading, isAnalyzing,
   onFileSelected, onClear,
   bpmCorrection, onBpmCorrectionChange,
   bpmOverride, onBpmOverrideChange,
@@ -185,15 +188,15 @@ export const SourcePanel: React.FC<SourcePanelProps> = ({
         </div>
 
         {/* Latent import (alternative to audio) */}
-        <LatentImport
+        {!yue2Mode && <LatentImport
           latentUrl={sourceLatentUrl}
           onLatentLoaded={onLatentLoaded}
           onClear={onLatentClear}
-        />
+        />}
       </div>
 
       {/* Timbre Reference Override */}
-      <div className="space-y-3">
+      {!yue2Mode && <div className="space-y-3">
         <div className="flex items-center gap-2 text-sm font-semibold text-zinc-700 dark:text-zinc-300">
           <Volume2 className="w-4 h-4 text-teal-400" />
           <ParamLabel
@@ -313,7 +316,7 @@ export const SourcePanel: React.FC<SourcePanelProps> = ({
           </div>
         )}
 
-      </div>
+      </div>}
 
       {/* Metadata display */}
       {metadata && (
@@ -341,25 +344,37 @@ export const SourcePanel: React.FC<SourcePanelProps> = ({
           <span className="text-[10px] font-medium text-zinc-500 uppercase">{t('cover.analysis')}</span>
           <div className="grid grid-cols-2 gap-2">
             <div className="rounded-lg bg-gradient-to-br from-cyan-500/10 to-teal-500/10 border border-cyan-500/20 p-3 text-center">
-              <span className="text-[10px] text-zinc-500 block">BPM</span>
+              <span className="text-[10px] text-zinc-500 block">BPM{fromDataset && !bpmIsOverridden ? ' · from dataset' : ''}</span>
               <span className={`text-lg font-bold ${bpmIsOverridden ? 'text-amber-400' : 'text-cyan-400'}`}>{correctedBpm ?? analysis.bpm}</span>
-              {(bpmIsOverridden || bpmCorrection !== 1) && (
+              {!yue2Mode && (bpmIsOverridden || bpmCorrection !== 1) && (
                 <span className="text-[9px] text-zinc-500 block">
                   (detected: {analysis.bpm})
                 </span>
               )}
             </div>
             <div className="rounded-lg bg-gradient-to-br from-teal-500/10 to-emerald-500/10 border border-teal-500/20 p-3 text-center">
-              <span className="text-[10px] text-zinc-500 block">Key</span>
+              <span className="text-[10px] text-zinc-500 block">Key{fromDataset && !keyOverride ? ' · from dataset' : ''}</span>
               <span className="text-lg font-bold text-teal-400">{effectiveKey || analysis.key}</span>
-              {keyOverride && (
+              {!yue2Mode && keyOverride && (
                 <span className="text-[9px] text-zinc-500 block">
                   (detected: {analysis.key})
                 </span>
               )}
             </div>
           </div>
-          {/* BPM correction — Essentia sometimes halves or doubles the tempo */}
+          {yue2Mode && <div className="space-y-2">
+            <label className="flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400">
+              BPM <input type="number" min={20} max={300} value={bpmOverride ?? analysis.bpm}
+                onChange={e => onBpmOverrideChange(Number(e.target.value) || null)}
+                className="w-20 rounded border border-zinc-300 dark:border-white/10 bg-white dark:bg-zinc-800 p-1 text-zinc-900 dark:text-white" />
+            </label>
+            <label className="flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400">
+              Key <StyledSelect accent="cyan" value={keyOverride || analysis.key}
+                onChange={v => onKeyOverrideChange(v || null)}
+                options={ALL_KEYS.map(k => ({ value: k, label: k }))} className="flex-1" />
+            </label>
+          </div>}
+          {!yue2Mode && <>{/* BPM correction — Essentia sometimes halves or doubles the tempo */}
           <div className="flex items-center gap-2">
             <ParamLabel
               label={t('cover.tempoFix')}
@@ -450,7 +465,7 @@ export const SourcePanel: React.FC<SourcePanelProps> = ({
               options={VOCAL_LANGUAGES.map(l => ({ value: l.value, label: l.label }))}
               className="flex-1"
             />
-          </div>
+          </div></>}
         </div>
       )}
 
@@ -531,7 +546,7 @@ export const SourcePanel: React.FC<SourcePanelProps> = ({
       </div>
 
       {/* Caption LLM */}
-      <div className="border-t border-zinc-200 dark:border-white/5 pt-4 space-y-2">
+      {!yue2Mode && <div className="border-t border-zinc-200 dark:border-white/5 pt-4 space-y-2">
         <div className="flex items-center gap-2 text-sm font-semibold text-zinc-700 dark:text-zinc-300">
           <span className="text-base">✨</span>
           <ParamLabel
@@ -548,7 +563,7 @@ export const SourcePanel: React.FC<SourcePanelProps> = ({
           label="Caption LLM"
           compact
         />
-      </div>
+      </div>}
     </div>
   );
 };

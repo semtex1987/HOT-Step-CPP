@@ -1,6 +1,6 @@
 // CoverStudio.tsx — Main Cover Studio orchestrator
 // Composes: SourcePanel, ArtistSettingsPanel
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import type { Song } from '../../types';
 import { Search, Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -30,6 +30,12 @@ import {
 } from './coverStudioUtils';
 import type { LatentMetadata } from '../shared/LatentImport';
 import { loadSelections, saveSelections } from '../lyric-studio/ProviderSelector';
+import { useBackendStore } from '../../stores/backendStore';
+import { fetchYue2CaptionSource, resolveYue2Caption, yue2PickAtEnqueue, type Yue2SourceTrack } from '../../utils/yue2CaptionSource';
+import { yue2CoverApi, type Yue2CoverDatasetMetadata, type Yue2CoverJob, type Yue2CoverReadiness,
+  type Yue2ScoreSection, type Yue2SectionReview } from '../../services/yue2CoverApi';
+import { Yue2CoverPanel } from './Yue2CoverPanel';
+import { Yue2CoverScore } from './Yue2CoverScore';
 
 // ── Serial cover-generation queue ────────────────────────────────────────────
 // Lets the user stack multiple cover generations (different settings) without
@@ -44,6 +50,7 @@ function enqueueCoverJob(fn: () => Promise<void>) {
   _coverQueue.push(fn);
   if (!_coverRunning) _drainCoverQueue();
 }
+
 async function _drainCoverQueue() {
   _coverRunning = true;
   while (_coverQueue.length > 0) {
@@ -51,6 +58,12 @@ async function _drainCoverQueue() {
     try { await job(); } catch { /* each job handles its own errors */ }
   }
   _coverRunning = false;
+}
+
+function coverScoreKeyLabel(abc: string): string {
+  const key = abc.match(/^K:\s*([A-Ga-g][#b]?)(m)?(?:\s+(minor|major|maj))?(?=\s|$)/m);
+  if (!key) return '';
+  return `${key[1]} ${key[2] || key[3]?.toLowerCase() === 'minor' ? 'minor' : 'major'}`;
 }
 
 interface CoverStudioProps {
@@ -63,10 +76,13 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
   const { token } = useAuth();
   const gp = useGlobalParamsStore();
   const [settings] = usePersistedState<AppSettings>('ace-settings', DEFAULT_SETTINGS);
+  const yue2Mode = useBackendStore(s => s.activeBackendId === 'yue2');
+  const yue2Models = useBackendStore(s => s.models.yue2);
 
   // ── Source audio state ──
   const [sourceFileName, setSourceFileName] = useState(() => restore<string>('sourceFileName', ''));
   const [sourceAudioUrl, setSourceAudioUrl] = useState(() => restore<string>('sourceAudioUrl', ''));
+  const [sourceSongId, setSourceSongId] = useState(() => restore<string>('sourceSongId', ''));
   const [metadata, setMetadata] = useState<AudioMetadata | null>(() => restore('metadata', null));
   const [analysis, setAnalysis] = useState<AudioAnalysis | null>(() => restore('analysis', null));
   const [isUploading, setIsUploading] = useState(false);
@@ -76,6 +92,12 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
   const [songArtist, setSongArtist] = useState(() => restore<string>('songArtist', ''));
   const [songTitle, setSongTitle] = useState(() => restore<string>('songTitle', ''));
   const [lyrics, setLyrics] = useState(() => restore<string>('lyrics', ''));
+  const [lyricsSource, setLyricsSource] = useState<'dataset-sidecar' | null>(() => restore('lyricsSource', null));
+  const [datasetAnalysis, setDatasetAnalysis] = useState(() => restore('datasetAnalysis', false));
+  const [sheetScoreSource, setSheetScoreSource] = useState<'dataset' | null>(null);
+  const sourceLookupRef = useRef(0);
+  const lyricEditRef = useRef(0);
+  const instrumentalEditRef = useRef(0);
   const [isSearchingLyrics, setIsSearchingLyrics] = useState(false);
 
   // ── Target artist ──
@@ -105,6 +127,29 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
   const [sourceLatentUrl, setSourceLatentUrl] = useState(() => restore<string>('sourceLatentUrl', ''));
   const [vocalLanguage, setVocalLanguage] = useState(() => restore<string>('coverVocalLanguage', 'en'));
   const [timbreOverridePath, setTimbreOverridePath] = useState(() => restore<string>('coverTimbreOverride', ''));
+  const [pairMode, setPairMode] = useState<'base' | 'pair'>('base');
+  const [yue2Ar, setYue2Ar] = useState('');
+  const [yue2Nar, setYue2Nar] = useState('');
+  const [coverVoices, setCoverVoices] = useState<'vocal' | 'both'>('vocal');
+  const [keepChords, setKeepChords] = useState(false);
+  const [coverTempoMode, setCoverTempoMode] = useState<'free' | 'source' | 'set'>('free');
+  const [coverBpm, setCoverBpm] = useState(120);
+  const [coverKeyShift, setCoverKeyShift] = useState(0);
+  const [coverCfgScale, setCoverCfgScale] = useState(1);
+  const [captionMode, setCaptionMode] = useState('custom');
+  const [captionTracks, setCaptionTracks] = useState<Yue2SourceTrack[]>([]);
+  const [readiness, setReadiness] = useState<Yue2CoverReadiness | null>(null);
+  const [sheetJob, setSheetJob] = useState<Yue2CoverJob | null>(null);
+  const [sheetJobId, setSheetJobId] = useState('');
+  const sheetJobRef = useRef('');
+  const sheetRequestRef = useRef(0);
+  const [sheetPreparing, setSheetPreparing] = useState(false);
+  const [sheetError, setSheetError] = useState('');
+  const [sheetAbc, setSheetAbc] = useState('');
+  const [scoreSections, setScoreSections] = useState<Yue2ScoreSection[]>([]);
+  const [sectionLint, setSectionLint] = useState<Yue2SectionReview['lint'] | null>(null);
+  const [sheetAudioUrl, setSheetAudioUrl] = useState('');
+  const [approvedSheet, setApprovedSheet] = useState<{ abc: string; sourceId: string; sourceLabel: string; audioUrl: string; key: string } | null>(null);
 
   // ── Generation ──
   const [isGenerating, setIsGenerating] = useState(false);
@@ -125,16 +170,80 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
     sepJobId, sepStems, stemControls, showMixer, isSeparating, sepProgress, sepMessage,
     setShowMixer, setStemControls, startSeparation: startStemSeparation, clearStems,
   } = useCoverStemsStore();
+  const sourceKey = JSON.stringify([sourceAudioUrl, sourceSongId, advancedMode && sepJobId,
+    advancedMode && sepStems?.length, advancedMode && stemControls]);
+  const sourceKeyRef = useRef(sourceKey);
+  sourceKeyRef.current = sourceKey;
+  useEffect(() => {
+    sheetRequestRef.current += 1;
+    setApprovedSheet(null); setSheetAbc(''); setScoreSections([]); setSectionLint(null);
+    setSheetAudioUrl(''); setSheetError(''); setSheetJob(null); setSheetPreparing(false);
+    if (sheetJobRef.current && token) void yue2CoverApi.cancel(sheetJobRef.current, token).catch(() => {});
+    sheetJobRef.current = ''; setSheetJobId('');
+  }, [sourceKey, token]);
+
+  useEffect(() => {
+    if (!yue2Mode || !token) return;
+    void useBackendStore.getState().fetchModels('yue2');
+    void yue2CoverApi.readiness(token).then(setReadiness).catch(err => setSheetError(err.message));
+  }, [yue2Mode, token]);
+
+  useEffect(() => {
+    if (!yue2Mode || pairMode !== 'pair') { setCaptionTracks([]); return; }
+    const adapter = yue2Ar || yue2Nar;
+    if (!adapter) { setCaptionTracks([]); return; }
+    let live = true;
+    void fetchYue2CaptionSource({ adapter }).then(result => { if (live) setCaptionTracks(result.tracks); });
+    return () => { live = false; };
+  }, [yue2Mode, pairMode, yue2Ar, yue2Nar]);
+
+  useEffect(() => {
+    if (!sheetJobId || !token) return;
+    let live = true;
+    const poll = async () => {
+      try {
+        const result = await yue2CoverApi.status(sheetJobId, token);
+        if (!live || sheetJobRef.current !== sheetJobId) return;
+        setSheetJob(result.job ?? null);
+        if (result.job?.status === 'done') {
+          setSheetAbc(result.abc || ''); setScoreSections(result.sections || []);
+          setSheetJobId(''); sheetJobRef.current = '';
+        } else if (result.job?.status === 'failed' || result.job?.status === 'cancelled') {
+          setSheetError(result.job.error || `Transcription ${result.job.status}`);
+          setSheetJobId(''); sheetJobRef.current = '';
+        }
+      } catch (err: any) { if (live) { setSheetError(err.message); setSheetJobId(''); sheetJobRef.current = ''; } }
+    };
+    void poll();
+    const timer = setInterval(() => { void poll(); }, 1000);
+    return () => { live = false; clearInterval(timer); };
+  }, [sheetJobId, token]);
+
+  useEffect(() => {
+    if (!yue2Mode || !token || !sheetAbc.trim()) { setSectionLint(null); return; }
+    let live = true;
+    const timer = setTimeout(() => {
+      void yue2CoverApi.reviewSections(sheetAbc, lyrics, token).then(review => {
+        if (!live) return;
+        setScoreSections(review.sections);
+        setSectionLint(review.lint);
+      }).catch(() => { if (live) setSectionLint(null); });
+    }, 250);
+    return () => { live = false; clearTimeout(timer); };
+  }, [yue2Mode, token, sheetAbc, lyrics]);
 
 
   // ── Persist ──
   useEffect(() => { persist('sourceFileName', sourceFileName); }, [sourceFileName]);
   useEffect(() => { persist('sourceAudioUrl', sourceAudioUrl); }, [sourceAudioUrl]);
+  useEffect(() => { persist('sourceSongId', sourceSongId); }, [sourceSongId]);
   useEffect(() => { persist('metadata', metadata); }, [metadata]);
   useEffect(() => { persist('analysis', analysis); }, [analysis]);
   useEffect(() => { persist('songArtist', songArtist); }, [songArtist]);
   useEffect(() => { persist('songTitle', songTitle); }, [songTitle]);
   useEffect(() => { persist('lyrics', lyrics); }, [lyrics]);
+  useEffect(() => { persist('lyricsSource', lyricsSource); }, [lyricsSource]);
+  useEffect(() => { persist('datasetAnalysis', datasetAnalysis); }, [datasetAnalysis]);
   useEffect(() => { persist('selectedArtistId', selectedArtistId); }, [selectedArtistId]);
   useEffect(() => { persist('selectedPreset', selectedPreset); }, [selectedPreset]);
   useEffect(() => { persist('artistCaption', artistCaption); }, [artistCaption]);
@@ -155,6 +264,26 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
 
   const showToast = (msg: string) => { setToast(msg); setTimeout(() => setToast(''), 4000); };
 
+  const applyDatasetMetadata = (data: Yue2CoverDatasetMetadata, lyricEdit: number, instrumentalEdit: number): boolean => {
+    if (!data.matched) return false;
+    if (data.abc) { setSheetAbc(data.abc); setScoreSections(data.sections || []); setSheetScoreSource('dataset'); }
+    if (!data.metadataAvailable || data.bpm == null || !data.key) return false;
+    if (lyricEditRef.current === lyricEdit) {
+      setLyrics(data.lyrics || '');
+      setLyricsSource(instrumentalEditRef.current === instrumentalEdit ? 'dataset-sidecar' : null);
+    }
+    if (instrumentalEditRef.current === instrumentalEdit) setInstrumental(data.isInstrumental === true);
+    setAnalysis({ bpm: data.bpm, key: data.key, scale: data.key.split(' ')[1] });
+    setDatasetAnalysis(true);
+    return true;
+  };
+
+  const lookupDatasetMetadata = async (input: { songId?: string; sourceAudioUrl?: string }) => {
+    if (!token) return null;
+    try { return await yue2CoverApi.sourceMetadata(input, token); }
+    catch { return null; }
+  };
+
   // ── "Send to Cover Studio" — load a library track as the cover source (#61) ──
   useEffect(() => {
     if (!coverSource || coverSource.timestamp === _lastConsumedCoverTs) return;
@@ -162,6 +291,11 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
     const s = coverSource.song;
     const gpData: any = s.generationParams || s.generation_params || {};
     const audioUrl = s.audioUrl || s.audio_url || '';
+    setSourceSongId(String(s.id));
+    const lookup = ++sourceLookupRef.current;
+    const lyricEdit = lyricEditRef.current, instrumentalEdit = instrumentalEditRef.current;
+    setLyricsSource(null); setDatasetAnalysis(false); setSheetScoreSource(null);
+    clearStems();
 
     // Source audio — reuse the track's server URL directly (loadSourceAudio
     // resolves /audio/ paths server-side), so no re-upload is needed.
@@ -189,25 +323,28 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
     // BPM/key — (A) use the track's stored metadata, else (B) analyze the source.
     const storedBpm = s.bpm ?? gpData.bpm;
     const storedKey = s.key_scale || gpData.keyScale;
-    if (storedBpm && storedKey) {
-      setAnalysis({ bpm: Number(storedBpm), key: String(storedKey), scale: String(storedKey).split(' ')[1] });
-    } else if (audioUrl) {
-      setIsAnalyzing(true);
-      fetch('/api/analyze', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ audioUrl }),
-      })
-        .then(r => (r.ok ? r.json() : null))
-        .then(d => { if (d) setAnalysis({ bpm: d.bpm || 120, key: `${d.key || 'C'} ${d.scale || 'major'}`, scale: d.scale }); })
-        .catch(() => { /* leave defaults; user can override BPM/key manually */ })
-        .finally(() => setIsAnalyzing(false));
-    }
+    void (async () => {
+      const dataset = await lookupDatasetMetadata({ songId: String(s.id) });
+      if (sourceLookupRef.current !== lookup || applyDatasetMetadata(dataset || { matched: false }, lyricEdit, instrumentalEdit)) return;
+      if (storedBpm && storedKey) {
+        setAnalysis({ bpm: Number(storedBpm), key: String(storedKey), scale: String(storedKey).split(' ')[1] });
+      } else if (audioUrl) {
+        setIsAnalyzing(true);
+        try {
+          const r = await fetch('/api/analyze', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ audioUrl }) });
+          const d = r.ok ? await r.json() : null;
+          if (d && sourceLookupRef.current === lookup) setAnalysis({ bpm: d.bpm || 120, key: `${d.key || 'C'} ${d.scale || 'major'}`, scale: d.scale });
+        } catch { /* leave defaults; user can override */ }
+        finally { if (sourceLookupRef.current === lookup) setIsAnalyzing(false); }
+      }
+    })();
     showToast(t('cover.loadedFromLibrary', 'Loaded source from library'));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [coverSource?.timestamp]);
 
   // ── Load artists on mount ──
   useEffect(() => {
+    if (yue2Mode) return;
     setIsLoadingArtists(true);
     lireekApi.listArtists()
       .then(res => {
@@ -219,13 +356,18 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
       })
       .catch(() => showToast(t('cover.failedToLoadArtists')))
       .finally(() => setIsLoadingArtists(false));
-  }, []);
+  }, [yue2Mode]);
 
   // ── File upload + analysis pipeline ──
   const handleFileSelected = async (file: File) => {
     if (!token) { showToast(t('cover.signInFirst')); return; }
+    const lookup = ++sourceLookupRef.current;
+    const lyricEdit = lyricEditRef.current, instrumentalEdit = instrumentalEditRef.current;
+    setLyricsSource(null); setDatasetAnalysis(false); setSheetScoreSource(null);
+    setSourceAudioUrl(''); setSourceSongId(''); clearStems();
     setSourceFileName(file.name);
     setBpmCorrection(1);
+    setBpmOverride(null);
     setKeyOverride(null);
 
     // Check track cache
@@ -242,8 +384,14 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
       try {
         const fd = new FormData(); fd.append('audio', file);
         const r = await fetch('/api/upload/audio', { method: 'POST', body: fd });
-        if (r.ok) { const d = await r.json(); setSourceAudioUrl(d.audio_url || ''); }
-      } catch {} finally { setIsUploading(false); }
+        if (r.ok) {
+          const d = await r.json();
+          if (sourceLookupRef.current !== lookup) return;
+          setSourceAudioUrl(d.audio_url || '');
+          const dataset = await lookupDatasetMetadata({ sourceAudioUrl: d.audio_url });
+          if (sourceLookupRef.current === lookup && dataset) applyDatasetMetadata(dataset, lyricEdit, instrumentalEdit);
+        }
+      } catch {} finally { if (sourceLookupRef.current === lookup) setIsUploading(false); }
       return;
     }
 
@@ -257,6 +405,7 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
       const metaRes = await fetch('/api/analyze/metadata', { method: 'POST', body: metaFd });
       if (metaRes.ok) {
         const meta = await metaRes.json();
+        if (sourceLookupRef.current !== lookup) return;
         setMetadata(meta);
         extractedArtist = meta.artist || '';
         extractedTitle = meta.title || '';
@@ -270,8 +419,13 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
       const upRes = await fetch('/api/upload/audio', { method: 'POST', body: upFd });
       if (!upRes.ok) throw new Error('Upload failed');
       const upData = await upRes.json();
+      if (sourceLookupRef.current !== lookup) return;
       const audioUrl = upData.audio_url || '';
       setSourceAudioUrl(audioUrl);
+
+      const dataset = await lookupDatasetMetadata({ sourceAudioUrl: audioUrl });
+      if (sourceLookupRef.current !== lookup) return;
+      if (dataset && applyDatasetMetadata(dataset, lyricEdit, instrumentalEdit)) return;
 
       // 3. Essentia analysis
       setIsUploading(false); setIsAnalyzing(true);
@@ -285,7 +439,7 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
         const d = await anRes.json();
         bpm = d.bpm || 120; key = `${d.key || 'C'} ${d.scale || 'major'}`; scale = d.scale;
         analysed = true;
-        setAnalysis({ bpm, key, scale });
+        if (sourceLookupRef.current === lookup) setAnalysis({ bpm, key, scale });
       }
       // 4. Cache. Only a real analysis goes in: with Essentia unavailable the
       // 120 / C major fallback was cached and came back labelled "detected" on
@@ -296,16 +450,18 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
       });
     } catch (err: any) {
       showToast(`Error: ${err.message}`);
-    } finally { setIsUploading(false); setIsAnalyzing(false); }
+    } finally { if (sourceLookupRef.current === lookup) { setIsUploading(false); setIsAnalyzing(false); } }
   };
 
   // ── Lyrics search ──
   const handleSearchLyrics = async () => {
     if (!songArtist.trim() || !songTitle.trim()) { showToast(t('cover.enterArtistTitle')); return; }
+    lyricEditRef.current++;
     setIsSearchingLyrics(true);
     try {
       const result = await lireekApi.searchSongLyrics(songArtist.trim(), songTitle.trim());
       setLyrics(result.lyrics);
+      setLyricsSource(null);
       if (result.title) setSongTitle(result.title);
       showToast(t('cover.lyricsFound'));
       if (sourceFileName) saveTrackCacheEntry(sourceFileName, { lyrics: result.lyrics, artist: songArtist.trim(), title: result.title || songTitle.trim() });
@@ -415,10 +571,167 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
     finally { setIsGeneratingCaption(false); }
   };
 
+  const prepareYue2Source = async (): Promise<{ sourceAudioUrl?: string; songId?: string; audioUrl: string }> => {
+    if (advancedMode && sepStems?.length && sepJobId) {
+      const controls = stemControls.map(c => ({ index: c.index, volume: c.muted ? 0 : c.volume, muted: c.muted }));
+      const blob = await recombineStems(sepJobId, controls);
+      const fd = new FormData(); fd.append('audio', blob, 'recombined-stems.wav');
+      const response = await fetch('/api/upload/audio', { method: 'POST', body: fd });
+      if (!response.ok) throw new Error('Could not upload the recombined source');
+      const uploaded = await response.json() as { audio_url?: string };
+      if (!uploaded.audio_url) throw new Error('Recombined source has no audio URL');
+      return { sourceAudioUrl: uploaded.audio_url, audioUrl: uploaded.audio_url };
+    }
+    if (sourceSongId) return { songId: sourceSongId, audioUrl: sourceAudioUrl };
+    return { sourceAudioUrl, audioUrl: sourceAudioUrl };
+  };
+
+  const handleTranscribe = async () => {
+    if (!token || !sourceAudioUrl) return;
+    const key = sourceKey;
+    const request = ++sheetRequestRef.current;
+    setSheetError(''); setApprovedSheet(null); setSheetAbc(''); setScoreSections([]); setSheetPreparing(true);
+    try {
+      const source = await prepareYue2Source();
+      if (sourceKeyRef.current !== key || sheetRequestRef.current !== request) return;
+      const result = await yue2CoverApi.start({ ...source, sourceLabel: sourceFileName.slice(0, 120), force: !!sheetAbc }, token);
+      if (sourceKeyRef.current !== key || sheetRequestRef.current !== request) {
+        if (result.jobId) await yue2CoverApi.cancel(result.jobId, token);
+        return;
+      }
+      setSheetAudioUrl(source.audioUrl);
+      if (result.jobId) { sheetJobRef.current = result.jobId; setSheetJobId(result.jobId); }
+      else if (result.abc) {
+        setSheetAbc(result.abc); setScoreSections(result.sections || []);
+        setSheetScoreSource(result.scoreSource === 'dataset' ? 'dataset' : null);
+      }
+    } catch (err: any) { if (sourceKeyRef.current === key && sheetRequestRef.current === request) setSheetError(err.message); }
+    finally { if (sheetRequestRef.current === request) setSheetPreparing(false); }
+  };
+
+  const handleCancelSheet = async () => {
+    sheetRequestRef.current += 1;
+    const id = sheetJobRef.current;
+    sheetJobRef.current = ''; setSheetJobId(''); setSheetPreparing(false);
+    setSheetJob(null); setSheetError('Transcription cancelled');
+    if (id && token) try { await yue2CoverApi.cancel(id, token); } catch (err: any) { setSheetError(err.message); }
+  };
+
+  const handleApproveSheet = async () => {
+    if (!token || !sheetAbc.trim() || !sourceAudioUrl) return;
+    const key = sourceKey;
+    const request = ++sheetRequestRef.current;
+    setSheetError(''); setSheetPreparing(true);
+    try {
+      const source = sheetAudioUrl
+        ? { audioUrl: sheetAudioUrl, ...(sheetAudioUrl === sourceAudioUrl && sourceSongId ? { songId: sourceSongId } : { sourceAudioUrl: sheetAudioUrl }) }
+        : await prepareYue2Source();
+      if (sourceKeyRef.current !== key || sheetRequestRef.current !== request) return;
+      const result = await yue2CoverApi.start({ ...source, sourceLabel: sourceFileName.slice(0, 120), abc: sheetAbc }, token);
+      if (sourceKeyRef.current !== key || sheetRequestRef.current !== request) return;
+      setApprovedSheet({ abc: result.abc || sheetAbc.trim(), sourceId: result.sourceId,
+        sourceLabel: result.sourceLabel, audioUrl: source.audioUrl, key });
+      setScoreSections(result.sections || []);
+      setSheetAudioUrl(source.audioUrl);
+    } catch (err: any) { if (sourceKeyRef.current === key && sheetRequestRef.current === request) setSheetError(err.message); }
+    finally { if (sheetRequestRef.current === request) setSheetPreparing(false); }
+  };
+
+  const handleInsertScoreTags = async () => {
+    if (!token || !sheetAbc.trim()) return;
+    const key = sourceKey, scoreRequest = sheetRequestRef.current, lyricEdit = lyricEditRef.current;
+    try {
+      const review = await yue2CoverApi.reviewSections(sheetAbc, lyrics, token);
+      if (sourceKeyRef.current !== key || sheetRequestRef.current !== scoreRequest || lyricEditRef.current !== lyricEdit) return;
+      if (!review.sections.length) return;
+      if (review.lint.lyricCount > 0 &&
+          !window.confirm('Replace the current lyric section tags with the score sections? Your lyric lines will stay under the first tag for you to arrange.')) return;
+      lyricEditRef.current++;
+      setLyrics(review.insertedLyrics);
+      setLyricsSource(null);
+      setScoreSections(review.sections);
+      setSectionLint(null);
+    } catch (err: any) { setSheetError(err.message); }
+  };
+
   // ── Generation ──
+  const captionSelection = captionMode === 'auto' ? { mode: 'auto' as const }
+    : captionMode.startsWith('track:') ? { mode: 'track' as const, selectedName: captionMode.slice(6) }
+    : { mode: 'custom' as const };
+  const resolvedCaption = resolveYue2Caption(artistCaption, analysis?.bpm, captionTracks, captionSelection).caption;
+  const adapterOptions = (kind: 'ar' | 'nar') => [
+    { value: '', label: `Base ${kind.toUpperCase()}` },
+    ...(yue2Models?.lmAdapters || []).filter(path =>
+      (yue2Models?.lmAdapterMeta?.[path] as { kind?: string } | undefined)?.kind === kind,
+    ).map(path => ({ value: path, label: yue2Models?.lmAdapterMeta?.[path]?.label || path.split(/[\\/]/).pop() || path })),
+  ];
+
   const handleGenerate = () => {
     if (!token || !sourceAudioUrl) { showToast(t('cover.missingSrcOrLyrics')); return; }
     if (!instrumental && !lyrics.trim()) { showToast('Enter lyrics or enable Instrumental mode'); return; }
+    if (yue2Mode) {
+      if (!approvedSheet || approvedSheet.key !== sourceKey) { showToast('Review and approve the score first'); return; }
+      if (pairMode === 'pair' && (!yue2Ar || !yue2Nar)) { showToast('Choose both YuE2 adapter halves'); return; }
+      // Take the whole request at click time; the serial queue may start it much later.
+      const engineParams = gp.getGlobalParams() as Record<string, unknown>;
+      const yue2Params = Object.fromEntries(Object.entries(engineParams).filter(([key]) => key.startsWith('yue2')));
+      // Create sends these shared settings with its YuE2 requests too. Keep
+      // ACE model, adapter, sampler and source-audio controls out of this job.
+      const sharedParams = {
+        backend: 'yue2', seed: engineParams.seed, randomSeed: engineParams.randomSeed,
+        batchSize: engineParams.batchSize, duration: -1,
+        postProcessingEnabled: engineParams.postProcessingEnabled,
+        masteringEnabled: engineParams.masteringEnabled, masteringReference: engineParams.masteringReference,
+        lufsEnabled: engineParams.lufsEnabled, lufsTarget: engineParams.lufsTarget,
+        lufsCeilingDb: engineParams.lufsCeilingDb,
+        stableStepOn: engineParams.stableStepOn, stableStepStrength: engineParams.stableStepStrength,
+        stableStepBackend: engineParams.stableStepBackend, stableStepAdapters: engineParams.stableStepAdapters,
+        stableStepSeed: engineParams.stableStepSeed,
+        stableStepSeedFollowsDit: engineParams.stableStepSeedFollowsDit,
+        stableStepSteps: engineParams.stableStepSteps, stableStepSolver: engineParams.stableStepSolver,
+        stableStepScheduler: engineParams.stableStepScheduler,
+        stableStepGuidanceMode: engineParams.stableStepGuidanceMode,
+        stableStepGuidanceScale: engineParams.stableStepGuidanceScale,
+        stableStepPluginParams: engineParams.stableStepPluginParams,
+        whisperLyricsEnabled: engineParams.whisperLyricsEnabled, whisperModel: engineParams.whisperModel,
+        whisperLanguage: engineParams.whisperLanguage, whisperBeamSize: engineParams.whisperBeamSize,
+        whisperIsolateVocals: engineParams.whisperIsolateVocals,
+        qualityEvalEnabled: engineParams.qualityEvalEnabled, qualityEvalTarget: engineParams.qualityEvalTarget,
+        coverArtEnabled: engineParams.coverArtEnabled, coverArtSubject: engineParams.coverArtSubject,
+        coResident: settings.coResident, cacheLmCodes: settings.cacheLmCodes,
+        parallelWhisper: settings.parallelWhisper, parallelQualityEval: settings.parallelQualityEval,
+        parallelCoverArt: settings.parallelCoverArt,
+      };
+      const pair = { ...yue2PickAtEnqueue(null),
+        lmAdapterAr: pairMode === 'pair' ? yue2Ar : '',
+        lmAdapterNar: pairMode === 'pair' ? yue2Nar : '' };
+      const title = songArtist ? `${songTitle || 'Cover'} (${songArtist} Cover)` : (songTitle || 'Cover');
+      const scoreSourceKey = coverScoreKeyLabel(approvedSheet.abc);
+      const movedKey = coverKeyShift && scoreSourceKey ? transposeKey(scoreSourceKey, coverKeyShift) : '';
+      const renderKey = movedKey ? movedKey.replace(/ major$/, '').replace(/ minor$/, 'm') : 'source';
+      const coverChoices = { voices: coverVoices, keepChords,
+        tempo: coverTempoMode === 'set' ? coverBpm : coverTempoMode,
+        key: renderKey, cfgScale: coverCfgScale };
+      const params = { ...sharedParams, ...yue2Params, yue2CfgScale: coverCfgScale, customMode: true, taskType: 'text2music',
+        title, caption: resolvedCaption, style: resolvedCaption, lyrics: instrumental ? '' : lyrics,
+        ...(lyricsSource ? { lyricsSource } : {}),
+        ...(sheetScoreSource ? { scoreSource: 'dataset-sidecar' } : {}),
+        instrumental, source: 'cover-studio', sourceAudioUrl: approvedSheet.audioUrl,
+        yue2Cover: { sourceId: approvedSheet.sourceId, sourceLabel: approvedSheet.sourceLabel, ...coverChoices },
+        yue2Abc: approvedSheet.abc, yue2Cot: keepChords ? 'full' : 'melody', yue2Pick: pair };
+      const qId = addManualQueueItem({ title, artistName: '', caption: resolvedCaption });
+      updateManualQueueItem(qId, { stage: _coverRunning ? 'Queued…' : 'Preparing…' });
+      setIsGenerating(true);
+      enqueueCoverJob(async () => {
+        try {
+          const res = await generateApi.submit(params as any, token);
+          updateManualQueueItem(qId, { jobId: res.jobId });
+          await pollJobAsync(res.jobId, qId);
+        } catch (err: any) { failManualQueueItem(qId, err.message || 'Generation failed'); }
+        finally { if (_coverQueue.length === 0) { setIsGenerating(false); setActiveJobId(null); setGenProgress(0); setGenStage(''); } }
+      });
+      return;
+    }
 
     // Show a queue item immediately ("Queued…" if a cover is already running),
     // then enqueue the work so the user can stack more without waiting (#62).
@@ -496,6 +809,7 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
         instrumental: instrumental,
         vocalLanguage,
         source: 'cover-studio',
+        ...(lyricsSource ? { lyricsSource } : {}),
         artistName: selectedArtist?.name || songArtist || '',
         sourceArtist: songArtist || '',
         ...(sourceLatentUrl ? { sourceLatentUrl } : {}),
@@ -621,10 +935,12 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
   };
 
   const handleClearSource = () => {
-    setSourceFileName(''); setSourceAudioUrl('');
+    sourceLookupRef.current++;
+    setSourceFileName(''); setSourceAudioUrl(''); setSourceSongId('');
     setMetadata(null); setAnalysis(null);
     setSongArtist(''); setSongTitle(''); setLyrics('');
-    setBpmCorrection(1); setKeyOverride(null);
+    setLyricsSource(null); setDatasetAnalysis(false); setSheetScoreSource(null);
+    setBpmCorrection(1); setBpmOverride(null); setKeyOverride(null);
     // Clear stems too — releases the split job server-side.
     clearStems();
   };
@@ -637,7 +953,8 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
   };
 
   // Always allow queuing another cover — covers stack and run one at a time (#62).
-  const canGenerate = !!sourceAudioUrl && (!!lyrics.trim() || instrumental);
+  const canGenerate = !!sourceAudioUrl && (!!lyrics.trim() || instrumental)
+    && (!yue2Mode || (!!approvedSheet && approvedSheet.key === sourceKey && (pairMode === 'base' || (!!yue2Ar && !!yue2Nar))));
 
   // ── SuperSep handlers ──
   // Split + poll now runs inside coverStemsStore.startSeparation, so it keeps
@@ -670,7 +987,9 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
       <div className="flex-1 flex overflow-hidden">
         {/* Left: Source Audio */}
         <SourcePanel
+          yue2Mode={yue2Mode}
           sourceFileName={sourceFileName} metadata={metadata} analysis={analysis}
+          fromDataset={datasetAnalysis}
           isUploading={isUploading} isAnalyzing={isAnalyzing}
           onFileSelected={handleFileSelected} onClear={handleClearSource}
           bpmCorrection={bpmCorrection} onBpmCorrectionChange={setBpmCorrection}
@@ -717,18 +1036,43 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
                 <input value={songTitle} onChange={e => setSongTitle(e.target.value)}
                   placeholder={t('cover.songTitlePlaceholder')} className="flex-1 px-3 py-1.5 text-xs rounded-lg bg-white dark:bg-black/20 border border-zinc-200 dark:border-white/10 text-zinc-900 dark:text-white placeholder-zinc-400 focus:outline-none focus:border-cyan-500" />
               </div>
-              <button onClick={handleSearchLyrics} disabled={isSearchingLyrics || !songArtist.trim() || !songTitle.trim()}
+              <button onClick={handleSearchLyrics} disabled={!!lyricsSource || isSearchingLyrics || !songArtist.trim() || !songTitle.trim()}
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-400 text-xs font-medium transition-colors disabled:opacity-50">
                 {isSearchingLyrics ? <Loader2 className="w-3 h-3 animate-spin" /> : <Search className="w-3 h-3" />}
                 Genius
               </button>
             </div>
           </div>
-          <div className="flex-1 p-4">
-            <textarea value={lyrics} onChange={e => setLyrics(e.target.value)}
+          <div className="flex-1 min-h-0 p-4 flex flex-col gap-1">
+            {lyricsSource && <span className="text-[10px] text-cyan-600 dark:text-cyan-300">Lyrics from dataset · editable</span>}
+            <textarea value={lyrics} onChange={e => { lyricEditRef.current++; setLyrics(e.target.value); setLyricsSource(null); }}
               placeholder={t('cover.lyricsPlaceholder')}
-              className="w-full h-full resize-none bg-white dark:bg-black/20 border border-zinc-200 dark:border-white/10 rounded-xl px-4 py-3 text-sm text-zinc-900 dark:text-white placeholder-zinc-400 dark:placeholder-zinc-600 focus:outline-none focus:border-cyan-500 transition-colors font-mono leading-relaxed" />
+              className="w-full min-h-0 flex-1 resize-none bg-white dark:bg-black/20 border border-zinc-200 dark:border-white/10 rounded-xl px-4 py-3 text-sm text-zinc-900 dark:text-white placeholder-zinc-400 dark:placeholder-zinc-600 focus:outline-none focus:border-cyan-500 transition-colors font-mono leading-relaxed" />
           </div>
+          {yue2Mode && !!sheetAbc && <div className="flex-shrink-0 px-4 pb-3 space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-zinc-600 dark:text-zinc-400">Score sections</span>
+              <button type="button" onClick={() => void handleInsertScoreTags()} disabled={!scoreSections.length}
+                className="text-xs text-cyan-700 dark:text-cyan-300 disabled:opacity-40">Insert tags from score</button>
+            </div>
+            {scoreSections.length > 0
+              ? <div className="flex flex-wrap gap-1">{scoreSections.map((section, index) =>
+                <span key={`${index}-${section.startBar}`} className="rounded bg-cyan-500/10 px-2 py-0.5 text-[11px] text-cyan-800 dark:text-cyan-200">
+                  {section.label} · bar {section.startBar}
+                </span>)}</div>
+              : <p className="text-xs text-zinc-500">No score section labels found.</p>}
+            {!instrumental && sectionLint && !sectionLint.ok &&
+              <p role="status" className="text-xs text-amber-700 dark:text-amber-300">{sectionLint.message}</p>}
+          </div>}
+          {yue2Mode && <Yue2CoverScore
+            sourceReady={!!sourceAudioUrl && !isUploading}
+            readiness={readiness} job={sheetJob} preparing={sheetPreparing} error={sheetError}
+            abc={sheetAbc} approved={!!approvedSheet && approvedSheet.key === sourceKey}
+            onAbcChange={value => { sheetRequestRef.current += 1; setSheetPreparing(false); setSheetAbc(value);
+              setScoreSections([]); setSectionLint(null); setSheetScoreSource(null); setApprovedSheet(null); }}
+            scoreSource={sheetScoreSource}
+            onTranscribe={handleTranscribe} onCancel={handleCancelSheet} onApprove={handleApproveSheet}
+          />}
           
           {showMixer && sepStems && sepJobId && (
             <StemMixer jobId={sepJobId} stems={sepStems}
@@ -738,7 +1082,24 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
         </div>
 
         {/* Right: Artist + Settings */}
-        <ArtistSettingsPanel
+        {yue2Mode ? <Yue2CoverPanel
+          caption={artistCaption} onCaptionChange={setArtistCaption}
+          captionMode={captionMode} onCaptionMode={setCaptionMode}
+          captionTracks={captionTracks} resolvedCaption={resolvedCaption}
+          instrumental={instrumental} onInstrumentalChange={value => { instrumentalEditRef.current++; setInstrumental(value); setLyricsSource(null); }}
+          pairMode={pairMode} onPairMode={setPairMode}
+          ar={yue2Ar} nar={yue2Nar} onAr={setYue2Ar} onNar={setYue2Nar}
+          arOptions={adapterOptions('ar')} narOptions={adapterOptions('nar')}
+          keepChords={keepChords} onKeepChords={setKeepChords}
+          scoreAbc={sheetAbc} scoreKeyLabel={coverScoreKeyLabel(sheetAbc)}
+          voices={coverVoices} onVoices={setCoverVoices}
+          tempoMode={coverTempoMode} onTempoMode={setCoverTempoMode}
+          bpm={coverBpm} onBpm={setCoverBpm}
+          keyShift={coverKeyShift} onKeyShift={setCoverKeyShift}
+          cfgScale={coverCfgScale} onCfgScale={setCoverCfgScale}
+          canGenerate={canGenerate} isGenerating={isGenerating} genProgress={genProgress} genStage={genStage}
+          onGenerate={handleGenerate} onCancel={handleCancel}
+        /> : <ArtistSettingsPanel
           artists={artists} isLoadingArtists={isLoadingArtists}
           selectedArtistId={selectedArtistId} onSelectArtist={handleSelectArtist}
           onClearArtist={handleClearArtist}
@@ -748,7 +1109,7 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
           coverNoiseStrength={coverNoiseStrength} onCoverNoiseStrength={setCoverNoiseStrength}
           coverNoiseMethod={coverNoiseMethod} onCoverNoiseMethodChange={setCoverNoiseMethod}
           noFsq={noFsq} onNoFsqChange={setNoFsq}
-          instrumental={instrumental} onInstrumentalChange={setInstrumental}
+          instrumental={instrumental} onInstrumentalChange={value => { instrumentalEditRef.current++; setInstrumental(value); setLyricsSource(null); }}
           tempoScale={tempoScale} onTempoScale={setTempoScale}
           pitchShift={pitchShift} onPitchShift={setPitchShift}
           analysis={analysis}
@@ -760,7 +1121,7 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
           onGenerate={handleGenerate} onCancel={handleCancel}
           isGeneratingCaption={isGeneratingCaption}
           onRegenerateCaption={handleRegenerateCaption}
-        />
+        />}
 
       </div>
     </div>

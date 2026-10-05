@@ -263,9 +263,23 @@ structure and phrasing. An adapter trained on one half is refused by the other.
 3. Set **Strength**, **Attention** and **MLP** (0 to 2), and optionally the depth thirds,
    then click **Apply strengths**.
 
-YuE2 merges adapters into the resident model, so every pick or Apply unloads the model and
-the next generation reloads it with a longer warm-up. The panel shows whether each slot is
-"Merged into the resident model now" or waiting for the next load.
+The picker sets the default for songs you queue from then on. Each song keeps the adapters
+it was queued with, including an album's own adapters when it comes from Lyric Studio, so
+changing the picker while songs wait does not change what they render with. Queued songs
+with the same adapters still render together in one batch.
+
+In [Cover Studio](studios/cover-studio.md), choose **Base YuE2** to clear both
+adapter slots for that cover, or choose an AR composer and NAR renderer pair.
+The cover captures the pair and its strength settings when you click Generate;
+changing the global picker while it waits does not change the queued job. The
+approved ABC score supplies the composition plan in either mode. An adapter
+changes how its half of the model uses that plan, but the app does not promise
+to preserve the source performance or match a particular voice.
+
+YuE2 merges adapters into the resident model. When a song's adapters differ from the ones
+loaded, the engine waits for the renders ahead of it to finish, then unloads and reloads
+with that song's adapters, which adds a longer warm-up. The panel shows whether each slot
+is "Merged into the resident model now" or waiting for the next load.
 
 The trigger is written into the style prompt for you. With both slots filled only the NAR
 adapter's trigger goes in; if the AR adapter was trained under a different trigger, add
@@ -273,19 +287,20 @@ that one to the caption yourself.
 
 ### Importing ComfyUI adapters
 
-YuE2 adapters made in ComfyUI or ai-toolkit come as one `.safetensors` file that holds both
-halves, in naming the engine does not load. **Import adapter…** converts one:
+YuE2 adapters made in ComfyUI or ai-toolkit can come as a `.safetensors` file that holds
+one or both halves, in naming the engine does not load. **Import adapter…** converts one:
 
 1. Click **Import adapter…** and pick the file.
-2. The app splits it into a NAR and an AR adapter under
-   `yue2-joint-adapters/<name>_<date>_<time>/`, lists them as **Imported · <name>** in both
-   slots and selects both. The original file is not changed.
+2. The app writes the available NAR and AR adapters under
+   `yue2-joint-adapters/<name>_<date>_<time>/`, lists each as **Imported · <name>** in its
+   slot and selects each available half. The original file is not changed.
 
 The trigger is read from the file's training tags, and the step count from its training
 info. These files carry no alpha, so the import uses the strength ComfyUI applies (alpha
 equal to the rank, scale 1.0). If the adapter sounds too strong or too weak, use the
-**Strength** dials. LoRA and LoKr adapters are both supported. Adapters trained in this
-app never need importing.
+**Strength** dials. LoRA and LoKr adapters are both supported. Import accepts fused
+and separate projection names, plus `lora_A`/`lora_B` and `lora_down`/`lora_up` names.
+Adapters trained in this app never need importing.
 
 YuE2 weights are licensed CC BY-NC 4.0, with the authors' exception for individual
 creators, and an adapter trained on them carries the same terms. The panel shows the full
