@@ -6,19 +6,22 @@ import test from 'node:test';
 import {
   YUE2_JOINT_PREVIEW_DEFAULTS,
   listYue2JointPreviews, parseYue2JointPreviewOptions, recordYue2JointPreview,
-  renderYue2JointPreview, resolveYue2JointPreview, Yue2PreviewCleanupError,
+  pruneYue2JointPreviews, renderYue2JointPreview, resolveYue2JointPreview, Yue2PreviewCleanupError, yue2JointPreviewMp3,
 } from './yue2JointPreview.js';
+import { getFFmpegPath } from '../../config.js';
 import { checkpointRecords } from './yue2AitkRuns.js';
 
 test('preview options default off and clamp bounded values', () => {
   const d = parseYue2JointPreviewOptions(undefined, 50);
   assert.equal(d.enabled, false);
   assert.equal(d.everySteps, 50);
+  assert.equal(d.arScale, 0.6);
+  for (const arScale of [-1, NaN, Infinity, '0.8', null]) assert.equal(parseYue2JointPreviewOptions({ arScale }, 50).arScale, 0.6);
   const p = parseYue2JointPreviewOptions({ enabled: true, everySteps: 10, seconds: 999,
     previewMaxFrames: 9000, seed: 3, caption: '  song  ' }, 50);
   assert.deepEqual({ enabled: true, everySteps: 10, seconds: 90,
     previewMaxFrames: 9000, seed: 3, baseline: false, control: false,
-    caption: 'song' }, p);
+    caption: 'song', arScale: 0.6 }, p);
 });
 
 test('preview catalogue is durable and rejects traversal', () => {
@@ -87,6 +90,54 @@ test('renderer uses selected style/lyrics, writes audio, and restores selection'
   // Files carry the seed (takes at one step never overwrite each other).
   // (plus `-p<planSeed>` when a plan was recorded).
   assert.ok(fs.readdirSync(path.join(f.output, 'previews')).some(n => n.startsWith(`step-4-artist-s${YUE2_JOINT_PREVIEW_DEFAULTS.seed}`) && n.endsWith('.wav')));
+});
+
+test('previews decode with the picked VAE (rs-x3), not a forced Standard, and restore it', async () => {
+  const f = previewFixture();
+  const { deps, calls } = mockDeps();
+  const persisted = deps.persisted();
+  deps.persisted = () => ({ ...persisted, vae_variant: 'rs-x3' });
+  await renderYue2JointPreview({ output: f.output, dataset: f.dataset, step: 4,
+    options: { ...YUE2_JOINT_PREVIEW_DEFAULTS, enabled: true }, arAdapter: 'ar.safetensors', narAdapter: 'nar.safetensors', deps });
+  const picks = calls.filter(c => c.name === 'select' || c.name === 'warm').map(c => (c.value as any).vae_variant);
+  assert.ok(picks.length >= 3);
+  assert.deepEqual([...new Set(picks)], ['rs-x3']);
+  // The render request itself names it: the engine decodes a request without one on Standard.
+  const renders = calls.filter(c => c.name === 'synth' && !(c.value as any).plan_only).map(c => (c.value as any).vae_variant);
+  assert.ok(renders.length >= 1);
+  assert.deepEqual([...new Set(renders)], ['rs-x3']);
+});
+
+test('previews render with the sampler snapshot, and junk keys are dropped', async () => {
+  const opts = parseYue2JointPreviewOptions({ sampler: { yue2PlanTemperature: 0.7, yue2SemRepPenalty: 1.1,
+    yue2CfgScale: '1.5', ditModel: 'x', yue2SemTopK: Infinity } }, 50);
+  assert.deepEqual(opts.sampler, { yue2PlanTemperature: 0.7, yue2SemRepPenalty: 1.1, yue2CfgScale: '1.5' });
+  const f = previewFixture();
+  const { deps, calls } = mockDeps();
+  await renderYue2JointPreview({ output: f.output, dataset: f.dataset, step: 4,
+    options: { ...YUE2_JOINT_PREVIEW_DEFAULTS, enabled: true, sampler: opts.sampler },
+    arAdapter: 'ar.safetensors', narAdapter: 'nar.safetensors', deps });
+  const synths = calls.filter(c => c.name === 'synth').map(c => c.value as any);
+  assert.ok(synths.length >= 2);  // the plan and the render
+  for (const s of synths) {
+    assert.equal(s.plan_temperature, 0.7);
+    assert.equal(s.semantic_repetition_penalty, 1.1);
+    assert.equal(s.cfg_scale, 1.5);
+  }
+});
+
+test('previews clamp composer temperature to 1.0 when Top-K is unlimited', async () => {
+  const f = previewFixture();
+  const { deps, calls } = mockDeps();
+  await renderYue2JointPreview({ output: f.output, dataset: f.dataset, step: 4,
+    options: { ...YUE2_JOINT_PREVIEW_DEFAULTS, enabled: true, sampler: { yue2SemTopK: 0, yue2SemTemperature: 1.4 } },
+    arAdapter: 'ar.safetensors', narAdapter: 'nar.safetensors', deps });
+  const synths = calls.filter(c => c.name === 'synth').map(c => c.value as any);
+  assert.ok(synths.length >= 1);
+  for (const s of synths) {
+    assert.equal(s.semantic_top_k, 0);
+    assert.equal(s.semantic_temperature, 1);
+  }
 });
 
 test('with no song picked, renderer skips an instrumental first track', async () => {
@@ -183,4 +234,44 @@ test('renderer aborts before synth and reports cleanup failure', async () => {
     (err: unknown) => err instanceof Yue2PreviewCleanupError);
   assert.equal(calls.some(c => c.name === 'synth'), false);
   assert.equal(calls.some(c => c.name === 'unload'), true);
+});
+
+test('a preview gets one cached MP3 beside its WAV, and pruning removes both', async () => {
+  if (!getFFmpegPath()) return;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yue2-mp3-'));
+  fs.mkdirSync(path.join(root, 'previews'));
+  const rate = 48000, frames = rate / 2;
+  const wav = Buffer.alloc(44 + frames * 2);
+  wav.write('RIFF', 0); wav.writeUInt32LE(36 + frames * 2, 4); wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(rate, 24); wav.writeUInt32LE(rate * 2, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+  wav.write('data', 36); wav.writeUInt32LE(frames * 2, 40);
+  const file = path.join(root, 'previews', 'step-10-artist.wav');
+  fs.writeFileSync(file, wav);
+  const [a, b] = await Promise.all([yue2JointPreviewMp3(file), yue2JointPreviewMp3(file)]);
+  assert.equal(a, file.replace(/\.wav$/, '.mp3'));
+  assert.equal(b, a);
+  assert.ok(fs.statSync(a!).size > 0);
+  recordYue2JointPreview(root, { id: 'p1', step: 10, kind: 'artist', status: 'done', file: 'step-10-artist.wav', seconds: 1, seed: 1, previewMaxFrames: 25, createdAt: 1, updatedAt: 1 } as Parameters<typeof recordYue2JointPreview>[1]);
+  pruneYue2JointPreviews(root, 20);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(fs.existsSync(a!), false);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+
+test('preview AR scale defaults to 0.6 and reaches adapter selection with NAR at unity', async () => {
+  for (const arScale of [undefined, 0, 0.85]) {
+    const f = previewFixture();
+    const { deps, calls } = mockDeps();
+    const options = parseYue2JointPreviewOptions({ enabled: true, arScale }, 50);
+    await renderYue2JointPreview({ output: f.output, dataset: f.dataset, step: 4,
+      options, arAdapter: 'ar.safetensors', narAdapter: 'nar.safetensors', deps });
+    const selected = calls.find(c => c.name === 'select')?.value as { lm_adapter: Array<{ path: string; scales: Record<string, number> }> };
+    const unity = { global: 1, attn: 1, mlp: 1, early: 1, mid: 1, late: 1 };
+    assert.deepEqual(selected.lm_adapter, [
+      { path: 'ar.safetensors', scales: { ...unity, global: arScale ?? 0.6 } },
+      { path: 'nar.safetensors', scales: unity },
+    ]);
+  }
 });

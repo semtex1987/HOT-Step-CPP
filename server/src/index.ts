@@ -7,21 +7,32 @@
 // 4. Optionally spawns ace-server as a managed child process
 
 import express from 'express';
-import cors from 'cors';
+import { isLoopbackHost } from './services/security/originPolicy.js';
+import { applySecurityGates } from './services/security/securityGates.js';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 
-import { config, PROJECT_ROOT, PORTABLE_MODE, APP_VERSION } from './config.js';
+import { config, PROJECT_ROOT, PORTABLE_MODE, APP_VERSION, DATA_ROOT, BUILD_INFO, LAUNCHER_PROTOCOL } from './config.js';
 import { initLogger, closeLogger } from './services/logger.js';
-import { initDb, closeDb } from './db/database.js';
+import os from 'node:os';
+import { initDb, closeDb, getDb, dbInitState } from './db/database.js';
+import { UPDATER_DIR_ENV, leaseForStartup, maintenance, maintenanceRouter } from './services/updates/maintenance.js';
+import { startInstance, stopInstance } from './services/instance.js';
+import { hasActivePipeline, recoverStalePipelines } from './services/training/pipelineRunner.js';
+import { hasActiveBatch, recoverStaleBatches } from './services/training/yue2BatchRunner.js';
+import { getDispatch, listWorkers } from './services/training/trainingWorkers.js';
+import { getUpdate } from './services/training/workerUpdate.js';
+import { registerBusyCheck } from './dataroot/pointer.js';
 // lireekDb is now part of the unified hotstep.db — no separate init needed
 import authRoutes from './routes/auth.js';
 import songRoutes from './routes/songs.js';
 import generateRoutes from './routes/generate.js';
 import modelRoutes from './routes/models.js';
 import healthRoutes from './routes/health.js';
-import shutdownRoutes from './routes/shutdown.js';
+import updatesRoutes, { updateDownloads } from './routes/updates.js';
+import { startUpdateCheck } from './services/updates/index.js';
+import shutdownRoutes, { exitForLauncher } from './routes/shutdown.js';
 import masteringRoutes from './routes/mastering.js';
 import downloadRoutes from './routes/download.js';
 import adapterRoutes from './routes/adapters.js';
@@ -32,6 +43,8 @@ import analyzeRoutes from './routes/analyze.js';
 import uploadRoutes from './routes/upload.js';
 import supersepRoutes from './routes/supersep.js';
 import settingsRoutes from './routes/settings.js';
+import settingsBackupRoutes from './routes/settingsBackup.js';
+import { backupBodyParser } from './routes/settingsBackup.js';
 import modelManagerRoutes from './routes/modelManager.js';
 import stemStudioRoutes from './routes/stemStudio.js';
 import assistantRoutes from './routes/assistant.js';
@@ -45,10 +58,28 @@ import midiStudioRoutes from './routes/midiStudio.js';
 import trainingRoutes from './routes/training.js';
 import workerRoutes, { workerRouter } from './routes/workers.js';
 import { workerTokenGate } from './services/training/trainingWorkers.js';
+import { workerUpdateGate } from './services/training/workerUpdate.js';
 import { reconcileYue2AitkRunsAtStartup } from './services/training/yue2AitkRuns.js';
+import { startYue2Mirror, yue2MirrorStatus } from './services/training/yue2Mirror.js';
 import backendsRoutes from './routes/backends.js';
 import audioRoutes from './routes/audio.js';
 import yue2CoverRoutes from './routes/yue2Cover.js';
+import resolveRoutes from './routes/resolve.js';
+import generationControlsRoutes from './routes/generationControls.js';
+import audioQueueRoutes from './routes/audioQueue.js';
+import { startAudioIntentQueue } from './routes/audioQueue.js';
+import workflowRoutes from './routes/workflows.js';
+import { startWorkflowJobs } from './routes/workflows.js';
+import { registerRepaintLayerWorkflows } from './services/workflows/repaintLayerWorkflow.js';
+import listeningRoutes from './routes/listening.js';
+import preferencesRoutes from './routes/preferences.js';
+import studioDraftsRoutes from './routes/studioDrafts.js';
+import streamSessionsRoutes from './routes/streamSessions.js';
+import exportImportRoutes from './routes/exportImport.js';
+import compareRoutes from './routes/compare.js';
+import dawV1Routes from './routes/dawV1.js';
+import { dawBodyErrorHandler } from './routes/dawV1.js';
+import { apiErrorHandler } from './routes/apiErrorHandler.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -63,20 +94,70 @@ console.log(`
 `);
 console.log(`[Logger] Session logs: ${logDir}`);
 
+// An update's candidate starts under the maintenance lease (bootstrap.ts has
+// already refused any other process). Its gate stays closed and the startup
+// work below waits until the launcher releases it; only DB migrations and the
+// engine run before that. With no lease on disk whenOpen() runs at once.
+const startupLease = leaseForStartup({ updaterDir: process.env[UPDATER_DIR_ENV] || null, dataRoot: DATA_ROOT });
+if (startupLease) maintenance.close(startupLease);
+
 // Initialize databases
 initDb();
-reconcileYue2AitkRunsAtStartup();
+
+// Busy-check gaps found by the update audit (HOTSTEP-1139). These also hold a
+// data-folder move, which restarts the app the same way.
+registerBusyCheck('pipelines', () => hasActivePipeline() ? ['a training pipeline is running or paused'] : []);
+registerBusyCheck('batches', () => hasActiveBatch() ? ['a training batch is running'] : []);
+registerBusyCheck('workers', () => listWorkers().flatMap(w => [
+  ...(getDispatch(w.name)?.running ? [`sending work to ${w.name}`] : []),
+  ...(yue2MirrorStatus(w.name)?.running ? [`copying runs from ${w.name}`] : []),
+  ...(['done', 'failed', 'cancelled', undefined].includes(getUpdate(w.name)?.status) ? [] : [`updating worker ${w.name}`]),
+]));
+// Slice D's staging must not be mid-write when a transaction opens.
+maintenance.addBlocker(() => {
+  const { phase } = updateDownloads.status();
+  return ['downloading', 'verifying', 'extracting'].includes(phase) ? [`the update download is ${phase}`] : [];
+});
+// An update also waits for queued rows; a data-folder move lets them resume after its restart.
+maintenance.addBlocker(() => {
+  const db = getDb();
+  const audio = (db.prepare(`SELECT COUNT(*) AS n FROM audio_intents WHERE status = 'pending'`).get() as { n: number }).n;
+  const flows = (db.prepare(`SELECT COUNT(*) AS n FROM workflow_jobs WHERE status = 'pending'`).get() as { n: number }).n;
+  return [...(audio ? [`${audio} audio queue item(s) waiting`] : []), ...(flows ? [`${flows} workflow job(s) waiting`] : [])];
+});
+maintenance.whenOpen(() => {
+  // Register this process, then settle what earlier processes left behind.
+  // Dev and prod can share this database and training folder: every sweep
+  // below skips work a live process in the other copy owns (services/instance.ts).
+  startInstance(getDb(), { copy: `${os.hostname()}:${config.server.port}` });
+  recoverStaleJobs();
+  recoverStalePipelines();
+  recoverStaleBatches();
+  reconcileYue2AitkRunsAtStartup();
+  // Moves any old pulled ladders out of _remote, then copies each worker's runs here as they land.
+  void startYue2Mirror();
+});
 // lireek tables are created in initDb() — no separate init
 
 // Create Express app
 const app = express();
 
 // Middleware
-app.use(cors());
+// Host allowlist (DNS rebinding), then Origin policy and CORS. See services/security/securityGates.ts.
+applySecurityGates(app, {
+  serverHost: config.server.host,
+  corsOrigins: process.env.CORS_ORIGINS,
+  allowedHosts: process.env.ALLOWED_HOSTS,
+});
+// Update maintenance gate: ahead of every feature and static route.
+app.use(maintenance.middleware);
 // Training on another PC: a worker checks its token first; the controller's
 // proxy goes before the body parsers so proxied bodies stream through.
 app.use('/api', workerTokenGate);
+app.use('/api', workerUpdateGate);
 app.use('/api/workers', workerRoutes);
+// Backups can exceed 50 MB; this parser runs first and the global one then skips the parsed body.
+app.use('/api/settings/backup', backupBodyParser);
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
@@ -86,6 +167,18 @@ app.use('/api/songs', songRoutes);
 app.use('/api/generate', generateRoutes);
 app.use('/api/models', modelRoutes);
 app.use('/api/health', healthRoutes);
+// The launcher's health attestation and gate release (token-only during an update).
+app.use('/api/maintenance', maintenanceRouter(maintenance, () => ({
+  version: APP_VERSION,
+  build: BUILD_INFO,
+  db: dbInitState,
+  ui: fs.existsSync(path.join(PROJECT_ROOT, 'ui', 'dist', 'index.html')),
+  // ready: /health answered. noModels: the binary ran and reported an empty
+  // models folder. failed: it cannot come up without help (no binary, spawn
+  // failed, crash limiter gave up). The launcher rolls back unless ready or noModels.
+  engine: { ready: engineReady, status: engineBootStatus, noModels: engineNoModels, failed: engineFailed },
+})));
+app.use('/api/updates', updatesRoutes);
 app.use('/api/shutdown', shutdownRoutes);
 app.use('/api/mastering', masteringRoutes);
 app.use('/api/download', downloadRoutes);
@@ -97,6 +190,7 @@ app.use('/api/analyze', analyzeRoutes);
 app.use('/api/upload', uploadRoutes);
 app.use('/api/supersep', supersepRoutes);
 app.use('/api/settings', settingsRoutes);
+app.use('/api/settings/backup', settingsBackupRoutes);
 app.use('/api/model-manager', modelManagerRoutes);
 app.use('/api/stem-studio', stemStudioRoutes);
 app.use('/api/assistant', assistantRoutes);
@@ -111,10 +205,24 @@ app.use('/api/training/worker', workerRouter);
 app.use('/api/training', trainingRoutes);
 app.use('/api/audio', audioRoutes);
 app.use('/api/yue2-cover', yue2CoverRoutes);
+app.use('/api/resolve', resolveRoutes);
+app.use('/api/generation-controls', generationControlsRoutes);
+app.use('/api/audio-queue', audioQueueRoutes);
+app.use('/api/workflows', workflowRoutes);
+app.use('/api/preferences', preferencesRoutes);
+app.use('/api/studio-drafts', studioDraftsRoutes);
+app.use('/api/stream-sessions', streamSessionsRoutes);
+app.use('/api/export-import', exportImportRoutes);
+// Repaint and Stem Builder kinds have no route of their own to register from.
+registerRepaintLayerWorkflows();
+app.use('/api/compare', compareRoutes);
+app.use('/api/v1/daw', dawV1Routes);
+app.use('/api/v1/daw', dawBodyErrorHandler);
 // Mounted at '/api' (not '/api/backends') — the router spells its own full
 // sub-paths (/backends, /backends/active, /capabilities) per the plan's
 // top-level /api/capabilities path (docs/plans/multi-backend-architecture.md §4.2).
 app.use('/api', backendsRoutes);
+app.use('/api', apiErrorHandler);
 
 // Serve audio files from data/audio/
 app.use('/audio', express.static(config.data.audioDir, {
@@ -126,6 +234,10 @@ app.use('/audio', express.static(config.data.audioDir, {
     }
   },
 }));
+
+// Serve ear-test score sheets from _experiments/_LISTENING/<folder>/ and
+// accept their scores.json saves — loopback-only, see routes/listening.ts.
+app.use('/listening', listeningRoutes);
 
 // Serve reference audio files from data/references/
 const refsDir = path.join(config.data.dir, 'references');
@@ -147,7 +259,9 @@ if (fs.existsSync(uiDistPath)) {
   // Assets with content hashes get long cache; index.html always revalidates
   app.use(express.static(uiDistPath, {
     setHeaders: (res, filePath) => {
-      if (filePath.endsWith('.html')) {
+      if (filePath.endsWith('.webmanifest')) res.setHeader('Content-Type', 'application/manifest+json');
+      // index.html, the service worker and the manifest must revalidate so updates reach installed apps.
+      if (filePath.endsWith('.html') || filePath.endsWith('sw.js') || filePath.endsWith('.webmanifest')) {
         res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       } else {
         res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
@@ -168,12 +282,14 @@ if (fs.existsSync(uiDistPath)) {
 // The ace-server child lifecycle (spawn, log fan-out, crash-respawn limiter,
 // deliberate stop/restart) lives in services/aceEngineProcess.ts so that the
 // training preprocess job can borrow the GPU. §4.1 of the preprocess plan.
-import { setEngineReady } from './engineState.js';
+import { setEngineReady, engineReady, engineBootStatus, engineNoModels, engineFailed } from './engineState.js';
 import { restoreMm3Selection } from './services/backends/minimax/index.js';
 import { restoreYue2Selection } from './services/backends/yue2/index.js';
 import { aceClient } from './services/aceClient.js';
-import { onEngineRestarted, startAceServer, stopAceServer } from './services/aceEngineProcess.js';
-import { killActiveChildren } from './services/training/labelingQueue.js';
+import { bootAceServer, onEngineRestarted, retryIfGaveUp, startEngineWorkers, stopAceServer, stopEngineWorkers } from './services/aceEngineProcess.js';
+import { engineWorkers } from './services/engineWorkers.js';
+import { setWorkerConcurrency } from './services/generation/gpuLane.js';
+import { killActiveChildren, recoverStaleJobs } from './services/training/labelingQueue.js';
 
 // ── Required runtime DLL bootstrap ──────────────────────────────────
 // On first launch, the CUDA engine variant needs cuBLAS DLLs that aren't
@@ -181,6 +297,7 @@ import { killActiveChildren } from './services/training/labelingQueue.js';
 // before starting ace-server, with clear progress and error messages.
 
 import { modelDownloadService } from './services/modelDownloadService.js';
+import { hasRuntimeFile } from './services/runtimeFiles.js';
 
 /** Detect CUDA major version from engine build marker */
 function detectCudaMajorVersion(): number {
@@ -203,7 +320,10 @@ function getRequiredRuntimeIds(): string[] {
 }
 
 async function ensureRequiredRuntime(): Promise<{ ok: boolean; missing: string[] }> {
-  const engineDir = path.dirname(config.aceServer.exe);
+  // Downloads land in the data folder's tools/runtime in a release
+  // (modelDownloadService.engineDir); older installs keep them beside the exe.
+  const runtimeDirs = [modelDownloadService.engineDir, path.dirname(config.aceServer.exe)];
+  const present = (filename: string) => hasRuntimeFile(runtimeDirs, filename);
   const registry = JSON.parse(
     fs.readFileSync(path.join(__dirname, 'data', 'model-registry.json'), 'utf-8')
   );
@@ -213,7 +333,7 @@ async function ensureRequiredRuntime(): Promise<{ ok: boolean; missing: string[]
   for (const id of REQUIRED_RUNTIME_IDS) {
     const file = registry.files.find((f: any) => f.id === id);
     if (!file) continue;
-    if (!fs.existsSync(path.join(engineDir, file.filename))) {
+    if (!present(file.filename)) {
       missing.push({ id, filename: file.filename });
     }
   }
@@ -296,7 +416,7 @@ async function ensureRequiredRuntime(): Promise<{ ok: boolean; missing: string[]
   // Re-check which files are actually present
   const stillMissing: string[] = [];
   for (const m of missing) {
-    if (!fs.existsSync(path.join(engineDir, m.filename))) {
+    if (!present(m.filename)) {
       stillMissing.push(m.filename);
     }
   }
@@ -336,17 +456,37 @@ async function ensureRequiredRuntime(): Promise<{ ok: boolean; missing: string[]
   }
 
   setEngineReady(false, cudaReady ? 'Starting engine...' : 'Starting engine (CPU only — CUDA runtime missing)...');
-  startAceServer();
-  setEngineReady(true, cudaReady ? 'Ready' : 'Ready (CPU only — GPU runtime missing)');
+  // Ready only once the engine's /health answers; a missing binary or failed spawn stays down with its reason.
+  bootAceServer(cudaReady ? 'Ready' : 'Ready (CPU only — GPU runtime missing)');
+  // Multi-GPU opt-in: one more engine per further opted-in card. Each runs the
+  // restore hooks below in its own scope once its /health answers. A no-op
+  // with the opt-in empty (the default).
+  maintenance.whenOpen(() => {
+    void startEngineWorkers();
+    // Generations run side by side only with two or more workers; one worker
+    // (the default) keeps the single lane. Placement skips a worker until it is ready.
+    setWorkerConcurrency(engineWorkers().length > 1);
+  });
+
+  // The engine scans models once at boot, so wait for the whole queue to
+  // drain before retrying — retrying after the first file can boot it on a
+  // VAE alone, blind to the DiT still downloading.
+  modelDownloadService.on('progress', () => {
+    const jobs = modelDownloadService.getJobs();
+    if (jobs.some(j => j.status === 'completed')
+        && !jobs.some(j => j.status === 'queued' || j.status === 'downloading')) {
+      retryIfGaveUp();
+    }
+  });
 
   // MiniMax-Music3 holds its chosen quant in engine memory, so a restart
   // reverts to the best-first default (f16) and silently discards the user's
   // pick. Put the persisted choice back before the first generation can run.
   // Fire-and-forget: a failed restore leaves the engine on its default, which
   // still generates — it must never block request serving.
-  void restoreMm3Selection().catch(err => {
+  maintenance.whenOpen(() => void restoreMm3Selection().catch(err => {
     console.warn('[Server] MM3 model restore failed:', err?.message || err);
-  });
+  }));
 
   // Same restore, but for every LATER respawn. Training stops and restarts the
   // engine on the way into and out of every run (and once per preview pause),
@@ -361,9 +501,9 @@ async function ensureRequiredRuntime(): Promise<{ ok: boolean; missing: string[]
   // restart. The adapter is the one that matters most: without this a user
   // trains an adapter, picks it, restarts, and gets base-model renders while
   // the picker still shows their pick.
-  void restoreYue2Selection().catch(err => {
+  maintenance.whenOpen(() => void restoreYue2Selection().catch(err => {
     console.warn('[Server] YuE2 model restore failed:', err?.message || err);
-  });
+  }));
   onEngineRestarted(restoreYue2Selection);
 
   // Fire-and-forget warm-on-startup: once the engine /health is up, POST /warm
@@ -372,7 +512,7 @@ async function ensureRequiredRuntime(): Promise<{ ok: boolean; missing: string[]
   // making warm pointless) and a configured warmDit. Off by default since
   // keepLoaded is off. Failures only log — they never block request serving.
   if (config.aceServer.warmOnStartup && config.aceServer.keepLoaded && config.aceServer.warmDit) {
-    void warmEngineOnStartup();
+    maintenance.whenOpen(() => void warmEngineOnStartup());
   } else if (config.aceServer.warmOnStartup && config.aceServer.warmDit && !config.aceServer.keepLoaded) {
     console.log('[Server] warm-on-startup skipped: keep-loaded is off (engine would evict immediately)');
   }
@@ -412,13 +552,31 @@ async function warmEngineOnStartup(): Promise<void> {
 
 // Start Express server
 const server = app.listen(config.server.port, config.server.host, () => {
+  // The stable launcher (release/updater/launcher.mjs) learns where to check health from this.
+  if (LAUNCHER_PROTOCOL) process.send?.({ type: 'listening', port: (server.address() as { port: number }).port, host: config.server.host });
   console.log(`[Server] HOT-Step CPP v${APP_VERSION}`);
   console.log(`[Server] Listening on http://localhost:${config.server.port}`);
+  if (!isLoopbackHost(config.server.host)) {
+    console.warn(`[Server] WARNING: bound to ${config.server.host}, reachable from other machines on the network.`);
+    console.warn('[Server] Unset SERVER_HOST to keep it local. Browser origins other than this host need CORS_ORIGINS.');
+  } else if (config.workers.acceptToken) {
+    console.warn('[Server] WORKER_TOKEN is set but the server only listens on loopback. Set SERVER_HOST=0.0.0.0 so the controlling PC can reach this worker.');
+  }
   console.log(`[Server] ace-server URL: ${config.aceServer.url}`);
+  if (DATA_ROOT) console.log(`[Server] Data folder: ${DATA_ROOT}`);
   console.log(`[Server] Data directory: ${config.data.dir}`);
   console.log('');
   console.log(`  🎵 Open http://localhost:${config.server.port} in your browser`);
   console.log('');
+  maintenance.whenOpen(() => {
+    // Durable audio queue: surface items a previous process left mid-submit,
+    // then start submitting pending ones.
+    startAudioIntentQueue();
+    // Workflow jobs: mark jobs a previous process left running as interrupted,
+    // then start pending ones.
+    startWorkflowJobs();
+    startUpdateCheck();
+  });
 });
 
 // Graceful shutdown
@@ -441,13 +599,16 @@ function shutdown() {
   // during the 1 s exit window.
   // Fire-and-forget: the 1 s process.exit delay below covers the wait.
   void stopAceServer('Server shutting down', undefined, { suspend: false });
+  void stopEngineWorkers('Server shutting down', undefined, { suspend: false });
 
   // Close HTTP server
   server.close(() => {
     console.log('[Server] HTTP server closed');
   });
 
-  // Close DB and logger
+  // Close DB and logger. Marking this instance stopped first lets the other
+  // copy recover anything of ours at once rather than after the heartbeat lapses.
+  stopInstance();
   closeDb();
   closeLogger();
   console.log('[Server] Goodbye!');
@@ -460,6 +621,12 @@ function shutdown() {
 
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+if (LAUNCHER_PROTOCOL) {
+  // The launcher stops a server through the updater shutdown path, and a
+  // server whose launcher died stops rather than outlive it on the install.
+  process.on('message', (m: any) => { if (m?.type === 'stop') void exitForLauncher(); });
+  process.on('disconnect', shutdown);
+}
 process.on('uncaughtException', (err) => {
   console.error('[Server] Uncaught exception:', err);
 });

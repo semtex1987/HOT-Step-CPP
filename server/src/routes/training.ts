@@ -1,4 +1,6 @@
+import { execFileSync } from 'child_process';
 import { yue2OptimRequest } from '../services/training/yue2Optim.js';
+import { selectYue2Audio, YUE2_AUDIO_EXTS, yue2SeparationAudioDir } from '../services/training/yue2AudioStaging.js';
 // training.ts — Dataset Studio HTTP surface (Training Studio phase 1)
 //
 // Import audio → local label (/understand + Essentia) → optional cloud enhance
@@ -35,6 +37,7 @@ import { yue2OptimRequest } from '../services/training/yue2Optim.js';
 //   POST   /datasets/:id/rescan                         — pick up added/removed files
 //   DELETE /datasets/:id                                — forget (never touches sourceDir)
 //   POST   /datasets/:id/samples/bulk                   — bulk field set
+//   POST   /datasets/:id/samples/replace-captions       — preview or apply selected caption replacements
 //   PATCH  /datasets/:id/samples/:sampleId              — edit one sample
 //   GET    /datasets/:id/samples/:sampleId/audio        — stream audio (Range aware)
 //   GET    /datasets/:id/samples/:sampleId/mm3          — read <stem>.mm3.txt
@@ -54,10 +57,13 @@ import { yue2OptimRequest } from '../services/training/yue2Optim.js';
 //   GET    /datasets/:id/mm3                            — MM3 codes cache + model readiness
 //   POST   /datasets/:id/mm3-codes                      — audio -> RVQ codes (MM3)
 //   POST   /datasets/:id/mm3-train-lm                   — start an MM3 LM LoRA training job
+//   GET    /datasets/:id/mm3-previews?run=              — an MM3 run's checkpoint ladder (saved previews per step)
+//   POST   /datasets/:id/mm3-previews/render            — render one more take of a saved step (0 = base)
 //   GET    /datasets/:id/yue2                           — YuE2 latent cache + model readiness
 //   POST   /datasets/:id/yue2-preprocess                — audio -> cached YuE2 VAE latents
 //   POST   /datasets/:id/yue2-train                     — start a YuE2 NAR LoRA training job
 //   POST   /datasets/:id/yue2-joint-train              — start explicit AITK joint training
+//   PATCH  /datasets/:id/yue2-joint-runs/:jobId/params — checkpoint/preview interval of the live run
 //   GET    /datasets/:id/yue2-runs                      — previous YuE2 runs + their adapters
 //   GET    /datasets/:id/yue2-ar                        — per-stage AR readiness + defaults
 //   POST   /datasets/:id/yue2-tokenize                  — manifest -> codes/ (codec_ids)
@@ -68,6 +74,14 @@ import { yue2OptimRequest } from '../services/training/yue2Optim.js';
 //   POST   /datasets/:id/train-lm                       — start an LM LoRA training job
 //   GET    /datasets/:id/train-lm                       — LM adapter / codes status
 //   POST   /datasets/:id/train-dit                      — start a DiT LoRA training job
+//   GET    /datasets/:id/heartmula-previews?run=        — HeartMuLa checkpoint-preview takes
+//   POST   /datasets/:id/heartmula-previews/render      — render or retry one take (base or a saved step)
+//   GET    /datasets/:id/heartmula-previews/audio?run=&file= — one HeartMuLa preview WAV
+//   POST   /datasets/:id/sa3-train                      — prepare and train SA3 Medium DoRA-rows
+//   GET    /datasets/:id/sa3-train                      — readiness, recipe and resumable SA3 runs
+//   GET    /datasets/:id/sa3-previews?run=              — SA3 checkpoint-preview records
+//   POST   /datasets/:id/sa3-previews/render            — render or retry one captured SA3 step
+//   GET    /datasets/:id/sa3-previews/audio?run=&file=  — one SA3 preview WAV (Range aware)
 //   GET    /datasets/:id/train-dit                      — DiT adapter / variant status
 //   GET    /previews/:previewId/:slot                   — stream a codes preview (Range aware)
 //   POST   /datasets/:id/audition                       — start an A/B codes-audition job
@@ -88,24 +102,37 @@ import {
   scanPreview as scanPreviewFolder, ScanLimitError,
 } from '../services/training/datasetScan.js';
 import { AUDIO_EXTENSIONS, datasetDir, isInside, sampleIdFor, trainingBaseDir } from '../services/training/paths.js';
-import { resolveMossPaths } from '../services/training/mossCaption.js';
+import { isLocalCaptioner, LOCAL_CAPTIONER_NAMES, resolveMossPaths } from '../services/training/mossCaption.js';
 import { samplesMissingYue2Caption } from '../services/training/yue2CaptionJob.js';
-import { bestScoredRung } from '../services/training/yue2BestRung.js';
+import { datasetTrackCaption, yue2DatasetCaptions } from '../services/training/yue2DatasetCaptions.js';
+import { bestReviewFact, reviewRungFacts } from '../services/training/yue2BestRung.js';
 import { deleteLabel, deleteLabels, patchLabel, readLabel } from '../services/training/labelStore.js';
 import { listDatasetsWithAssets } from '../services/training/datasetAssets.js';
 import { createDatasetFromFolder, DatasetCreateError } from '../services/training/datasetCreate.js';
 import { detailFor, syncCounters } from '../services/training/datasetDetail.js';
 import {
-  cancelPipeline, getPipeline, hasActivePipeline, listPipelines, pausePipeline, PIPELINE_STAGES,
+  cancelPipeline, getPipeline, hasActivePipeline, listPipelines, pausePipeline, pipelineRunsElsewhere, PIPELINE_STAGES,
   resumePipeline, startPipeline,
 } from '../services/training/pipelineRunner.js';
 import { getTrainingDefaults, setTrainingDefaults } from '../services/training/trainingDefaults.js';
+import { heartmulaReadiness, heartmulaStatus } from '../services/training/heartmulaStatus.js';
+import { heartmulaPrepareStatus } from '../services/training/heartmulaPrepare.js';
+import { missingEncoderMessage, resolveHeartmulaPreviewSettings, resolveHeartmulaBatchRecipe } from '../services/training/heartmulaTrain.js';
+import { ensureHeartmulaRunPreview } from '../services/training/heartmulaPreviewSource.js';
+import {
+  heartmulaCheckpointSteps, heartmulaRunById, HEARTMULA_RUN_ID, listHeartmulaRuns, resolveHeartmulaRun,
+} from '../services/training/heartmulaRuns.js';
+import {
+  heartmulaPreviewAudioPath, heartmulaPreviewKind, listHeartmulaPreviewRecords, renderHeartmulaPreview,
+} from '../services/training/heartmulaPreview.js';
+import { HEARTMULA_PREVIEW_DEFAULTS, type HeartmulaPreviewListResponse } from '../contracts/heartmulaTraining.js';
+import { requestHeartmulaCheckpoint, type HeartmulaTrainJobOpts } from '../services/training/heartmulaRunner.js';
 import {
   availableMm3Bases, MM3_VRAM_MODEL, mm3FlashVramCalibrated, recommendMm3Config,
   MM3_LM_DEFAULTS, MM3_LM_PRESETS, MM3_LM_DEFAULT_PRESET, applyMm3Preset,
   missingMm3TrainModels, mm3AdapterRunDir, mm3CodesDir, mm3PriorDir,
-  mm3RunName,
-  type Mm3BasePrecision,
+  mm3RunName, isMm3TrainPrecision, countMm3Captions, mm3CkptOffloadPlan,
+  type Mm3BasePrecision, type Mm3TrainPrecision,
 } from '../services/training/mm3Train.js';
 import {
   listMm3Runs, mm3AdapterRoot, readMm3Run, resolveMm3RunDir, resumeOptionsFor,
@@ -114,7 +141,7 @@ import {
   applyYue2Preset, availableYue2Bases, estimateYue2PreprocessMb, estimateYue2RunMs,
   isYue2CaptionMode, isYue2Target, isYue2VaeVariant, missingYue2TrainModels,
   readYue2PreprocessSummary, resolveYue2TrainModels,
-  YUE2_DEFAULT_PRESET, YUE2_NAR_DEFAULTS, YUE2_PRESETS,
+  YUE2_CACHE_LUFS, YUE2_DEFAULT_PRESET, YUE2_NAR_DEFAULTS, YUE2_PRESETS,
   YUE2_TARGET_TENSORS, YUE2_VRAM_MODEL, yue2AdapterRunDir, yue2LatentsDir,
   yue2ModelDir, yue2PreprocessManifest, yue2RunName,
 } from '../services/training/yue2Train.js';
@@ -126,6 +153,7 @@ import {
 } from '../services/training/yue2ArTrain.js';
 import {
   missingYue2TokenizeModels, readYue2CodecIdsStatus, resolveYue2TokenizerModel,
+  YUE2_TOKENIZER_IDS, yue2TokenizerChoices, yue2TokenizerSetting, type Yue2TokenizerId,
   YUE2_TOKENIZE_DEFAULTS,
 } from '../services/training/yue2Tokenize.js';
 import {
@@ -142,11 +170,13 @@ import {
 } from '../services/training/yue2ArRuns.js';
 import { YUE2_LICENSE_NOTICE } from '../services/backends/yue2/index.js';
 import { yue2StyleString } from '../services/backends/yue2/style.js';
-import { jointRunForAdapter, listYue2AitkRuns, yue2JointOutputDirectory, deleteYue2AitkRun, yue2ReviewComplete, setYue2ReviewComplete, yue2RunFinished } from '../services/training/yue2AitkRuns.js';
+import { isCheckpointLadder, jointRunForAdapter, listYue2AitkRuns, listYue2AitkRunsForDatasets, yue2JointOutputDirectory, yue2ReviewComplete, setYue2ReviewComplete, yue2RunFinished } from '../services/training/yue2AitkRuns.js';
+import { deleteYue2Run } from '../services/training/yue2Mirror.js';
 import { clearPreparedCaches, listPreparedCaches, YUE2_CORE_CACHE } from '../services/training/preparedDataReset.js';
 import { jointCaptionTracks } from '../services/training/yue2AitkCaptions.js';
-import { listYue2JointPreviews, resolveYue2JointPreview, parseYue2JointPreviewOptions, renderYue2JointPreview } from '../services/training/yue2JointPreview.js';
+import { listYue2JointPreviews, resolveYue2JointPreview, parseYue2JointPreviewOptions, renderYue2JointPreview, yue2JointPreviewMp3 } from '../services/training/yue2JointPreview.js';
 import { runOnGpuLane } from '../services/generation/gpuLane.js';
+import { evictOtherFamilies } from '../services/generation/residency.js';
 import { listYue2RungScores, scoreYue2Rung, yue2RungScoresCsv, getYue2AlbumScore, scoreYue2Album } from '../services/training/yue2RungScores.js';
 import { calibrateYue2Length, ensureDatasetProfile, noteYue2TrainLog, type Yue2Calibration } from '../services/training/datasetProfile.js';
 import { optimisationPath, readOptimisation } from '../services/training/yue2Optimise.js';
@@ -154,18 +184,26 @@ import { planYue2Cleanup, runYue2Cleanup } from '../services/training/yue2Cleanu
 import { listMm3LmAdapters } from '../services/backends/minimax/lmAdapter.js';
 import { listMm3PreviewCandidates } from '../services/training/mm3Preview.js';
 import { writeSidecar } from '../services/training/sidecarIO.js';
-import { essentiaAvailable } from '../services/training/essentiaClient.js';
+import { CaptionReplaceError, replaceSelectedCaptions } from '../services/training/captionReplace.js';
+import { essentiaAvailable, essentiaTempoProfile } from '../services/training/essentiaClient.js';
+import { parsePipelineLabelOptions } from '../services/training/pipelineLabelOptions.js';
 import { engineQueueDepth, engineUnderstandReady, pickBestLm } from '../services/training/understandClient.js';
 import { buildGpuEnv } from '../services/gpuDevices.js';
 import * as queue from '../services/training/labelingQueue.js';
+import { listSa3Runs, resolveSa3Run, sa3Readiness, sa3RunById, SA3_RUN_ID, type Sa3Run } from '../services/training/trainSa3Runner.js';
+import { listSa3PreviewRecords, parseSa3PreviewSettings, renderSa3Previews, sa3PreviewAudioPath, SA3_PREVIEW_DEFAULTS } from '../services/training/sa3Preview.js';
+import { sa3SnapshotSteps } from '../services/training/sa3Snapshots.js';
+import type { Sa3PreviewListResponse } from '../contracts/training.js';
 import {
   buildYue2AitkPrepareArgs, validateYue2AitkPrepareOptions,
   parseYue2AitkModels,
   type ResolvedYue2AitkPrepareOptions,
 } from '../services/training/yue2AitkPrepareRunner.js';
 import { isEngineSuspended } from '../services/aceEngineProcess.js';
-import { parseYue2JointStopMode, applyBaseMatchedRecipe, resolveYue2JointBase, yue2JointBases, defaultYue2JointBase, defaultYue2JointDevice, yue2ConvRotCheckpoint } from '../services/training/yue2JointTrainRunner.js';
-import { appendToBatch as appendToYue2Batch, finishScoredLadders, cancelBatch as cancelYue2Batch, getBatch as getYue2Batch, listBatches as listYue2Batches, pauseBatch as pauseYue2Batch, resumeBatch as resumeYue2Batch, startBatch as startYue2Batch } from '../services/training/yue2BatchRunner.js';
+import { FIXED_RECIPE_CAPTION_GRAMMAR, fixedRecipeTrigger } from '../services/training/fixedRecipeCaption.js';
+import { legacyYue2DoraError, parseYue2JointStopMode, updateYue2JointParams, applyBaseMatchedRecipe, applyFixedRecipe, resolveYue2JointBase, yue2JointBases, defaultYue2JointBase, defaultYue2JointDevice, yue2ConvRotCheckpoint, planPlannerGateHoldout, PLANNER_GATE_DEFAULTS, yue2GateSongIds, yue2PlannerGatePreview, restoreYue2JointSchedule, isYue2JointContinuation, yue2JointRunIsLive, type ResolvedYue2JointTrainOptions, type Yue2PlannerGate } from '../services/training/yue2JointTrainRunner.js';
+import { jointAdmissionError, takeJointAdmission } from '../services/training/yue2JointAdmission.js';
+import { appendToBatch as appendToYue2Batch, hasActiveBatch, finishScoredLadders, cancelBatch as cancelYue2Batch, batchRunsElsewhere, getBatch as getYue2Batch, listBatches as listYue2Batches, pauseBatch as pauseYue2Batch, resumeBatch as resumeYue2Batch, startBatch as startYue2Batch } from '../services/training/yue2BatchRunner.js';
 import {
   aceTrainExe, engineGpuBackend, engineSupportsFlashAttnTraining,
   findRegCorpora, getModelSnapshot, pickBf16, pickDitBaseFor, pickLmFor, refreshModelSnapshot,
@@ -196,9 +234,17 @@ import {
 } from '../services/training/lyricStudioExport.js';
 import { datasetLanguage } from '../services/languageCodes.js';
 import { getGenerations, getLyricsSet } from '../db/lireekDb.js';
+import { trainingOp, TrainingOperationFailure, trainingOperationsRouter } from '../services/training/operations.js';
+// Training operation domains register themselves at import (operations.ts).
+import '../services/training/recipes/operations.js';
+import '../services/training/review/operations.js';
+import '../services/training/yue2PreparationOperations.js';
+import { deleteMm3Run, mm3Ladder, mm3ReviewRows, renderMm3LadderTake, setMm3ReviewComplete } from '../services/training/mm3Ladder.js';
+import { listAllMm3RungScores, mm3RungScoresCsv } from '../services/training/mm3Review.js';
+import { mm3RunOrigin } from '../services/training/yue2Mirror.js';
 import type {
   AuditionListResponse, AuditionOptions, AuditionSideSpec,
-  BulkSetInput, CaptionOptions, CreateDatasetInput, FieldSource, GeniusOptions, LabelOptions, LmSize,
+  BulkSetInput, CaptionOptions, CreateDatasetInput, FieldSource, GeniusOptions, LabelOptions, LmSize, NormaliseLyricsOptions,
   LyricStudioExportInput, Mm3PreviewOptions,
   PatchSampleInput, PipelineFolderSpec, PipelineLabelOptions, PipelineStage,
   PreprocessCompat, PreprocessDtype, PreprocessNormalize, PreprocessOptions,
@@ -208,6 +254,10 @@ import type {
 } from '../services/training/types.js';
 
 const router = Router();
+
+// Node-owned training operations (recipes, preparation, review): each domain
+// registers its handlers in services/training/operations.ts, not here.
+router.use('/ops', trainingOperationsRouter);
 
 const MIME_BY_EXT: Record<string, string> = {
   '.wav': 'audio/wav',
@@ -271,6 +321,7 @@ router.get('/capabilities', async (_req: Request, res: Response) => {
     // Local audio captioning. Probed synchronously below — it is two fs.existsSync
     // calls, not a subprocess, so it cannot hang this endpoint.
     moss: { available: false, missing: '' },
+    flamingo: { available: false, missing: '' },
     preprocess: {
       available: false, binPath: '', ditModels: [], vaeModels: [], textEncoders: [],
       defaultDit: '', defaultVae: '', defaultTextEnc: '', modelsCachedAt: 0,
@@ -313,6 +364,11 @@ router.get('/capabilities', async (_req: Request, res: Response) => {
     if ('paths' in probe) caps.moss.available = true;
     else caps.moss.missing = probe.missing;
   } catch (err: any) { caps.moss.missing = String(err?.message || err).slice(0, 200); }
+  try {
+    const probe = resolveMossPaths('flamingo');
+    if ('paths' in probe) caps.flamingo.available = true;
+    else caps.flamingo.missing = probe.missing;
+  } catch (err: any) { caps.flamingo.missing = String(err?.message || err).slice(0, 200); }
 
   try {
     const providers = await listProviders();
@@ -474,6 +530,11 @@ router.get('/jobs/:jobId', (req: Request, res: Response) => {
 router.delete('/jobs/:jobId', (req: Request, res: Response) => {
   try {
     const jobId = req.params.jobId as string;
+    const elsewhere = queue.jobRunsElsewhere(jobId);
+    if (elsewhere) {
+      res.status(409).json({ error: elsewhere });
+      return;
+    }
     if (!queue.cancelJob(jobId)) {
       res.status(404).json({ error: 'Job not found' });
       return;
@@ -484,10 +545,11 @@ router.delete('/jobs/:jobId', (req: Request, res: Response) => {
   }
 });
 
-router.get('/jobs/:jobId/stream', (req: Request, res: Response) => {
+router.get('/jobs/:jobId/stream', async (req: Request, res: Response) => {
   try {
     const job = queue.getJob(req.params.jobId as string);
     if (!job) {
+      if (await queue.attachFinishedJointStream(req.params.jobId as string, res)) return;
       res.status(404).json({ error: 'Job not found' });
       return;
     }
@@ -608,19 +670,8 @@ router.post('/pipeline', (req: Request, res: Response) => {
     // Per-run label-stage overrides (bulk re-caption etc.) — validated field
     // by field; anything absent falls through to the stored label defaults.
     let labelOptions: PipelineLabelOptions | undefined;
-    if (body.labelOptions && typeof body.labelOptions === 'object') {
-      const lo = body.labelOptions as Record<string, unknown>;
-      labelOptions = {};
-      for (const k of ['useEssentia', 'useGenius', 'useCaption'] as const) {
-        if (typeof lo[k] === 'boolean') labelOptions[k] = lo[k] as boolean;
-      }
-      if (lo.scope === 'all' || lo.scope === 'unlabeled') labelOptions.scope = lo.scope;
-      const policies = ['fill_missing', 'overwrite_caption', 'overwrite_lyrics', 'overwrite_all'];
-      if (typeof lo.mergePolicy === 'string' && policies.includes(lo.mergePolicy)) {
-        labelOptions.mergePolicy = lo.mergePolicy as PipelineLabelOptions['mergePolicy'];
-      }
-      if (Object.keys(labelOptions).length === 0) labelOptions = undefined;
-    }
+    try { labelOptions = parsePipelineLabelOptions(body.labelOptions); }
+    catch (err) { res.status(400).json({ error: err instanceof Error ? err.message : String(err) }); return; }
 
     res.status(202).json({ pipeline: startPipeline(folders, stages, labelOptions) });
   } catch (err: any) {
@@ -654,6 +705,11 @@ router.get('/pipeline/:id', (req: Request, res: Response) => {
 
 router.delete('/pipeline/:id', (req: Request, res: Response) => {
   try {
+    const elsewhere = pipelineRunsElsewhere(req.params.id as string);
+    if (elsewhere) {
+      res.status(409).json({ error: elsewhere });
+      return;
+    }
     if (!cancelPipeline(req.params.id as string)) {
       res.status(404).json({ error: 'Pipeline not found' });
       return;
@@ -670,6 +726,11 @@ router.delete('/pipeline/:id', (req: Request, res: Response) => {
 // pipeline; a finished/cancelled one answers 409.
 router.post('/pipeline/:id/pause', (req: Request, res: Response) => {
   try {
+    const elsewhere = pipelineRunsElsewhere(req.params.id as string);
+    if (elsewhere) {
+      res.status(409).json({ error: elsewhere });
+      return;
+    }
     const result = pausePipeline(req.params.id as string);
     if (result === 'not_found') {
       res.status(404).json({ error: 'Pipeline not found' });
@@ -692,6 +753,11 @@ router.post('/pipeline/:id/pause', (req: Request, res: Response) => {
 // already active.
 router.post('/pipeline/:id/resume', (req: Request, res: Response) => {
   try {
+    const elsewhere = pipelineRunsElsewhere(req.params.id as string);
+    if (elsewhere) {
+      res.status(409).json({ error: elsewhere });
+      return;
+    }
     const result = resumePipeline(req.params.id as string);
     if (result === 'not_found') {
       res.status(404).json({ error: 'Pipeline not found' });
@@ -719,6 +785,41 @@ router.post('/yue2-batch', (req: Request, res: Response) => {
     res.status(202).json({ batch: result });
   } catch (err: any) { res.status(500).json({ error: err?.message || String(err) }); }
 });
+router.post('/heartmula-batch', (req: Request, res: Response) => {
+  try {
+    const b = req.body;
+    if (!b || !Array.isArray(b.datasetIds) || !b.datasetIds.length || b.datasetIds.some((id: unknown) => typeof id !== 'string' || !id)
+      || !b.recipe || typeof b.recipe !== 'object' || Array.isArray(b.recipe)) {
+      res.status(400).json({ error: 'Expected datasetIds and a HeartMuLa training request in recipe' }); return;
+    }
+    if (Object.keys(b.recipe).some(k => !['recipe', 'preview', 'adapterName', 'resumeRun'].includes(k))
+      || (b.recipe.recipe !== undefined && (!b.recipe.recipe || typeof b.recipe.recipe !== 'object' || Array.isArray(b.recipe.recipe)))
+      || (b.recipe.resumeRun !== undefined && (b.datasetIds.length !== 1 || typeof b.recipe.resumeRun !== 'string'))
+      || (b.recipe.resumeRun !== undefined && b.recipe.preview !== undefined)
+      || (b.recipe.adapterName !== undefined && (typeof b.recipe.adapterName !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(b.recipe.adapterName)))) {
+      res.status(400).json({ error: 'Invalid HeartMuLa training request; resume accepts one dataset' }); return;
+    }
+    const recipe = b.recipe.resumeRun === undefined
+      ? { ...b.recipe, recipe: resolveHeartmulaBatchRecipe(b.recipe.recipe), preview: resolveHeartmulaPreviewSettings(b.recipe.preview) }
+      : b.recipe;
+    const result = startYue2Batch({ family: 'heartmula', datasetIds: b.datasetIds, lyricTiming: false, recipe });
+    if ('error' in result) { res.status(409).json(result); return; }
+    res.status(202).json({ batch: result });
+  } catch (err: any) { res.status(400).json({ error: err.message }); }
+});
+router.post('/mm3-batch', (req: Request, res: Response) => {
+  try {
+    const b = req.body;
+    if (!b || !Array.isArray(b.datasetIds) || !b.datasetIds.length || b.datasetIds.some((id: unknown) => typeof id !== 'string' || !id)
+      || !b.recipe || typeof b.recipe !== 'object' || Array.isArray(b.recipe)) {
+      res.status(400).json({ error: 'Expected datasetIds and an MM3 training request in recipe' }); return;
+    }
+    // Same body as POST /datasets/:id/mm3-train-lm, which validates it per dataset when each run starts.
+    const result = startYue2Batch({ family: 'mm3', datasetIds: b.datasetIds, lyricTiming: false, clearCache: b.clearCache === true, recipe: b.recipe });
+    if ('error' in result) { res.status(result.error.includes('already running') ? 409 : 400).json({ error: result.error }); return; }
+    res.status(202).json({ batch: result });
+  } catch (err: any) { res.status(500).json({ error: err?.message || String(err) }); }
+});
 router.get('/yue2-batch', (_req: Request, res: Response) => {
   try { res.json({ batches: listYue2Batches() }); } catch (err: any) { res.status(500).json({ error: err?.message || String(err) }); }
 });
@@ -728,6 +829,8 @@ router.get('/yue2-batch/:id', (req: Request, res: Response) => {
   res.json(batch);
 });
 router.delete('/yue2-batch/:id', (req: Request, res: Response) => {
+  const elsewhere = batchRunsElsewhere(req.params.id as string);
+  if (elsewhere) { res.status(409).json({ error: elsewhere }); return; }
   if (!cancelYue2Batch(req.params.id as string)) { res.status(404).json({ error: 'Batch not found' }); return; }
   res.json({ ok: true });
 });
@@ -743,21 +846,27 @@ router.post('/yue2-batch/finish', (req: Request, res: Response) => {
   res.status(202).json({ batch: result });
 });
 router.post('/yue2-batch/:id/items', (req: Request, res: Response) => {
+  const elsewhere = batchRunsElsewhere(req.params.id as string);
+  if (elsewhere) { res.status(409).json({ error: elsewhere }); return; }
   const ids = Array.isArray(req.body?.datasetIds) ? (req.body.datasetIds as unknown[]).filter((x): x is string => typeof x === 'string' && x.length > 0) : [];
   const result = appendToYue2Batch(req.params.id as string, ids);
   if ('error' in result) { res.status(409).json({ error: result.error }); return; }
   res.json({ batch: result });
 });
 router.post('/yue2-batch/:id/pause', (req: Request, res: Response) => {
+  const elsewhere = batchRunsElsewhere(req.params.id as string);
+  if (elsewhere) { res.status(409).json({ error: elsewhere }); return; }
   const r = pauseYue2Batch(req.params.id as string);
   if (r === 'not_found') { res.status(404).json({ error: 'Batch not found' }); return; }
   if (r === 'not_active') { res.status(409).json({ error: 'Batch is not running' }); return; }
   res.json({ ok: true });
 });
 router.post('/yue2-batch/:id/resume', (req: Request, res: Response) => {
+  const elsewhere = batchRunsElsewhere(req.params.id as string);
+  if (elsewhere) { res.status(409).json({ error: elsewhere }); return; }
   const r = resumeYue2Batch(req.params.id as string);
   if (r === 'not_found') { res.status(404).json({ error: 'Batch not found' }); return; }
-  if (r === 'busy') { res.status(409).json({ error: 'A YuE2 batch is already running' }); return; }
+  if (r === 'busy') { res.status(409).json({ error: 'A training batch is already running' }); return; }
   res.json({ ok: true });
 });
 
@@ -835,7 +944,7 @@ router.get('/datasets/:id', async (req: Request, res: Response) => {
       return;
     }
     const detail = await detailFor(ds);
-    syncCounters(ds, detail.samples);
+    detail.updatedAt = syncCounters(ds, detail.samples);
     res.json(detail);
   } catch (err: any) {
     if (err instanceof ScanLimitError) {
@@ -933,7 +1042,7 @@ router.post('/datasets/:id/rescan', async (req: Request, res: Response) => {
     }
     if (pruned) detail = await detailFor(ds);
 
-    syncCounters(ds, detail.samples);
+    detail.updatedAt = syncCounters(ds, detail.samples);
     res.json(detail);
   } catch (err: any) {
     if (err instanceof ScanLimitError) {
@@ -979,8 +1088,9 @@ router.get('/datasets/:id/prepared-data', (req: Request, res: Response) => {
     const ds = repo.getDataset(req.params.id as string);
     if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
     // Everything, with `core` marking YuE2's kept-by-default data, so the card can show both parts.
-    const caches = listPreparedCaches(ds.slug, ds.sourceDir, { includeYue2Core: true }).map(c => ({ ...c, core: c.name === YUE2_CORE_CACHE }));
-    res.json({ slug: ds.slug, caches, busy: !!queue.activeJobForDataset(ds.id) || hasActivePipeline() });
+    if (req.query.target !== undefined && req.query.target !== 'heartmula') { res.status(400).json({ error: 'Invalid cache target' }); return; }
+    const caches = listPreparedCaches(ds.slug, ds.sourceDir, { includeYue2Core: true, ...(req.query.target === 'heartmula' ? { target: 'heartmula' as const } : {}) }).map(c => ({ ...c, core: c.name === YUE2_CORE_CACHE }));
+    res.json({ slug: ds.slug, caches, busy: !!queue.activeJobForDataset(ds.id) || hasActivePipeline() || hasActiveBatch() });
   } catch (err: any) { res.status(500).json({ error: err?.message || String(err) }); }
 });
 
@@ -989,10 +1099,12 @@ router.delete('/datasets/:id/prepared-data', (req: Request, res: Response) => {
     const ds = repo.getDataset(req.params.id as string);
     if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
     if (req.body?.confirm !== ds.slug) { res.status(400).json({ error: 'Confirm with the dataset slug shown in the dialog.' }); return; }
-    if (queue.activeJobForDataset(ds.id) || hasActivePipeline()) {
+    if (queue.activeJobForDataset(ds.id) || hasActivePipeline() || hasActiveBatch()) {
       res.status(409).json({ error: 'A job or pipeline is queued or running for this dataset.' }); return;
     }
-    const cleared = clearPreparedCaches(ds.slug, ds.sourceDir, { includeYue2Core: req.body?.includeYue2Core === true });
+    if (req.body?.target !== undefined && req.body.target !== 'heartmula') { res.status(400).json({ error: 'Invalid cache target' }); return; }
+    const cleared = clearPreparedCaches(ds.slug, ds.sourceDir, { includeYue2Core: req.body?.includeYue2Core === true,
+      ...(req.body?.target === 'heartmula' ? { target: 'heartmula' as const } : {}) });
     console.log(`[Training] Cleared prepared caches for ${ds.slug}: ${cleared.map(c => c.name).join(', ') || 'none'}`);
     res.json({ cleared });
   } catch (err: any) { res.status(500).json({ error: err?.message || String(err) }); }
@@ -1036,6 +1148,23 @@ async function applySamplePatch(
 
   return reloadSample(ds, sample);
 }
+
+router.post('/datasets/:id/samples/replace-captions', async (req: Request, res: Response) => {
+  try {
+    const ds = repo.getDataset(req.params.id as string);
+    if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+    if (queue.activeJobForDataset(ds.id) || hasActivePipeline() || hasActiveBatch()) {
+      res.status(409).json({ error: 'Wait for the active dataset job or batch to finish.' }); return;
+    }
+    const samples = await buildSamples(ds);
+    if (queue.activeJobForDataset(ds.id) || hasActivePipeline() || hasActiveBatch()) {
+      res.status(409).json({ error: 'Wait for the active dataset job or batch to finish.' }); return;
+    }
+    res.json(replaceSelectedCaptions(ds.sourceDir, samples, req.body || {}));
+  } catch (err: any) {
+    res.status(err instanceof CaptionReplaceError ? err.status : 500).json({ error: err.message });
+  }
+});
 
 router.post('/datasets/:id/samples/bulk', async (req: Request, res: Response) => {
   try {
@@ -1295,7 +1424,7 @@ function pickTargets(
 // it in place. Neither opens a sidecar — the aligner's lyrics come out of the
 // manifest, not the .txt the labeller writes — so a cloud captioner beside them
 // cannot lose an edit. `yue2-ar-train` joins for `yue2-nar-train`'s reason.
-const TRAINER_KINDS = new Set<string>(['train-lm', 'train-dit', 'mm3-train-lm', 'yue2-nar-train', 'yue2-tokenize', 'yue2-align', 'yue2-ar-train', 'audition', 'lm-calibrate', 'dit-calibrate']);
+const TRAINER_KINDS = new Set<string>(['train-lm', 'train-dit', 'sa3-train', 'mm3-train-lm', 'yue2-nar-train', 'yue2-tokenize', 'yue2-align', 'yue2-ar-train', 'audition', 'lm-calibrate', 'dit-calibrate']);
 function labelBlockedBy(datasetId: string, needsEngine: boolean): ReturnType<typeof queue.activeJobForDataset> {
   const active = queue.activeJobForDataset(datasetId);
   if (!active) return undefined;
@@ -1311,14 +1440,16 @@ router.post('/datasets/:id/label', async (req: Request, res: Response) => {
       return;
     }
     const body = (req.body || {}) as LabelOptions;
+    try { essentiaTempoProfile(body.essentiaTempo); }
+    catch (err) { res.status(400).json({ error: err instanceof Error ? err.message : String(err) }); return; }
     {
-      const needsEngine = body.useUnderstand === true
-        || (body.useCaption !== false && body.caption?.provider === 'moss');
+      const needsEngine = body.useUnderstand === true || body.localLyrics === true
+        || (body.useCaption !== false && isLocalCaptioner(body.caption?.provider));
       const blocker = labelBlockedBy(ds.id, needsEngine);
       if (blocker) {
         res.status(409).json({
           error: needsEngine && TRAINER_KINDS.has(blocker.kind)
-            ? 'MOSS and the /understand step need the engine, which a training job owns. Wait for it, or caption with a cloud provider (Gemini) instead.'
+            ? 'Local captioning and lyric transcription (MOSS, Music Flamingo) and the /understand step need the card, which a training job owns. Wait for it, or caption with a cloud provider (Gemini) instead.'
             : 'A job is already running for this dataset',
         });
         return;
@@ -1336,7 +1467,9 @@ router.post('/datasets/:id/label', async (req: Request, res: Response) => {
     // and train-lm lmSize divergences: the form's numbers and this handler's
     // numbers are two different sets reached by two different callers.
     const useUnderstand = body.useUnderstand === true;
-    let useGenius = body.useGenius !== false;
+    // Genius is OFF unless asked for (2026-10-24): the scraper is fragile and
+    // lyrics come from the audio now (localLyrics, below, defaults on).
+    let useGenius = body.useGenius === true;
     let useCaption = body.useCaption !== false;
 
     // Capability handling has to distinguish ASKED-FOR from DEFAULTED-ON, now
@@ -1356,15 +1489,16 @@ router.post('/datasets/:id/label', async (req: Request, res: Response) => {
       }
       useGenius = false;
     }
-    if (useCaption && (body.caption?.provider === 'moss')) {
-      // MOSS is a local binary, not a chat API — getProvider() throws on it, and
-      // its availability is "built + weights present", not "API key set". Handled
-      // before the LLM branch so labeling can run with no cloud credentials at
-      // all, which is the entire point of the local captioner.
-      const probe = resolveMossPaths();
+    if (useCaption && isLocalCaptioner(body.caption?.provider)) {
+      // MOSS and Music Flamingo are local binaries, not chat APIs — getProvider()
+      // throws on them, and availability is "built + weights present", not "API
+      // key set". Handled before the LLM branch so labeling can run with no cloud
+      // credentials at all, which is the entire point of the local captioners.
+      const local = body.caption!.provider as 'moss' | 'flamingo';
+      const probe = resolveMossPaths(local);
       if ('missing' in probe) {
         if (captionAsked) {
-          res.status(503).json({ error: `MOSS captioning is not available: ${probe.missing}` });
+          res.status(503).json({ error: `${LOCAL_CAPTIONER_NAMES[local]} captioning is not available: ${probe.missing}` });
           return;
         }
         useCaption = false;
@@ -1397,7 +1531,23 @@ router.post('/datasets/:id/label', async (req: Request, res: Response) => {
 
     // Checked AFTER the capability downgrades above, or a keyless machine would
     // pass this test on steps that are about to be switched off.
-    if (!useEssentia && !useUnderstand && !useGenius && !useCaption) {
+    // Local lyric transcription where Genius has none (Music Flamingo). Asked for
+    // but not installed is a refusal, like the other steps.
+    // Local lyrics default ON wherever Music Flamingo is installed; asked for
+    // explicitly but not installed is a refusal, defaulted-on is just skipped.
+    let localLyrics = body.localLyrics !== false;
+    if (localLyrics) {
+      const probe = resolveMossPaths('flamingo');
+      if ('missing' in probe) {
+        if (body.localLyrics === true) {
+          res.status(503).json({ error: `Music Flamingo is not available for lyric transcription: ${probe.missing}` });
+          return;
+        }
+        localLyrics = false;
+      }
+    }
+
+    if (!useEssentia && !useUnderstand && !useGenius && !useCaption && !localLyrics) {
       res.status(400).json({ error: 'No labeling steps enabled' });
       return;
     }
@@ -1447,6 +1597,7 @@ router.post('/datasets/:id/label', async (req: Request, res: Response) => {
       useUnderstand,
       useGenius,
       useCaption,
+      localLyrics,
       mergePolicy: body.mergePolicy || 'fill_missing',
     });
     repo.updateDataset(ds.id, { status: 'labeling' });
@@ -1458,6 +1609,42 @@ router.post('/datasets/:id/label', async (req: Request, res: Response) => {
 });
 
 // ── Enhance jobs (§2.6) ──────────────────────────────────────────────────
+
+/** POST /datasets/:id/enhance/normalise-lyrics — every sidecar's lyrics onto the
+ *  one tag vocabulary (lyricTags.ts), .bak kept. Body: { sampleIds?, retag? }.
+ *  `retag` recovers sections for untagged lyrics from the audio (Music Flamingo). */
+router.post('/datasets/:id/enhance/normalise-lyrics', async (req: Request, res: Response) => {
+  try {
+    const ds = repo.getDataset(req.params.id as string);
+    if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+    const body = (req.body || {}) as NormaliseLyricsOptions;
+    const retag = body.retag === true;
+    const blocker = labelBlockedBy(ds.id, retag);
+    if (blocker) {
+      res.status(409).json({
+        error: retag && TRAINER_KINDS.has(blocker.kind)
+          ? 'Recovering sections from audio needs the card, which a training job owns. Run without it, or wait.'
+          : 'A job is already running for this dataset',
+      });
+      return;
+    }
+    if (retag) {
+      const probe = resolveMossPaths('flamingo');
+      if ('missing' in probe) {
+        res.status(503).json({ error: `Music Flamingo is not available to recover sections: ${probe.missing}` });
+        return;
+      }
+    }
+    const samples = await buildSamples(ds);
+    const targets = pickTargets(samples, body.sampleIds, 'all', s => !!s.lyrics.trim());
+    if (targets.length === 0) { res.status(400).json({ error: 'No lyrics to normalise' }); return; }
+    const job = queue.startNormaliseLyricsJob(ds.id, targets, { ...body, retag });
+    res.status(202).json({ jobId: job.id });
+  } catch (err: any) {
+    console.error(`[Training] Normalise-lyrics start failed: ${err.message}`);
+    res.status(500).json({ error: err.message });
+  }
+});
 
 router.post('/datasets/:id/enhance/genius', async (req: Request, res: Response) => {
   try {
@@ -1505,11 +1692,11 @@ router.post('/datasets/:id/enhance/caption', async (req: Request, res: Response)
     const body = (req.body || {}) as CaptionOptions;
     const providerName = body.provider || config.lireek.defaultProvider;
     {
-      const blocker = labelBlockedBy(ds.id, providerName === 'moss');
+      const blocker = labelBlockedBy(ds.id, isLocalCaptioner(providerName));
       if (blocker) {
         res.status(409).json({
-          error: providerName === 'moss' && TRAINER_KINDS.has(blocker.kind)
-            ? 'MOSS needs the engine, which a training job owns. Wait for it, or caption with a cloud provider (Gemini) instead.'
+          error: isLocalCaptioner(providerName) && TRAINER_KINDS.has(blocker.kind)
+            ? `${LOCAL_CAPTIONER_NAMES[providerName]} needs the card, which a training job owns. Wait for it, or caption with a cloud provider (Gemini) instead.`
             : 'A job is already running for this dataset',
         });
         return;
@@ -1519,10 +1706,10 @@ router.post('/datasets/:id/enhance/caption', async (req: Request, res: Response)
     // it must be admitted BEFORE getProvider(), which throws on an unknown id.
     // Its availability check is "binary built + weights on disk", and the failure
     // message has to say which, since neither is fixed in Settings → AI Services.
-    if (providerName === 'moss') {
-      const probe = resolveMossPaths();
+    if (isLocalCaptioner(providerName)) {
+      const probe = resolveMossPaths(providerName);
       if ('missing' in probe) {
-        res.status(503).json({ error: `MOSS captioning is not available: ${probe.missing}` });
+        res.status(503).json({ error: `${LOCAL_CAPTIONER_NAMES[providerName]} captioning is not available: ${probe.missing}` });
         return;
       }
     } else {
@@ -1574,8 +1761,8 @@ router.post('/datasets/:id/enhance/yue2-caption', async (req: Request, res: Resp
     }
     const body = (req.body || {}) as { sampleIds?: string[]; provider?: string; model?: string; temperature?: number };
     const providerName = body.provider || config.lireek.defaultProvider;
-    if (providerName === 'moss') {
-      res.status(400).json({ error: 'The YuE2 caption is a text rewrite of the existing label — pick a chat provider (Gemini, OpenAI, a local LLM); MOSS has no such mode.' });
+    if (isLocalCaptioner(providerName)) {
+      res.status(400).json({ error: 'The YuE2 caption is a text rewrite of the existing label — pick a chat provider (Gemini, OpenAI, a local LLM); the local audio models have no such mode.' });
       return;
     }
     const blocker = labelBlockedBy(ds.id, false);
@@ -1615,7 +1802,7 @@ router.post('/datasets/:id/enhance/yue2-caption', async (req: Request, res: Resp
 /** POST /datasets/:id/yue2-captions-missing — run before YuE2 training. A
  *  full audio re-caption (ACE caption + MM3 + YuE2 sidecars; lyrics and BPM
  *  left alone) of ONLY the tracks with no `.yue2.txt`, through the ordinary
- *  label job. Body: { provider: 'gemini' | 'moss', model?, checkOnly? }.
+ *  label job. Body: { provider: 'gemini' | 'moss' | 'flamingo', model?, checkOnly? }.
  *  { jobId: null, skipped } when every track already has one. */
 router.post('/datasets/:id/yue2-captions-missing', async (req: Request, res: Response) => {
   try {
@@ -1625,13 +1812,13 @@ router.post('/datasets/:id/yue2-captions-missing', async (req: Request, res: Res
     const missing = await samplesMissingYue2Caption(ds);
     if (b.checkOnly === true) { res.json({ missing: missing.length }); return; }
     if (!missing.length) { res.json({ jobId: null, skipped: 'Every track already has a YuE2 caption' }); return; }
-    const provider = b.provider === 'moss' ? 'moss' : 'gemini';
-    if (provider === 'moss') {
+    const provider = isLocalCaptioner(b.provider) ? b.provider : 'gemini';
+    if (isLocalCaptioner(provider)) {
       // MOSS writes the ACE and MM3 captions; the one-sentence YuE2 caption is
       // a text rewrite, which goes to the default chat provider.
       let chatOk = false;
-      try { chatOk = config.lireek.defaultProvider !== 'moss' && getProvider(config.lireek.defaultProvider).isAvailable(); } catch { /* stays false */ }
-      if (!chatOk) { res.status(400).json({ error: 'MOSS cannot write the YuE2 caption itself: it needs a chat provider (Gemini) configured in Settings → AI Services.' }); return; }
+      try { chatOk = !isLocalCaptioner(config.lireek.defaultProvider) && getProvider(config.lireek.defaultProvider).isAvailable(); } catch { /* stays false */ }
+      if (!chatOk) { res.status(400).json({ error: `${LOCAL_CAPTIONER_NAMES[provider]} cannot write the YuE2 caption itself: it needs a chat provider (Gemini) configured in Settings → AI Services.` }); return; }
     }
     const r = await fetch(`http://127.0.0.1:${config.server.port}/api/training/datasets/${encodeURIComponent(ds.id)}/label`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
@@ -2010,26 +2197,17 @@ function mm3Preflight(req: Request, res: Response): TrainingDatasetRow | null {
   return ds;
 }
 
-/** How many manifest rows have a `<stem>.mm3.txt` beside their audio. Mirrors
- *  the trainer's own rule (mm3-lm-train-run.h): stem = filename minus its last
- *  extension, caption = `<captionsDir>/<stem>.mm3.txt`. Never throws. */
-function countMm3Captions(manifest: string, captionsDir: string): { total: number; captioned: number } {
-  let rows: unknown[] = [];
+/** This machine's GPU memory in MB: the engine's reading, else nvidia-smi's
+ *  first card (a batch stops the engine between its stages), else 0 = unknown. */
+async function trainingGpuTotalMb(): Promise<number> {
   try {
-    const parsed = JSON.parse(fs.readFileSync(manifest, 'utf-8'));
-    rows = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.samples) ? parsed.samples : [];
-  } catch {
-    return { total: 0, captioned: 0 };
-  }
-  let total = 0, captioned = 0;
-  for (const raw of rows) {
-    const filename = (raw as { filename?: unknown })?.filename;
-    if (typeof filename !== 'string' || !filename) continue;
-    total++;
-    const stem = filename.replace(/\.[^.]*$/, '');
-    if (fs.existsSync(path.join(captionsDir, `${stem}.mm3.txt`))) captioned++;
-  }
-  return { total, captioned };
+    const r = await fetch(`${config.aceServer.url}/vram`, { signal: AbortSignal.timeout(1500) });
+    if (r.ok) { const v: any = await r.json(); if (Number(v?.total_mb) > 0) return Number(v.total_mb); }
+  } catch { /* engine down */ }
+  try {
+    const out = execFileSync('nvidia-smi', ['--query-gpu=memory.total', '--format=csv,noheader,nounits'], { encoding: 'utf8', timeout: 3000, windowsHide: true });
+    return Number(out.trim().split(/\r?\n/)[0]) || 0;
+  } catch { return 0; }
 }
 
 /** GET /datasets/:id/mm3 — codes cache state + which model files are missing.
@@ -2079,7 +2257,7 @@ router.get('/datasets/:id/mm3', async (req: Request, res: Response) => {
       codesLaundered,
       missingForCodes: missingMm3TrainModels('codes'),
       missingForLaunder: missingMm3TrainModels('launder'),
-      missingForTrain: missingMm3TrainModels('train'),
+      missingForTrain: missingMm3TrainModels('train', MM3_LM_DEFAULTS.basePrecision, MM3_LM_DEFAULTS),
       // Only offer bases that are installed — a picker listing a file that is
       // not there just moves the failure to spawn time. Sized at the DEFAULT
       // recipe; the UI re-estimates locally as the user moves rank/frames.
@@ -2151,7 +2329,16 @@ router.post('/datasets/:id/mm3-codes', (req: Request, res: Response) => {
   try {
     const ds = mm3Preflight(req, res);
     if (!ds) return;
-    const body = (req.body || {}) as { maxDuration?: unknown; launder?: unknown };
+    const body = (req.body || {}) as { maxDuration?: unknown; launder?: unknown; force?: unknown; only?: unknown; limit?: unknown };
+    if (body.only !== undefined && typeof body.only !== 'string') {
+      res.status(400).json({ error: 'only must be a string' });
+      return;
+    }
+    const limit = Number(body.limit ?? 0);
+    if (!Number.isInteger(limit) || limit < 0 || limit > 100000) {
+      res.status(400).json({ error: 'limit must be a whole number from 0 to 100000' });
+      return;
+    }
     // The launder gate. Off (absent/false) = plain mm3-codes into mm3-codes/,
     // byte-identical to the pipeline before the gate existed. On = ace-train
     // mm3-launder into mm3-codes-laundered/ — a SEPARATE cache, so the toggle
@@ -2169,6 +2356,9 @@ router.post('/datasets/:id/mm3-codes', (req: Request, res: Response) => {
       outDir: mm3CodesDir(ds.slug, launder),
       maxDuration: Number.isFinite(maxDuration) && maxDuration > 0 ? maxDuration : undefined,
       launder,
+      force: body.force === true,
+      only: body.only?.trim() || undefined,
+      limit: limit || undefined,
     });
     res.json({ jobId: job.id, kind: job.kind });
   } catch (err: any) {
@@ -2185,6 +2375,17 @@ router.post('/datasets/:id/mm3-codes', (req: Request, res: Response) => {
  *  place. This route has no such UI in front of it (a raw API call can set
  *  every boolean at once), so the illegal state needs an explicit refusal
  *  rather than a precedence order nobody asked for. Returns '' when fine. */
+/** The MM3 crop is validated, never clamped: an out-of-range value used to be swapped for the default
+ *  and the trainer ran with a crop the user never chose. Absent/null means "use the default". */
+export const MM3_MAX_FRAMES_RANGE = { min: 64, max: 9000 } as const;
+export function mm3MaxFramesError(raw: unknown): string {
+  if (raw === undefined || raw === null) return '';
+  const v = Number(raw);
+  const { min, max } = MM3_MAX_FRAMES_RANGE;
+  return Number.isFinite(v) && v >= min && v <= max
+    ? '' : `maxFrames must be a number between ${min} and ${max} (got ${String(raw)}).`;
+}
+
 function mm3MethodConflict(b: Record<string, unknown>, adapterType: 'lora' | 'lokr'): string {
   const on = (['dora', 'hira', 'loha', 'pissa', 'hra'] as const).filter(k => b[k] === true);
   if (!on.length) return '';
@@ -2249,6 +2450,8 @@ function parseMm3PreviewOptions(raw: unknown): Mm3PreviewOptions | undefined {
     baseline: p.baseline !== false,
     scaleMlp: flt('scaleMlp'),
     scaleAttn: flt('scaleAttn'),
+    ...(Array.isArray(p.rungs)
+      ? { rungs: p.rungs.map(Number).filter(n => Number.isInteger(n) && n > 0) } : {}),
   };
 }
 
@@ -2340,6 +2543,45 @@ router.get('/mm3/preview', (req: Request, res: Response) => {
   res.setHeader('Content-Type', 'audio/wav');
   res.setHeader('Cache-Control', 'no-store');
   res.sendFile(full);
+});
+
+/** GET /datasets/:id/mm3-previews?run=<runName> — the run's checkpoints, its
+ *  saved previews and the adapter the album presets use (mm3Ladder.ts). */
+router.get('/datasets/:id/mm3-previews', trainingOp(async req =>
+  mm3Ladder(String(req.params.id), String(req.query.run || ''))));
+
+/** POST /datasets/:id/mm3-previews/render — body { run, step, seconds?,
+ *  scaleMlp? }; step 0 = base. Absent seconds or scale = the run's own. */
+router.post('/datasets/:id/mm3-previews/render', trainingOp(async req => {
+  const b = (req.body || {}) as Record<string, unknown>;
+  const step = Number(b.step);
+  if (!Number.isSafeInteger(step) || step < 0) throw new TrainingOperationFailure(400, { error: 'step must be a whole number' });
+  const seconds = b.seconds === undefined ? undefined : Number(b.seconds);
+  const scaleMlp = b.scaleMlp === undefined ? undefined : Number(b.scaleMlp);
+  if (seconds !== undefined && !(Number.isFinite(seconds) && seconds >= 4 && seconds <= 600)) throw new TrainingOperationFailure(400, { error: 'seconds must be between 4 and 600' });
+  if (scaleMlp !== undefined && !(Number.isFinite(scaleMlp) && scaleMlp >= 0 && scaleMlp <= 4)) throw new TrainingOperationFailure(400, { error: 'scaleMlp must be between 0 and 4' });
+  return { previews: await renderMm3LadderTake(String(req.params.id), String(b.run || ''), step, { seconds, scaleMlp }) };
+}));
+
+/** DELETE /datasets/:id/mm3-runs/:run — the run folder and its mirror record
+ *  (mm3Ladder.ts deleteMm3Run). */
+router.delete('/datasets/:id/mm3-runs/:run', trainingOp(async req =>
+  deleteMm3Run(String(req.params.id), String(req.params.run), req.query.purge === '1')));
+
+/** POST /datasets/:id/mm3-review-complete — body { run, complete }. */
+router.post('/datasets/:id/mm3-review-complete', trainingOp(async req =>
+  setMm3ReviewComplete(String(req.params.id), String(req.body?.run || ''), req.body?.complete !== false)));
+
+/** GET /mm3-rung-scores/export?format=csv|json — every saved MM3 rung score. */
+router.get('/mm3-rung-scores/export', (req: Request, res: Response) => {
+  try {
+    const rows = listAllMm3RungScores();
+    if (req.query.format === 'csv') {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="mm3-rung-scores.csv"');
+      res.send(mm3RungScoresCsv(rows));
+    } else res.json({ scores: rows });
+  } catch (err: any) { res.status(500).json({ error: err?.message || String(err) }); }
 });
 
 /** POST /datasets/:id/mm3-train-lm */
@@ -2497,6 +2739,12 @@ router.post('/datasets/:id/mm3-train-lm', async (req: Request, res: Response) =>
       }
     }
 
+    const maxFramesError = mm3MaxFramesError(b.maxFrames);
+    if (maxFramesError) {
+      res.status(400).json({ error: maxFramesError });
+      return;
+    }
+
     const adapterType: 'lora' | 'lokr' = b.adapterType === 'lora' || b.adapterType === 'lokr'
       ? b.adapterType : D.adapterType;
     const methodConflict = mm3MethodConflict(b, adapterType);
@@ -2582,6 +2830,14 @@ router.post('/datasets/:id/mm3-train-lm', async (req: Request, res: Response) =>
       attnBackendResolved = 'exact';
     }
     void framesWillBeEmitted;
+    // Refused, not coerced: a typo silently training at full precision would
+    // look like the speed-up simply did not work.
+    if (b.trainPrecision !== undefined && b.trainPrecision !== null && !isMm3TrainPrecision(b.trainPrecision)) {
+      res.status(400).json({ error: 'trainPrecision must be full, fast or fastest' });
+      return;
+    }
+    const trainPrecisionResolved: Mm3TrainPrecision =
+      isMm3TrainPrecision(b.trainPrecision) ? b.trainPrecision : D.trainPrecision;
     // HOT-PiZZA is the default method, so an ABSENT method block must resolve to
     // it rather than to a plain LoRA — but an explicit `pissa: false` has to turn
     // its own variant off too, or unticking PiSSA in the form would leave
@@ -2607,12 +2863,42 @@ router.post('/datasets/:id/mm3-train-lm', async (req: Request, res: Response) =>
       return;
     }
 
+    // Fit the card this run trains on without touching the recipe: when the
+    // VRAM model says the run would spill, its activation checkpoints move to
+    // host RAM (--ckpt-offload, bit-identical). A request can force it either
+    // way. The window is the longest track the run keeps, as the engine sizes
+    // its buffers.
+    const rankResolved = num('rank', D.rank, 1, 512);
+    const missingForMethod = missingMm3TrainModels('train', basePrecision, {
+      rank: rankResolved, adapterType, pissa: pissaResolved, hotPizza: hotPizzaResolved,
+      dora: bool('dora', D.dora), hira: bool('hira', D.hira), loha: bool('loha', D.loha),
+    });
+    if (missingForMethod.length) {
+      res.status(400).json({ error: `MiniMax-Music3 training models are missing: ${missingForMethod.join(', ')}. `
+        + 'Install the missing files from the Model Manager.' });
+      return;
+    }
+    const keptFrames = longTracksResolved === 'exclude'
+      ? (await buildSamples(ds)).filter(s => !s.excluded && !s.fileMissing && s.duration > 0)
+          .map(s => Math.ceil(s.duration * 25)).filter(f => f <= maxFramesResolved)
+      : [];
+    const offloadPlan = mm3CkptOffloadPlan({
+      basePrecision, rank: rankResolved, optimizer, attn: attnBackendResolved, prefixFrames: prefixFramesResolved,
+      trainPrecision: trainPrecisionResolved, frames: keptFrames.length ? Math.max(...keptFrames) : maxFramesResolved,
+    }, process.platform === 'darwin' ? 0 : await trainingGpuTotalMb());  // unified memory: nothing to move
+    const ckptOffload = typeof b.ckptOffload === 'boolean' ? b.ckptOffload : offloadPlan.offload;
+    if (offloadPlan.offload) {
+      console.log(`[Training] mm3-train-lm ${runName}: predicted ${offloadPlan.peakMb} MB against a ${offloadPlan.budgetMb} MB budget; `
+                + `${ckptOffload ? '' : 'NOT '}moving ~${offloadPlan.offloadedMb} MB of checkpoints to host RAM`);
+    }
+
     const job = queue.startMm3TrainLmJob(ds.id, {
       manifest:    ds.datasetJsonPath,
       captionsDir,
       codesDir:    codesInner,
       outDir:      mm3AdapterRunDir(runName),
-      rank:        num('rank', D.rank, 1, 512),
+      rank:        rankResolved,
+      ckptOffload,
       alpha:       num('alpha', D.alpha, 1, 2048),
       lr:          num('lr', D.lr, 1e-7, 1e-2),
       steps:       num('steps', stepsDefault, 1, 100000),
@@ -2631,6 +2917,7 @@ router.post('/datasets/:id/mm3-train-lm', async (req: Request, res: Response) =>
       scoreLast:    num('scoreLast', 0, 0, 9000),
       scoreLastEndOnly: b.scoreLastEndOnly === true,
       keepResumeState: bool('keepResumeState', D.keepResumeState),
+      updateLinkedPresets: bool('updateLinkedPresets', D.updateLinkedPresets),
       longTracks: longTracksResolved,
       verifyExport: b.verifyExport === true,
       lyricsDropout: num('lyricsDropout', 0, 0, 1),
@@ -2661,6 +2948,7 @@ router.post('/datasets/:id/mm3-train-lm', async (req: Request, res: Response) =>
       // has no control for it, so every Training Studio run trained without the
       // 0.6 GB saving the shipped recipe was rated with).
       attnBackend: attnBackendResolved,
+      trainPrecision: trainPrecisionResolved,
       rslora: bool('rslora', D.rslora),
       dora:   bool('dora', D.dora),
       hira:   bool('hira', D.hira),
@@ -2740,11 +3028,12 @@ router.get('/datasets/:id/mm3-runs', (req: Request, res: Response) => {
     const active = queue.activeJobForDataset(ds.id);
     const activeDir = active && active.kind === 'mm3-train-lm'
       ? String((active.opts as { outDir?: string } | undefined)?.outDir || '') : '';
-    const out = runs.map(r => (
-      activeDir && path.resolve(activeDir) === path.resolve(r.dir)
+    const out = runs.map(r => ({
+      ...(activeDir && path.resolve(activeDir) === path.resolve(r.dir)
         ? { ...r, outcome: 'unknown' as const, running: true }
-        : { ...r, running: false }
-    ));
+        : { ...r, running: false }),
+      origin: mm3RunOrigin(r.runName),
+    }));
     res.json({ runs: out, busy: !!active });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || String(err) });
@@ -2850,7 +3139,7 @@ router.post('/datasets/:id/mm3-resume-lm', (req: Request, res: Response) => {
       datasetName: ds.name || ds.slug,
     };
 
-    const missing = missingMm3TrainModels('train', opts.basePrecision);
+    const missing = missingMm3TrainModels('train', opts.basePrecision, opts);
     if (missing.length) {
       res.status(400).json({
         error: `MiniMax-Music3 training models are missing: ${missing.join(', ')}. A resume has to `
@@ -2859,21 +3148,9 @@ router.post('/datasets/:id/mm3-resume-lm', (req: Request, res: Response) => {
       return;
     }
 
-    // PiSSA is not resumable, and the failure mode is silent rather than loud:
-    // the exported/held A and B have the same names and shapes with and without
-    // it, so a leg that dropped --pissa would load them cleanly and then train
-    // against y = Wx + s*BAx where y = Wx + s*(BA - B0A0)x was fitted — the top-r
-    // singular energy counted twice from step 1. ace-train refuses --pissa
-    // --resume outright; refuse here so the user gets a sentence instead of a
-    // failed job.
-    if (opts.pissa) {
-      res.status(400).json({
-        error: 'This run was trained with PiSSA, which cannot be continued: the exported factors have '
-             + 'already absorbed the frozen SVD init they were measured against, and there is nothing '
-             + 'to re-derive it from. Start a fresh run instead.',
-      });
-      return;
-    }
+    // PiSSA runs resume like any other: --pissa stays on the resume leg (see
+    // buildMm3TrainLmArgs), the engine rebuilds the frozen A0/B0 from the base,
+    // and the state file's init hash refuses a rebuild that came out different.
 
     // How much further. `addSteps` is the natural way to ask ("another 250");
     // `steps` sets the new total outright. Either way the cap has to be ahead
@@ -2917,6 +3194,9 @@ router.post('/datasets/:id/mm3-resume-lm', (req: Request, res: Response) => {
     }
     // Previews are a per-launch choice too. Absent = whatever the run used.
     if (b.preview !== undefined) opts.preview = parseMm3PreviewOptions(b.preview);
+    // A rung pick names steps of the step count it was made for; a continuation
+    // moves the final step, so an inherited pick would skip the new rungs.
+    else if (opts.preview?.rungs) opts.preview = { ...opts.preview, rungs: undefined };
     // attnBackend and prefixN are RECIPE knobs (which attention formulation
     // ran, how much trainable history), not adapter-identity ones — same
     // re-decidable status train-lm's own attnBackend has (aceTrain.ts). Every
@@ -2925,6 +3205,9 @@ router.post('/datasets/:id/mm3-resume-lm', (req: Request, res: Response) => {
     // stays fixed to whatever `base` recovered from the manifest or the log —
     // there is no override for it here, on purpose.
     if (b.attnBackend === 'exact' || b.attnBackend === 'flash') opts.attnBackend = b.attnBackend;
+    // Precision is a recipe knob too (the adapter's tensors are the same), so a
+    // resume may change it; absent = whatever the run recorded.
+    if (isMm3TrainPrecision(b.trainPrecision)) opts.trainPrecision = b.trainPrecision;
     if (Number.isFinite(Number(b.prefixN))) {
       opts.prefixN = Math.min(64, Math.max(0, Math.trunc(Number(b.prefixN))));
     }
@@ -2983,11 +3266,9 @@ router.post('/datasets/:id/mm3-resume-lm', (req: Request, res: Response) => {
 // The MM3 routes above are untouched. Three things differ here and all three
 // are engine-CLI facts, not choices (survey: docs/plans/yue2/11-training-studio-notes.md):
 //
-//   * `yue2-preprocess` takes --audio <folder> and scans it FLAT. The
-//     dataset's `recursive` flag and its excluded rows cannot reach it, so the
-//     status endpoint reports the flat audio count BESIDE the dataset's own
-//     count and the preprocess route warns when they disagree. Hiding that
-//     would mean a user training on tracks they excluded and never knowing.
+//   * `yue2-preprocess` takes --audio <folder> and scans it flat. The runner
+//     stages included dataset rows into persistent <output>/_staged_audio,
+//     keeping sidecars paired and nested files reachable by later stages.
 //   * There is no `--captions <dir>`. `--caption-mode txt` would read the ACE
 //     Option-A sidecar raw, field syntax and lyrics included, so the default
 //     is `none` (style = the trigger word alone) and `txt` is refused unless
@@ -3003,8 +3284,8 @@ router.post('/datasets/:id/mm3-resume-lm', (req: Request, res: Response) => {
  *  Deliberately NOT mm3Preflight: MM3 requires a BUILT dataset because
  *  `mm3-lm-train --manifest` reads `dataset.json`. Neither YuE2 tool reads it,
  *  so demanding a build would refuse a run that would have worked. The build
- *  state is reported by the status route instead, because the count it gives
- *  is the only cross-check on the flat scan. */
+ *  state is reported by the status route instead. Preprocess selection comes
+ *  from the current dataset scan and labels, without requiring a build. */
 function yue2Preflight(req: Request, res: Response): TrainingDatasetRow | null {
   const ds = repo.getDataset(req.params.id as string);
   if (!ds) {
@@ -3022,14 +3303,12 @@ function yue2Preflight(req: Request, res: Response): TrainingDatasetRow | null {
   return ds;
 }
 
-/** Audio files `yue2-preprocess` will actually see: a FLAT, non-recursive scan
+/** Legacy status-card source count: a flat, non-recursive scan
  *  of the source folder filtered to the five extensions the engine accepts
  *  (yue2-preprocess-run.h's list — note .opus and .aac are NOT among them,
  *  though the dataset scanner accepts both).
  *
- *  This is the number the tool works from, and it is reported so the card can
- *  set it against `sampleCount`. Never throws. */
-const YUE2_AUDIO_EXTS = new Set(['.wav', '.flac', '.mp3', '.ogg', '.m4a']);
+ *  Preparation itself uses selectYue2Audio instead. Never throws. */
 function countYue2ScannableAudio(dir: string): { files: number; unsupported: number; needFfmpeg: number } {
   let files = 0, unsupported = 0, needFfmpeg = 0;
   try {
@@ -3061,18 +3340,19 @@ function countYue2ScannableAudio(dir: string): { files: number; unsupported: num
  *  reports zeroes, which reads as "no sidecars" and keeps the old default.
  */
 const SIDECAR_HEAD_BYTES = 4096;
-function countYue2Sidecars(dir: string): { withCaption: number; withLyrics: number; withYue2: number } {
+function countYue2Sidecars(dir: string, audioPaths?: string[]): { withCaption: number; withLyrics: number; withYue2: number } {
   let withCaption = 0, withLyrics = 0, withYue2 = 0;
   try {
-    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (!e.isFile()) continue;
-      if (!YUE2_AUDIO_EXTS.has(path.extname(e.name).toLowerCase())) continue;
-      const stem = path.parse(e.name).name;
+    const files = audioPaths ?? fs.readdirSync(dir, { withFileTypes: true })
+      .filter(e => e.isFile() && YUE2_AUDIO_EXTS.has(path.extname(e.name).toLowerCase()))
+      .map(e => path.join(dir, e.name));
+    for (const audio of files) {
+      const stem = audio.slice(0, -path.extname(audio).length);
       // The planner caption is its own file and is what `--caption-mode yue2`
       // reads. Counted separately so the card can say a cache cut in another
       // mode is ignoring N of them.
-      if (fs.existsSync(path.join(dir, `${stem}.yue2.txt`))) withYue2++;
-      const sidecar = path.join(dir, `${stem}.txt`);
+      if (fs.existsSync(`${stem}.yue2.txt`)) withYue2++;
+      const sidecar = `${stem}.txt`;
       let head = '';
       try {
         const fd = fs.openSync(sidecar, 'r');
@@ -3185,7 +3465,7 @@ router.get('/datasets/:id/yue2', async (req: Request, res: Response) => {
 });
 
 /** POST /datasets/:id/yue2-preprocess */
-router.post('/datasets/:id/yue2-preprocess', (req: Request, res: Response) => {
+router.post('/datasets/:id/yue2-preprocess', async (req: Request, res: Response) => {
   try {
     const ds = yue2Preflight(req, res);
     if (!ds) return;
@@ -3208,11 +3488,16 @@ router.post('/datasets/:id/yue2-preprocess', (req: Request, res: Response) => {
       return;
     }
 
-    const scan = countYue2ScannableAudio(ds.sourceDir);
+    const selected = selectYue2Audio(await buildSamples(ds));
+    // buildSamples yields; another request can enqueue while it is reading.
+    if (queue.activeJobForDataset(ds.id)) {
+      res.status(409).json({ error: 'A job is already running for this dataset' });
+      return;
+    }
+    const scan = { ...selected, files: selected.files.length };
     if (scan.files === 0) {
       res.status(400).json({
-        error: `No .wav/.flac/.mp3/.ogg/.m4a files directly in ${ds.sourceDir}. yue2-preprocess scans that `
-             + 'folder flat — it does not search subfolders, whatever the dataset\'s recursive setting says.',
+        error: 'Dataset has no included .wav/.flac/.mp3/.ogg/.m4a files. Check excluded rows and the recursive setting.',
       });
       return;
     }
@@ -3246,7 +3531,8 @@ router.post('/datasets/:id/yue2-preprocess', (req: Request, res: Response) => {
     // form's defaults above — a corpus that ships captions or lyrics reads
     // them. Falling back to `none` here built a cache with neither, and the
     // align stage then skipped every source of a bulk run.
-    const sidecarsForMode = isYue2CaptionMode(b.captionMode) ? undefined : countYue2Sidecars(ds.sourceDir);
+    const sidecarsForMode = isYue2CaptionMode(b.captionMode) ? undefined
+      : countYue2Sidecars(ds.sourceDir, selected.files.map(s => s.audioPath));
     const captionMode = isYue2CaptionMode(b.captionMode) ? b.captionMode
       : sidecarsForMode && (sidecarsForMode.withLyrics > 0 || sidecarsForMode.withCaption > 0) ? 'yue2' : D.captionMode;
     const defaultCaption = typeof b.defaultCaption === 'string' ? b.defaultCaption.trim() : '';
@@ -3269,9 +3555,10 @@ router.post('/datasets/:id/yue2-preprocess', (req: Request, res: Response) => {
       return;
     }
 
-    // Loudness target: absent = the engine's -14 LUFS; 0 = off. It is part of
-    // the cache key, so a change re-encodes and drops codes/sheet/alignment.
-    let loudnessLufs: number | undefined;
+    // Loudness target: -14 LUFS for every method unless the body names
+    // another; 0 = off. It is part of the cache key, so a change re-encodes
+    // and drops codes/sheet/alignment.
+    let loudnessLufs = YUE2_CACHE_LUFS;
     if (b.loudnessLufs !== undefined && b.loudnessLufs !== null && b.loudnessLufs !== '') {
       const v = Number(b.loudnessLufs);
       if (!Number.isFinite(v) || v > 0 || v < -40) { res.status(400).json({ error: 'loudnessLufs must be 0 (off) or a target from -40 to 0 LUFS.' }); return; }
@@ -3283,7 +3570,7 @@ router.post('/datasets/:id/yue2-preprocess', (req: Request, res: Response) => {
       outDir,
       manifestPath: yue2PreprocessManifest(ds.slug),
       vaeVariant,
-      ...(loudnessLufs !== undefined ? { loudnessLufs } : {}),
+      loudnessLufs,
       clipSeconds: num('clipSeconds', D.clipSeconds, 1, 60),
       captionMode,
       defaultCaption,
@@ -3297,8 +3584,7 @@ router.post('/datasets/:id/yue2-preprocess', (req: Request, res: Response) => {
     });
     res.json({
       jobId: job.id, kind: job.kind, outDir,
-      // Echoed so the card can show the mismatch the engine cannot see. Not a
-      // warning string: the card decides how loudly to say it.
+      // Eligible dataset rows, before the optional --only/--limit filters.
       scannableFiles: scan.files,
       datasetSamples: ds.sampleCount,
       datasetExcluded: ds.excludedCount,
@@ -3315,6 +3601,8 @@ router.post('/datasets/:id/yue2-train', (req: Request, res: Response) => {
     const ds = yue2Preflight(req, res);
     if (!ds) return;
     const b = (req.body || {}) as Record<string, unknown>;
+    const doraError = legacyYue2DoraError(b);
+    if (doraError) { res.status(400).json({ error: doraError }); return; }
     const num = (k: string, d: number, lo: number, hi: number): number => {
       if (b[k] === undefined || b[k] === null) return d;
       const v = Number(b[k]);
@@ -3434,6 +3722,14 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
     const ds = yue2Preflight(req, res);
     if (!ds) return;
     let b = (req.body || {}) as Record<string, unknown>;
+    let continuation: ResolvedYue2JointTrainOptions['continuation'];
+    // A continuation decided by a Node operation (yue2JointAdmission.ts):
+    // its guard re-checks that decision just before the job is queued.
+    const admissionGuard = b.admission === undefined ? undefined : takeJointAdmission(b.admission);
+    if (b.admission !== undefined && !admissionGuard) {
+      res.status(409).json({ error: 'This continuation was not admitted, or was already used.' });
+      return;
+    }
     if (b.trainingMethod !== 'aitk') {
       res.status(400).json({ error: 'Joint training requires trainingMethod="aitk"; Legacy is never selected implicitly.' });
       return;
@@ -3453,8 +3749,13 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
       // Per-resume flags never carry over from the source run: a planner
       // refinement of a decoder refinement must not inherit its freeze.
       const { freezePlannerNow: _f, reconReset: _r, unfreezePlanner: _u, klCheckpointEvery: _k, refine: _e, refinePlanner: _p, autoRefine: _a, ...inherited } = saved as Record<string, unknown>;
+      const plainResume = b.refine !== true && b.refinePlanner !== true && b.freezePlannerNow !== true;
+      const schedule = plainResume ? restoreYue2JointSchedule(saved, b, run.output) : {};
+      const identity = { jobId: run.jobId, createdAt: run.createdAt };
+      if (plainResume && isYue2JointContinuation({ ...saved, outDir: run.output,
+        resume: selected.optimizerPath, continuation: identity } as ResolvedYue2JointTrainOptions)) continuation = identity;
       b = { ...inherited, trainingMethod: 'aitk', autoPrepare: false,
-        checkpoint: saved.checkpoint, dataset: saved.dataset, output: '',
+        checkpoint: saved.checkpoint, dataset: saved.dataset, output: continuation ? run.output : '',
         resume: selected.optimizerPath,
         // A planner refinement saves at KL rungs only: no routine step saves
         // (saveEvery = the cap, so the only step-cadence save is the last one).
@@ -3493,22 +3794,35 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
         preview: b.preview ?? saved.preview,
         lyricTiming: (saved.alignment as { enabled?: boolean } | undefined)?.enabled === true,
         cursorWeight: (saved.alignment as { cursorWeight?: number } | undefined)?.cursorWeight ?? 0 };
+      b = { ...b, ...schedule };
+      b.resumeRunId = run.jobId;
       if (Number(b.steps) <= step) {
         res.status(400).json({ error: `Set the total step count above checkpoint step ${step}.` });
         return;
       }
+      // A gated run resumes with its own gate, split and decoder budget (the
+      // engine refuses a mismatch); `inherited` already carries the gate.
+      if (b.plannerGate) {
+        if (b.refinePlanner === true) {
+          res.status(400).json({ error: 'A run that used the held-out planner gate cannot be planner-refined: the refinement unfreezes the planner without a decoder budget.' });
+          return;
+        }
+        b = { ...b, narExtraSteps: saved.narExtraSteps };
+      }
     }
+    const gateRequested = !!b.plannerGate && typeof b.plannerGate === 'object';
+    const gateNarExtraSteps = b.narExtraSteps;
     // Base-matched method: the fixed parts of the recipe replace whatever the
     // body says (they define the method); its knobs fill in where blank.
-    if (b.method !== undefined && b.method !== 'tuned' && b.method !== 'base-matched') {
-      res.status(400).json({ error: 'method must be tuned or base-matched.' });
+    if (b.method !== undefined && b.method !== 'tuned' && b.method !== 'base-matched' && b.method !== 'fixed-recipe') {
+      res.status(400).json({ error: 'method must be tuned, base-matched or fixed-recipe.' });
       return;
     }
-    const method: 'tuned' | 'base-matched' = b.method === 'base-matched' ? 'base-matched' : 'tuned';
+    const method = b.method === 'base-matched' || b.method === 'fixed-recipe' ? b.method : 'tuned';
     // Dataset-Calibrated Training (opt-in): a fresh base-matched run that asks
     // for it gets steps and saveEvery sized to the album before the recipe
     // fills in warmup from the step count. Without calibrated: true, nothing here runs.
-    let calibration: Yue2Calibration | undefined;
+    let calibration = b.resumeRunId ? b.calibration as Yue2Calibration | undefined : undefined;
     if (b.calibrated === true && method === 'base-matched' && !(typeof b.resumeRunId === 'string' && b.resumeRunId)) {
       const reqSteps = Number(b.steps), reqEvery = Number(b.saveEvery);
       if (!Number.isInteger(reqSteps) || reqSteps < 1 || !Number.isInteger(reqEvery) || reqEvery < 1) {
@@ -3525,9 +3839,13 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
       b = { ...b, steps: calibration.steps, saveEvery: calibration.saveEvery };
     }
     if (method === 'base-matched') b = applyBaseMatchedRecipe(b);
+    if (method === 'fixed-recipe') b = applyFixedRecipe(b);
+    // The recipes zero the decoder budget; the gate needs its own.
+    if (gateRequested) b = { ...b, narExtraSteps: gateNarExtraSteps };
     const str = (key: string): string => typeof b[key] === 'string' ? (b[key] as string).trim() : '';
     const automatic = b.autoPrepare === true && !str('resume');
-    const prepDefaults = automatic ? yue2AitkPrepareDefaults(ds).options : undefined;
+    const prepResolved = automatic ? yue2AitkPrepareDefaults(ds) : undefined;
+    const prepDefaults = prepResolved?.options;
     // A resume carries its run's checkpoint path; a new run names a base id.
     let checkpoint = str('checkpoint');
     if (!checkpoint) {
@@ -3545,7 +3863,19 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
     const steps = integer('steps', 0);
     const saveEvery = integer('saveEvery', 0);
     const seed = integer('seed', 42);
-    const device = str('device') || defaultYue2JointDevice();
+    if (b.gpuUuid !== undefined && typeof b.gpuUuid !== 'string') {
+      res.status(400).json({ error: 'gpuUuid must be a GPU UUID from Settings.' });
+      return;
+    }
+    const gpuUuid = str('gpuUuid');
+    let gpuEnv: NodeJS.ProcessEnv;
+    try {
+      gpuEnv = buildGpuEnv(process.env, gpuUuid || undefined).env;
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+    const device = gpuUuid ? 'CUDA0' : str('device') || defaultYue2JointDevice();
     if (!checkpoint || !fs.existsSync(checkpoint) || !fs.statSync(checkpoint).isFile()) {
       res.status(400).json({ error: `base checkpoint is missing: ${checkpoint || '(empty)'}. Install it, or pick another base.` });
       return;
@@ -3554,12 +3884,14 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
     if (prepDefaults) {
       const overrides = b.preparation && typeof b.preparation === 'object' ? b.preparation as Record<string, unknown> : {};
       const prepString = (key: string, fallback: string): string => typeof overrides[key] === 'string' && (overrides[key] as string).trim() ? (overrides[key] as string).trim() : fallback;
-      const models = overrides.models === undefined ? prepDefaults.models : parseYue2AitkModels(overrides.models, undefined);
-      if (!models) { res.status(400).json({ error: 'Preparation requires vae, semantic and sheetsage model paths' }); return; }
+      const asked = overrides.models === undefined ? prepDefaults.models : parseYue2AitkModels(overrides.models, undefined);
+      if (!asked) { res.status(400).json({ error: 'Preparation requires vae, semantic and sheetsage model paths' }); return; }
+      const models = { ...asked, ...prepResolved!.recorded };
       preparation = { ...prepDefaults, checkpoint, models,
         legacyManifest: prepString('legacyManifest', prepDefaults.legacyManifest),
         tokenizer: prepString('tokenizer', prepDefaults.tokenizer),
-        trigger: ds.customTag || ds.slug,
+        trigger: method === 'fixed-recipe' ? fixedRecipeTrigger(ds.customTag, ds.slug) : ds.customTag || ds.slug,
+        ...(method === 'fixed-recipe' ? { captionGrammar: 'fixed-recipe' as const } : {}),
         lyricTiming: b.lyricTiming === undefined ? b.alignmentEnabled !== false : b.lyricTiming === true };
       const prepError = foreignYue2Manifest(ds, preparation.legacyManifest) || validateYue2AitkPrepareOptions(preparation);
       if (prepError) { res.status(400).json({ error: prepError }); return; }
@@ -3581,12 +3913,14 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
         return;
       }
       const trigger = ds.customTag || ds.slug;
-      if (manifest.trigger !== trigger || manifest.style_template !== 'upstream'
-        || !manifest.items.every((item: unknown) => {
+      if (method === 'fixed-recipe' ? manifest.caption_grammar !== FIXED_RECIPE_CAPTION_GRAMMAR
+        : manifest.style_template !== 'upstream' || manifest.trigger !== trigger || !manifest.items.every((item: unknown) => {
           const style = item && typeof item === 'object' ? (item as Record<string, unknown>).style : undefined;
           return typeof style === 'string' && (style === trigger || style.startsWith(`${trigger}, in the style of ${trigger}. `));
         })) {
-        res.status(400).json({ error: 'Prepared dataset does not contain this dataset trigger in its training styles. Reprepare with the current joint trainer.' });
+        res.status(400).json({ error: method === 'fixed-recipe'
+          ? 'Prepared dataset needs fixed-recipe caption grammar. Reprepare with Fixed recipe selected.'
+          : 'Prepared dataset does not contain this dataset trigger in its training styles. Reprepare with the current joint trainer.' });
         return;
       }
     } catch {
@@ -3595,11 +3929,11 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
     }
     const previewRequested = !!(b.preview && typeof b.preview === 'object'
       && (b.preview as Record<string, unknown>).enabled === true);
-    if (!outDir || (fs.existsSync(outDir) && !previewRequested)) {
+    if (!outDir || (fs.existsSync(outDir) && !previewRequested && !continuation)) {
       res.status(400).json({ error: `Joint-training output must be a new directory: ${outDir || '(empty)'}` });
       return;
     }
-    if (previewRequested && fs.existsSync(outDir) && fs.readdirSync(outDir).length > 0) {
+    if (previewRequested && !continuation && fs.existsSync(outDir) && fs.readdirSync(outDir).length > 0) {
       res.status(400).json({ error: `Joint-training preview output directory must be empty: ${outDir}` });
       return;
     }
@@ -3648,9 +3982,9 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
     // LoKr sites (kron factors) instead of LoRA pairs. Only forwarded when
     // asked for, so a request without it trains exactly as before.
     const adapterType = b.adapterType === undefined || b.adapterType === 'lora' ? 'lora'
-      : b.adapterType === 'lokr' ? 'lokr' : null;
+      : b.adapterType === 'lokr' || b.adapterType === 'dora' ? b.adapterType : null;
     if (adapterType === null) {
-      res.status(400).json({ error: 'adapterType must be lora or lokr.' });
+      res.status(400).json({ error: 'adapterType must be lora, lokr or dora.' });
       return;
     }
     const lokrDim = b.lokrDim === undefined ? undefined : integer('lokrDim', 0);
@@ -3755,8 +4089,9 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
       arCropFrames = v;
     }
     // Base-matched knobs (any method may set them; absent = engine default).
-    const baseMatched: { method?: 'base-matched'; warmup?: number; arLossWeight?: number; beta1?: number; beta2?: number; arTargets?: 'base'; gradAccum?: number; textDropout?: number; lyricDropout?: number; bothDropout?: number } = {};
+    const baseMatched: { method?: 'base-matched' | 'fixed-recipe'; warmup?: number; arLossWeight?: number; beta1?: number; beta2?: number; arTargets?: 'base'; gradAccum?: number; textDropout?: number; lyricDropout?: number; bothDropout?: number } = {};
     if (method === 'base-matched') baseMatched.method = 'base-matched';
+    if (method === 'fixed-recipe') baseMatched.method = 'fixed-recipe';
     for (const [key, lo, hi, int, zeroOk] of [['warmup', 0, 0x7fffffff, true, true], ['arLossWeight', 0, 10, false, false], ['beta1', 0, 0.999999, false, true], ['beta2', 0, 0.999999, false, true],
       ['gradAccum', 1, 256, true, true], ['textDropout', 0, 1, false, true], ['lyricDropout', 0, 1, false, true], ['bothDropout', 0, 1, false, true]] as const) {
       if (b[key] === undefined || b[key] === null || b[key] === '') continue;
@@ -3783,13 +4118,47 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
       if (typeof pc.lyrics === 'string') planCheck.lyrics = pc.lyrics;
     }
     let narExtraSteps: number | undefined;
-    if (stopMode === 'kl' && b.narExtraSteps !== undefined && b.narExtraSteps !== null && b.narExtraSteps !== '') {
+    if ((stopMode === 'kl' || gateRequested) && b.narExtraSteps !== undefined && b.narExtraSteps !== null && b.narExtraSteps !== '') {
       const raw = Number(b.narExtraSteps);
       if (!Number.isInteger(raw) || raw < 0 || raw > 0x7fffffff) {
         res.status(400).json({ error: 'narExtraSteps must be a non-negative integer.' });
         return;
       }
       if (raw > 0) narExtraSteps = raw;
+    }
+    // Held-out planner gate (GH #316): off unless the body asks for it.
+    let plannerGate: Yue2PlannerGate | undefined;
+    if (gateRequested) {
+      const pg = b.plannerGate as Record<string, unknown>;
+      const d = PLANNER_GATE_DEFAULTS;
+      const field = (key: 'every' | 'minEpochs' | 'patience' | 'epsilon' | 'evalSeed', lo: number, hi: number, int: boolean): number | null => {
+        const v = pg[key] === undefined || pg[key] === null || pg[key] === '' ? d[key] : Number(pg[key]);
+        return Number.isFinite(v) && v >= lo && v <= hi && (!int || Number.isInteger(v)) ? v : null;
+      };
+      const gate = { every: field('every', 1, 100000, true), minEpochs: field('minEpochs', 0, 100000, true), patience: field('patience', 1, 1000, true),
+        epsilon: field('epsilon', 0, 10, false), evalSeed: field('evalSeed', 0, 0xffffffff, true) };
+      const bad = (Object.keys(gate) as Array<keyof typeof gate>).find(k => gate[k] === null);
+      if (bad) { res.status(400).json({ error: `plannerGate.${bad} is out of range.` }); return; }
+      if (!(narExtraSteps !== undefined && narExtraSteps > 0)) { res.status(400).json({ error: 'The planner gate needs a decoder budget: set the decoder steps after the freeze above 0.' }); return; }
+      if (lrSchedule.lrSchedule === 'wsd') { res.status(400).json({ error: 'The planner gate does not support the wsd schedule: its tail would end the run when the planner freezes.' }); return; }
+      if (b.autoRefine === true) { res.status(400).json({ error: 'The planner gate cannot be combined with automatic planner refinement.' }); return; }
+      // A resume keeps the split it started with; a new run takes the ids the
+      // card showed, or the default pick for this dataset's songs.
+      // A resume checks the saved ids against the manifest it trains on; a new
+      // run against the current audio files, which preparation will name its items from.
+      const songs = resume ? yue2ManifestItemIds(dataset) : yue2GateSongIds(await buildSamples(ds));
+      const given = Array.isArray(pg.holdoutIds) && pg.holdoutIds.every(x => typeof x === 'string') ? [...new Set(pg.holdoutIds as string[])] : undefined;
+      let holdoutIds = given;
+      if (!holdoutIds?.length) {
+        const pick = planPlannerGateHoldout(songs, gate.evalSeed!);
+        if ('error' in pick) { res.status(400).json({ error: pick.error }); return; }
+        holdoutIds = pick.holdoutIds;
+      }
+      const unknown = holdoutIds.filter(id => !songs.includes(id));
+      if (songs.length && unknown.length) { res.status(400).json({ error: `Held-out songs are not in this dataset: ${unknown.join(', ')}` }); return; }
+      if (songs.length && songs.length - holdoutIds.length < 1) { res.status(400).json({ error: 'The planner gate would leave no song to train on.' }); return; }
+      const savedItems = resume && Array.isArray(pg.holdoutItems) && pg.holdoutItems.every(x => Number.isInteger(x)) ? pg.holdoutItems as number[] : undefined;
+      plannerGate = { ...(gate as Omit<Yue2PlannerGate, 'holdoutIds'>), holdoutIds, ...(savedItems ? { holdoutItems: savedItems } : {}) };
     }
     if (resume && (!fs.existsSync(resume) || !fs.statSync(resume).isFile())) {
       res.status(400).json({ error: `Joint-training resume record is missing: ${resume}` });
@@ -3799,9 +4168,9 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
     // keeps the existing AITK recipe fast while making the checkpoint contract
     // fully recorded for runs that choose it.
     const preview = parseYue2JointPreviewOptions(b.preview, saveEvery);
-    // Base-matched ladders render in parallel at every checkpoint; a pause
-    // cadence would segment the run for nothing, so it is cleared here.
-    if (method === 'base-matched' && preview.enabled && preview.parallel) preview.everySteps = 0;
+    // Parallel ladders render at every checkpoint; a pause cadence would
+    // segment the run for nothing, so it is cleared here.
+    if (preview.enabled && preview.parallel) preview.everySteps = 0;
     const alignmentEnabled = b.lyricTiming === undefined
       ? (b.alignmentEnabled === undefined ? true : b.alignmentEnabled === true)
       : b.lyricTiming === true;
@@ -3809,14 +4178,20 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
     const cursorWeight = Number.isFinite(rawCursor) && rawCursor >= 0 && rawCursor <= 10
       ? rawCursor : (alignmentEnabled ? 0.08 : 0);
     const alignment: Yue2AlignmentOptions = { enabled: alignmentEnabled && cursorWeight > 0, cursorWeight };
+    // Synchronous with the enqueue below: nothing can change the run between.
+    const refused = admissionGuard ? jointAdmissionError(admissionGuard) : null;
+    if (refused) { res.status(409).json({ error: refused }); return; }
     const job = queue.startYue2JointTrainJob(ds.id, {
       checkpoint, dataset, outDir, steps, saveEvery, seed, device,
+      ...(gpuUuid ? { gpuUuid } : {}),
       ...(resume ? { resume } : {}), datasetSlug: ds.slug,
-      spawnEnv: buildGpuEnv().env,
+      ...(continuation ? { continuation } : {}),
+      spawnEnv: gpuEnv,
       trainingMethod: 'aitk', recipeVersion: 'aitk-yue2-2026-09-16',
-      preview: preview.enabled && (preview.everySteps > 0 || b.refinePlanner === true || (method === 'base-matched' && preview.parallel)) ? preview : { ...preview, enabled: false },
+      preview: preview.enabled && (preview.everySteps > 0 || b.refinePlanner === true || preview.parallel) ? preview : { ...preview, enabled: false },
       alignment,
       rank, alpha: alphaRaw,
+      ...(adapterType === 'dora' ? { adapterType } : {}),
       ...(adapterType === 'lokr' ? { adapterType, ...(lokrDim !== undefined ? { lokrDim } : {}), ...(lokrFactor !== undefined ? { lokrFactor } : {}) } : {}),
       ...(optimizer !== 'adamw' ? { optimizer } : {}),
       ...(cautious ? { cautious } : {}),
@@ -3828,6 +4203,7 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
       ...(targetKl !== undefined ? { targetKl } : {}),
       ...(targetKlMode ? { targetKlMode } : {}),
       ...(narExtraSteps !== undefined ? { narExtraSteps } : {}),
+      ...(plannerGate ? { plannerGate } : {}),
       ...(b.stopEngine === false ? { stopEngine: false } : {}),
       ...spike,
       ...(planCheck ? { planCheck } : {}),
@@ -3839,6 +4215,10 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
       ...(narCropFrames !== undefined ? { narCropFrames } : {}),
       ...(arCropFrames ? { arCropFrames } : {}),
       ...(resume && b.refinePlanner === true ? { unfreezePlanner: true, klCheckpointEvery: Math.max(0.01, Math.min(1, Number(b.klCheckpointEvery) || 0.1)), refineWarmup: 30, rungAdaptiveLr: true } : {}),
+      // Legacy "save every KL": a rung every klCheckpointEvery of planner KL
+      // below the target; saveEvery stays the step cadence after the freeze.
+      ...(b.refinePlanner !== true && method === 'tuned' && stopMode === 'kl' && Number(b.klCheckpointEvery) > 0
+        ? { klCheckpointEvery: Math.max(0.01, Math.min(1, Number(b.klCheckpointEvery))) } : {}),
       ...advanced,
       ...baseMatched,
       ...(calibration ? { calibration } : {}),
@@ -3848,7 +4228,35 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
       ...(calibration ? { calibration } : {}),
       optimizer, cautious, rank, alpha: alphaRaw, adapterType, ...(adapterType === 'lokr' ? { lokrDim, lokrFactor } : {}), stopMode, ...advanced,
       ...(targetLoss !== undefined ? { targetLoss } : {}), ...(targetKl !== undefined ? { targetKl } : {}), ...(targetKlMode ? { targetKlMode } : {}),
-      ...(narExtraSteps !== undefined ? { narExtraSteps } : {}) });
+      ...(narExtraSteps !== undefined ? { narExtraSteps } : {}), ...(plannerGate ? { plannerGate } : {}) });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || String(err) });
+  }
+});
+
+/** Item ids of a prepared manifest ([] when unreadable); the resume check. */
+function yue2ManifestItemIds(file: string): string[] {
+  try {
+    if (!file || !fs.existsSync(file) || fs.statSync(file).size > 16 * 1024 * 1024) return [];
+    const items = (JSON.parse(fs.readFileSync(file, 'utf8')) as { items?: unknown }).items;
+    return Array.isArray(items) ? items.map((x: any) => String(x?.id ?? '')).filter(Boolean) : [];
+  } catch { return []; }
+}
+
+/** GET /datasets/:id/yue2-joint-holdout?seed=42
+ *
+ * The planner gate's default split for this dataset, so the card can show the
+ * held-out songs before the run starts, even before any stage has run: the ids
+ * come from the dataset's current audio files, the same inventory preprocessing
+ * names its sources from. Start uses the same pick. A read, so it does not
+ * wait for an idle dataset or the trainer binary. */
+router.get('/datasets/:id/yue2-joint-holdout', async (req: Request, res: Response) => {
+  try {
+    const ds = repo.getDataset(req.params.id as string);
+    if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+    const seed = req.query.seed === undefined ? PLANNER_GATE_DEFAULTS.evalSeed : Number(req.query.seed);
+    if (!Number.isInteger(seed) || seed < 0 || seed > 0xffffffff) { res.status(400).json({ error: 'seed must fit uint32.' }); return; }
+    res.json(yue2PlannerGatePreview(await buildSamples(ds), seed));
   } catch (err: any) {
     res.status(500).json({ error: err?.message || String(err) });
   }
@@ -3873,6 +4281,10 @@ function yue2AitkPrepareDefaults(ds: TrainingDatasetRow): {
   options: ResolvedYue2AitkPrepareOptions;
   missing: string[];
   provenance: Record<string, string>;
+  /** The models the cache itself names as its makers. A request cannot
+   *  override these: preparation runs none of them, it only records them, so a
+   *  stale path saved in the form would mislabel the run. */
+  recorded: Partial<Record<'vae' | 'semantic' | 'sheetsage', string>>;
 } {
   const legacyManifest = yue2PreprocessManifest(ds.slug);
   const semanticModel = resolveYue2TokenizerModel();
@@ -3893,18 +4305,27 @@ function yue2AitkPrepareDefaults(ds: TrainingDatasetRow): {
       if (parsed && typeof parsed === 'object') manifestFields = parsed;
     }
   } catch { /* readiness reports the unresolved defaults below */ }
-  const existingPath = (key: string, fallback: string): string => {
-    const value = manifestFields[key];
-    if (typeof value !== 'string' || !value.trim()) return fallback;
+  const existingFile = (value: string, fallback: string): string => {
     const candidates = path.isAbsolute(value) ? [value]
       : [path.resolve(path.dirname(legacyManifest), value), path.resolve(yue2ModelDir(), value)];
     return candidates.find(candidate => fs.existsSync(candidate) && fs.statSync(candidate).isFile()) || fallback;
   };
-  const models = {
-    vae: existingPath('vae_path', existingPath('vae_file', trainModels.vae)),
-    semantic: existingPath('codec_ids_tokenizer', semanticModel),
-    sheetsage: existingPath('abc_model', sheetModel),
+  const existingPath = (key: string, fallback: string): string => {
+    const value = manifestFields[key];
+    return typeof value !== 'string' || !value.trim() ? fallback : existingFile(value, fallback);
   };
+  // yue2-sheet tags each source it transcribes, e.g. "sheetsage2-f16.gguf +
+  // sheetsage2-refined-f16.gguf key_mode exact cuda0": the last file named is
+  // the transcriber (the Refined overlay when there is one).
+  const sheetTag = (Array.isArray(manifestFields.sources) ? manifestFields.sources as Array<Record<string, unknown>> : [])
+    .map(s => s?.abc_producer).find((t): t is string => typeof t === 'string' && /\.gguf/i.test(t));
+  const sheetFile = sheetTag?.match(/[^\s+]+\.gguf/gi)?.pop();
+  const recorded = Object.fromEntries(Object.entries({
+    vae: existingPath('vae_path', existingPath('vae_file', '')),
+    semantic: existingPath('codec_ids_tokenizer', ''),
+    sheetsage: sheetFile ? existingFile(sheetFile, '') : '',
+  }).filter(([, file]) => file)) as Partial<Record<'vae' | 'semantic' | 'sheetsage', string>>;
+  const models = { vae: trainModels.vae, semantic: semanticModel, sheetsage: sheetModel, ...recorded };
   const abcProducer = typeof manifestFields.abc_producer === 'string' ? manifestFields.abc_producer : '';
   const output = path.join(path.dirname(legacyManifest), `aitk-prepared-${Date.now()}`);
   const options: ResolvedYue2AitkPrepareOptions = { legacyManifest, checkpoint, tokenizer, output, models, trigger: ds.customTag || ds.slug };
@@ -3916,7 +4337,7 @@ function yue2AitkPrepareDefaults(ds: TrainingDatasetRow): {
   if (!models.semantic || !fs.existsSync(models.semantic)) missing.push('YuE2 semantic tokenizer GGUF');
   if (!models.sheetsage || !fs.existsSync(models.sheetsage)) missing.push('YuE2 SheetSage model');
   return {
-    options, missing,
+    options, missing, recorded,
     provenance: {
       latentManifest: legacyManifest,
       vae: models.vae || 'missing',
@@ -3969,19 +4390,23 @@ router.post('/datasets/:id/yue2-joint-prepare', (req: Request, res: Response) =>
     const defaults = yue2AitkPrepareDefaults(ds);
     const str = (key: string): string => typeof b[key] === 'string' ? (b[key] as string).trim() : '';
     const rawModels = b.models ?? b.model;
-    const models = rawModels === undefined ? defaults.options.models : parseYue2AitkModels(b.models, b.model);
-    if (!models) {
+    const asked = rawModels === undefined ? defaults.options.models : parseYue2AitkModels(b.models, b.model);
+    if (!asked) {
       res.status(400).json({ error: 'models must provide exactly vae=FILE, semantic=FILE, and sheetsage=FILE (repeat model fields are accepted)' });
       return;
     }
+    const models = { ...asked, ...defaults.recorded };
+    const fixedBase = b.captionGrammar === 'fixed-recipe' ? resolveYue2JointBase(str('base') || 'bf16') : undefined;
+    if (fixedBase && 'error' in fixedBase) { res.status(400).json({ error: fixedBase.error }); return; }
     const options: ResolvedYue2AitkPrepareOptions = {
       legacyManifest: str('legacyManifest') || str('manifest') || defaults.options.legacyManifest,
-      checkpoint: str('checkpoint') || defaults.options.checkpoint,
+      checkpoint: fixedBase && 'checkpoint' in fixedBase ? fixedBase.checkpoint : str('checkpoint') || defaults.options.checkpoint,
       tokenizer: str('tokenizer') || defaults.options.tokenizer,
       output: str('output') || defaults.options.output,
       models,
-      trigger: ds.customTag || ds.slug,
-      lyricTiming: b.lyricTiming !== false,
+      trigger: b.captionGrammar === 'fixed-recipe' ? fixedRecipeTrigger(ds.customTag, ds.slug) : ds.customTag || ds.slug,
+      ...(b.captionGrammar === 'fixed-recipe' ? { captionGrammar: 'fixed-recipe' as const } : {}),
+      lyricTiming: b.captionGrammar === 'fixed-recipe' ? false : b.lyricTiming !== false,
     };
     const error = foreignYue2Manifest(ds, options.legacyManifest) || validateYue2AitkPrepareOptions(options);
     if (error) { res.status(400).json({ error }); return; }
@@ -4062,7 +4487,9 @@ router.get('/datasets/:id/yue2-joint-runs', (req: Request, res: Response) => {
     const active = queue.activeJobForDataset(ds.id);
     const activeJoint = active?.kind === 'yue2-joint-train' ? active : undefined;
     res.json({
-      runs: runs.map(run => ({ ...run, live: activeJoint?.id === run.jobId, reviewComplete: yue2ReviewComplete(run.output),
+      // A mirrored run's own queue lives on its worker, not this machine's
+      // active job — "still refining" tracks the worker's status as mirrored.
+      runs: runs.map(run => ({ ...run, live: yue2JointRunIsLive(activeJoint, run.jobId) || (run.status === 'running' && !!run.origin), reviewComplete: yue2ReviewComplete(run.output),
         resumeError: typeof run.options.dataset !== 'string' || !fs.existsSync(run.options.dataset)
           ? 'Prepared dataset was cleared or is missing'
           : !run.checkpoints.some(checkpoint => !!checkpoint.optimizerPath)
@@ -4077,27 +4504,34 @@ router.get('/datasets/:id/yue2-joint-runs', (req: Request, res: Response) => {
 /** POST /datasets/:id/yue2-joint-preset — link one saved AR/NAR pair to this
  * dataset's Lyric Studio album preset. Works for a stopped run as well as a
  * completed run, but only with a checkpoint in this dataset's durable index. */
-router.post('/datasets/:id/yue2-joint-preset', (req: Request, res: Response) => {
+router.post('/datasets/:id/yue2-joint-preset', async (req: Request, res: Response) => {
   try {
     const ds = repo.getDataset(req.params.id as string);
     if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
     const selected = typeof req.body?.checkpointDir === 'string' ? req.body.checkpointDir.trim() : '';
     if (!selected) { res.status(400).json({ error: 'Select a joint checkpoint' }); return; }
+    const matches = (r: ReturnType<typeof listYue2AitkRuns>[number]) => r.checkpoints.find(c => path.resolve(c.dir).toLowerCase() === path.resolve(selected).toLowerCase());
     const runs = listYue2AitkRuns(ds.id, ds.slug);
-    const checkpoints = runs.flatMap(run => run.checkpoints);
-    const checkpoint = checkpoints.find(item => path.resolve(item.dir).toLowerCase() === path.resolve(selected).toLowerCase());
-    if (!checkpoint?.arPath || !checkpoint.narPath) {
+    const owningRun = runs.find(matches);
+    const checkpoint = owningRun && matches(owningRun);
+    if (!checkpoint) { res.status(400).json({ error: 'Select a joint checkpoint belonging to this dataset' }); return; }
+    if (!checkpoint.arPath || !checkpoint.narPath) {
       res.status(400).json({ error: 'Select a complete joint checkpoint belonging to this dataset' }); return;
     }
-    const knownPaths = checkpoints.flatMap(item => [item.arPath, item.narPath].filter((value): value is string => !!value));
-    const updated = refreshYue2PresetsForJointCheckpoint(
+    const knownPaths = runs.flatMap(run => run.checkpoints).flatMap(item => [item.arPath, item.narPath].filter((value): value is string => !!value));
+    const refreshed = refreshYue2PresetsForJointCheckpoint(
       { slug: ds.slug, lyricsSetId: ds.lyricsSetId }, checkpoint.arPath, checkpoint.narPath, knownPaths);
-    const owningRun = runs.find(run => run.checkpoints.includes(checkpoint));
+    // The durable link record is the only proof the checkpoint is now the
+    // record of truth — `updated` (how many presets changed) can be 0 on a
+    // real success, so it is never read as pass/fail (Reviewer, blocker #1).
+    if (!refreshed.linked) {
+      res.status(500).json({ error: `Could not record this checkpoint as linked: ${refreshed.error || 'unknown error'}` }); return;
+    }
     if (owningRun) {
       try { noteYue2TrainLog(ds.slug, owningRun.jobId, { output: owningRun.output, keptStep: checkpoint.step }); }
       catch (err: any) { console.warn(`[Training] Could not note the loss log of run ${owningRun.jobId}: ${err?.message || err}`); }
     }
-    res.json({ updated, arPath: checkpoint.arPath, narPath: checkpoint.narPath });
+    res.json({ updated: refreshed.updated, arPath: checkpoint.arPath, narPath: checkpoint.narPath });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || String(err) });
   }
@@ -4129,26 +4563,36 @@ router.get('/datasets/:id/yue2-joint-previews', (req: Request, res: Response) =>
 
 /** GET /yue2-review — every refinement ladder (a run with KL-rung
  * checkpoints) across datasets, with preview and score counts. The
- * "Awaiting review" page. */
+ * "Awaiting review" page. MM3 runs come in the same list with
+ * `family: 'mm3'` (mm3ReviewRows); the page shows the engine's own. */
 router.get('/yue2-review', (_req: Request, res: Response) => {
   try {
     const rows: Array<Record<string, unknown>> = [];
-    for (const ds of repo.listDatasets()) {
+    const datasets = repo.listDatasets();
+    const runsByDataset = listYue2AitkRunsForDatasets(datasets);
+    for (const ds of datasets) {
       const active = queue.activeJobForDataset(ds.id);
-      for (const run of listYue2AitkRuns(ds.id, ds.slug)) {
+      for (const run of runsByDataset.get(ds.id) ?? []) {
         const rungs = run.checkpoints.filter(c => c.rung && c.arPath && c.narPath);
         if (!rungs.length) continue;
-        const previews = listYue2JointPreviews(run.output).filter(p => p.status === 'done' && rungs.some(r => r.step === p.step));
-        const scored = new Set(listYue2RungScores(ds.id, run.jobId).filter(s => s.likeness !== null || s.corruption !== null || s.notes).map(s => s.step));
+        const allPreviews = listYue2JointPreviews(run.output);
+        const previews = allPreviews.filter(p => p.status === 'done' && rungs.some(r => r.step === p.step));
+        const scores = listYue2RungScores(ds.id, run.jobId);
+        const scored = new Set(scores.filter(s => s.likeness !== null || s.corruption !== null || s.notes).map(s => s.step));
         const kls = rungs.map(r => r.kl).filter((k): k is number => typeof k === 'number');
-        let best: ReturnType<typeof bestScoredRung> = null;
-        try { best = bestScoredRung(ds.id, run.jobId, ds.slug); } catch { /* stays null */ }
+        let best: ReturnType<typeof bestReviewFact> = null;
+        try { best = bestReviewFact(reviewRungFacts(run, scores, allPreviews)); } catch { /* stays null */ }
+        // A mirrored run's own queue lives on its worker, not this machine's
+        // `active` job — "still refining" tracks the worker's status as mirrored.
+        const live = yue2JointRunIsLive(active, run.jobId) || (run.status === 'running' && !!run.origin);
         rows.push({ datasetId: ds.id, datasetSlug: ds.slug, datasetName: ds.name, refineRun: run.jobId, status: run.status, createdAt: run.createdAt,
-          live: active?.id === run.jobId, rungs: rungs.length, previews: previews.length, scored: scored.size,
+          origin: run.origin?.worker ?? null,
+          live, rungs: rungs.length, previews: previews.length, scored: scored.size,
           unscored: rungs.filter(r => !scored.has(r.step)).length, reviewed: yue2ReviewComplete(run.output), best: best ? { step: best.step, overall: best.overall, blindLabel: run.blindLabels?.[best.step] ?? '' } : null,
           decoderOnly: (run.options as Record<string, unknown>)?.freezePlannerNow === true, klMin: kls.length ? Math.min(...kls) : null, klMax: kls.length ? Math.max(...kls) : null,
-          baseMatched: (run.options as Record<string, unknown>)?.method === 'base-matched', finished: yue2RunFinished(run.output) });
+          baseMatched: isCheckpointLadder(run.options), finished: yue2RunFinished(run.output), family: 'yue2' });
       }
+      rows.push(...mm3ReviewRows(ds));
     }
     rows.sort((a, b) => (b.createdAt as number) - (a.createdAt as number));
     res.json({ rows });
@@ -4180,7 +4624,7 @@ router.get('/datasets/:id/yue2-cleanup-plan', (req: Request, res: Response) => {
     res.json(planYue2Cleanup({ id: ds.id, slug: ds.slug, sourceDir: ds.sourceDir, lyricsSetId: ds.lyricsSetId }, run, step));
   } catch (err: any) { res.status(400).json({ error: err?.message || String(err) }); }
 });
-router.post('/datasets/:id/yue2-cleanup', (req: Request, res: Response) => {
+router.post('/datasets/:id/yue2-cleanup', async (req: Request, res: Response) => {
   try {
     const ds = repo.getDataset(req.params.id as string);
     if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
@@ -4189,7 +4633,7 @@ router.post('/datasets/:id/yue2-cleanup', (req: Request, res: Response) => {
     const run = String(b.run ?? ''); const step = Number(b.step);
     if (!run || !Number.isInteger(step)) { res.status(400).json({ error: 'run and step are required' }); return; }
     const choice = { caches: b.caches === true, otherCheckpoints: b.otherCheckpoints === true, otherRuns: b.otherRuns === true, resume: b.resume === true, otherPreviews: b.otherPreviews === true };
-    const result = runYue2Cleanup({ id: ds.id, slug: ds.slug, sourceDir: ds.sourceDir, lyricsSetId: ds.lyricsSetId }, run, step, choice,
+    const result = await runYue2Cleanup({ id: ds.id, slug: ds.slug, sourceDir: ds.sourceDir, lyricsSetId: ds.lyricsSetId }, run, step, choice,
       { blind: b.blind === true, blindLabel: typeof b.blindLabel === 'string' ? b.blindLabel : undefined });
     console.log(`[Training] Cleanup around ${ds.slug} run ${run} step ${step}: ${result.done.join(', ') || 'nothing'} (${(result.freedBytes / 1048576).toFixed(0)} MiB)`);
     res.json(result);
@@ -4197,8 +4641,10 @@ router.post('/datasets/:id/yue2-cleanup', (req: Request, res: Response) => {
 });
 
 /** DELETE /datasets/:id/yue2-joint-runs/:jobId — remove a finished run's
- * catalogue entry and its checkpoints from disk. A live run is refused. */
-router.delete('/datasets/:id/yue2-joint-runs/:jobId', (req: Request, res: Response) => {
+ * catalogue entry and its checkpoints from disk. A live run is refused. A
+ * mirrored run is tombstoned so the mirror never brings it back, and its
+ * worker copy is dropped best-effort (yue2Mirror.ts's deleteYue2Run). */
+router.delete('/datasets/:id/yue2-joint-runs/:jobId', async (req: Request, res: Response) => {
   try {
     const ds = repo.getDataset(req.params.id as string);
     if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
@@ -4207,7 +4653,22 @@ router.delete('/datasets/:id/yue2-joint-runs/:jobId', (req: Request, res: Respon
     if (!run) { res.status(404).json({ error: 'Run not found for this dataset' }); return; }
     const active = queue.activeJobForDataset(ds.id);
     if (active?.id === jobId || run.status === 'running') { res.status(409).json({ error: 'That run is still training; stop it first' }); return; }
-    res.json(deleteYue2AitkRun(jobId));
+    res.json(await deleteYue2Run(jobId));
+  } catch (err: any) { res.status(500).json({ error: err?.message || String(err) }); }
+});
+
+/** PATCH /datasets/:id/yue2-joint-runs/:jobId/params — change the checkpoint
+ * and preview interval of the run training now (GH #307). Body:
+ * { saveEvery?, previewEvery? }; the trainer takes them up between steps. */
+router.patch('/datasets/:id/yue2-joint-runs/:jobId/params', (req: Request, res: Response) => {
+  try {
+    const ds = repo.getDataset(req.params.id as string);
+    if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+    const active = queue.activeJobForDataset(ds.id);
+    if (!active || !yue2JointRunIsLive(active, String(req.params.jobId))) { res.status(409).json({ error: 'That run is not training on this machine' }); return; }
+    const result = updateYue2JointParams(active, req.body ?? {});
+    if ('error' in result) { res.status(result.status).json({ error: result.error }); return; }
+    res.json(result);
   } catch (err: any) { res.status(500).json({ error: err?.message || String(err) }); }
 });
 
@@ -4290,22 +4751,28 @@ router.post('/datasets/:id/yue2-joint-previews/render', async (req: Request, res
     const dataset = typeof run.options.dataset === 'string' ? run.options.dataset : undefined;
     const odeSteps = Number.isInteger(Number(b.odeSteps)) && Number(b.odeSteps) > 0 ? Math.min(64, Number(b.odeSteps)) : undefined;
     const narCacheRatio = typeof b.narCacheRatio === 'number' && b.narCacheRatio >= 0 && b.narCacheRatio <= 0.9 ? b.narCacheRatio : undefined;
-    const options = { enabled: true, everySteps: 0, takes, fixedTakes: hasFixed ? 0 : 1, seconds, seed, previewMaxFrames: seconds * 25, baseline: false, control: false,
+    const runPreview = run.options.preview as { arScale?: number; sampler?: unknown } | undefined;
+    const { arScale, sampler } = parseYue2JointPreviewOptions({ arScale: b.arScale ?? runPreview?.arScale, sampler: b.sampler ?? runPreview?.sampler }, 0);
+    const options = { enabled: true, everySteps: 0, takes, arScale, ...(sampler ? { sampler } : {}), fixedTakes: hasFixed ? 0 : 1, seconds, seed, previewMaxFrames: seconds * 25, baseline: false, control: false,
       ...(b.baselineOnly === true ? { baselineOnly: true } : {}),
       ...(odeSteps ? { odeSteps } : {}), ...(narCacheRatio !== undefined ? { narCacheRatio } : {}),
       // Without an override, a rung sings what the run's earlier previews sang
       // (a Lyric Studio generation or the dataset's lyrics), so the ladder compares like with like.
       ...(typeof b.caption === 'string' && b.caption.trim() ? { caption: b.caption.trim() } : prior?.caption ? { caption: prior.caption } : {}),
       ...(typeof b.lyrics === 'string' && b.lyrics.trim() ? { lyrics: b.lyrics.trim() } : prior?.lyrics ? { lyrics: prior.lyrics } : {}) };
-    const last = await runOnGpuLane(() => renderYue2JointPreview({ output: run.output, step, options, arAdapter: ckpt.arPath!, narAdapter: ckpt.narPath!, dataset }), { label: 'yue2 refine preview', family: 'yue2' });
+    const last = await runOnGpuLane(async () => {
+      await evictOtherFamilies('yue2');
+      return renderYue2JointPreview({ output: run.output, step, options, arAdapter: ckpt.arPath!, narAdapter: ckpt.narPath!, dataset });
+    }, { label: 'yue2 refine preview', family: 'yue2' });
     res.json({ run: run.jobId, step, previews: [last] });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || String(err) });
   }
 });
 
-/** GET /datasets/:id/yue2-joint-previews/audio — Range-capable WAV stream. */
-router.get('/datasets/:id/yue2-joint-previews/audio', (req: Request, res: Response) => {
+/** GET /datasets/:id/yue2-joint-previews/audio — Range-capable WAV stream;
+ * `format=mp3` serves the cached 192 kbps copy the ladder player uses. */
+router.get('/datasets/:id/yue2-joint-previews/audio', async (req: Request, res: Response) => {
   try {
     const ds = repo.getDataset(req.params.id as string);
     if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
@@ -4314,6 +4781,10 @@ router.get('/datasets/:id/yue2-joint-previews/audio', (req: Request, res: Respon
     const run = listYue2AitkRuns(ds.id, ds.slug).find(r => r.jobId === asked);
     const resolved = run ? resolveYue2JointPreview(run.output, file) : null;
     if (!resolved) { res.status(404).json({ error: 'Preview audio not found' }); return; }
+    if (req.query.format === 'mp3') {
+      const mp3 = await yue2JointPreviewMp3(resolved);
+      if (mp3) { res.type('audio/mpeg').sendFile(mp3); return; }
+    }
     res.type('audio/wav').sendFile(resolved);
   } catch (err: any) {
     res.status(500).json({ error: err?.message || String(err) });
@@ -4385,7 +4856,8 @@ router.get('/datasets/:id/yue2-ar', (req: Request, res: Response) => {
     const abc    = readYue2AbcStatus(manifestPath);
     const stemsDir = yue2StemsDir(ds.slug);
     const minted = yue2MintedManifest();
-    const tokenizer = resolveYue2TokenizerModel();
+    const tokenizerId = yue2TokenizerSetting().training;
+    const tokenizer = resolveYue2TokenizerModel(tokenizerId);
     const aligner = resolveYue2AlignerModel();
     const sheetModel = resolveYue2SheetModel();
 
@@ -4399,7 +4871,7 @@ router.get('/datasets/:id/yue2-ar', (req: Request, res: Response) => {
           done: !!cache && cache.clips > 0 && cache.loudnessLufs !== null,
           cache: cache ?? null,
           // The level the cache was cut at (0 = off); the batch chain re-cuts
-          // when a method wants another (yue2LoudnessForMethod).
+          // anything but YUE2_CACHE_LUFS.
           loudnessLufs: cache?.loudnessLufs ?? null,
           missing: missingYue2TrainModels('preprocess', { vaeVariant: 'standard' }),
           // A cache built for the NAR (or before `ace` existed) carries no
@@ -4422,8 +4894,12 @@ router.get('/datasets/:id/yue2-ar', (req: Request, res: Response) => {
           // into the other.
           done: !!codes?.present && codes.sourcesWithCodes > 0,
           status: codes ?? null,
-          missing: missingYue2TokenizeModels(),
+          missing: missingYue2TokenizeModels(tokenizerId),
           tokenizerFile: tokenizer ? path.basename(tokenizer) : '',
+          /** The chosen tokenizer (preferences `yue2-tokenizer`.training) and
+           *  every choice with whether it is installed, for the card's picker. */
+          tokenizer: tokenizerId,
+          tokenizers: yue2TokenizerChoices(),
           defaults: YUE2_TOKENIZE_DEFAULTS,
         },
         align: {
@@ -4493,12 +4969,16 @@ router.post('/datasets/:id/yue2-tokenize', (req: Request, res: Response) => {
       return Number.isFinite(v) && v >= lo && v <= hi ? v : d;
     };
     const D = YUE2_TOKENIZE_DEFAULTS;
+    // An explicit choice wins (the preparation chain sends one, so a remote
+    // worker uses the main server's); otherwise the stored setting.
+    const tokenizer: Yue2TokenizerId = YUE2_TOKENIZER_IDS.includes(b.tokenizer as Yue2TokenizerId)
+      ? b.tokenizer as Yue2TokenizerId : yue2TokenizerSetting().training;
 
-    const missing = missingYue2TokenizeModels();
+    const missing = missingYue2TokenizeModels(tokenizer);
     if (missing.length) {
       res.status(400).json({
         error: `The tokenize stage is missing: ${missing.join(', ')}. Install it from the Model Manager `
-             + '(yue2-tok-f16) — nothing in generation needs it, so a fresh install will not have it.',
+             + '— nothing in generation needs it, so a fresh install will not have it.',
       });
       return;
     }
@@ -4533,12 +5013,13 @@ router.post('/datasets/:id/yue2-tokenize', (req: Request, res: Response) => {
       only: typeof b.only === 'string' ? b.only.trim() : D.only,
       limit: num('limit', D.limit, 0, 100000),
       force: b.force === true,
+      tokenizer,
       datasetSlug: ds.slug,
     });
     res.json({
       jobId: job.id, kind: job.kind, manifest,
       sources: cache.sources, clips: cache.clips,
-      tokenizer: path.basename(resolveYue2TokenizerModel()),
+      tokenizer: path.basename(resolveYue2TokenizerModel(tokenizer)),
       license: YUE2_LICENSE_NOTICE,
     });
   } catch (err: any) {
@@ -4658,7 +5139,7 @@ router.post('/datasets/:id/yue2-stems', (req: Request, res: Response) => {
     if (!ds) return;
     const b = (req.body || {}) as Record<string, unknown>;
 
-    const audioDir = ds.sourceDir;
+    const audioDir = yue2SeparationAudioDir(yue2PreprocessManifest(ds.slug), ds.sourceDir);
     if (!audioDir || !fs.existsSync(audioDir)) {
       res.status(400).json({ error: `This dataset has no audio folder on disk (${audioDir || 'unset'})` });
       return;
@@ -4780,6 +5261,8 @@ router.post('/datasets/:id/yue2-ar-train', (req: Request, res: Response) => {
     const ds = yue2Preflight(req, res);
     if (!ds) return;
     const b = (req.body || {}) as Record<string, unknown>;
+    const doraError = legacyYue2DoraError(b);
+    if (doraError) { res.status(400).json({ error: doraError }); return; }
     const num = (k: string, d: number, lo: number, hi: number): number => {
       if (b[k] === undefined || b[k] === null) return d;
       const v = Number(b[k]);
@@ -4978,32 +5461,6 @@ router.get('/datasets/:id/yue2-ar-runs', (req: Request, res: Response) => {
   }
 });
 
-/** The caption a dataset track contributes, newest source first: the YuE2
- *  planner sentence beside the audio, then whatever the cache baked in (the ACE
- *  caption), then the MM3 structured caption flattened to one line.
- *
- *  Sidecar FIRST, not manifest first. A cache is cut once and then outlives
- *  several rounds of captioning, so the manifest is a snapshot of what the
- *  labels said on the day — reading it in preference to the file on disk is how
- *  an album with eleven `.yue2.txt` beside its audio rendered from its ACE
- *  captions for weeks without anything saying so.
- *
- *  Note the consequence: a caption served here may be one the adapter never
- *  trained on, if the cache was cut in `ace` mode. That is the user's call —
- *  re-cut and retrain to make the two agree. */
-function datasetTrackCaption(audioPath: string, baked: string): string {
-  const read = (file: string): string => {
-    try { return fs.readFileSync(file, 'utf8').trim(); } catch { return ''; }
-  };
-  if (!audioPath) return baked.trim();
-  const stem = audioPath.slice(0, audioPath.length - path.extname(audioPath).length);
-  // The MM3 caption is a multi-line structured block; as a YuE2 style it is a
-  // last resort and it goes in as one line, never as its own field layout.
-  return read(`${stem}.yue2.txt`)
-    || baked.trim()
-    || read(`${stem}.mm3.txt`).replace(/\s+/g, ' ').trim();
-}
-
 /** GET /yue2-dataset-captions?dataset=<id> | ?lyricsSet=<id> | ?adapter=<path>
  *
  *  The caption-source picker's list, keyed by the training DATASET rather than
@@ -5017,38 +5474,9 @@ function datasetTrackCaption(audioPath: string, baked: string): string {
  *  sidecar fields the prepare step used; the trigger opener is added at
  *  generate time, as before. Every failure answers with an empty list. */
 router.get('/yue2-dataset-captions', async (req: Request, res: Response) => {
-  const empty = { datasetId: '', datasetSlug: '', datasetName: '', tracks: [] as unknown[] };
-  try {
-    const q = (key: string): string => typeof req.query[key] === 'string' ? (req.query[key] as string).trim() : '';
-    let ds: TrainingDatasetRow | null = null;
-    if (q('dataset')) ds = repo.getDataset(q('dataset'));
-    else if (q('lyricsSet')) {
-      const id = Number(q('lyricsSet'));
-      ds = Number.isFinite(id) ? repo.listDatasets().find(d => Number(d.lyricsSetId) === id) ?? null : null;
-    } else if (q('adapter')) {
-      const run = jointRunForAdapter(q('adapter'));
-      ds = run ? repo.getDataset(run.datasetId) ?? repo.listDatasets().find(d => d.slug === run.datasetSlug) ?? null : null;
-    }
-    if (!ds) { res.json(empty); return; }
-    const samples = await buildSamples(ds);
-    // Parity with the prepared style: a `.yue2.txt` caption is the whole
-    // trained sentence (it carries its own BPM), so it gets no tail; an ACE
-    // caption gets the trainer's "<genre>, <bpm> BPM, key of <key>." tail.
-    const yue2Sidecar = (audioPath: string): string => {
-      try { return fs.readFileSync(audioPath.slice(0, audioPath.length - path.extname(audioPath).length) + '.yue2.txt', 'utf8').replace(/\s+/g, ' ').trim(); }
-      catch { return ''; }
-    };
-    const tracks = samples
-      .filter(s => !s.excluded && !s.fileMissing)
-      .map(s => ({ name: s.filename, caption: datasetTrackCaption(s.audioPath, s.caption || ''), yue2: yue2Sidecar(s.audioPath),
-        genre: s.genre || '', bpm: s.bpm === null || s.bpm === undefined ? '' : String(s.bpm), key: s.key || '' }))
-      .filter(t => t.caption)
-      .map(({ yue2, ...t }) => ({ ...t, styled: yue2 || yue2StyleString(t) }));
-    res.json({ datasetId: ds.id, datasetSlug: ds.slug, datasetName: ds.albumName || ds.name || ds.slug, tracks });
-  } catch (err: any) {
-    console.warn(`[Training] yue2-dataset-captions failed: ${err?.message || err}`);
-    res.json(empty);
-  }
+  const q = (key: string): string => typeof req.query[key] === 'string' ? (req.query[key] as string).trim() : '';
+  const lyricsSet = q('lyricsSet') ? Number(q('lyricsSet')) : undefined;
+  res.json(await yue2DatasetCaptions({ dataset: q('dataset') || undefined, lyricsSet, adapter: q('adapter') || undefined }));
 });
 
 /** GET /yue2-adapter-captions?adapter=<path> — the captions the dataset behind
@@ -5798,6 +6226,272 @@ router.get('/datasets/:id/train-lm', async (req: Request, res: Response) => {
 
 const TRAIN_DIT_STAGES: readonly TrainDitStage[] = ['train', 'export'];
 
+router.get('/datasets/:id/sa3-train', (req: Request, res: Response) => {
+  const ds = repo.getDataset(String(req.params.id));
+  if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+  try {
+    const active = queue.activeJobForDataset(ds.id);
+    res.json({ ...sa3Readiness(), runs: listSa3Runs(ds.id, ds.slug),
+      activeJob: active ? queue.toSummary(active) : null });
+  } catch (err: any) { res.status(500).json({ error: err.message }); }
+});
+
+// ── SA3 checkpoint previews (contracts/training.ts) ─────────────────────
+// Runs are named by their opaque id and resolved under the dataset's own runs;
+// audio is served only by the file name a record holds.
+
+type Sa3PreviewRun = { id: string; dir: string; run: Sa3Run };
+
+/** The asked run (400 malformed, 404 unknown), or the newest one when none is asked. */
+function sa3PreviewRun(ds: TrainingDatasetRow, asked: unknown, res: Response): Sa3PreviewRun | null | undefined {
+  // Newest by run stamp: listSa3Runs orders by adapter name first.
+  const id = typeof asked === 'string' && asked.trim() ? asked.trim()
+    : listSa3Runs(ds.id, ds.slug).map(r => r.run).sort((a, b) => b.split('/')[1].localeCompare(a.split('/')[1]))[0];
+  if (id === undefined) return null;
+  if (!SA3_RUN_ID.test(id)) { res.status(400).json({ error: 'Invalid SA3 run' }); return undefined; }
+  try { return { id, ...sa3RunById(ds.id, ds.slug, id) }; }
+  catch { res.status(404).json({ error: 'SA3 run not found' }); return undefined; }
+}
+
+function sa3PreviewList(ds: TrainingDatasetRow, r: Sa3PreviewRun | null): Sa3PreviewListResponse {
+  if (!r) return { run: null, settings: SA3_PREVIEW_DEFAULTS, previews: [] };
+  return { run: r.id, settings: r.run.preview ?? SA3_PREVIEW_DEFAULTS,
+    previews: listSa3PreviewRecords(r.dir).map(({ file, ...p }) => ({ ...p,
+      audioUrl: p.status === 'done' && file && sa3PreviewAudioPath(r.dir, file)
+        ? `/api/training/datasets/${encodeURIComponent(ds.id)}/sa3-previews/audio?run=${encodeURIComponent(r.id)}&file=${encodeURIComponent(file)}`
+        : null })) };
+}
+
+router.get('/datasets/:id/sa3-previews', (req: Request, res: Response) => {
+  const ds = repo.getDataset(String(req.params.id));
+  if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+  try {
+    const r = sa3PreviewRun(ds, req.query.run, res);
+    if (r !== undefined) res.json(sa3PreviewList(ds, r));
+  } catch (err: any) { res.status(500).json({ error: err.message }); }
+});
+
+/** Body: Sa3PreviewRenderRequest. Renders the step's cells that have no done
+ *  render yet (a retry renders the failed ones), with the run's settings
+ *  under any given. Needs the engine up and no job on this dataset. */
+router.post('/datasets/:id/sa3-previews/render', async (req: Request, res: Response) => {
+  const ds = repo.getDataset(String(req.params.id));
+  if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+  try {
+    const b = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    if (typeof b.run !== 'string' || !b.run.trim()) { res.status(400).json({ error: 'SA3 preview render needs a run' }); return; }
+    const r = sa3PreviewRun(ds, b.run, res);
+    if (!r) return;
+    const step = Number(b.step);
+    if (!Number.isSafeInteger(step) || !sa3SnapshotSteps(r.dir).includes(step)) { res.status(400).json({ error: 'No captured snapshot at that step in that run' }); return; }
+    let settings;
+    try { settings = parseSa3PreviewSettings(b.settings, r.run.preview ?? SA3_PREVIEW_DEFAULTS); }
+    catch (err: any) { res.status(400).json({ error: err.message }); return; }
+    if (!settings.prompts.length) { res.status(400).json({ error: 'SA3 previews need at least one prompt' }); return; }
+    if (queue.activeJobForDataset(ds.id)) { res.status(409).json({ error: 'A job is queued or running for this dataset.' }); return; }
+    if (isEngineSuspended() || !engineReady) { res.status(503).json({ error: 'The engine is not running; previews need it up' }); return; }
+    await runOnGpuLane(async () => {
+      await evictOtherFamilies('sa3');
+      return renderSa3Previews({ runDir: r.dir, runId: r.id, snapshotRun: `${ds.slug}/${r.id}`, step, settings,
+        inferenceDit: path.basename(r.run.inferenceDit), final: step === r.run.steps });
+    }, { label: 'sa3 checkpoint preview', family: 'sa3' });
+    res.json(sa3PreviewList(ds, r));
+  } catch (err: any) { res.status(500).json({ error: err.message }); }
+});
+
+router.get('/datasets/:id/sa3-previews/audio', (req: Request, res: Response) => {
+  const ds = repo.getDataset(String(req.params.id));
+  if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+  try {
+    if (typeof req.query.run !== 'string' || !req.query.run.trim()) { res.status(400).json({ error: 'SA3 preview audio needs a run' }); return; }
+    const r = sa3PreviewRun(ds, req.query.run, res);
+    if (!r) return;
+    const file = typeof req.query.file === 'string' ? sa3PreviewAudioPath(r.dir, req.query.file) : null;
+    if (!file) { res.status(404).json({ error: 'Preview audio not found' }); return; }
+    res.type('audio/wav').sendFile(file, { dotfiles: 'allow' }); // validated above; a data folder may sit under a dot directory
+  } catch (err: any) { res.status(500).json({ error: err.message }); }
+});
+
+router.post('/datasets/:id/sa3-train', (req: Request, res: Response) => {
+  const ds = repo.getDataset(String(req.params.id));
+  if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+  if (queue.activeJobForDataset(ds.id) || hasActivePipeline()) {
+    res.status(409).json({ error: 'A job or pipeline is queued or running for this dataset.' }); return;
+  }
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    res.status(400).json({ error: 'SA3 options must be an object' }); return;
+  }
+  try {
+    const opts = resolveSa3Run(ds.id, ds.slug, req.body);
+    const job = queue.startSa3TrainJob(ds.id, opts);
+    res.status(202).json({ jobId: job.id, job: queue.toSummary(job) });
+  } catch (err: any) { res.status(400).json({ error: err.message }); }
+});
+
+// ── HeartMuLa backbone LoRA (contracts/heartmulaTraining.ts) ─────────────
+// No ACE preprocessing anywhere on this path: prepare encodes with the
+// HeartCodec encoder pack and the trainer reads that cache.
+
+router.get('/datasets/:id/heartmula-status', async (req: Request, res: Response) => {
+  const ds = repo.getDataset(String(req.params.id));
+  if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+  try { res.json(await heartmulaStatus(ds)); } catch (err: any) { res.status(500).json({ error: err.message }); }
+});
+
+/** Shared admission for the two HeartMuLa starts; returns an error text, or null when the job may start. */
+function heartmulaBlocked(ds: TrainingDatasetRow, needEncoder: boolean): string | null {
+  if (queue.activeJobForDataset(ds.id) || hasActivePipeline()) return 'A job or pipeline is queued or running for this dataset.';
+  if (queue.gpuPreviewReserved()) return 'A checkpoint preview is rendering; training waits until it ends.';
+  const ready = heartmulaReadiness();
+  if (ready.backend !== 'cuda') return `HeartMuLa training needs a CUDA engine build (this one is ${ready.backend}).`;
+  if (!aceTrainExe()) return 'ace-train was not found next to ace-server — rebuild the engine';
+  if (ready.deviceProblem) return ready.deviceProblem;
+  if (ready.missingModels.length) return `HeartMuLa models are missing: ${ready.missingModels.join(', ')}`;
+  if (needEncoder && ready.encoderMissing) return missingEncoderMessage();
+  return null;
+}
+
+router.post('/datasets/:id/heartmula-prepare', (req: Request, res: Response) => {
+  const ds = repo.getDataset(String(req.params.id));
+  if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+  const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>;
+  if (Object.keys(body).some(k => k !== 'force') || (body.force !== undefined && typeof body.force !== 'boolean')) {
+    res.status(400).json({ error: 'Options are { force?: boolean }' }); return;
+  }
+  const blocked = heartmulaBlocked(ds, true);
+  if (blocked) { res.status(409).json({ error: blocked }); return; }
+  const job = queue.startHeartmulaPrepareJob(ds.id, { force: body.force === true });
+  res.status(202).json({ jobId: job.id, job: queue.toSummary(job) });
+});
+
+router.post('/datasets/:id/heartmula-train', async (req: Request, res: Response) => {
+  const ds = repo.getDataset(String(req.params.id));
+  if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    res.status(400).json({ error: 'HeartMuLa options must be an object' }); return;
+  }
+  try {
+    const blocked = heartmulaBlocked(ds, false);
+    if (blocked) { res.status(409).json({ error: blocked }); return; }
+    // The cache must match the sources now: training on a stale one would silently use old audio or text.
+    const prepare = heartmulaPrepareStatus(ds, await buildSamples(ds));
+    if (!prepare.cacheValid) {
+      res.status(400).json({ error: prepare.preparedSamples
+        ? `The HeartMuLa prepare cache is out of date (${prepare.staleSamples} sample(s) changed) — run Prepare again`
+        : 'Dataset has no prepared HeartMuLa data — run Prepare first' });
+      return;
+    }
+    const run = resolveHeartmulaRun(ds, req.body as Record<string, unknown>);
+    const job = queue.startHeartmulaTrainJob(ds.id, { runId: run.id, runDir: run.dir, record: run.record, resume: run.resume });
+    res.status(202).json({ jobId: job.id, run: run.id, job: queue.toSummary(job) });
+  } catch (err: any) { res.status(400).json({ error: err.message }); }
+});
+
+/** Body: { run }. Checkpoint now and stop; the run stays resumable. */
+router.post('/datasets/:id/heartmula-checkpoint', (req: Request, res: Response) => {
+  const ds = repo.getDataset(String(req.params.id));
+  if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+  const run = (req.body as { run?: unknown } | undefined)?.run;
+  const job = queue.activeJobForDataset(ds.id);
+  if (typeof run !== 'string' || !job || job.kind !== 'heartmula-train'
+    || (job.opts as HeartmulaTrainJobOpts).runId !== run) {
+    res.status(404).json({ error: 'That HeartMuLa run is not training' }); return;
+  }
+  if (!requestHeartmulaCheckpoint(job)) { res.status(409).json({ error: 'The trainer is still loading; try again once it reports its first step' }); return; }
+  res.status(202).json({ ok: true });
+});
+
+// ── HeartMuLa checkpoint previews ────────────────────────────────────────
+// The runner renders them between trainer segments; these routes list them,
+// retry one, and serve the audio by the file name a record holds.
+
+type HeartmulaPreviewRun = { id: string; dir: string; record: ReturnType<typeof heartmulaRunById>['record'] };
+
+/** The asked run (400 malformed, 404 unknown), or the dataset's newest when none is asked. */
+function heartmulaPreviewRun(ds: TrainingDatasetRow, asked: unknown, res: Response): HeartmulaPreviewRun | null | undefined {
+  const id = typeof asked === 'string' && asked.trim() ? asked.trim() : listHeartmulaRuns(ds.id, ds.slug)[0]?.id;
+  if (id === undefined) return null;
+  if (!HEARTMULA_RUN_ID.test(id)) { res.status(400).json({ error: 'Invalid HeartMuLa run' }); return undefined; }
+  try { return heartmulaRunById(ds.id, ds.slug, id); }
+  catch { res.status(404).json({ error: 'HeartMuLa run not found' }); return undefined; }
+}
+
+function heartmulaRunPreviewSettings(r: HeartmulaPreviewRun): ReturnType<typeof resolveHeartmulaPreviewSettings> {
+  try { return resolveHeartmulaPreviewSettings(r.record.preview, HEARTMULA_PREVIEW_DEFAULTS); } catch { return HEARTMULA_PREVIEW_DEFAULTS; }
+}
+
+/** The run's settings with the prompt resolved from the dataset (saved on the run the first time), or the unresolved ones when that fails. */
+async function heartmulaResolvedPreview(ds: TrainingDatasetRow, r: HeartmulaPreviewRun) {
+  try { return await ensureHeartmulaRunPreview(ds, r); }
+  catch { return { settings: heartmulaRunPreviewSettings(r), source: null }; }
+}
+
+function heartmulaPreviewList(ds: TrainingDatasetRow, r: HeartmulaPreviewRun | null, resolved?: Awaited<ReturnType<typeof heartmulaResolvedPreview>>): HeartmulaPreviewListResponse {
+  if (!r) return { run: null, settings: HEARTMULA_PREVIEW_DEFAULTS, source: null, previews: [] };
+  return { run: r.id, settings: resolved?.settings ?? heartmulaRunPreviewSettings(r), source: resolved?.source ?? null,
+    previews: listHeartmulaPreviewRecords(r.dir).map(({ file, id: _id, ...p }) => ({ ...p,
+      audioUrl: p.status === 'done' && file && heartmulaPreviewAudioPath(r.dir, file)
+        ? `/api/training/datasets/${encodeURIComponent(ds.id)}/heartmula-previews/audio?run=${encodeURIComponent(r.id)}&file=${encodeURIComponent(file)}`
+        : null })) };
+}
+
+router.get('/datasets/:id/heartmula-previews', async (req: Request, res: Response) => {
+  const ds = repo.getDataset(String(req.params.id));
+  if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+  try {
+    const r = heartmulaPreviewRun(ds, req.query.run, res);
+    if (r !== undefined) res.json(heartmulaPreviewList(ds, r, r ? await heartmulaResolvedPreview(ds, r) : undefined));
+  } catch (err: any) { res.status(500).json({ error: err.message }); }
+});
+
+/** Body: HeartmulaPreviewRenderRequest. Renders (or retries) one take at the base (step 0) or a saved checkpoint.
+ *  Never while a job runs on the dataset: previews and training do not share the GPU. */
+router.post('/datasets/:id/heartmula-previews/render', async (req: Request, res: Response) => {
+  const ds = repo.getDataset(String(req.params.id));
+  if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+  try {
+    const b = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    if (typeof b.run !== 'string' || !b.run.trim()) { res.status(400).json({ error: 'HeartMuLa preview render needs a run' }); return; }
+    const r = heartmulaPreviewRun(ds, b.run, res);
+    if (!r) return;
+    const step = Number(b.step);
+    if (!Number.isSafeInteger(step) || (step !== 0 && !heartmulaCheckpointSteps(r.dir).includes(step))) {
+      res.status(400).json({ error: 'That run has no saved checkpoint at that step' }); return;
+    }
+    let settings, source;
+    try {
+      const run = await ensureHeartmulaRunPreview(ds, r);
+      settings = resolveHeartmulaPreviewSettings(b.settings, run.settings);
+      // A take's own tags or lyrics replace the run's, and say so.
+      const given = (b.settings && typeof b.settings === 'object' ? b.settings : {}) as Record<string, unknown>;
+      source = { ...run.source, ...(typeof given.tags === 'string' && given.tags.trim() && given.tags !== run.settings.tags ?{ tags: 'override' as const } : {}),
+        ...(typeof given.lyrics === 'string' && given.lyrics.trim() && given.lyrics !== run.settings.lyrics ?{ lyrics: 'override' as const } : {}) };
+    } catch (err: any) { res.status(400).json({ error: err.message }); return; }
+    if (hasActivePipeline()) { res.status(409).json({ error: 'A pipeline is queued or running; previews wait until it ends.' }); return; }
+    if (isEngineSuspended() || !engineReady) { res.status(503).json({ error: 'The engine is not running; previews need it up' }); return; }
+    // One GPU owner for every dataset: refused while any trainer is queued or running, or another preview holds the GPU.
+    if (!queue.reserveGpuForPreview()) { res.status(409).json({ error: 'The GPU is busy with a training job or another preview; previews wait until it ends.' }); return; }
+    await queue.runReservedPreview(() => runOnGpuLane(async () => {
+      await renderHeartmulaPreview({ runDir: r.dir, runId: r.id, step, kind: heartmulaPreviewKind(step, r.record.recipe.steps), settings, source,
+        base: { variant: r.record.recipe.variant ?? '3B', quant: r.record.recipe.quant ?? 'F16' } });
+    }, { label: 'heartmula checkpoint preview', family: 'heartmula' }));
+    res.json(heartmulaPreviewList(ds, r, await heartmulaResolvedPreview(ds, r)));
+  } catch (err: any) { res.status(500).json({ error: err.message }); }
+});
+
+router.get('/datasets/:id/heartmula-previews/audio', (req: Request, res: Response) => {
+  const ds = repo.getDataset(String(req.params.id));
+  if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+  try {
+    if (typeof req.query.run !== 'string' || !req.query.run.trim()) { res.status(400).json({ error: 'HeartMuLa preview audio needs a run' }); return; }
+    const r = heartmulaPreviewRun(ds, req.query.run, res);
+    if (!r) return;
+    const file = typeof req.query.file === 'string' ? heartmulaPreviewAudioPath(r.dir, req.query.file) : null;
+    if (!file) { res.status(404).json({ error: 'Preview audio not found' }); return; }
+    res.type('audio/wav').sendFile(file, { dotfiles: 'allow' }); // validated above; a data folder may sit under a dot directory
+  } catch (err: any) { res.status(500).json({ error: err.message }); }
+});
+
 router.post('/datasets/:id/train-dit', async (req: Request, res: Response) => {
   try {
     // ── 1. dataset / job / binary ────────────────────────────────────────
@@ -6080,7 +6774,7 @@ router.post('/datasets/:id/train-dit', async (req: Request, res: Response) => {
       return;
     }
     // Same rule for the MUL_MAT activation-gradient formulation: refused, not
-    // coerced. Default is 'mm' (engine/patches/mm-backward.patch), not
+    // coerced. Default is 'mm' (HOT-ggml mm-backward), not
     // ace-train's own 'outprod'.
     if (body.optimizer !== undefined && body.optimizer !== 'adamw' && body.optimizer !== 'muon'
         && body.optimizer !== 'prodigy') {

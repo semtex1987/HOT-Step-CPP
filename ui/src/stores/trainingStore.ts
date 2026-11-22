@@ -7,6 +7,18 @@
 
 import { create } from 'zustand';
 import * as trainingApi from '../services/trainingApi';
+import type { HeartmulaPrepareRequest, HeartmulaTrainRequest } from '../../../server/src/contracts/heartmulaTraining';
+import * as preparationApi from '../services/trainingPreparationApi';
+import type { Yue2PreparationPayload } from '../services/trainingPreparationApi';
+import { snapshotFor, type TrainingWorkerRef } from '../services/trainingOperations';
+import { queryClient } from '../queries/client';
+import { ACTIVE_POLL_MS } from '../queries/contract';
+import { resourceKey } from '../queries/keys';
+import { queryManager } from '../queries/invalidation';
+import { keysPlan, writeAndInvalidate } from '../queries/writes';
+import { cancelWorkerReads, TD, trainingQueries as tq, workerReads } from '../queries/training-data/queries';
+import { runQueries } from '../queries/training-runs/queries';
+import { TRAINING_RECIPE_VERSION } from '../../../server/src/contracts/trainingRecipes';
 import { computeTrainingEta, type TrainingEta } from '../utils/trainingEta';
 import type {
   AuditionOptions,
@@ -15,6 +27,7 @@ import type {
   CaptionOptions,
   CreateDatasetInput,
   GeniusOptions,
+  NormaliseLyricsOptions,
   LabelOptions,
   PatchDatasetInput,
   PatchSampleInput,
@@ -23,6 +36,7 @@ import type {
   PreprocessOptions,
   PreprocessStatus,
   StartPipelineInput,
+  TrainingTarget,
   TrainDitEpoch,
   TrainDitOptions,
   TrainDitStatus,
@@ -32,6 +46,7 @@ import type {
   TrainingCapabilities,
   TrainingDatasetDetail,
   TrainingDatasetSummary,
+  TrainingJobKind,
   TrainingJobSummary,
   TrainingPreview,
   TrainingSample,
@@ -42,19 +57,10 @@ import type {
  *  URL needs, and it lives on the event rather than on the preview. */
 export type TrainingPreviewRow = TrainingPreview & { run: string };
 
-/** The seven YuE2 stages, in the fixed order the chain runs them. Index + 1 is
- *  the stage NUMBER the UI shows and `yue2RunAllStage` carries. `sheet` sits
- *  between codes and stems: it is independent of both (SheetSage2 reads a
- *  source's own audio, not its codes or cursor spans) so its position here is
- *  ordering convenience, not a dependency. */
+/** Stage selection and display order for the server-owned YuE2 operation. */
 export const YUE2_STAGES = ['latents', 'codes', 'sheet', 'stems', 'align', 'nar', 'ar'] as const;
 export type Yue2StageKey = typeof YUE2_STAGES[number];
-/** Which stages a run is allowed to perform. A stage that is off is not
- *  merely skipped when already done — it is never started, even if its output
- *  is missing, which is what makes "just re-train the AR half" expressible.
- *  The chain does NOT reorder or infer dependencies: unticking a stage a later
- *  one needs is a real way to make that later stage fail, and the wizard says
- *  so rather than silently ticking it back on. */
+/** A stage that is off is never started, even if its output is missing. */
 export type Yue2StageSet = Record<Yue2StageKey, boolean>;
 export const YUE2_ALL_STAGES: Yue2StageSet =
   { latents: true, codes: true, sheet: true, stems: true, align: true, nar: true, ar: true };
@@ -117,6 +123,8 @@ let trainLmSeq = 0;
 // Same two devices for train-dit.
 let lastTrainDitQuery: { variantKey?: string; adapterName?: string } | undefined;
 let trainDitSeq = 0;
+// Bumped by every open and close: only the newest one may set the selection.
+let openSeq = 0;
 // The `vram` metric carries crop/layers exactly ONCE, before the first step, and
 // `trainDitLast` does not exist yet at that point — creating it there would put a
 // fabricated 0.0000 loss on the metric strip. Park them here instead and fold them
@@ -202,11 +210,14 @@ interface TrainingState {
   sampleOrder: string[];                          // display order (relPath asc)
 
   // job
-  activeJob: TrainingJobSummary | null;
+  /** The selected job's id. The job summary itself has one owner: the Query
+   *  cache entry `trainingQueries.job(worker, id)`, fed by the one projection
+   *  mounted in TrainingStudio. */
+  activeJobId: string | null;
   jobLog: Array<{ level: string; message: string; ts: number }>;   // capped at 200
   /** YuE2 "Perform all stages": true from the click until the chain stops,
    *  either because every stage is done/skipped or because one failed. Not
-   *  persisted — a hard reload loses it, same as `activeJob`. */
+   *  persisted — a hard reload loses it, same as `activeJobId`. */
   /** Datasets ticked for a server-side YuE2 batch, waiting for the user to
    *  configure the recipe on the training card and press Start. */
   yue2BatchDraft: string[] | null;
@@ -364,6 +375,7 @@ interface TrainingState {
   setOpenSampleId(sampleId: string | null): void;
   startLabel(opts: LabelOptions): Promise<void>;
   startGenius(opts: GeniusOptions): Promise<void>;
+  startNormaliseLyrics(opts: NormaliseLyricsOptions): Promise<void>;
   startCaption(opts: CaptionOptions): Promise<void>;
   startYue2Caption(opts: { sampleIds?: string[]; provider?: string; model?: string }): Promise<void>;
   startBuild(outputPath?: string): Promise<void>;
@@ -372,8 +384,15 @@ interface TrainingState {
   deletePreprocessVariant(variantKey: string): Promise<void>;
   loadTrainLmStatus(q?: { variantKey?: string; adapterName?: string; lmSize?: LmSize }): Promise<void>;
   startTrainLm(opts: TrainLmOptions): Promise<void>;
+  startSa3Train(opts: trainingApi.StartSa3TrainingRequest): Promise<void>;
+  /** HeartMuLa: audio -> HeartCodec codes + prompt ids. */
+  startHeartmulaPrepare(opts?: HeartmulaPrepareRequest): Promise<void>;
+  /** HeartMuLa: a new backbone-LoRA run, or `resumeRun` to continue one. */
+  startHeartmulaTrain(opts: HeartmulaTrainRequest): Promise<void>;
+  /** HeartMuLa: checkpoint the running trainer and stop; the run stays resumable. */
+  requestHeartmulaCheckpoint(run: string): Promise<void>;
   /** MiniMax-Music3: audio -> RVQ codes. */
-  startMm3Codes(opts?: { launder?: boolean }): Promise<void>;
+  startMm3Codes(opts?: trainingApi.Mm3CodesRequest): Promise<void>;
   /** MiniMax-Music3: codes + captions -> an LM LoRA. */
   startMm3TrainLm(opts: trainingApi.Mm3TrainLmRequest): Promise<void>;
   /** MiniMax-Music3: carry on training into an existing run directory. Same
@@ -399,35 +418,24 @@ interface TrainingState {
    *  server's advisory warnings about a partial cache — the run has already
    *  started, so they are for the card to show, not to act on. */
   startYue2ArTrain(opts?: trainingApi.Yue2ArTrainRequest): Promise<string[]>;
-  /** YuE2 "Perform all stages": runs 1 latent cache, 2 codes, 3 lead sheets,
-   *  4 vocal stems, 5 lyric cursor spans, 6 NAR LoRA training, 7 AR LoRA
-   *  training in order, skipping any stage already complete. Stops the chain
-   *  the moment a stage ends in anything but 'done' — the failed job's own
-   *  error is left on `error`, there is no separate retry-from-here. Lives
-   *  here rather than in server/src/services/training/pipelineRunner.ts,
-   *  which is the ACE batch-import orchestrator hardcoded to a different
-   *  stage union: this chain survives SPA navigation (it is Zustand state)
-   *  but not a hard reload (nothing here is persisted). */
+  /** Start the durable Node-owned YuE2 stage chain and project its status. */
   runYue2AllStages(datasetId: string, trigger: string, stages?: Yue2StageSet): Promise<void>;
-  /** YuE2 Joint Training "Perform all stages": the same preparation chain as
-   *  the legacy stages 1-5 (latent cache, codes, lead sheets, plus vocal
-   *  stems and lyric alignment while lyric timing is enabled), skipping what
-   *  is already complete, then hands off to `startTraining` — the card's own
-   *  start, which builds the request from the form the user configured (the
-   *  form belongs to the card, not to this chain). A returned jobId is
-   *  adopted into `activeJob` and polled like every other stage. */
-  runYue2JointStages(
-    datasetId: string,
-    lyricTiming: boolean,
-    startTraining: (() => Promise<string | null>) | null,
-  ): Promise<void>;
+  /** Start durable joint preparation. With `jointOverrides` (the card's
+   *  captured form) the server chain ends in joint training from that
+   *  snapshot; without them it only prepares. */
+  runYue2JointStages(datasetId: string, lyricTiming: boolean, jointOverrides?: Record<string, unknown>): Promise<void>;
   loadTrainDitStatus(q?: { variantKey?: string; adapterName?: string }): Promise<void>;
   startTrainDit(opts: TrainDitOptions): Promise<void>;
   loadAuditions(): Promise<void>;
   startAudition(opts: AuditionOptions): Promise<void>;
   auditionSample(sampleId: string): Promise<void>;
   cancelJob(): Promise<void>;
-  applyStreamEvent(ev: TrainingStreamEvent): void;   // called by useTrainingStream
+  /** Post-job refresh, called once per terminal job by the projection
+   *  (replayed terminal frames dedupe on the job id). */
+  jobTerminal(jobId: string): void;
+  /** Store-owned stream reducers: samples, log, previews and metrics. Job
+   *  frames belong to the projection's cache entry, not here. */
+  applyStreamEvent(ev: TrainingStreamEvent): void;
   loadPipelines(): Promise<void>;
   setYue2BatchDraft(ids: string[] | null): void;
   setYue2BatchFollow(follow: boolean): void;
@@ -435,6 +443,8 @@ interface TrainingState {
   setTrainingWorker(name: string | null): Promise<void>;
   loadYue2Batches(): Promise<void>;
   startYue2Batch(input: { datasetIds: string[]; lyricTiming: boolean; clearCache?: boolean; recipe: Partial<trainingApi.Yue2JointTrainRequest> }): Promise<trainingApi.Yue2BatchSummary>;
+  /** MM3: the same server-side queue, one recipe for every ticked dataset. */
+  startMm3Batch(datasetIds: string[], recipe: trainingApi.Mm3TrainLmRequest, clearCache?: boolean): Promise<trainingApi.Yue2BatchSummary>;
   pauseYue2Batch(id: string): Promise<void>;
   resumeYue2Batch(id: string): Promise<void>;
   cancelYue2Batch(id: string): Promise<void>;
@@ -470,7 +480,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   samplesById: {},
   sampleOrder: [],
 
-  activeJob: null,
+  activeJobId: null,
   jobLog: [],
   yue2BatchDraft: null,
   yue2Batches: [],
@@ -532,81 +542,68 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   setRefineNarJob: (refineNarJob) => set({ refineNarJob }),
   setStep: (step) => set({ step }),
 
-  closeDataset: () => set({
-    selectedDatasetId: null,
-    detail: null,
-    samplesById: {},
-    sampleOrder: [],
-    activeJob: null,
-    jobLog: [],
-    // Variant cards are per-dataset; keeping them would attribute one dataset's
-    // caches to the next one opened.
-    preprocessStatus: null,
-    preprocessLoading: false,
-    // Same reasoning: the adapter dir is keyed on the dataset slug, so B would
-    // otherwise render A's trained-adapter card.
-    trainLmStatus: null,
-    trainLmLoading: false,
-    trainLmEpochs: [],
-    trainLmLast: null,
-    mm3Live: null,
-    yue2Live: null,
-    yue2ArLive: null,
-    yue2ArEvalSeries: [],
-    trainEvalSeries: [],
-    trainLmSkippedLong: 0,
-    trainLmVram: null,
-    trainDitStatus: null,
-    trainDitLoading: false,
-    trainDitEpochs: [],
-    trainDitLast: null,
-    ...blankTrainSeries(),
-    // Previews are per-dataset (and their URLs point at that dataset's files),
-    // so carrying them over would attribute A's auditions to B.
-    auditions: [],
-    auditionRunning: false,
-    auditionError: null,
-    samplePreviews: {},
-    samplePreviewSources: {},
-    samplePreviewPending: {},
-    samplePreviewErrors: {},
-    selectedSampleIds: new Set<string>(),
-    openSampleId: null,
-    pendingEdits: {},
-    savingSampleIds: new Set<string>(),
-    saveError: null,
-    // Leaving a dataset must not carry its error back to the list, where
-    // TrainingStudio would read it as a fatal load failure.
-    error: null,
-    step: 'label',
-  }),
+  closeDataset: () => {
+    ++openSeq;
+    set({
+      selectedDatasetId: null,
+      detail: null,
+      samplesById: {},
+      sampleOrder: [],
+      activeJobId: null,
+      jobLog: [],
+      // Variant cards, adapter cards and previews are per-dataset; keeping them
+      // would attribute one dataset's caches and runs to the next one opened.
+      ...blankDatasetRuns(),
+      selectedSampleIds: new Set<string>(),
+      openSampleId: null,
+      pendingEdits: {},
+      savingSampleIds: new Set<string>(),
+      saveError: null,
+      // Leaving a dataset must not carry its error back to the list, where
+      // TrainingStudio would read it as a fatal load failure.
+      error: null,
+      step: 'label',
+    });
+  },
 
   loadCapabilities: async () => {
+    const worker = get().trainingWorker;
     try {
-      const capabilities = await trainingApi.getCapabilities();
-      set({ capabilities });
+      // Cached for staleTime: every panel asks on mount, and they share one read.
+      const capabilities = await queryClient.query(tq.capabilities(worker));
+      if (get().trainingWorker === worker) set({ capabilities });
     } catch (err) {
       // Capabilities are advisory — a failure must never blank the studio.
+      if (get().trainingWorker !== worker) return;
       console.warn('[Training] capabilities failed:', errMessage(err));
       set({ capabilities: null });
     }
   },
 
   loadDatasets: async () => {
+    const worker = get().trainingWorker;
     set({ loading: true, error: null });
     try {
-      const datasets = await trainingApi.listDatasets();
-      set({ datasets, loading: false });
+      const datasets = await queryClient.query(tq.datasets(worker));
+      // A list read for the worker the studio just left belongs to that
+      // worker's cache entry, never to this one's store.
+      if (get().trainingWorker === worker) set({ datasets, loading: false });
     } catch (err) {
-      set({ error: errMessage(err), loading: false });
+      if (get().trainingWorker === worker) set({ error: errMessage(err), loading: false });
     }
   },
 
   openDataset: async (id) => {
+    const worker = get().trainingWorker;
+    const seq = ++openSeq;
+    // The newest open (or a close) owns the selection; an older read that
+    // answers late must not put its dataset back on screen.
+    const superseded = () => seq !== openSeq || get().trainingWorker !== worker;
     const isSwitch = get().selectedDatasetId !== id;
     set({ loading: true, error: null });
     try {
-      const detail = await trainingApi.getDataset(id);
+      const detail = await queryClient.query(tq.dataset(worker, id));
+      if (superseded()) return;
       const { byId, order } = indexSamples(detail.samples);
       set({
         detail,
@@ -620,52 +617,43 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
               selectedSampleIds: new Set<string>(),
               openSampleId: null,
               pendingEdits: {},
+              // A save still in flight belongs to the dataset being left.
+              savingSampleIds: new Set<string>(),
+              saveError: null,
               jobLog: [],
               // Per-dataset, exactly like closeDataset. The Preprocess panel's
               // own picker calls openDataset(), so without this A's variant
               // cards stay rendered under B — and Delete would then post B's id
               // with A's variantKey (identical keys across datasets, since the
               // key is just the DiT base name) and rm -rf the wrong cache.
-              preprocessStatus: null,
-              preprocessLoading: false,
-              trainLmStatus: null,
-              trainLmLoading: false,
-              trainLmEpochs: [],
-              trainLmLast: null,
-              mm3Live: null,
-              yue2Live: null,
-              yue2ArLive: null,
-              yue2ArEvalSeries: [],
-              trainEvalSeries: [],
-              trainLmSkippedLong: 0,
-              trainLmVram: null,
-              trainDitStatus: null,
-              trainDitLoading: false,
-              trainDitEpochs: [],
-              trainDitLast: null,
-              ...blankTrainSeries(),
-              auditions: [],
-              auditionRunning: false,
-              auditionError: null,
-              samplePreviews: {},
-              samplePreviewSources: {},
-              samplePreviewPending: {},
-              samplePreviewErrors: {},
+              ...blankDatasetRuns(),
             }
           : {}),
       });
       if (detail.activeJobId) {
-        try { set({ activeJob: await trainingApi.getJob(detail.activeJobId) }); } catch { /* job may have just ended */ }
+        try {
+          await queryClient.query(tq.job(worker, detail.activeJobId));
+          if (!superseded()) set({ activeJobId: detail.activeJobId });
+        } catch {
+          // Job may have just ended. On a switch, clear the old dataset's id so
+          // its stream events don't leak into this dataset's projection.
+          if (!superseded() && isSwitch) set({ activeJobId: null });
+        }
       } else if (isSwitch) {
-        set({ activeJob: null });
+        set({ activeJobId: null });
       }
     } catch (err) {
-      set({ error: errMessage(err), loading: false });
+      if (!superseded()) set({ error: errMessage(err), loading: false });
     }
   },
 
   createDataset: async (input) => {
-    const detail = await trainingApi.createDataset(input);
+    const worker = get().trainingWorker;
+    const detail = await writeAndInvalidate(queryClient, () => trainingApi.createDataset(input, { worker }),
+      keysPlan(resourceKey(TD.datasets, { worker })));
+    queryClient.setQueryData(tq.dataset(worker, detail.id).queryKey, detail);
+    if (get().trainingWorker !== worker) return detail.id;
+    ++openSeq;
     const { byId, order } = indexSamples(detail.samples);
     set({
       detail,
@@ -677,43 +665,56 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
       openSampleId: null,
       pendingEdits: {},
       jobLog: [],
-      activeJob: null,
+      activeJobId: null,
     });
     await get().loadDatasets();
     return detail.id;
   },
 
   patchDataset: async (patch) => {
-    const id = get().selectedDatasetId;
+    const { trainingWorker: worker, selectedDatasetId: id } = get();
     if (!id) return;
     try {
-      const summary = await trainingApi.patchDataset(id, patch);
+      const summary = await writeAndInvalidate(queryClient, () => trainingApi.patchDataset(id, patch, { worker }),
+        keysPlan(resourceKey(TD.dataset, { worker }, id), resourceKey(TD.datasets, { worker })));
+      // The cache is updated for the scope the rename was made in, whatever
+      // is selected now; the store only while it still shows that worker.
+      queryClient.setQueryData(tq.dataset(worker, id).queryKey, d => d && { ...d, ...summary });
+      queryClient.setQueryData(tq.datasets(worker).queryKey, list => list?.map(d => (d.id === id ? { ...d, ...summary } : d)));
+      if (get().trainingWorker !== worker) return;
       const detail = get().detail;
       set({
-        detail: detail ? { ...detail, ...summary } : detail,
+        detail: detail && detail.id === id ? { ...detail, ...summary } : detail,
         datasets: get().datasets.map(d => (d.id === id ? { ...d, ...summary } : d)),
       });
     } catch (err) {
-      set({ error: errMessage(err) });
+      if (isCurrent(get, worker, id)) set({ error: errMessage(err) });
     }
   },
 
   deleteDataset: async (id) => {
-    await trainingApi.deleteDataset(id);
+    const worker = get().trainingWorker;
+    await writeAndInvalidate(queryClient, () => trainingApi.deleteDataset(id, { worker }),
+      keysPlan(resourceKey(TD.datasets, { worker })));
+    queryClient.removeQueries({ queryKey: resourceKey(TD.dataset, { worker }, id) });
+    if (get().trainingWorker !== worker) return;
     if (get().selectedDatasetId === id) get().closeDataset();
     await get().loadDatasets();
   },
 
   rescan: async () => {
-    const id = get().selectedDatasetId;
+    const { trainingWorker: worker, selectedDatasetId: id } = get();
     if (!id) return;
     set({ loading: true, error: null });
     try {
-      const detail = await trainingApi.rescanDataset(id);
+      const detail = await writeAndInvalidate(queryClient, () => trainingApi.rescanDataset(id, { worker }),
+        keysPlan(resourceKey(TD.datasets, { worker })));
+      queryClient.setQueryData(tq.dataset(worker, id).queryKey, detail);
+      if (!isCurrent(get, worker, id)) { set({ loading: false }); return; }
       const { byId, order } = indexSamples(detail.samples);
       set({ detail, samplesById: byId, sampleOrder: order, loading: false });
     } catch (err) {
-      set({ error: errMessage(err), loading: false });
+      set(isCurrent(get, worker, id) ? { error: errMessage(err), loading: false } : { loading: false });
     }
   },
 
@@ -741,7 +742,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   },
 
   toggleExcluded: async (sampleId, excluded) => {
-    const id = get().selectedDatasetId;
+    const { trainingWorker: worker, selectedDatasetId: id } = get();
     const sample = get().samplesById[sampleId];
     if (!id || !sample) return;
 
@@ -750,11 +751,14 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     // allows an exclude-only change on a missing file. Route it there.
     if (sample.fileMissing) {
       try {
-        const result = await trainingApi.bulkSetSamples(id, [sampleId], { excluded });
+        const result = await writeAndInvalidate(queryClient, () => trainingApi.bulkSetSamples(id, [sampleId], { excluded }, { worker }),
+          keysPlan(resourceKey(TD.dataset, { worker }, id)));
         if (result.failed.length > 0) throw new Error(result.failed[0].error);
+        cacheSample(worker, id, { ...sample, excluded });
+        if (!isCurrent(get, worker, id)) return;
         set({ samplesById: { ...get().samplesById, [sampleId]: { ...sample, excluded } }, saveError: null });
       } catch (err) {
-        set({ saveError: { sampleId, message: errMessage(err) } });
+        if (isCurrent(get, worker, id)) set({ saveError: { sampleId, message: errMessage(err) } });
       }
       return;
     }
@@ -786,14 +790,15 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   clearSaveError: () => set({ saveError: null }),
 
   bulkSet: async (bulk) => {
-    const id = get().selectedDatasetId;
+    const { trainingWorker: worker, selectedDatasetId: id } = get();
     const ids = Array.from(get().selectedSampleIds);
     if (!id || ids.length === 0) return;
     try {
-      await trainingApi.bulkSetSamples(id, ids, bulk);
-      await get().openDataset(id);
+      await writeAndInvalidate(queryClient, () => trainingApi.bulkSetSamples(id, ids, bulk, { worker }),
+        keysPlan(resourceKey(TD.dataset, { worker }, id)));
+      if (isCurrent(get, worker, id)) await get().openDataset(id);
     } catch (err) {
-      set({ saveError: { sampleId: '', message: errMessage(err) } });
+      if (isCurrent(get, worker, id)) set({ saveError: { sampleId: '', message: errMessage(err) } });
     }
   },
 
@@ -808,112 +813,50 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   clearSelection: () => set({ selectedSampleIds: new Set<string>() }),
   setOpenSampleId: (sampleId) => set({ openSampleId: sampleId }),
 
-  startLabel: async (opts) => {
-    const id = get().selectedDatasetId;
-    if (!id) return;
-    try {
-      const { jobId } = await trainingApi.startLabel(id, opts);
-      set({ jobLog: [], error: null });
-      await adoptJob(set, get, jobId);
-    } catch (err) {
-      set({ error: errMessage(err) });
-    }
-  },
-
-  startGenius: async (opts) => {
-    const id = get().selectedDatasetId;
-    if (!id) return;
-    try {
-      const { jobId } = await trainingApi.startGenius(id, opts);
-      set({ jobLog: [], error: null });
-      await adoptJob(set, get, jobId);
-    } catch (err) {
-      set({ error: errMessage(err) });
-    }
-  },
-
-  startCaption: async (opts) => {
-    const id = get().selectedDatasetId;
-    if (!id) return;
-    try {
-      const { jobId } = await trainingApi.startCaption(id, opts);
-      set({ jobLog: [], error: null });
-      await adoptJob(set, get, jobId);
-    } catch (err) {
-      set({ error: errMessage(err) });
-    }
-  },
-
-  startYue2Caption: async (opts) => {
-    const id = get().selectedDatasetId;
-    if (!id) return;
-    try {
-      const { jobId } = await trainingApi.startYue2Caption(id, opts);
-      set({ jobLog: [], error: null });
-      await adoptJob(set, get, jobId);
-    } catch (err) {
-      set({ error: errMessage(err) });
-    }
-  },
-
-  startBuild: async (outputPath) => {
-    const id = get().selectedDatasetId;
-    if (!id) return;
-    try {
-      const { jobId } = await trainingApi.startBuild(id, outputPath);
-      set({ jobLog: [], error: null });
-      await adoptJob(set, get, jobId);
-    } catch (err) {
-      set({ error: errMessage(err) });
-    }
-  },
+  startLabel: async (opts) => { await startJob(set, get, (id, t) => trainingApi.startLabel(id, opts, t)); },
+  startGenius: async (opts) => { await startJob(set, get, (id, t) => trainingApi.startGenius(id, opts, t)); },
+  startNormaliseLyrics: async (opts) => { await startJob(set, get, (id, t) => trainingApi.startNormaliseLyrics(id, opts, t)); },
+  startCaption: async (opts) => { await startJob(set, get, (id, t) => trainingApi.startCaption(id, opts, t)); },
+  startYue2Caption: async (opts) => { await startJob(set, get, (id, t) => trainingApi.startYue2Caption(id, opts, t)); },
+  startBuild: async (outputPath) => { await startJob(set, get, (id, t) => trainingApi.startBuild(id, outputPath, t)); },
 
   loadPreprocessStatus: async () => {
-    const id = get().selectedDatasetId;
+    const { trainingWorker: worker, selectedDatasetId: id } = get();
     if (!id) { set({ preprocessStatus: null }); return; }
     set({ preprocessLoading: true });
     try {
-      const preprocessStatus = await trainingApi.getPreprocessStatus(id);
+      const preprocessStatus = await queryClient.query(tq.preprocessStatus(worker, id));
       // A slow request must not overwrite a newer dataset's status — but it must
       // still clear the spinner, or a stale response landing last leaves it
       // spinning forever next to the "Tensor caches" heading.
-      if (get().selectedDatasetId !== id) { set({ preprocessLoading: false }); return; }
+      if (!isCurrent(get, worker, id)) { set({ preprocessLoading: false }); return; }
       set({ preprocessStatus, preprocessLoading: false });
     } catch (err) {
       // Advisory — a failed status read must never blank the panel's controls,
       // but it must not leave ANOTHER dataset's cards on screen either.
       console.warn('[Training] preprocess status failed:', errMessage(err));
-      if (get().selectedDatasetId === id) set({ preprocessStatus: null, preprocessLoading: false });
-      else set({ preprocessLoading: false });
+      set(isCurrent(get, worker, id) ? { preprocessStatus: null, preprocessLoading: false } : { preprocessLoading: false });
     }
   },
 
-  startPreprocess: async (opts) => {
-    const id = get().selectedDatasetId;
-    if (!id) return;
-    try {
-      const { jobId } = await trainingApi.startPreprocess(id, opts);
-      set({ jobLog: [], error: null });
-      await adoptJob(set, get, jobId);
-    } catch (err) {
-      set({ error: errMessage(err) });
-    }
-  },
+  startPreprocess: async (opts) => { await startJob(set, get, (id, t) => trainingApi.startPreprocess(id, opts, t)); },
 
   deletePreprocessVariant: async (variantKey) => {
-    const id = get().selectedDatasetId;
+    const { trainingWorker: worker, selectedDatasetId: id } = get();
     if (!id) return;
     try {
-      await trainingApi.deletePreprocessVariant(id, variantKey);
+      await writeAndInvalidate(queryClient, () => trainingApi.deletePreprocessVariant(id, variantKey, { worker }),
+        keysPlan(resourceKey(TD.preprocessStatus, { worker }, id)));
+      if (!isCurrent(get, worker, id)) return;
       set({ error: null });
       await get().loadPreprocessStatus();
     } catch (err) {
-      set({ error: errMessage(err) });
+      if (isCurrent(get, worker, id)) set({ error: errMessage(err) });
     }
   },
 
   loadTrainLmStatus: async (q) => {
-    const id = get().selectedDatasetId;
+    const { trainingWorker: worker, selectedDatasetId: id } = get();
     if (!id) { set({ trainLmStatus: null }); return; }
     // No argument = "refresh whatever the panel last asked for" (see
     // lastTrainLmQuery), not "read the 0.6B/<slug> directory".
@@ -922,221 +865,123 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     const seq = ++trainLmSeq;
     set({ trainLmLoading: true });
     try {
-      const trainLmStatus = await trainingApi.getTrainLmStatus(id, query);
+      const trainLmStatus = await queryClient.query(tq.trainLmStatus(worker, id, query));
       // A superseded request must not win: a newer one is in flight and owns the
       // spinner. A slow request must not overwrite a newer dataset's status, but
       // it must still clear the spinner — same rule as loadPreprocessStatus.
       if (seq !== trainLmSeq) return;
-      if (get().selectedDatasetId !== id) { set({ trainLmLoading: false }); return; }
+      if (!isCurrent(get, worker, id)) { set({ trainLmLoading: false }); return; }
       set({ trainLmStatus, trainLmLoading: false });
     } catch (err) {
       // Advisory: a failed status read must never blank the panel's controls.
       console.warn('[Training] train-lm status failed:', errMessage(err));
       if (seq !== trainLmSeq) return;
-      if (get().selectedDatasetId === id) set({ trainLmStatus: null, trainLmLoading: false });
-      else set({ trainLmLoading: false });
+      set(isCurrent(get, worker, id) ? { trainLmStatus: null, trainLmLoading: false } : { trainLmLoading: false });
     }
   },
 
-  startMm3Codes: async (opts?: { launder?: boolean }) => {
-    const id = get().selectedDatasetId;
+  startSa3Train: async (opts) => {
+    await startJob(set, get, (id, target) => trainingApi.startSa3Training(id, opts, target), () => ({
+      ...blankTrainSeries(), trainMaxEpochs: 0, trainTargetLoss: 0,
+    }));
+  },
+
+  startHeartmulaPrepare: async (opts) => {
+    await startJob(set, get, (id, target) => trainingApi.startHeartmulaPrepare(id, opts, target));
+  },
+
+  startHeartmulaTrain: async (opts) => {
+    await startJob(set, get, (id, target) => trainingApi.startHeartmulaTraining(id, opts, target), () => ({
+      ...blankTrainSeries(), trainMaxEpochs: 0, trainTargetLoss: 0,
+    }));
+  },
+
+  requestHeartmulaCheckpoint: async (run) => {
+    const { trainingWorker: worker, selectedDatasetId: id } = get();
     if (!id) return;
-    try {
-      const { jobId } = await trainingApi.startMm3Codes(id, opts?.launder ? { launder: true } : {});
-      set({ jobLog: [], error: null });
-      await adoptJob(set, get, jobId);
-    } catch (err) {
-      set({ error: errMessage(err) });
-    }
+    try { await trainingApi.requestHeartmulaCheckpoint(id, { run }, { worker }); }
+    catch (err) { if (isCurrent(get, worker, id)) set({ error: errMessage(err) }); }
   },
 
+  startMm3Codes: async (opts?: trainingApi.Mm3CodesRequest) => {
+    await startJob(set, get, (id, t) => trainingApi.startMm3Codes(id, opts ?? {}, t));
+  },
+
+  // MM3 reports STEPS, not epochs, so the epoch series stays empty and the
+  // chart draws the step layer alone. blankTrainSeries() clears whatever a
+  // previous ACE run left behind. The target line is drawn immediately rather
+  // than waiting for the engine's own announcement, which arrives a model
+  // load later.
   startMm3TrainLm: async (opts) => {
-    const id = get().selectedDatasetId;
-    if (!id) return;
-    try {
-      const { jobId } = await trainingApi.startMm3TrainLm(id, opts);
-      // MM3 reports STEPS, not epochs, so the epoch series stays empty and the
-      // chart draws the step layer alone. blankTrainSeries() clears whatever a
-      // previous ACE run left behind.
-      set({ jobLog: [], error: null, ...blankTrainSeries(), trainMaxEpochs: 0,
-        // Drawn immediately rather than waiting for the engine's own
-        // announcement, which arrives a model load later.
-        trainTargetLoss: opts.stopMode === 'loss' ? (opts.targetLoss ?? 0) : 0 });
-      await adoptJob(set, get, jobId);
-    } catch (err) {
-      set({ error: errMessage(err) });
-    }
+    await startJob(set, get, (id, t) => trainingApi.startMm3TrainLm(id, opts, t), () => ({
+      ...blankTrainSeries(), trainMaxEpochs: 0,
+      trainTargetLoss: opts.stopMode === 'loss' ? (opts.targetLoss ?? 0) : 0 }));
   },
 
+  // The chart starts empty and refills from the resumed run's own step events,
+  // which carry on from where it left off — so the curve picks up at step N
+  // rather than redrawing the whole history.
   resumeMm3TrainLm: async (opts) => {
-    const id = get().selectedDatasetId;
-    if (!id) return;
-    try {
-      const { jobId } = await trainingApi.resumeMm3TrainLm(id, opts);
-      // The chart starts empty and refills from the resumed run's own step
-      // events, which carry on from where it left off — so the curve picks up
-      // at step N rather than redrawing the whole history.
-      set({ jobLog: [], error: null, ...blankTrainSeries(), trainMaxEpochs: 0,
-        trainTargetLoss: opts.stopMode === 'loss' ? (opts.targetLoss ?? 0) : 0 });
-      await adoptJob(set, get, jobId);
-    } catch (err) {
-      set({ error: errMessage(err) });
-    }
+    await startJob(set, get, (id, t) => trainingApi.resumeMm3TrainLm(id, opts, t), () => ({
+      ...blankTrainSeries(), trainMaxEpochs: 0,
+      trainTargetLoss: opts.stopMode === 'loss' ? (opts.targetLoss ?? 0) : 0 }));
   },
 
-  startYue2Preprocess: async (opts) => {
-    const id = get().selectedDatasetId;
-    if (!id) return;
-    try {
-      const { jobId } = await trainingApi.startYue2Preprocess(id, opts ?? {});
-      set({ jobLog: [], error: null });
-      await adoptJob(set, get, jobId);
-    } catch (err) {
-      set({ error: errMessage(err) });
-    }
-  },
+  startYue2Preprocess: async (opts) => { await startJob(set, get, (id, t) => trainingApi.startYue2Preprocess(id, opts ?? {}, t)); },
 
+  // Steps, not epochs — same as MM3 — so the epoch series stays empty and the
+  // chart draws the step layer alone. There is no target-loss mode in the YuE2
+  // trainer, so no target line is seeded.
   startYue2Train: async (opts) => {
-    const id = get().selectedDatasetId;
-    if (!id) return;
-    try {
-      const { jobId } = await trainingApi.startYue2Train(id, opts);
-      // Steps, not epochs — same as MM3 — so the epoch series stays empty and
-      // the chart draws the step layer alone. There is no target-loss mode in
-      // the YuE2 trainer, so no target line is seeded.
-      set({ jobLog: [], error: null, ...blankTrainSeries(), trainMaxEpochs: 0,
-        trainTargetLoss: 0, yue2Live: null });
-      await adoptJob(set, get, jobId);
-    } catch (err) {
-      set({ error: errMessage(err) });
-    }
+    await startJob(set, get, (id, t) => trainingApi.startYue2Train(id, opts, t), () => ({
+      ...blankTrainSeries(), trainMaxEpochs: 0, trainTargetLoss: 0, yue2Live: null }));
   },
 
-  startYue2Tokenize: async (opts) => {
-    const id = get().selectedDatasetId;
-    if (!id) return;
-    try {
-      const { jobId } = await trainingApi.startYue2Tokenize(id, opts ?? {});
-      set({ jobLog: [], error: null });
-      await adoptJob(set, get, jobId);
-    } catch (err) {
-      set({ error: errMessage(err) });
-    }
-  },
+  startYue2Tokenize: async (opts) => { await startJob(set, get, (id, t) => trainingApi.startYue2Tokenize(id, opts ?? {}, t)); },
+  startYue2Sheet: async (opts) => { await startJob(set, get, (id, t) => trainingApi.startYue2Sheet(id, opts ?? {}, t)); },
+  startYue2Stems: async (opts) => { await startJob(set, get, (id, t) => trainingApi.startYue2Stems(id, opts ?? {}, t)); },
+  startYue2Align: async (opts) => { await startJob(set, get, (id, t) => trainingApi.startYue2Align(id, opts ?? {}, t)); },
 
-  startYue2Sheet: async (opts) => {
-    const id = get().selectedDatasetId;
-    if (!id) return;
-    try {
-      const { jobId } = await trainingApi.startYue2Sheet(id, opts ?? {});
-      set({ jobLog: [], error: null });
-      await adoptJob(set, get, jobId);
-    } catch (err) {
-      set({ error: errMessage(err) });
-    }
-  },
-
-  startYue2Stems: async (opts) => {
-    const id = get().selectedDatasetId;
-    if (!id) return;
-    try {
-      const { jobId } = await trainingApi.startYue2Stems(id, opts ?? {});
-      set({ jobLog: [], error: null });
-      await adoptJob(set, get, jobId);
-    } catch (err) {
-      set({ error: errMessage(err) });
-    }
-  },
-
-  startYue2Align: async (opts) => {
-    const id = get().selectedDatasetId;
-    if (!id) return;
-    try {
-      const { jobId } = await trainingApi.startYue2Align(id, opts ?? {});
-      set({ jobLog: [], error: null });
-      await adoptJob(set, get, jobId);
-    } catch (err) {
-      set({ error: errMessage(err) });
-    }
-  },
-
+  // Same chart reset as startYue2Train.
   startYue2ArTrain: async (opts) => {
-    const id = get().selectedDatasetId;
-    if (!id) return [];
-    try {
-      const { jobId, warnings } = await trainingApi.startYue2ArTrain(id, opts ?? {});
-      // Steps, not epochs, so the epoch series stays empty and the chart draws
-      // the step layer alone. There is no target-loss mode in the YuE2 trainer,
-      // so no target line is seeded.
-      set({ jobLog: [], error: null, ...blankTrainSeries(), trainMaxEpochs: 0,
-        trainTargetLoss: 0, yue2ArLive: null, yue2ArEvalSeries: [] });
-      await adoptJob(set, get, jobId);
-      return warnings ?? [];
-    } catch (err) {
-      set({ error: errMessage(err) });
-      return [];
-    }
+    const res = await startJob(set, get, (id, t) => trainingApi.startYue2ArTrain(id, opts ?? {}, t), () => ({
+      ...blankTrainSeries(), trainMaxEpochs: 0, trainTargetLoss: 0, yue2ArLive: null, yue2ArEvalSeries: [] }));
+    return res?.warnings ?? [];
   },
 
   runYue2AllStages: async (datasetId, trigger, stages) => {
-    if (get().yue2RunAllActive) return;
-    const running = get().activeJob;
-    if (running && (running.status === 'queued' || running.status === 'running')) {
-      set({ error: 'A job is already running for this dataset — wait for it to finish first.' });
-      return;
-    }
-    set({ yue2RunAllActive: true, yue2RunAllStage: null, error: null });
-    try {
-      const result = await runYue2StageChain(
-        set, get, datasetId, trigger, stages ?? YUE2_ALL_STAGES,
-        n => set({ yue2RunAllStage: n }),
-      );
-      if (!result.ok) set({ error: result.error });
-    } finally {
-      set({ yue2RunAllActive: false, yue2RunAllStage: null });
-    }
+    const enabled = stages ?? YUE2_ALL_STAGES;
+    const selected = YUE2_STAGES.filter(stage => enabled[stage]);
+    await runPreparation(set, get, datasetId, () => ({
+      mode: selected.some(s => s === 'nar' || s === 'ar') ? 'train-after-preparation' : 'prepare-only',
+      stages: selected, trigger, lyricTiming: true,
+      recipes: {
+        ...(enabled.nar ? { nar: { version: TRAINING_RECIPE_VERSION, overrides: {} } } : {}),
+        ...(enabled.ar ? { ar: { version: TRAINING_RECIPE_VERSION, overrides: {} } } : {}),
+      },
+    }), selected.length > 0);
   },
 
-  runYue2JointStages: async (datasetId, lyricTiming, startTraining) => {
-    if (get().yue2RunAllActive) return;
-    const running = get().activeJob;
-    if (running && (running.status === 'queued' || running.status === 'running')) {
-      set({ error: 'A job is already running for this dataset — wait for it to finish first.' });
-      return;
-    }
-    set({ yue2RunAllActive: true, yue2RunAllStage: null, error: null });
-    try {
-      const result = await runYue2JointChain(
-        set, get, datasetId, lyricTiming,
-        n => set({ yue2RunAllStage: n }),
-        startTraining,
-      );
-      if (!result.ok) set({ error: result.error });
-    } finally {
-      set({ yue2RunAllActive: false, yue2RunAllStage: null });
-    }
+  runYue2JointStages: async (datasetId, lyricTiming, jointOverrides) => {
+    const stages: Yue2PreparationPayload['stages'] = lyricTiming
+      ? ['latents', 'codes', 'sheet', 'stems', 'align'] : ['latents', 'codes', 'sheet'];
+    if (jointOverrides) stages.push('joint');
+    await runPreparation(set, get, datasetId, () => ({
+      mode: jointOverrides ? 'train-after-preparation' : 'prepare-only', stages, trigger: '', lyricTiming,
+      recipes: jointOverrides ? { joint: { version: TRAINING_RECIPE_VERSION, overrides: jointOverrides } } : {},
+    }));
   },
 
+  // Seeded from the options the run actually started with; the engine's own
+  // `epochs` field confirms the cap on the first epoch metric.
   startTrainLm: async (opts) => {
-    const id = get().selectedDatasetId;
-    if (!id) return;
-    try {
-      const { jobId } = await trainingApi.startTrainLm(id, opts);
-      set({ jobLog: [], error: null, trainLmEpochs: [], trainLmLast: null, trainLmSkippedLong: 0,
-        trainLmVram: null,
-        // Seeded from the options the run actually started with; the engine's
-        // own `epochs` field confirms the cap on the first epoch metric.
-        ...blankTrainSeries(),
-        trainTargetLoss: opts.targetLoss ?? 0,
-        trainMaxEpochs: opts.epochs ?? 0 });
-      await adoptJob(set, get, jobId);
-    } catch (err) {
-      set({ error: errMessage(err) });
-    }
+    await startJob(set, get, (id, t) => trainingApi.startTrainLm(id, opts, t), () => ({
+      trainLmEpochs: [], trainLmLast: null, trainLmSkippedLong: 0, trainLmVram: null,
+      ...blankTrainSeries(), trainTargetLoss: opts.targetLoss ?? 0, trainMaxEpochs: opts.epochs ?? 0 }));
   },
 
   loadTrainDitStatus: async (q) => {
-    const id = get().selectedDatasetId;
+    const { trainingWorker: worker, selectedDatasetId: id } = get();
     if (!id) { set({ trainDitStatus: null }); return; }
     // No argument = "refresh whatever the panel last asked for", not "read the
     // <slug> directory" — same rule as loadTrainLmStatus.
@@ -1145,85 +990,71 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     const seq = ++trainDitSeq;
     set({ trainDitLoading: true });
     try {
-      const trainDitStatus = await trainingApi.getTrainDitStatus(id, query);
+      const trainDitStatus = await queryClient.query(tq.trainDitStatus(worker, id, query));
       if (seq !== trainDitSeq) return;
-      if (get().selectedDatasetId !== id) { set({ trainDitLoading: false }); return; }
+      if (!isCurrent(get, worker, id)) { set({ trainDitLoading: false }); return; }
       set({ trainDitStatus, trainDitLoading: false });
     } catch (err) {
       // Advisory: a failed status read must never blank the panel's controls.
       console.warn('[Training] train-dit status failed:', errMessage(err));
       if (seq !== trainDitSeq) return;
-      if (get().selectedDatasetId === id) set({ trainDitStatus: null, trainDitLoading: false });
-      else set({ trainDitLoading: false });
+      set(isCurrent(get, worker, id) ? { trainDitStatus: null, trainDitLoading: false } : { trainDitLoading: false });
     }
   },
 
   startTrainDit: async (opts) => {
-    const id = get().selectedDatasetId;
-    if (!id) return;
-    try {
-      const { jobId } = await trainingApi.startTrainDit(id, opts);
+    await startJob(set, get, (id, t) => trainingApi.startTrainDit(id, opts, t), () => {
       ditVram = { crop: 0, layers: 0 };
-      set({ jobLog: [], error: null, trainDitEpochs: [], trainDitLast: null,
-        ...blankTrainSeries(),
-        trainTargetLoss: opts.targetLoss ?? 0,
-        trainMaxEpochs: opts.epochs ?? 0 });
-      await adoptJob(set, get, jobId);
-    } catch (err) {
-      set({ error: errMessage(err) });
-    }
+      return { trainDitEpochs: [], trainDitLast: null, ...blankTrainSeries(),
+        trainTargetLoss: opts.targetLoss ?? 0, trainMaxEpochs: opts.epochs ?? 0 };
+    });
   },
 
   loadAuditions: async () => {
-    const id = get().selectedDatasetId;
+    const { trainingWorker: worker, selectedDatasetId: id } = get();
     if (!id) { set({ auditions: [] }); return; }
     try {
-      const res = await trainingApi.getAuditions(id);
+      const res = await queryClient.query(tq.auditions(worker, id));
       // A slow read must not attribute one dataset's previews to the next.
-      if (get().selectedDatasetId !== id) return;
+      if (!isCurrent(get, worker, id)) return;
       set({ auditions: res.previews });
     } catch (err) {
       // Advisory — the history list is not worth blanking the card for. The
       // route does not exist until the server workstream lands, and a 404 here
       // must leave the Run button perfectly usable.
       console.warn('[Training] audition list failed:', errMessage(err));
-      if (get().selectedDatasetId === id) set({ auditions: [] });
+      if (isCurrent(get, worker, id)) set({ auditions: [] });
     }
   },
 
+  // The audition's own errors belong on the audition card — `error` is the
+  // panel-wide banner and would outlive the card the user is looking at.
   startAudition: async (opts) => {
-    const id = get().selectedDatasetId;
-    if (!id) return;
+    if (!get().selectedDatasetId) return;
     set({ auditionRunning: true, auditionError: null });
     try {
-      const { jobId } = await trainingApi.startAudition(id, opts);
-      set({ jobLog: [], error: null });
-      await adoptJob(set, get, jobId);
-    } catch (err) {
-      // The audition's own errors belong on the audition card — `error` is the
-      // panel-wide banner and would outlive the card the user is looking at.
-      set({ auditionError: errMessage(err) });
+      await startJob(set, get, (id, t) => trainingApi.startAudition(id, opts, t), undefined, 'auditionError');
     } finally {
       set({ auditionRunning: false });
     }
   },
 
   auditionSample: async (sampleId) => {
-    const id = get().selectedDatasetId;
+    const { trainingWorker: worker, selectedDatasetId: id } = get();
     if (!id) return;
     set({
       samplePreviewPending: { ...get().samplePreviewPending, [sampleId]: true },
       samplePreviewErrors: { ...get().samplePreviewErrors, [sampleId]: '' },
     });
     try {
-      const res = await trainingApi.auditionSample(id, sampleId);
-      if (get().selectedDatasetId !== id) return;
+      const res = await trainingApi.auditionSample(id, sampleId, undefined, { worker });
+      if (!isCurrent(get, worker, id)) return;
       set({
         samplePreviews: { ...get().samplePreviews, [sampleId]: res.preview },
         samplePreviewSources: { ...get().samplePreviewSources, [sampleId]: res.source },
       });
     } catch (err) {
-      if (get().selectedDatasetId !== id) return;
+      if (!isCurrent(get, worker, id)) return;
       set({ samplePreviewErrors: { ...get().samplePreviewErrors, [sampleId]: errMessage(err) } });
     } finally {
       const pending = { ...get().samplePreviewPending };
@@ -1233,24 +1064,38 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   },
 
   cancelJob: async () => {
-    const job = get().activeJob;
+    const { trainingWorker: worker, activeJobId: jobId } = get();
+    if (!jobId) return;
+    const job = jobOf(get);
     if (!job) return;
     try {
-      await trainingApi.cancelJob(job.id);
-      set({ activeJob: { ...job, status: 'cancelled' } });
-      // That status change unmounts the EventSource, so the server's terminal
-      // `status` frame may never arrive — run the authoritative refresh here.
-      refreshAfterJob(get, job.id);
+      await writeAndInvalidate(queryClient, () => trainingApi.cancelJob(jobId, { worker }),
+        keysPlan(resourceKey(TD.job, { worker }, jobId)));
+      if (get().trainingWorker !== worker || get().activeJobId !== jobId) return;
+      // The status change can close the stream before the server's terminal
+      // frame lands, so write the terminal status and refresh here.
+      queryClient.setQueryData(tq.job(worker, jobId).queryKey,
+        { ...job, status: 'cancelled' as const });
+      refreshAfterJob(get, jobId);
     } catch (err) {
-      set({ error: errMessage(err) });
+      if (get().trainingWorker === worker) set({ error: errMessage(err) });
     }
   },
 
+  jobTerminal: (jobId) => { refreshAfterJob(get, jobId); },
+
   loadPipelines: async () => {
+    const worker = get().trainingWorker;
     set({ pipelinesLoading: true });
     try {
-      const pipelines = await trainingApi.listPipelines();
-      set({ pipelines, pipelinesLoading: false });
+      // Read by the Monitor's own interval poll: fresh for one poll period
+      // only, so a mount and a tick share a read but the poll never stalls.
+      const pipelines = await queryClient.query({ ...tq.pipelines(worker), staleTime: ACTIVE_POLL_MS });
+      // A stage that moved changed some dataset on this worker. Structural
+      // sharing keeps an unchanged list the same object. Not a write — the
+      // read itself detected the drift, so it goes straight to the manager.
+      if (pipelines !== get().pipelines) void queryManager.invalidate(queryClient, resourceKey(TD.datasets, { worker }));
+      set(get().trainingWorker === worker ? { pipelines, pipelinesLoading: false } : { pipelinesLoading: false });
     } catch (err) {
       // Advisory — a failed poll must never blank the monitor panel mid-run.
       console.warn('[Training] pipelines failed:', errMessage(err));
@@ -1261,107 +1106,73 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   setYue2BatchDraft: (ids) => set({ yue2BatchDraft: ids && ids.length ? ids : null }),
   setYue2BatchFollow: (follow) => set({ yue2BatchFollow: follow }),
   setTrainingWorker: async (name) => {
+    const old = get().trainingWorker;
     trainingApi.setTrainingWorker(name);
+    // Whatever the old worker still owes us would be dropped on arrival, so
+    // stop waiting for it. Its finished cache entries stay for a switch back.
+    if (old !== name) void cancelWorkerReads(queryClient, old);
     get().closeDataset();
-    set({ trainingWorker: name, phase: 'dataset', datasets: [], yue2Batches: [], yue2BatchDraft: null, error: null });
+    set({ trainingWorker: name, phase: 'dataset', datasets: [], capabilities: null, pipelines: [],
+      yue2Batches: [], yue2BatchDraft: null, error: null, loading: false });
     await Promise.all([get().loadCapabilities(), get().loadDatasets(), get().loadYue2Batches()]);
   },
   loadYue2Batches: async () => {
-    try { set({ yue2Batches: await trainingApi.listYue2Batches() }); }
-    catch (err) { console.warn('[Training] yue2 batches failed:', errMessage(err)); }
+    const worker = get().trainingWorker;
+    try {
+      // Polled by the batch panel every 3 s; same rule as loadPipelines.
+      const yue2Batches = await queryClient.query({ ...tq.yue2Batches(worker), staleTime: ACTIVE_POLL_MS });
+      if (get().trainingWorker === worker) set({ yue2Batches });
+    } catch (err) { console.warn('[Training] yue2 batches failed:', errMessage(err)); }
   },
   startYue2Batch: async (input) => {
-    const batch = await trainingApi.startYue2Batch(input);
-    set({ yue2BatchDraft: null });
-    await get().loadYue2Batches();
+    const worker = get().trainingWorker;
+    const batch = await writeAndInvalidate(queryClient, () => trainingApi.startYue2Batch(input, { worker }),
+      keysPlan(resourceKey(TD.yue2Batches, { worker })));
+    if (get().trainingWorker === worker) {
+      set({ yue2BatchDraft: null });
+      await get().loadYue2Batches();
+    }
     return batch;
   },
-  pauseYue2Batch: async (id) => {
-    try { await trainingApi.pauseYue2Batch(id); await get().loadYue2Batches(); } catch (err) { set({ error: errMessage(err) }); }
+  startMm3Batch: async (datasetIds, recipe, clearCache) => {
+    const worker = get().trainingWorker;
+    const batch = await writeAndInvalidate(queryClient, () => trainingApi.startMm3Batch(datasetIds, recipe, { worker }, clearCache),
+      keysPlan(resourceKey(TD.yue2Batches, { worker })));
+    if (get().trainingWorker === worker) {
+      set({ yue2BatchDraft: null });
+      await get().loadYue2Batches();
+    }
+    return batch;
   },
-  resumeYue2Batch: async (id) => {
-    try { await trainingApi.resumeYue2Batch(id); await get().loadYue2Batches(); } catch (err) { set({ error: errMessage(err) }); }
-  },
+  pauseYue2Batch: (id) => workerCommand(set, get, t => trainingApi.pauseYue2Batch(id, t), 'loadYue2Batches'),
+  resumeYue2Batch: (id) => workerCommand(set, get, t => trainingApi.resumeYue2Batch(id, t), 'loadYue2Batches'),
   addToYue2Batch: async (id, datasetIds) => {
-    await trainingApi.addToYue2Batch(id, datasetIds);
-    await get().loadYue2Batches();
+    const worker = get().trainingWorker;
+    await writeAndInvalidate(queryClient, () => trainingApi.addToYue2Batch(id, datasetIds, { worker }),
+      keysPlan(resourceKey(TD.yue2Batches, { worker })));
+    if (get().trainingWorker === worker) await get().loadYue2Batches();
   },
-  cancelYue2Batch: async (id) => {
-    try { await trainingApi.cancelYue2Batch(id); await get().loadYue2Batches(); } catch (err) { set({ error: errMessage(err) }); }
-  },
+  cancelYue2Batch: (id) => workerCommand(set, get, t => trainingApi.cancelYue2Batch(id, t), 'loadYue2Batches'),
 
   startPipeline: async (input) => {
-    const pipeline = await trainingApi.startPipeline(input);
-    await get().loadPipelines();
+    const worker = get().trainingWorker;
+    const pipeline = await writeAndInvalidate(queryClient, () => trainingApi.startPipeline(input, { worker }),
+      keysPlan(resourceKey(TD.pipelines, { worker })));
+    if (get().trainingWorker === worker) await get().loadPipelines();
     return pipeline;
   },
-
-  cancelPipeline: async (id) => {
-    try {
-      await trainingApi.cancelPipeline(id);
-      await get().loadPipelines();
-    } catch (err) {
-      set({ error: errMessage(err) });
-    }
-  },
-
-  pausePipeline: async (id) => {
-    try {
-      await trainingApi.pausePipeline(id);
-      await get().loadPipelines();
-    } catch (err) {
-      set({ error: errMessage(err) });
-    }
-  },
-
-  resumePipeline: async (id) => {
-    try {
-      await trainingApi.resumePipeline(id);
-      await get().loadPipelines();
-    } catch (err) {
-      set({ error: errMessage(err) });
-    }
-  },
+  cancelPipeline: (id) => workerCommand(set, get, t => trainingApi.cancelPipeline(id, t), 'loadPipelines'),
+  pausePipeline: (id) => workerCommand(set, get, t => trainingApi.pausePipeline(id, t), 'loadPipelines'),
+  resumePipeline: (id) => workerCommand(set, get, t => trainingApi.resumePipeline(id, t), 'loadPipelines'),
 
   applyStreamEvent: (ev) => {
     switch (ev.type) {
       case 'job':
-        set({ activeJob: ev.job });
-        // finishJob() emits this terminal 'job' frame BEFORE the 'status'
-        // frame — and setting a terminal activeJob closes the EventSource
-        // (useTrainingStream keys on jobActive), racing the status frame's
-        // delivery. When the close won, refreshAfterJob never ran and a
-        // finished audition's previews (or a trained adapter's status) only
-        // appeared after a manual page refresh. Terminal is terminal whichever
-        // frame says it first; refreshedJobs dedupes the double-fire.
-        if (ev.job.status !== 'queued' && ev.job.status !== 'running') {
-          refreshAfterJob(get, ev.job.id);
-        }
+      case 'progress':
+      case 'status':
+        // Job frames are merged into the cache by the projection's bridge;
+        // this reducer owns only the samples, log, previews and metrics.
         break;
-
-      case 'progress': {
-        const job = get().activeJob;
-        if (!job) break;
-        set({
-          activeJob: {
-            ...job,
-            // A job that is reporting per-item progress is running, whatever
-            // the last status we were told was. adoptJob reads the status once,
-            // at start, and a job that was still queued at that instant stays
-            // labelled "Queued..." for its whole life if the 'job' event that
-            // would have corrected it was missed — which is how a separation
-            // sat there saying Queued at 7 of 12 tracks.
-            status: job.status === 'queued' ? 'running' : job.status,
-            done: ev.done,
-            total: ev.total,
-            failed: ev.failed,
-            phase: ev.phase,
-            currentSampleId: ev.currentSampleId,
-            engineQueueDepth: ev.engineQueueDepth,
-          },
-        });
-        break;
-      }
 
       case 'sample': {
         // Idempotent: REPLACE the row keyed by sampleId. The SSE buffer is
@@ -1384,6 +1195,10 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
           sampleOrder: order,
           pendingEdits: edits,
         });
+        // Keep the cached dataset detail in step, so a reopen within staleTime
+        // does not restore the pre-label rows.
+        const { trainingWorker, selectedDatasetId } = get();
+        if (selectedDatasetId) cacheSample(trainingWorker, selectedDatasetId, merged);
         break;
       }
 
@@ -1401,8 +1216,10 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         // Append-and-dedupe: the whole SSE buffer replays on every reconnect,
         // and the id (step + kind, or base + kind) is stable per render.
         const cur = get().trainPreviews;
-        if (cur.some(p => p.id === ev.preview.id && p.run === ev.run)) break;
-        const next = [...cur, { ...ev.preview, run: ev.run }];
+        // A later frame for the same take carries its measured pause (pauseMs): replace, don't skip.
+        const seen = cur.find(p => p.id === ev.preview.id && p.run === ev.run);
+        if (seen && (seen.pauseMs !== undefined || ev.preview.pauseMs === undefined)) break;
+        const next = [...cur.filter(p => p !== seen), { ...ev.preview, run: ev.run }];
         // Oldest first, base pinned to the front — the reference belongs at the
         // start of the strip, and it is the only row with step 0.
         next.sort((a, b) => (a.step - b.step) || a.kind.localeCompare(b.kind));
@@ -1415,7 +1232,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         // Only one job can own a dataset, so a single set of series is enough
         // and neither kind needs its own copy. Everything below is idempotent:
         // the SSE buffer is replayed on every reconnect.
-        const chartKind = get().activeJob?.kind;
+        const chartKind = jobOf(get)?.kind;
         // mm3-train-lm emits the SAME step/milestone metrics (the binary speaks
         // train-lm's JSONL vocabulary), so it draws on the same chart with no
         // other change.
@@ -1426,7 +1243,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         // yue2-ar-train's relay parses a different log line into the same
         // vocabulary (services/training/yue2ArTrainRunner.ts), so it too draws
         // on the shared chart.
-        if (chartKind === 'train-lm' || chartKind === 'train-dit' || chartKind === 'mm3-train-lm'
+        if (chartKind === 'train-lm' || chartKind === 'train-dit' || chartKind === 'sa3-train' || chartKind === 'heartmula-train' || chartKind === 'mm3-train-lm'
           || chartKind === 'yue2-nar-train' || chartKind === 'yue2-ar-train') {
           if (ev.metric === 'data' && typeof ev.stepsPerEpoch === 'number' && ev.stepsPerEpoch > 0) {
             set({ trainStepsPerEpoch: ev.stepsPerEpoch });
@@ -1573,14 +1390,14 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
             const path = typeof ev.path === 'string' ? ev.path : '';
             const known = get().trainMilestones;
             if (path && !known.some(m => m.path === path)) {
-              set({ trainMilestones: [...known, { epoch: ev.epoch ?? 0, loss: ev.loss ?? 0, path }] });
+              set({ trainMilestones: [...known, { epoch: ev.epoch ?? ev.step ?? 0, loss: ev.loss ?? 0, path }] });
             }
           }
         }
 
         // train-dit writes its own slices. Same event shape, same omit-vs-zero
         // discipline as the LM path below; only the destination differs.
-        if (get().activeJob?.kind === 'train-dit') {
+        if (jobOf(get)?.kind === 'train-dit') {
           if (ev.metric === 'vram') {
             // One-shot, before the first step. Parked in `ditVram` rather than
             // written into trainDitLast — see the note at the top of this file.
@@ -1682,36 +1499,138 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         break;
       }
 
-      case 'status': {
-        const job = get().activeJob;
-        if (job) set({ activeJob: { ...job, status: ev.status, error: ev.error ?? job.error } });
-        // Authoritative refresh — exactly once per job, replay-safe.
-        if (job) refreshAfterJob(get, job.id);
-        break;
-      }
     }
   },
 }));
 
+type SetState = (partial: Partial<TrainingState>) => void;
+type GetState = () => TrainingState;
+
+/** The selected job's cached summary, or null before the projection's first
+ *  read/frame. Store code that needs the job's kind (metric routing, the
+ *  post-job refresh) reads it here rather than keeping a second copy. */
+function jobOf(get: GetState, jobId = get().activeJobId): TrainingJobSummary | null {
+  if (!jobId) return null;
+  return queryClient.getQueryData<TrainingJobSummary>(
+    tq.job(get().trainingWorker, jobId).queryKey) ?? null;
+}
+
+/** Replace one sample row in the cached detail of the scope it belongs to. */
+function cacheSample(worker: string | null, datasetId: string, sample: TrainingSample): void {
+  queryClient.setQueryData(tq.dataset(worker, datasetId).queryKey, d => {
+    if (!d) return d;
+    const known = d.samples.some(s => s.sampleId === sample.sampleId);
+    return { ...d, samples: known ? d.samples.map(s => (s.sampleId === sample.sampleId ? sample : s)) : [...d.samples, sample] };
+  });
+}
+
+/** The run-scoped slices of one dataset, blanked. Shared by close and by an
+ *  open that switches datasets. */
+function blankDatasetRuns() {
+  return {
+    preprocessStatus: null, preprocessLoading: false,
+    // The adapter dir is keyed on the dataset slug, so B would otherwise render
+    // A's trained-adapter card.
+    trainLmStatus: null, trainLmLoading: false, trainLmEpochs: [], trainLmLast: null,
+    mm3Live: null, yue2Live: null, yue2ArLive: null, yue2ArEvalSeries: [], trainEvalSeries: [],
+    trainLmSkippedLong: 0, trainLmVram: null,
+    trainDitStatus: null, trainDitLoading: false, trainDitEpochs: [], trainDitLast: null,
+    ...blankTrainSeries(),
+    // Previews are per-dataset (and their URLs point at that dataset's files).
+    auditions: [], auditionRunning: false, auditionError: null,
+    samplePreviews: {}, samplePreviewSources: {}, samplePreviewPending: {}, samplePreviewErrors: {},
+  } satisfies Partial<TrainingState>;
+}
+
+/** The worker and dataset a request was made for are still the ones on
+ *  screen. Every async write-back checks this: "Train on" or the open dataset
+ *  can change while a request is in flight, and its answer then belongs to
+ *  the old scope's cache entry only. */
+function isCurrent(get: GetState, worker: string | null, datasetId: string): boolean {
+  const s = get();
+  return s.trainingWorker === worker && s.selectedDatasetId === datasetId;
+}
+
+const workerRef = (worker: string | null): TrainingWorkerRef =>
+  worker ? { kind: 'remote', name: worker } : { kind: 'local' };
+
+/** Start a job on the open dataset of the captured worker and adopt it. The
+ *  job runs regardless; it is only adopted while its dataset is still open.
+ *  `reset` runs after the server accepted the job, never before. */
+async function startJob<R extends { jobId: string }>(
+  set: SetState, get: GetState,
+  call: (datasetId: string, target: TrainingTarget) => Promise<R>,
+  reset?: () => Partial<TrainingState>,
+  errorField: 'error' | 'auditionError' = 'error',
+): Promise<R | undefined> {
+  const { trainingWorker: worker, selectedDatasetId: id } = get();
+  if (!id) return undefined;
+  try {
+    // The write dirties the open dataset (it now has an active job) and the
+    // list (its row may show one).
+    const res = await writeAndInvalidate(queryClient, () => call(id, { worker }),
+      keysPlan(resourceKey(TD.dataset, { worker }, id), resourceKey(TD.datasets, { worker })));
+    if (!isCurrent(get, worker, id)) return res;
+    set({ jobLog: [], error: null, ...reset?.() });
+    await adoptJob(set, get, worker, id, res.jobId);
+    return res;
+  } catch (err) {
+    if (isCurrent(get, worker, id)) set({ [errorField]: errMessage(err) });
+    return undefined;
+  }
+}
+
+/** A pipeline or batch command on the captured worker, then a list refresh. */
+async function workerCommand(
+  set: SetState, get: GetState,
+  call: (target: TrainingTarget) => Promise<unknown>,
+  reload: 'loadPipelines' | 'loadYue2Batches',
+): Promise<void> {
+  const worker = get().trainingWorker;
+  try {
+    await writeAndInvalidate(queryClient, () => call({ worker }),
+      keysPlan(resourceKey(reload === 'loadPipelines' ? TD.pipelines : TD.yue2Batches, { worker })));
+    if (get().trainingWorker === worker) await get()[reload]();
+  } catch (err) {
+    if (get().trainingWorker === worker) set({ error: errMessage(err) });
+  }
+}
+
 /** Re-read the dataset once a job reaches a terminal state. Guarded: the SSE
  *  buffer is replayed on reconnect and cancel calls this too. */
-function refreshAfterJob(get: () => TrainingState, jobId: string): void {
+function refreshAfterJob(get: GetState, jobId: string): void {
   const id = get().selectedDatasetId;
   if (!id || refreshedJobs.has(jobId)) return;
   refreshedJobs.add(jobId);
+  const job = jobOf(get, jobId);
+  const kind = job?.kind;
+  // Everything a job can change on this worker is stale now: mounted readers
+  // refetch, the rest refetch when next asked.
+  void queryManager.filter(queryClient, workerReads(get().trainingWorker));
   void get().openDataset(id);
   void get().loadDatasets();
   // A finished train-lm job wrote (or failed to write) the adapter dir — the
   // done-state card reads that from disk, so re-read it here.
-  if (get().activeJob?.kind === 'train-lm') void get().loadTrainLmStatus();
+  if (kind === 'train-lm') {
+    void get().loadTrainLmStatus();
+    // ...and the adapter pickers list what is under adapters/lm.
+    void queryManager.invalidate(queryClient, resourceKey(TD.lmAdapters));
+  }
   // Same for the DiT adapter dir — the per-epoch export means even a cancelled
   // run usually leaves one on disk, so this refresh matters on every terminal
   // status, not just 'done'.
-  if (get().activeJob?.kind === 'train-dit') void get().loadTrainDitStatus();
+  if (kind === 'train-dit') void get().loadTrainDitStatus();
+  // The published HeartMuLa adapter appears in the generation picker.
+  if (kind === 'heartmula-train' && get().trainingWorker === null) {
+    void queryManager.invalidate(queryClient, resourceKey('global-models/backend-models'));
+  }
+  if (kind === 'sa3-train' && get().trainingWorker === null) {
+    void queryManager.invalidate(queryClient, resourceKey('global-models/sa3-adapters'));
+  }
   // A finished audition wrote data/training/previews/<id>/ — the card renders
   // its players from the list, so re-read it. Placed here rather than inline in
   // applyStreamEvent's `status` case so a cancelled job refreshes too (§6.6).
-  if (get().activeJob?.kind === 'audition') void get().loadAuditions();
+  if (kind === 'audition') void get().loadAuditions();
 }
 
 /**
@@ -1719,318 +1638,89 @@ function refreshAfterJob(get: () => TrainingState, jobId: string): void {
  * immediate failure) can finish before this GET resolves — the stream is then
  * never opened, so the terminal refresh has to happen here instead.
  */
-async function adoptJob(
-  set: (partial: Partial<TrainingState>) => void,
-  get: () => TrainingState,
-  jobId: string,
-): Promise<void> {
-  const job = await trainingApi.getJob(jobId);
-  set({ activeJob: job });
+async function adoptJob(set: SetState, get: GetState, worker: string | null, datasetId: string, jobId: string): Promise<void> {
+  const job = await queryClient.query(tq.job(worker, jobId));
+  if (!isCurrent(get, worker, datasetId)) return;
+  set({ activeJobId: job.id });
   if (job.status !== 'queued' && job.status !== 'running') refreshAfterJob(get, job.id);
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => window.setTimeout(resolve, ms));
+/** Start the server-owned YuE2 preparation chain for a dataset on the
+ *  captured worker and follow it. One chain per studio at a time. */
+async function runPreparation(
+  set: SetState, get: GetState, datasetId: string,
+  payload: () => Yue2PreparationPayload, enabled = true,
+): Promise<void> {
+  if (get().yue2RunAllActive) return;
+  const running = jobOf(get);
+  if (running && (running.status === 'queued' || running.status === 'running')) {
+    set({ error: 'A job is already running for this dataset — wait for it to finish first.' });
+    return;
+  }
+  if (!enabled) return;
+  const worker = get().trainingWorker;
+  set({ yue2RunAllActive: true, yue2RunAllStage: null, error: null });
+  try {
+    const context = await preparationApi.getYue2PreparationContext(datasetId);
+    // Starting a chain adds a row to this dataset's preparation list — the
+    // stages panel polls that list, so invalidate it on success like every
+    // other store write here.
+    const pipeline = await writeAndInvalidate(queryClient,
+      () => preparationApi.startYue2Preparation(snapshotFor({
+        kind: 'yue2-preparation', idempotencyKey: crypto.randomUUID(), worker: workerRef(worker),
+        dataset: context.dataset, sources: [context.source], payload: payload(),
+      })),
+      keysPlan(runQueries.preparations(datasetId).queryKey));
+    await followYue2Preparation(set, get, pipeline.id, worker, datasetId);
+  } catch (err) {
+    if (get().trainingWorker === worker) set({ error: errMessage(err) });
+  } finally {
+    set({ yue2RunAllActive: false, yue2RunAllStage: null });
+  }
 }
 
-/** Start one YuE2 job and poll it to a terminal state, the same 1500 ms cadence
- *  server/src/services/training/pipelineRunner.ts uses for the ACE batch
- *  pipeline. `activeJob` is updated on every poll, so JobProgress and the SSE
- *  stream mounted off it (DatasetDetail.tsx, keyed on `activeJob`) follow the
- *  run live exactly as they do for a single Start button.
- *
- *  Deliberately NOT a mode on `adoptJob`: the five single-stage startYue2*
- *  actions above must keep resolving the instant the job is ADOPTED (their
- *  callers' busy spinners depend on that timing), so "run one job all the way
- *  to done" is this separate helper, used only by runYue2AllStages. */
-async function startYue2JobAndAwait(
-  set: (partial: Partial<TrainingState>) => void,
-  get: () => TrainingState,
-  seed: Partial<TrainingState>,
-  start: () => Promise<{ jobId: string }>,
-): Promise<TrainingJobSummary> {
-  set({ jobLog: [], error: null, ...seed });
-  const { jobId } = await start();
+/** Read a captured server chain; this poll is a projection, not its executor.
+ *  Its reads go through the shared preparation keys, so a Monitor panel
+ *  showing the same chain joins them rather than asking again.
+ *  The chain carries on on the server whatever the studio shows, so the
+ *  follow stops once "Train on" moves elsewhere, and only projects the
+ *  chain's job while its dataset is the open one. */
+async function followYue2Preparation(
+  set: SetState, get: GetState, id: string, worker: string | null, datasetId: string,
+): Promise<boolean> {
+  let lastJobId: string | null = null;
   for (;;) {
-    const job = await trainingApi.getJob(jobId);
-    set({ activeJob: job });
-    if (job.status !== 'queued' && job.status !== 'running') {
-      refreshAfterJob(get, job.id);
-      return job;
+    const pipeline = await queryClient.query(tq.preparation(id));
+    if (get().trainingWorker !== worker) return false;
+    const running = pipeline.stages.findIndex(s => s.status === 'running');
+    set({ yue2RunAllStage: running < 0 ? null : running + 1 });
+    const job = await queryClient.query(tq.preparationJob(id));
+    if (get().trainingWorker !== worker) return false;
+    if (job && isCurrent(get, worker, datasetId)) {
+      if (job.id !== lastJobId) {
+        lastJobId = job.id;
+        const stage = pipeline.stages.find(s => s.jobId === job.id)?.stage;
+        set({ jobLog: [], error: null,
+          ...(stage === 'nar' || stage === 'ar' || stage === 'joint'
+            ? { ...blankTrainSeries(), trainMaxEpochs: 0, trainTargetLoss: 0,
+                ...(stage === 'nar' ? { yue2Live: null } : {}),
+                ...(stage === 'ar' ? { yue2ArLive: null, yue2ArEvalSeries: [] } : {}) }
+            : {}) });
+      }
+      set({ activeJobId: job.id });
+      if (job.status !== 'queued' && job.status !== 'running') refreshAfterJob(get, job.id);
+    }
+    if (pipeline.status === 'done') return true;
+    if (pipeline.status === 'failed' || pipeline.status === 'cancelled' || pipeline.status === 'interrupted') {
+      set({ error: pipeline.error || `Preparation ${pipeline.status}` });
+      return false;
     }
     await sleep(1500);
   }
 }
 
-/** One line for the run-all chain to surface when a stage doesn't end in
- *  'done' — the job's own error if it has one, otherwise just its status. */
-function yue2StageFailure(label: string, job: TrainingJobSummary): string {
-  const what = job.status === 'cancelled' ? 'was cancelled' : 'failed';
-  return `${label} ${what}${job.error ? `: ${job.error}` : '.'}`;
-}
-
-/**
- * The YuE2 seven-stage chain for ONE dataset: 1 latent cache, 2 codes, 3 lead
- * sheets, 4 vocal stems, 5 lyric cursor spans, 6 NAR LoRA training, 7 AR LoRA
- * training, in that order, skipping anything already complete and anything
- * `stages` turns off. Stops at the first stage that doesn't end in 'done'.
- *
- * Module-level rather than a store action because BOTH callers need it and
- * they report differently: `runYue2AllStages` puts the failure on the store's
- * one `error` banner. So this returns the outcome instead of writing it
- * anywhere, and takes `onStage` instead of touching `yue2RunAllStage` itself.
- * (The browser-side bulk queue that was its second caller is gone: bulk
- * training is the server-owned batch in yue2BatchRunner.ts.)
- *
- * `datasetId` is threaded through every call — nothing here reads
- * `selectedDatasetId`, which is what lets the queue train datasets the user
- * never opened.
- */
-async function runYue2StageChain(
-  set: (partial: Partial<TrainingState>) => void,
-  get: () => TrainingState,
-  datasetId: string,
-  trigger: string,
-  stages: Yue2StageSet,
-  onStage: (stage: number | null) => void,
-): Promise<{ ok: boolean; error?: string }> {
-  try {
-    // Stage 1: latent cache.
-    //
-    // captionMode 'yue2', not the server default of 'none'. The default is
-    // right for a NAR-only run — the clip carries no caption and the style is
-    // the trigger alone — but this chain goes on to train the AR half, and
-    // there the caption IS the prefix and the aligner reads the manifest's
-    // lyrics. A cache built with 'none' carries neither, so cursor spans skip
-    // every source for having no lyrics and AR training exports something
-    // generic with nothing saying why. 'yue2' is 'ace' plus the .yue2.txt
-    // planner sentence where one exists (2026-09-25: this chain still sent
-    // 'ace', so every run-all cut trained on the ACE captions).
-    //
-    // And re-encode when an EXISTING cache was built the wrong way, rather
-    // than skipping the stage because latents are present: a cache the later
-    // stages cannot read, or one that ignores the planner captions, is not a
-    // stage that is done.
-    if (stages.latents) {
-      onStage(1);
-      const arStatus = await trainingApi.getYue2ArStatus(datasetId);
-      if (!arStatus.stages.preprocess.done || arStatus.stages.preprocess.captionModeOk === false || arStatus.stages.preprocess.captionsStale) {
-        const job = await startYue2JobAndAwait(set, get, {},
-          () => trainingApi.startYue2Preprocess(datasetId, { captionMode: 'yue2' }));
-        if (job.status !== 'done') return { ok: false, error: yue2StageFailure('Latent cache', job) };
-      }
-    }
-
-    // Stage 2: codes.
-    if (stages.codes) {
-      onStage(2);
-      const arStatus = await trainingApi.getYue2ArStatus(datasetId);
-      if (!arStatus.stages.tokenize.done) {
-        const job = await startYue2JobAndAwait(set, get, {},
-          () => trainingApi.startYue2Tokenize(datasetId, {}));
-        if (job.status !== 'done') return { ok: false, error: yue2StageFailure('Codes', job) };
-      }
-    }
-
-    // Stage 3: lead sheets. Independent of codes/stems/align — SheetSage2
-    // reads a source's own audio — so it can run here without waiting on
-    // anything above; it sits at this position for pacing, not a dependency.
-    // "Already complete" requires EVERY source to carry abc OR abc_error, not
-    // just "some do": a source with neither silently trains cot=off forever.
-    if (stages.sheet) {
-      onStage(3);
-      const arStatus = await trainingApi.getYue2ArStatus(datasetId);
-      if (!arStatus.stages.sheet.done) {
-        const job = await startYue2JobAndAwait(set, get, {},
-          () => trainingApi.startYue2Sheet(datasetId, {}));
-        if (job.status !== 'done') return { ok: false, error: yue2StageFailure('Lead sheets', job) };
-      }
-    }
-
-    // Stage 4: vocal stems.
-    //
-    // Not one of the stages anyone asks for, and the reason it is here is
-    // that the aligner does NOT produce its own input: it reads
-    // <source>/vocals.wav per song and SKIPS a source whose stem is missing,
-    // silently, exiting 0 having aligned nothing. With no stems at all,
-    // cursor spans is not merely blocked, it is a stage that would report
-    // success and leave the corpus untouched.
-    if (stages.stems) {
-      onStage(4);
-      const arStatus = await trainingApi.getYue2ArStatus(datasetId);
-      if (arStatus.stages.align.stemsReady <= 0) {
-        const job = await startYue2JobAndAwait(set, get, {},
-          () => trainingApi.startYue2Stems(datasetId, {}));
-        if (job.status !== 'done') return { ok: false, error: yue2StageFailure('Vocal stems', job) };
-      }
-    }
-
-    // Stage 5: lyric cursor spans.
-    if (stages.align) {
-      onStage(5);
-      const arStatus = await trainingApi.getYue2ArStatus(datasetId);
-      if (!arStatus.stages.align.done) {
-        const job = await startYue2JobAndAwait(set, get, {},
-          () => trainingApi.startYue2Align(datasetId, {}));
-        if (job.status !== 'done') return { ok: false, error: yue2StageFailure('Lyric cursor spans', job) };
-      }
-    }
-
-    // Stage 6: NAR LoRA training. "Already complete" means the NEWEST run for
-    // this dataset finished cleanly — an owner decision, not a technical one:
-    // a halted or failed run does not count, and this never resumes one, it
-    // starts fresh exactly like the button does.
-    if (stages.nar) {
-      onStage(6);
-      const narRuns = await trainingApi.listYue2Runs(datasetId);
-      if (narRuns.runs[0]?.outcome !== 'completed') {
-        const body: trainingApi.Yue2TrainRequest = trigger.trim()
-          ? { trigger: trigger.trim() } : { allowNoTrigger: true };
-        const job = await startYue2JobAndAwait(
-          set, get,
-          { ...blankTrainSeries(), trainMaxEpochs: 0, trainTargetLoss: 0, yue2Live: null },
-          () => trainingApi.startYue2Train(datasetId, body),
-        );
-        if (job.status !== 'done') return { ok: false, error: yue2StageFailure('NAR LoRA training', job) };
-      }
-    }
-
-    // Stage 7: AR LoRA training. Same "newest run completed" rule as stage 6.
-    if (stages.ar) {
-      onStage(7);
-      const arStatus = await trainingApi.getYue2ArStatus(datasetId);
-      const arRuns = await trainingApi.listYue2ArRuns(datasetId);
-      if (arRuns.runs[0]?.outcome !== 'completed') {
-        const body: trainingApi.Yue2ArTrainRequest = {
-          ...(trigger.trim() ? { trigger: trigger.trim() } : { allowNoTrigger: true }),
-          ...(arStatus.minted.present ? {} : { allowNoMinted: true }),
-        };
-        const job = await startYue2JobAndAwait(
-          set, get,
-          { ...blankTrainSeries(), trainMaxEpochs: 0, trainTargetLoss: 0, yue2ArLive: null, yue2ArEvalSeries: [] },
-          () => trainingApi.startYue2ArTrain(datasetId, body),
-        );
-        if (job.status !== 'done') return { ok: false, error: yue2StageFailure('AR LoRA training', job) };
-      }
-    }
-
-    return { ok: true };
-  } catch (err) {
-    return { ok: false, error: errMessage(err) };
-  } finally {
-    onStage(null);
-  }
-}
-
-/**
- * The YuE2 Joint Training "perform all stages" chain for ONE dataset:
- * 1 latent cache, 2 codes, 3 lead sheets, and — while the lyric-timing
- * objective is on — 4 vocal stems, 5 lyric alignment. The preparation
- * predicates are the legacy chain's own (same caches, same re-encode rule),
- * because the joint trainer consumes the same prepared corpus. The final
- * stage is not a job this function starts: `startTraining` is the card's own
- * start, so the run always trains with the form the user actually sees
- * (steps, optimizer, rank/alpha, target), and the chain only guarantees the
- * order. A returned jobId is adopted and polled like any other stage; the
- * card's local poller follows the same job in parallel.
- */
-async function runYue2JointChain(
-  set: (partial: Partial<TrainingState>) => void,
-  get: () => TrainingState,
-  datasetId: string,
-  lyricTiming: boolean,
-  onStage: (stage: number | null) => void,
-  startTraining: (() => Promise<string | null>) | null,
-): Promise<{ ok: boolean; error?: string }> {
-  try {
-    // Stage 1: latent cache — same captionMode 'yue2' rule as the legacy
-    // chain: the aligner reads the manifest's lyrics, so a 'none' cache must
-    // be rebuilt, not skipped, and an 'ace' cut that ignores the .yue2.txt
-    // planner captions is rebuilt too.
-    onStage(1);
-    {
-      const arStatus = await trainingApi.getYue2ArStatus(datasetId);
-      if (!arStatus.stages.preprocess.done || arStatus.stages.preprocess.captionModeOk === false || arStatus.stages.preprocess.captionsStale) {
-        const job = await startYue2JobAndAwait(set, get, {},
-          () => trainingApi.startYue2Preprocess(datasetId, { captionMode: 'yue2' }));
-        if (job.status !== 'done') return { ok: false, error: yue2StageFailure('Latent cache', job) };
-      }
-    }
-
-    // Stage 2: codes.
-    onStage(2);
-    {
-      const arStatus = await trainingApi.getYue2ArStatus(datasetId);
-      if (!arStatus.stages.tokenize.done) {
-        const job = await startYue2JobAndAwait(set, get, {},
-          () => trainingApi.startYue2Tokenize(datasetId, {}));
-        if (job.status !== 'done') return { ok: false, error: yue2StageFailure('Codes', job) };
-      }
-    }
-
-    // Stage 3: lead sheets.
-    onStage(3);
-    {
-      const arStatus = await trainingApi.getYue2ArStatus(datasetId);
-      if (!arStatus.stages.sheet.done) {
-        const job = await startYue2JobAndAwait(set, get, {},
-          () => trainingApi.startYue2Sheet(datasetId, {}));
-        if (job.status !== 'done') return { ok: false, error: yue2StageFailure('Lead sheets', job) };
-      }
-    }
-
-    // Stages 4-5: vocal stems, then lyric alignment — only while the
-    // timing objective is enabled; the joint trainer trains without a cursor
-    // head when it is off.
-    let nextStage = 4;
-    if (lyricTiming) {
-      onStage(4);
-      {
-        const arStatus = await trainingApi.getYue2ArStatus(datasetId);
-        if (arStatus.stages.align.stemsReady <= 0) {
-          const job = await startYue2JobAndAwait(set, get, {},
-            () => trainingApi.startYue2Stems(datasetId, {}));
-          if (job.status !== 'done') return { ok: false, error: yue2StageFailure('Vocal stems', job) };
-        }
-      }
-      onStage(5);
-      {
-        const arStatus = await trainingApi.getYue2ArStatus(datasetId);
-        if (!arStatus.stages.align.done) {
-          const job = await startYue2JobAndAwait(set, get, {},
-            () => trainingApi.startYue2Align(datasetId, {}));
-          if (job.status !== 'done') return { ok: false, error: yue2StageFailure('Lyric alignment', job) };
-        }
-      }
-      nextStage = 6;
-    }
-
-    // Prepare page: preparation only, no training stage.
-    if (!startTraining) return { ok: true };
-    // Final stage: hand off to the card's own start and follow the job it
-    // returns to a terminal state.
-    onStage(nextStage);
-    const jobId = await startTraining();
-    if (!jobId) {
-      return { ok: false, error: 'Joint training did not start.' };
-    }
-    set({ jobLog: [], error: null });
-    for (;;) {
-      const job = await trainingApi.getJob(jobId);
-      set({ activeJob: job });
-      if (job.status !== 'queued' && job.status !== 'running') {
-        refreshAfterJob(get, job.id);
-        return job.status === 'done'
-          ? { ok: true }
-          : { ok: false, error: yue2StageFailure('Joint training', job) };
-      }
-      await sleep(1500);
-    }
-  } catch (err) {
-    return { ok: false, error: errMessage(err) };
-  } finally {
-    onStage(null);
-  }
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => window.setTimeout(resolve, ms));
 }
 
 /**
@@ -2038,14 +1728,9 @@ async function runYue2JointChain(
  * `pendingEdits` until the server confirms; on failure they are reverted so
  * the cell snaps back to the on-disk value.
  */
-async function flushFields(
-  set: (partial: Partial<TrainingState>) => void,
-  get: () => TrainingState,
-  sampleId: string,
-  fields: EditableField[],
-): Promise<void> {
+async function flushFields(set: SetState, get: GetState, sampleId: string, fields: EditableField[]): Promise<void> {
   const state = get();
-  const datasetId = state.selectedDatasetId;
+  const { trainingWorker: worker, selectedDatasetId: datasetId } = state;
   const pending = state.pendingEdits[sampleId];
   if (!datasetId || !pending) return;
 
@@ -2077,21 +1762,29 @@ async function flushFields(
     return edits;
   };
 
-  try {
-    const sample = await trainingApi.patchSample(datasetId, sampleId, patch);
+  // Completion writes only into the scope the save was made in. Switching
+  // worker or dataset reset the pending and saving state, so a late answer
+  // must not touch the new scope's rows, even one with the same sample id.
+  const finished = () => {
     const done = new Set(get().savingSampleIds);
     done.delete(sampleId);
+    return done;
+  };
+  try {
+    const sample = await writeAndInvalidate(queryClient, () => trainingApi.patchSample(datasetId, sampleId, patch, { worker }),
+      keysPlan(resourceKey(TD.dataset, { worker }, datasetId)));
+    cacheSample(worker, datasetId, sample);
+    if (!isCurrent(get, worker, datasetId)) return;
     set({
       samplesById: { ...get().samplesById, [sampleId]: sample },
       pendingEdits: dropFields(),
-      savingSampleIds: done,
+      savingSampleIds: finished(),
     });
   } catch (err) {
-    const done = new Set(get().savingSampleIds);
-    done.delete(sampleId);
+    if (!isCurrent(get, worker, datasetId)) return;
     set({
       pendingEdits: dropFields(),      // revert the optimistic value
-      savingSampleIds: done,
+      savingSampleIds: finished(),
       saveError: { sampleId, message: errMessage(err) },
     });
   }
@@ -2111,8 +1804,7 @@ async function flushFields(
 let etaMemo: { key: readonly unknown[]; value: TrainingEta } | null = null;
 
 /** The live run's ETA, or `{kind:'none'}` when no training job is active. */
-export function selectTrainingEta(s: TrainingState): TrainingEta {
-  const kind = s.activeJob?.kind;
+export function selectTrainingEta(s: TrainingState, kind: TrainingJobKind | null | undefined): TrainingEta {
   if (kind !== 'train-lm' && kind !== 'train-dit') return NO_ETA;
   const series = kind === 'train-dit' ? s.trainDitEpochs : s.trainLmEpochs;
   const key = [kind, series, s.trainTargetLoss, s.trainMaxEpochs] as const;
@@ -2128,8 +1820,7 @@ export function selectTrainingEta(s: TrainingState): TrainingEta {
 const NO_ETA: TrainingEta = { kind: 'none' };
 
 /** The live run's epoch series, whichever kind owns the dataset. */
-export function selectTrainingEpochs(s: TrainingState): Array<TrainLmEpoch | TrainDitEpoch> {
-  const kind = s.activeJob?.kind;
+export function selectTrainingEpochs(s: TrainingState, kind: TrainingJobKind | null | undefined): Array<TrainLmEpoch | TrainDitEpoch> {
   if (kind === 'train-dit') return s.trainDitEpochs;
   if (kind === 'train-lm') return s.trainLmEpochs;
   return EMPTY_EPOCHS;

@@ -1,3 +1,7 @@
+import { useQuery } from '@tanstack/react-query';
+import { ppVaeOptions, registryOptions, stableStepAdaptersOptions, stableStepOptions } from '../../queries/global-models/options';
+import { usePluginRegistry } from '../../hooks/usePluginRegistry';
+import { useReferenceTracks } from '../../queries/global-models/hooks';
 // PostProcessingDropdown.tsx — Unified post-processing panel for the global bar
 //
 // Four collapsible accordion sections:
@@ -6,7 +10,7 @@
 //   2. VST Chain       — Plugin chain management (existing VstChainDropdown content)
 //   3. Mastering       — Reference-based mastering (existing MasteringDropdown content)
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useEffect, useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Sparkles, AudioWaveform, Zap, Image, Mic2, BarChart3,
@@ -15,7 +19,7 @@ import {
 } from 'lucide-react';
 import { useGlobalParams } from '../../context/GlobalParamsContext';
 import { usePersistedState } from '../../hooks/usePersistedState';
-import { masteringApi } from '../../services/api';
+import { Accordion } from './AccordionSection';
 import { useAuth } from '../../context/AuthContext';
 import { useVstChainStore } from '../../stores/vstChainStore';
 import { ToggleSwitch } from './BarSection';
@@ -29,6 +33,7 @@ import { ParamLabel } from '../shared/ParamLabel';
 import { StyledSelect } from '../shared/StyledSelect';
 import { Toggle } from '../shared/Toggle';
 import { Sa3SamplerControls } from './Sa3SamplerControls';
+import { QueryError } from '../shared/QueryError';
 import { GLOBAL_PARAM_DEFAULTS } from '../../stores/globalParamsStore';
 
 // LUFS normalization presets
@@ -40,87 +45,19 @@ const LUFS_PRESETS = [
   { id: 'custom', label: 'Custom', lufs: null },
 ] as const;
 
-// ── Accordion Section ───────────────────────────────────────────
-
-interface AccordionProps {
-  icon: React.ReactNode;
-  label: string;
-  /** What the section does. Each of these used to be a paragraph pinned to the
-   *  top of the open section, which meant every section cost three lines of
-   *  prose before its first control. It now hangs off a "?" beside the label,
-   *  readable while the section is still shut. */
-  info?: string;
-  badge?: React.ReactNode;
-  accentColor: string;
-  toggle?: { checked: boolean; onChange: (v: boolean) => void };
-  /** Resets the section's own on/off toggle to its default. Leaves whatever
-   *  the section contains alone — that's what its own inner group Reset (if
-   *  any) already covers. */
-  onReset?: () => void;
-  persistKey: string;  // localStorage key for remembering open/closed state
-  children: React.ReactNode;
+function useMm3RefinerAvailability() {
+  const modelRegistry = useQuery(registryOptions());
+  const refinerPack = modelRegistry.data?.packs.find(pack => pack.id === 'mm3-latent-refiner');
+  // Pending packs are deliberately excluded from the public registry response.
+  // Without a pack, do not infer availability from the shared DAV files alone.
+  const refinerAvailable = !!refinerPack?.fileIds.length && refinerPack.fileIds.every(id =>
+    modelRegistry.data?.files.some(file => file.id === id && file.installed && !file.outdated));
+  return { modelRegistry, refinerPack, refinerAvailable };
 }
-
-const Accordion: React.FC<AccordionProps> = ({
-  icon, label, info, badge, accentColor, toggle, onReset, persistKey, children,
-}) => {
-  const [open, setOpen] = usePersistedState(persistKey, false);
-
-  const accentMap: Record<string, string> = {
-    cyan: 'border-cyan-500/20 bg-cyan-500/5',
-    violet: 'border-violet-500/20 bg-violet-500/5',
-    amber: 'border-amber-500/20 bg-amber-500/5',
-    emerald: 'border-emerald-500/20 bg-emerald-500/5',
-    pink: 'border-pink-500/20 bg-pink-500/5',
-    sky: 'border-sky-500/20 bg-sky-500/5',
-  };
-  const activeStyle = toggle?.checked ? (accentMap[accentColor] || '') : '';
-
-  return (
-    <div className={`rounded-xl border transition-all ${activeStyle || 'border-zinc-200 dark:border-white/5 bg-zinc-100/30 dark:bg-zinc-800/30'}`}>
-      {/* Header */}
-      <button
-        type="button"
-        onClick={() => setOpen(o => !o)}
-        className="w-full flex items-center gap-2 px-3 py-2 text-left"
-      >
-        <span className={`flex-shrink-0 ${toggle?.checked ? `text-${accentColor}-400` : 'text-zinc-500'}`}>
-          {icon}
-        </span>
-        <ParamLabel label={label} info={info} underline={false}
-          className="text-sm text-zinc-700 dark:text-zinc-300 font-medium"
-          rootClassName="flex-1"
-          onReset={onReset} />
-        {badge && <span className="flex-shrink-0">{badge}</span>}
-        {toggle && (
-          <span onClick={e => e.stopPropagation()}>
-            <ToggleSwitch checked={toggle.checked} onChange={toggle.onChange} accentColor={accentColor as 'pink' | 'emerald' | 'sky' | 'purple' | 'amber'} />
-          </span>
-        )}
-        <ChevronDown
-          size={14}
-          className={`text-zinc-500 transition-transform flex-shrink-0 ${open ? 'rotate-180' : ''}`}
-        />
-      </button>
-
-      {/* Content */}
-      {open && (
-        <div className="px-3 pb-3 pt-0 border-t border-zinc-200 dark:border-white/5">
-          {children}
-        </div>
-      )}
-    </div>
-  );
-};
 
 // ── Mastering Content ───────────────────────────────────────────
 // (Extracted from MasteringDropdown — reference track management)
 
-interface ReferenceTrack {
-  name: string;
-  size: number;
-  url: string;
-}
 
 const formatFileSize = (bytes: number): string => {
   if (bytes < 1024) return `${bytes} B`;
@@ -128,47 +65,25 @@ const formatFileSize = (bytes: number): string => {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 };
 
-const MasteringContent: React.FC = () => {
+/** timbreOk: only ACE-Step reads a timbre reference, so the toggle hides elsewhere. */
+const MasteringContent: React.FC<{ timbreOk: boolean }> = ({ timbreOk }) => {
   const gp = useGlobalParams();
   const { t } = useTranslation();
   const { token } = useAuth();
-  const [references, setReferences] = useState<ReferenceTrack[]>([]);
-  const [uploading, setUploading] = useState(false);
+  const { references, upload: uploadMut, remove: deleteMut } = useReferenceTracks();
+  const uploading = uploadMut.isPending;
 
-  useEffect(() => {
-    masteringApi.listReferences()
-      .then(data => setReferences(data.references))
-      .catch(() => {});
-  }, []);
-
-  const handleUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleUpload = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !token) return;
-    try {
-      setUploading(true);
-      const result = await masteringApi.uploadReference(file, token);
-      gp.setMasteringReference(result.name);
-      const data = await masteringApi.listReferences();
-      setReferences(data.references);
-    } catch (err) {
-      console.error('[Mastering] Upload failed:', err);
-    } finally {
-      setUploading(false);
-      e.target.value = '';
-    }
-  }, [token, gp]);
+    uploadMut.mutate(file, { onSuccess: result => gp.setMasteringReference(result.name) });
+    e.target.value = '';
+  }, [token, uploadMut, gp]);
 
-  const handleDelete = useCallback(async (name: string) => {
+  const handleDelete = useCallback((name: string) => {
     if (!token) return;
-    try {
-      await masteringApi.deleteReference(name, token);
-      if (gp.masteringReference === name) gp.setMasteringReference('');
-      const data = await masteringApi.listReferences();
-      setReferences(data.references);
-    } catch (err) {
-      console.error('[Mastering] Delete failed:', err);
-    }
-  }, [token, gp]);
+    deleteMut.mutate(name, { onSuccess: () => { if (gp.masteringReference === name) gp.setMasteringReference(''); } });
+  }, [token, deleteMut, gp]);
 
   if (!gp.masteringEnabled) {
     return (
@@ -246,7 +161,7 @@ const MasteringContent: React.FC = () => {
       </div>
 
       {/* Timbre reference toggle */}
-      {gp.masteringReference && (
+      {timbreOk && gp.masteringReference && (
         gp.timbreAudioPath ? (
           <div className="flex items-center gap-1.5 mt-1 px-2 py-1.5 rounded-lg bg-teal-500/5 border border-teal-500/10">
             <Music2 size={14} className="text-teal-400" />
@@ -298,44 +213,16 @@ export const PostProcessingDropdown: React.FC = () => {
   // is a second model and a second forward over the whole track.
   const alignOk = !!capabilities?.features.forcedAlignment;
 
-  // PP-VAE availability — auto-detect from models directory
-  const [ppVaeAvailable, setPpVaeAvailable] = useState(false);
-  useEffect(() => {
-    fetch('/api/models/pp-vae')
-      .then(r => r.json())
-      .then(data => setPpVaeAvailable(!!data.available))
-      .catch(() => setPpVaeAvailable(false));
-  }, []);
-
-  // StableStep (SA3) availability — GGML weights plus the tokenizer.
-  const [stableStepBackends, setStableStepBackends] = useState<{ gguf: boolean }>({ gguf: false });
-  const [stableStepAvailable, setStableStepAvailable] = useState(false);
-  // Why it is unavailable, not just that it is. The GGML weights (5.8 GB) and
-  // the T5Gemma tokenizer (34 MB, under onnx/sa3)
-  // go missing independently, and "not installed" next to a full models folder
-  // sends you looking in the wrong place.
-  const [stableStepParts, setStableStepParts] = useState<{ tokenizer: boolean; ggufWeights: boolean }>(
-    { tokenizer: true, ggufWeights: true });
-  useEffect(() => {
-    fetch('/api/models/stablestep')
-      .then(r => r.json())
-      .then(data => {
-        setStableStepAvailable(!!data.available);
-        setStableStepBackends({ gguf: !!data.backends?.gguf });
-        setStableStepParts({ tokenizer: !!data.tokenizer, ggufWeights: !!data.ggufWeights });
-      })
-      .catch(() => { setStableStepAvailable(false); setStableStepBackends({ gguf: false }); });
-  }, []);
-
-  // StableStep DoRA adapters (models/sa3-adapters/*.gguf) — merged into the
-  // SA3 DiT at refine time with per-adapter strength. GGML backend only.
-  const [stableStepAdapterList, setStableStepAdapterList] = useState<Array<{ name: string; sizeMb: number }>>([]);
-  useEffect(() => {
-    fetch('/api/models/stablestep/adapters')
-      .then(r => r.json())
-      .then(data => setStableStepAdapterList(Array.isArray(data.adapters) ? data.adapters : []))
-      .catch(() => setStableStepAdapterList([]));
-  }, []);
+  const ppVae = useQuery(ppVaeOptions());
+  const ppVaeAvailable = !!ppVae.data?.available;
+  const { modelRegistry, refinerPack, refinerAvailable } = useMm3RefinerAvailability();
+  const [refinerWindowDraft, setRefinerWindowDraft] = useState<string | null>(null);
+  const stableStep = useQuery(stableStepOptions());
+  const stableStepAvailable = !!stableStep.data?.available;
+  const stableStepBackends = { gguf: !!stableStep.data?.backends?.gguf };
+  const stableStepParts = { tokenizer: stableStep.data?.tokenizer ?? true, ggufWeights: stableStep.data?.ggufWeights ?? true };
+  const sa3Adapters = useQuery(stableStepAdaptersOptions());
+  const stableStepAdapterList = sa3Adapters.data?.adapters ?? [];
   const ssAdapterState = (name: string) =>
     (gp.stableStepAdapters ?? []).find((a: any) => a.name === name);
   const setSsAdapter = (name: string, patch: { enabled?: boolean; scale?: number }) => {
@@ -351,21 +238,15 @@ export const PostProcessingDropdown: React.FC = () => {
     .filter((a: any) => a.enabled && a.scale !== 0 && stableStepAdapterList.some(l => l.name === a.name))
     .length;
 
-  // Postprocess plugin availability — fetch from /api/plugins
-  const [postprocessPlugins, setPostprocessPlugins] = useState<any[]>([]);
+  const { registry } = usePluginRegistry();
+  const postprocessPlugins = registry.postprocess ?? [];
   useEffect(() => {
-    fetch('/api/plugins')
-      .then(r => r.json())
-      .then(data => {
-        const pp = data.postprocess || [];
-        setPostprocessPlugins(pp);
-        // Auto-select first plugin if none selected
-        if (pp.length > 0 && !gp.postprocessPlugin) {
-          gp.setPostprocessPlugin(pp[0].name);
-        }
-      })
-      .catch(() => setPostprocessPlugins([]));
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    // Auto-select first plugin if none selected; prefer V2.1 for ideal defaults
+    if (postprocessPlugins.length && !gp.postprocessPlugin) {
+      const preferred = postprocessPlugins.find((p: any) => p.name === 'md_audio_tiled V2.1') || postprocessPlugins[0];
+      gp.setPostprocessPlugin(preferred.name);
+    }
+  }, [postprocessPlugins, gp.postprocessPlugin, gp.setPostprocessPlugin]);
 
   const selectedPostprocessPlugin = postprocessPlugins.find((p: any) => p.name === gp.postprocessPlugin) || postprocessPlugins[0] || null;
 
@@ -412,7 +293,7 @@ export const PostProcessingDropdown: React.FC = () => {
       <Accordion
         icon={<Mic2 size={14} />}
         label="Whisper Lyrics"
-        info="Transcribes the actual sung lyrics with Whisper, at word-level timestamps, using the source lyrics as a spelling guide. Needs a Whisper model from the Model Manager."
+        info="Transcribes the actual sung lyrics with Whisper, at word-level timestamps, using the source lyrics as a spelling guide. Those timings are what the lyric editor edits, so with this enabled a render gets an Edit control in its Lyrics strip. Retranscribe Lyrics does the same for tracks that already exist. Needs a Whisper model from the Model Manager."
         accentColor="sky"
         persistKey="hs-ppAccordion-whisper"
         toggle={{ checked: gp.whisperLyricsEnabled, onChange: gp.setWhisperLyricsEnabled }}
@@ -548,7 +429,80 @@ export const PostProcessingDropdown: React.FC = () => {
         </Accordion>
       )}
 
+      <Accordion
+        icon={<Sparkles size={14} />}
+        label={t('pp.mm3Refiner', 'MM3 Latent Refiner')}
+        info={t('pp.mm3RefinerInfo', 'Optional deterministic cleanup of the whole render before vocal separation, StableStep and mastering. Works on any backend; quality outside MiniMax-Music3 is untested. Requires the complete refiner model pack.')}
+        accentColor="sky"
+        persistKey="hs-ppAccordion-mm3Refiner"
+        toggle={refinerAvailable || gp.mm3RefinerEnabled
+          ? { checked: gp.mm3RefinerEnabled, onChange: v => { if (refinerAvailable || !v) gp.setMm3RefinerEnabled(v); } }
+          : undefined}
+        onReset={gp.mm3RefinerEnabled !== GLOBAL_PARAM_DEFAULTS.mm3RefinerEnabled
+          ? () => gp.setMm3RefinerEnabled(GLOBAL_PARAM_DEFAULTS.mm3RefinerEnabled) : undefined}
+        badge={!refinerAvailable ? <span className="text-[10px] text-zinc-500">{t('pp.mm3RefinerMissingBadge', 'models not installed')}</span> : undefined}
+      >
+        <div className="space-y-2 mt-2">
+          {modelRegistry.isError && <QueryError error={modelRegistry.error} onRetry={() => void modelRegistry.refetch()} compact />}
+          {!refinerAvailable && !modelRegistry.isError && (
+            <p className="text-xs text-zinc-500">
+              {t('pp.mm3RefinerMissing', 'Refiner models not installed.')}
+              {refinerPack && <> {t('pp.mm3RefinerInstall', 'Install the complete MiniMax-Music3 Latent Refiner pack in Model Manager.')}</>}
+            </p>
+          )}
+          {refinerAvailable && gp.mm3RefinerEnabled && <>
+            <EditableSlider label={t('pp.mm3RefinerSteps', 'Steps')}
+              tooltip={t('pp.mm3RefinerStepsInfo', 'Number of deterministic refinement steps. More steps take longer; the same input and settings reproduce the same result. No seed is used.')}
+              value={gp.mm3RefinerSteps} min={1} max={64} step={1}
+              onChange={gp.setMm3RefinerSteps} defaultValue={GLOBAL_PARAM_DEFAULTS.mm3RefinerSteps} />
+            <label className="flex flex-col gap-1">
+              <ParamLabel label={t('pp.mm3RefinerWindow', 'Window seconds')}
+                info={t('pp.mm3RefinerWindowInfo', 'Audio duration processed per window. Default 30 seconds. Set 0 for direct mode, which processes the whole clip as one dense sequence.')}
+                onReset={gp.mm3RefinerWindowSeconds !== GLOBAL_PARAM_DEFAULTS.mm3RefinerWindowSeconds
+                  ? () => gp.setMm3RefinerWindowSeconds(GLOBAL_PARAM_DEFAULTS.mm3RefinerWindowSeconds) : undefined} />
+              <input type="number" min={0} step={0.1} value={refinerWindowDraft ?? gp.mm3RefinerWindowSeconds}
+                onChange={e => setRefinerWindowDraft(e.target.value)}
+                onBlur={e => {
+                  if (e.target.value !== '') gp.setMm3RefinerWindowSeconds(e.target.valueAsNumber);
+                  setRefinerWindowDraft(null);
+                }}
+                onKeyDown={e => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    e.currentTarget.blur();
+                  }
+                }}
+                className="w-full rounded-lg border border-zinc-300 dark:border-white/10 bg-zinc-100 dark:bg-zinc-800 px-2 py-1 text-sm" />
+            </label>
+            {gp.mm3RefinerWindowSeconds === 0 && (
+              <p role="alert" className="text-xs text-amber-600 dark:text-amber-400">
+                {t('pp.mm3RefinerDirectWarning', 'Direct mode uses memory that grows quadratically with clip length. Long clips can exceed the engine memory limit; use 30-second windows for lower memory use.')}
+              </p>
+            )}
+            <label className="flex flex-col gap-1">
+              <ParamLabel label={t('pp.mm3RefinerOverlap', 'Overlap seconds')}
+                info={t('pp.mm3RefinerOverlapInfo', 'Crossfade between adjacent windows. Default 2 seconds. Must be shorter than the window; reducing the window also reduces overlap when needed. Ignored in direct mode.')}
+                onReset={gp.mm3RefinerOverlapSeconds !== GLOBAL_PARAM_DEFAULTS.mm3RefinerOverlapSeconds
+                  ? () => gp.setMm3RefinerOverlapSeconds(GLOBAL_PARAM_DEFAULTS.mm3RefinerOverlapSeconds) : undefined} />
+              <input type="number" min={0} step={0.1} value={gp.mm3RefinerOverlapSeconds}
+                disabled={gp.mm3RefinerWindowSeconds === 0}
+                max={gp.mm3RefinerWindowSeconds > 0 ? Math.max(0, gp.mm3RefinerWindowSeconds - 0.1) : undefined}
+                onChange={e => { if (e.target.value !== '') gp.setMm3RefinerOverlapSeconds(e.target.valueAsNumber); }}
+                className="w-full rounded-lg border border-zinc-300 dark:border-white/10 bg-zinc-100 dark:bg-zinc-800 px-2 py-1 text-sm disabled:opacity-50" />
+            </label>
+            <EditableSlider label={t('pp.mm3RefinerMix', 'Refined mix')}
+              tooltip={t('pp.mm3RefinerMixInfo', 'Blend the decoded refiner output with the original audio. 0% bypasses the stage without loading models; 100% uses the full refined output.')}
+              value={gp.mm3RefinerMix} min={0} max={1} step={0.01}
+              onChange={gp.setMm3RefinerMix} defaultValue={GLOBAL_PARAM_DEFAULTS.mm3RefinerMix}
+              formatDisplay={v => `${Math.round(v * 100)}%`} />
+          </>}
+        </div>
+      </Accordion>
+
       {/* 1. PP-VAE Re-encode (only visible when PP-VAE model is available) */}
+      {ppVae.isError && aceCoupledOk && (
+        <QueryError error={ppVae.error} onRetry={() => void ppVae.refetch()} compact />
+      )}
       {ppVaeAvailable && aceCoupledOk && (
         <Accordion
           icon={<AudioWaveform size={14} />}
@@ -596,7 +550,10 @@ export const PostProcessingDropdown: React.FC = () => {
         ) : undefined}
       >
         <div className="space-y-2 mt-2">
-          {!stableStepAvailable && (
+          {stableStep.isError && (
+            <QueryError error={stableStep.error} onRetry={() => void stableStep.refetch()} compact />
+          )}
+          {!stableStepAvailable && !stableStep.isError && (
             <div className="flex items-start gap-2 px-2.5 py-2 rounded-lg bg-sky-500/10 border border-sky-500/20">
               <span className="text-sky-400 text-xs mt-px">ⓘ</span>
               <p className="text-[10px] text-sky-300/80 leading-relaxed">
@@ -677,7 +634,9 @@ export const PostProcessingDropdown: React.FC = () => {
                   <span>Adapters{ssActiveAdapterCount > 0 ? ` (${ssActiveAdapterCount} active)` : ''}</span>
                 </button>
                 {ssAdaptersOpen && (<>
-                {stableStepAdapterList.length === 0 ? (
+                {sa3Adapters.isError ? (
+                  <QueryError error={sa3Adapters.error} onRetry={() => void sa3Adapters.refetch()} compact />
+                ) : stableStepAdapterList.length === 0 ? (
                   <p className="text-[10px] text-zinc-500 leading-relaxed">
                     No StableStep adapters installed — drop adapter .gguf files in
                     <span className="font-mono"> models/sa3-adapters/</span> and reopen this panel.
@@ -1141,7 +1100,7 @@ export const PostProcessingDropdown: React.FC = () => {
           </span>
         ) : undefined}
       >
-        <MasteringContent />
+        <MasteringContent timbreOk={aceCoupledOk} />
       </Accordion>
 
       {/* 3.5. Final Normalizer — the last audio-modifying stage, independent
@@ -1290,13 +1249,16 @@ export const PostProcessingDropdown: React.FC = () => {
 // ── Badge ───────────────────────────────────────────────────────
 
 export const PostProcessingBadge: React.FC = () => {
-  const { masteringEnabled, masteringReference, spectralLifterEnabled, ppVaeReencode, stableStepOn, coverArtEnabled, vocalNaturalizerEnabled, gainOffsetDb, qualityEvalEnabled, postprocessEnabled, postprocessPlugin, whisperLyricsEnabled, yue2AlignLyrics, lufsEnabled, lufsTarget } = useGlobalParams();
+  const { t } = useTranslation();
+  const { refinerAvailable } = useMm3RefinerAvailability();
+  const { masteringEnabled, masteringReference, spectralLifterEnabled, ppVaeReencode, mm3RefinerEnabled, stableStepOn, coverArtEnabled, vocalNaturalizerEnabled, gainOffsetDb, qualityEvalEnabled, postprocessEnabled, postprocessPlugin, whisperLyricsEnabled, yue2AlignLyrics, lufsEnabled, lufsTarget } = useGlobalParams();
   const { chain } = useVstChainStore();
   const vstEnabled = chain.filter(p => p.enabled).length;
 
   const parts: string[] = [];
   if (postprocessEnabled && postprocessPlugin) parts.push('TD');
   if (ppVaeReencode) parts.push('PP-VAE');
+  if (mm3RefinerEnabled && refinerAvailable) parts.push(t('pp.mm3RefinerBadge', 'MM3 Refiner'));
   if (stableStepOn) parts.push('StableStep');
   if (spectralLifterEnabled) parts.push('SL');
   if (vocalNaturalizerEnabled) parts.push('Nat');

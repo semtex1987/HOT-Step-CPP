@@ -10,6 +10,14 @@
 // mount / on backend switch) rather than the store running an interval loop.
 
 import { create } from 'zustand';
+import { queryClient } from '../queries/client';
+import { backendsOptions, backendModelsOptions, capabilitiesOptions, usableCapabilities } from '../queries/global-models/options';
+import { queryManager } from '../queries/invalidation';
+import { keysPlan, writeAndInvalidate } from '../queries/writes';
+import { scopeOf } from '../queries/keys';
+import { apiClient } from '../services/httpClient';
+import { projectQuery } from '../queries/global-models/projection';
+import type { Query } from '@tanstack/react-query';
 
 // ── Active-backend mirror ──
 //
@@ -47,7 +55,8 @@ export interface BackendCoreCapabilities {
   /** `auto`: the backend picks the length itself when none is asked for (MM3's
    *  planner LM stops on its own EOS token). Optional because a manifest cached
    *  from a server older than the flag has no such field. */
-  duration: { max: number; auto?: boolean };
+  duration: { max: number; auto?: boolean; editable?: boolean };
+  captionSource?: 'none' | 'mm3-tracks' | 'yue2-dataset';
   bpm: boolean;
   keyscale: boolean;
   negativePrompt: boolean;
@@ -134,6 +143,10 @@ export interface BackendFeatureCapabilities {
    *  gp.yue2AlignLyrics. */
   forcedAlignment: boolean;
   cover: boolean;
+  /** Audio-to-audio transform without a lead sheet or vocal conditioning. */
+  coverAudioTransform?: boolean;
+  /** Cover by replaying a reference's encoded codes (MM3 planks). */
+  coverCodeForcing?: boolean;
   repaint: boolean;
   lego: boolean;
   extract: boolean;
@@ -150,7 +163,7 @@ export interface BackendFeatureCapabilities {
 /** Which top-bar cluster a declared knob belongs in. Absent means
  *  'generation' — the behaviour before groups existed, and what a manifest
  *  cached from an older server will look like. */
-export type BackendExtensionGroup = 'generation' | 'lm';
+export type BackendExtensionGroup = 'generation' | 'lm' | 'adapter';
 
 export interface BackendExtensionParam {
   key: string;
@@ -171,7 +184,7 @@ export interface BackendExtensionParam {
   max?: number;
   step?: number;
   options?: { value: string; label: string }[];
-  visible_when?: { key: string; equals: string };
+  visible_when?: { key: string; equals?: string; not_equals?: string; greater_than?: number; less_than?: number };
 }
 
 export interface BackendCapabilities {
@@ -205,9 +218,15 @@ export interface BackendModelCatalogue {
     runName?: string;
     trigger?: string;
     triggerInferred?: boolean;
+    /** Typed in the Adapters dropdown: the file, its run and its dataset carry none. */
+    triggerManual?: boolean;
     rank?: number;
     steps?: number;
     bytes?: number;
+    /** HeartMuLa: the adapter carries MLP factors, so its MLP dial does something. */
+    mlp?: boolean;
+    /** HeartMuLa: the variant the adapter was trained on (its home base for re-base). */
+    variant?: string;
     dataset?: string;
     final?: boolean;
     /** Mean of the last 20 logged step losses up to this checkpoint. */
@@ -217,8 +236,8 @@ export interface BackendModelCatalogue {
   }>;
   /** What is actually in force right now, per bucket. */
   defaults?: Record<string, unknown>;
-  /** Optional cosmetic per-option metadata, bucket -> option -> {label,bytes}. */
-  meta?: Record<string, Record<string, { label?: string; bytes?: number }>>;
+  /** Optional per-option metadata. A disabledReason prevents selection. */
+  meta?: Record<string, Record<string, { label?: string; bytes?: number; disabledReason?: string }>>;
 }
 
 interface BackendState {
@@ -240,6 +259,18 @@ interface BackendState {
   switchBackend: (id: string) => Promise<void>;
 }
 
+// One entry per selectModels call still in flight, in call order. Each call
+// removes only its own entry: two saves may carry the same value for a key, so
+// value equality cannot say whose it is.
+const _pending = new Map<string, Array<Record<string, string>>>();
+
+/** Selections posted by selectModels whose refetch has not landed yet, later
+ *  calls winning, so a reader of `defaults` can lay them over the stale
+ *  values. Empty otherwise. */
+export function pendingSelection(backendId: string): Readonly<Record<string, string>> {
+  return Object.assign({}, ...(_pending.get(backendId) ?? []));
+}
+
 export const useBackendStore = create<BackendState>((set, get) => ({
   backends: [],
   // Last known active id (mirrored to localStorage, see above) so the
@@ -255,9 +286,7 @@ export const useBackendStore = create<BackendState>((set, get) => ({
   fetchBackends: async () => {
     set({ loading: true, error: null });
     try {
-      const res = await fetch('/api/backends');
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data: { backends: BackendInfo[]; activeId: string } = await res.json();
+      const data = await queryClient.query(backendsOptions());
       const activeId = data.activeId || 'ace';
       writeActiveMirror(activeId);
       set({
@@ -278,31 +307,7 @@ export const useBackendStore = create<BackendState>((set, get) => ({
     const backendId = id || get().activeBackendId;
     if (!backendId) return;
     try {
-      const res = await fetch(`/api/capabilities?backend=${encodeURIComponent(backendId)}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data: BackendCapabilities = await res.json();
-      // A probe that could not reach the engine answers with an all-false
-      // "down" manifest. Caching that is worse than having no manifest at all:
-      // consumers read `!capabilities` as "still loading, show everything",
-      // but an `up: false` manifest reads as "this backend can do nothing" —
-      // which is how restarting the engine emptied the post-processing menu
-      // and left it empty until the page was reloaded (issue #153).
-      //
-      // But only when there is something better to fall back TO. Discarding
-      // the FIRST manifest a backend ever reports leaves the UI with no
-      // manifest at all, which every consumer reads as "still loading" and
-      // renders the generic ACE-shaped controls — so switching to a YuE2 whose
-      // weights are missing showed ACE's model list and no Chain of Thought
-      // control, with nothing on screen saying why (#157, #159). The down
-      // manifest carries core.modelsMissing / modelsMissingHint, which is
-      // exactly the diagnosis the user needed and which this branch threw
-      // away. Keep a cached manifest over a down one; cache a down one when
-      // that is all we have.
-      if (data && data.up === false && get().capabilities[backendId]) {
-        console.warn(`[Backends] capabilities for "${backendId}" report the engine down — keeping the cached manifest`);
-        return;
-      }
-      set({ capabilities: { ...get().capabilities, [backendId]: data } });
+      await queryClient.query(capabilitiesOptions(backendId));
     } catch (err) {
       console.warn(`[Backends] capabilities fetch failed for "${backendId}":`, err instanceof Error ? err.message : String(err));
     }
@@ -312,10 +317,7 @@ export const useBackendStore = create<BackendState>((set, get) => ({
     const backendId = id || get().activeBackendId;
     if (!backendId) return;
     try {
-      const res = await fetch(`/api/backends/models?backend=${encodeURIComponent(backendId)}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data: BackendModelCatalogue = await res.json();
-      set({ models: { ...get().models, [backendId]: data } });
+      await queryClient.query(backendModelsOptions(backendId));
     } catch (err) {
       // Advisory, like fetchCapabilities: an empty catalogue renders as
       // "no models found", which is the honest degrade.
@@ -326,49 +328,109 @@ export const useBackendStore = create<BackendState>((set, get) => ({
   selectModels: async (selection, id) => {
     const backendId = id || get().activeBackendId;
     if (!backendId) return false;
+    // Until the refetch lands, `defaults` still holds the previous pick; a job
+    // queued in that window must see this selection (pendingSelection).
+    const mine = { ...selection };
+    _pending.set(backendId, [...(_pending.get(backendId) ?? []), mine]);
     try {
-      const res = await fetch('/api/backends/models', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ backend: backendId, selection }),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body?.error || `HTTP ${res.status}`);
-      }
+      await queryClient.cancelQueries({ queryKey: backendModelsOptions(backendId).queryKey });
       // Re-read rather than trusting the request: the engine may fall back to
-      // a different quant if the requested file vanished.
+      // a different quant if the requested file vanished. Silent: every caller
+      // renders its own inline note on !ok (the adapter-dropdown legs, the
+      // backend-models dropdown, PresetSettingsModal) or swallows deliberately
+      // (yue2CaptionSource), so their line is the sole notifier.
+      await writeAndInvalidate(queryClient,
+        () => apiClient.post('/backends/models', { backend: backendId, selection }, { silent: true }),
+        keysPlan(backendModelsOptions(backendId).queryKey));
       await get().fetchModels(backendId);
       return true;
-    } catch (err) {
-      console.warn('[Backends] model selection failed:', err instanceof Error ? err.message : String(err));
-      set({ error: err instanceof Error ? err.message : String(err) });
+    } catch {
+      // No global toast — the write is silent and every caller owns its own
+      // inline note (or swallows deliberately).
       return false;
+    } finally {
+      const rest = (_pending.get(backendId) ?? []).filter(p => p !== mine);
+      if (rest.length) _pending.set(backendId, rest);
+      else _pending.delete(backendId);
     }
   },
 
   switchBackend: async (id) => {
     set({ error: null });
     try {
-      const res = await fetch('/api/backends/active', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data: { activeId: string } = await res.json();
+      await queryClient.cancelQueries({ queryKey: backendsOptions().queryKey });
+      // The plan depends on the write's RESULT (the server resolves the
+      // requested id to the active backend), so capture it in a holder: the
+      // fn runs first, and the plan reads what the write saw. Refetch on
+      // success — the new active backend's manifest may not be cached yet (or
+      // may be stale from a previous session). The manager still owns the
+      // invalidateQueries call.
+      let activeId = id;
+      const data = await writeAndInvalidate(queryClient,
+        async () => {
+          const res = await apiClient.post<{ activeId: string }>('/backends/active', { id });
+          activeId = res.activeId;
+          return res;
+        },
+        client => queryManager.invalidate(
+          client,
+          backendsOptions().queryKey,
+          capabilitiesOptions(activeId).queryKey,
+          backendModelsOptions(activeId).queryKey,
+        ));
+      queryClient.setQueryData(backendsOptions().queryKey, old => old && ({
+        ...old, activeId: data.activeId,
+        backends: old.backends.map(b => ({ ...b, active: b.id === data.activeId })),
+      }));
       writeActiveMirror(data.activeId);
       set({
         activeBackendId: data.activeId,
         backends: get().backends.map(b => ({ ...b, active: b.id === data.activeId })),
       });
-      // Refetch on success — the new active backend's manifest may not be
-      // cached yet (or may be stale from a previous session).
       await get().fetchCapabilities(data.activeId);
       await get().fetchModels(data.activeId);
-    } catch (err) {
-      console.warn('[Backends] switch failed:', err instanceof Error ? err.message : String(err));
-      set({ error: err instanceof Error ? err.message : String(err) });
+    } catch {
+      // Transport failure already toasted by the global handler.
     }
   },
 }));
+
+// Legacy selectors remain projections of canonical, backend-scoped cache data.
+// This listener never fetches and is removed before HMR replaces the module.
+function applyBackendProjection(query: Query) {
+  const { queryKey, state } = query;
+  if (scopeOf(queryKey)?.api !== apiClient.baseUrl || state.data === undefined) return;
+  const backend = scopeOf(queryKey)?.backend;
+  if (queryKey[1] === 'capabilities' && backend) {
+    const data = state.data as BackendCapabilities;
+    const previous = useBackendStore.getState().capabilities;
+    const usable = usableCapabilities(previous[backend], data);
+    if (usable === previous[backend]) return;
+    useBackendStore.setState({ capabilities: { ...previous, [backend]: usable } });
+  }
+  if (queryKey[1] === 'global-models/backend-models' && backend) {
+    useBackendStore.setState(s => ({ models: { ...s.models, [backend]: state.data as BackendModelCatalogue } }));
+  }
+}
+queryClient.getQueryCache().getAll().forEach(applyBackendProjection);
+const detachQueryProjection = queryClient.getQueryCache().subscribe(event => {
+  if (event.type === 'updated' && event.action.type === 'success') applyBackendProjection(event.query);
+  if (event.type === 'removed' && scopeOf(event.query.queryKey)?.api === apiClient.baseUrl) {
+    const backend = scopeOf(event.query.queryKey)?.backend;
+    if (!backend) return;
+    const field = event.query.queryKey[1] === 'capabilities' ? 'capabilities'
+      : event.query.queryKey[1] === 'global-models/backend-models' ? 'models' : null;
+    if (field) {
+      const next = { ...useBackendStore.getState()[field] };
+      delete next[backend];
+      useBackendStore.setState({ [field]: next });
+    }
+  }
+});
+const detachBackends = projectQuery<{ backends: BackendInfo[]; activeId: string }>(queryClient,
+  backendsOptions().queryKey, data => {
+    const activeId = data.activeId || 'ace';
+    writeActiveMirror(activeId);
+    useBackendStore.setState({ backends: data.backends, activeBackendId: activeId });
+  });
+if (import.meta.hot) import.meta.hot.dispose(() => { detachQueryProjection(); detachBackends(); });

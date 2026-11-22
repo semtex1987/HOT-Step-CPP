@@ -18,6 +18,7 @@
 import fs from 'fs';
 import path from 'path';
 import { config } from '../../config.js';
+import { getDb } from '../../db/database.js';
 import {
   findArtistByName, findLyricsSetByAlbum, getAllPresets, getOrCreateArtist, getPreset,
   replaceLyricsSetSongs, saveLyricsSet, updateArtistImage, upsertPreset,
@@ -121,21 +122,20 @@ function splitSamples(samples: TrainingSample[]): SongSplit {
   const out: SongSplit = { included: [], skippedInstrumental: 0, skippedNoLyrics: 0, skippedExcluded: 0 };
   for (const s of samples) {
     if (s.excluded || s.fileMissing) { out.skippedExcluded++; continue; }
-    if (s.isInstrumental) { out.skippedInstrumental++; continue; }
-    if (!s.lyrics.trim()) { out.skippedNoLyrics++; continue; }
+    if (!s.isInstrumental && !s.lyrics.trim()) { out.skippedNoLyrics++; continue; }
     out.included.push(s);
   }
   return out;
 }
 
-/** The enriched song object stored in lyrics_sets.songs. Extra fields beyond
- *  {title, album, lyrics} are additive — every existing consumer reads only
- *  those three (profilerService, prompts) and ignores the rest. */
+/** Enriched songs retain caption metadata for instrumental tracks; lyric
+ *  consumers skip their instrumental flag. */
 function toStoredSong(s: TrainingSample, ds: TrainingDatasetRow, setAlbum: string): Record<string, any> {
   const song: Record<string, any> = {
     title: resolveArtistTitle(s, ds, {}).title || s.filename.replace(/\.[^.]+$/, ''),
     album: s.tagAlbum.trim() || setAlbum,
-    lyrics: s.lyrics,
+    lyrics: s.isInstrumental ? '' : s.lyrics,
+    instrumental: !!s.isInstrumental,
   };
   if (s.caption.trim()) song.caption = s.caption.trim();
   // The MM3 Structured Caption lives beside the audio (<stem>.mm3.txt), not in
@@ -229,6 +229,7 @@ export async function previewLyricStudioExport(
     title: resolveArtistTitle(s, ds, {}).title || s.filename.replace(/\.[^.]+$/, ''),
     album: s.tagAlbum.trim() || album.value,
     hasCaption: !!s.caption.trim(),
+    instrumental: !!s.isInstrumental,
   }));
 
   const existingArtist = findArtistByName(artist.value);
@@ -248,6 +249,7 @@ export async function previewLyricStudioExport(
     existingSongCount: existingSet ? existingSet.total_songs : 0,
     ditAdapter: findDitAdapter(ds),
     lmAdapter: findLmAdapter(ds),
+    mm3Adapter: mm3LinkedRefFor(ds),
     // Whole sample list, not split.included: a reference track needs audio on
     // disk, not lyrics, so instrumentals and un-Geniused tracks still count.
     referenceTrack: pickReferenceTrack(samples),
@@ -348,32 +350,42 @@ export function readYue2Linked(): Record<string, Yue2LinkedPair> {
   try { return JSON.parse(fs.readFileSync(linkedFile(), 'utf-8')) as Record<string, Yue2LinkedPair>; } catch { return {}; }
 }
 
+/** Throws on failure — callers that gate an irreversible step (like telling
+ *  a worker to delete its copy) on this record actually succeeding need to
+ *  tell that apart from "nothing needed changing" (Reviewer, blocker #1). */
 function recordYue2Linked(slug: string, arPath: string, narPath: string): void {
-  try {
-    const all = readYue2Linked();
-    all[slug] = { arPath, narPath, at: new Date().toISOString() };
-    fs.mkdirSync(path.dirname(linkedFile()), { recursive: true });
-    fs.writeFileSync(linkedFile(), JSON.stringify(all, null, 2), 'utf-8');
-  } catch (err: any) {
-    console.warn(`[Training] YuE2 linked-pair record failed: ${err?.message ?? err}`);
-  }
+  const all = readYue2Linked();
+  all[slug] = { arPath, narPath, at: new Date().toISOString() };
+  fs.mkdirSync(path.dirname(linkedFile()), { recursive: true });
+  writeYue2LinkedAtomic(all);
 }
+
+export interface Yue2PresetRefreshResult { linked: boolean; updated: number; error?: string }
 
 /** Link a joint YuE2 checkpoint as one AR/NAR pair. A preset linked to this
  * dataset is always eligible; older adapter references are eligible only when
  * both populated halves belong to this dataset. This keeps a deliberately
- * mixed-artist preset from being silently replaced. */
+ * mixed-artist preset from being silently replaced.
+ *
+ * `linked` is the durable yue2-linked.json record succeeding, which is the
+ * only thing a caller may safely treat as "this checkpoint is now the
+ * record of truth" before doing anything irreversible (like telling a
+ * worker to delete its copy) — `updated` can legitimately be 0 even on a
+ * full success (no preset needed the new pair), so it is never a success
+ * signal on its own (Reviewer, slice 3 blocker #1). */
 export function refreshYue2PresetsForJointCheckpoint(
   ds: { slug: string; lyricsSetId?: number },
   arPath: string,
   narPath: string,
   knownJointPaths: readonly string[] = [],
-): number {
+): Yue2PresetRefreshResult {
   let updated = 0;
   try {
-    if (!arPath || !narPath || !fs.statSync(arPath).isFile() || !fs.statSync(narPath).isFile()) return 0;
+    if (!arPath || !narPath || !fs.statSync(arPath).isFile() || !fs.statSync(narPath).isFile()) {
+      return { linked: false, updated: 0, error: 'Missing or incomplete checkpoint files' };
+    }
     const slug = String(ds.slug || '').toLowerCase();
-    if (!slug) return 0;
+    if (!slug) return { linked: false, updated: 0, error: 'Dataset has no slug' };
     recordYue2Linked(slug, arPath, narPath);
     const known = new Set(knownJointPaths.map(normPath));
     const owned = (p: string): boolean => {
@@ -399,8 +411,73 @@ export function refreshYue2PresetsForJointCheckpoint(
     }
   } catch (err: any) {
     console.warn(`[Training] YuE2 joint preset refresh failed: ${err?.message ?? err}`);
+    return { linked: false, updated, error: err?.message || String(err) };
   }
-  return updated;
+  return { linked: true, updated };
+}
+
+/** Replace yue2-linked.json in one rename, so a failed write leaves the old
+ *  file whole rather than truncated. */
+function writeYue2LinkedAtomic(all: Record<string, Yue2LinkedPair>): void {
+  const tmp = `${linkedFile()}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(all, null, 2), 'utf-8');
+    fs.renameSync(tmp, linkedFile());
+  } finally { fs.rmSync(tmp, { force: true }); }
+}
+
+/** A joint run folder moved from `oldDir` to `newDir`: repoint every
+ *  yue2-linked.json pair, album preset and rung score that named a path
+ *  inside it. Presets and scores change in one database transaction (score
+ *  rows keep their ids and ratings); the link file is replaced atomically.
+ *  Returns an undo that puts all of it back. On failure nothing is left
+ *  changed and the error is rethrown. */
+export function rebaseYue2JointLinks(oldDir: string, newDir: string): () => void {
+  const from = normPath(oldDir);
+  const rebase = (p: string | null | undefined, to: string, base: string): string | null => {
+    if (!p) return null;
+    const n = normPath(p);
+    return n === base || n.startsWith(base + path.sep) ? path.join(to, path.resolve(p).slice(base.length)) : null;
+  };
+  const db = getDb();
+  // Rollback restores exactly the rows this move changed, from a snapshot,
+  // never by rewriting the new prefix back: a row that already pointed at the
+  // destination before the move must stay as it was.
+  const presetsBefore: Array<[number, ReturnType<typeof presetDataFromRow>]> = [];
+  const scoresBefore: Array<[number, string]> = [];
+  const moveScore = db.prepare('UPDATE yue2_rung_scores SET checkpoint_dir = ? WHERE id = ?');
+  db.transaction(() => {
+    for (const preset of getAllPresets()) {
+      const ar = rebase(preset.yue2_ar_adapter_path, newDir, from), nar = rebase(preset.yue2_nar_adapter_path, newDir, from);
+      if (!ar && !nar) continue;
+      const data = presetDataFromRow(preset);
+      presetsBefore.push([preset.lyrics_set_id, { ...data }]);
+      if (ar) data.yue2ArAdapterPath = ar;
+      if (nar) data.yue2NarAdapterPath = nar;
+      upsertPreset(preset.lyrics_set_id, data);
+    }
+    const scores = db.prepare('SELECT id, checkpoint_dir FROM yue2_rung_scores').all() as Array<{ id: number; checkpoint_dir: string }>;
+    for (const row of scores) {
+      const to = rebase(row.checkpoint_dir, newDir, from);
+      if (!to) continue;
+      scoresBefore.push([row.id, row.checkpoint_dir]);
+      moveScore.run(to, row.id);
+    }
+  })();
+  const restoreDb = () => db.transaction(() => {
+    for (const [id, data] of presetsBefore) upsertPreset(id, data);
+    for (const [id, dir] of scoresBefore) moveScore.run(dir, id);
+  })();
+  const before = readYue2Linked();
+  const after = Object.fromEntries(Object.entries(before).map(([slug, pair]) =>
+    [slug, { ...pair, arPath: rebase(pair.arPath, newDir, from) ?? pair.arPath, narPath: rebase(pair.narPath, newDir, from) ?? pair.narPath }]));
+  const linkChanged = JSON.stringify(after) !== JSON.stringify(before);
+  try { if (linkChanged) writeYue2LinkedAtomic(after); }
+  catch (err) { restoreDb(); throw err; }
+  return () => {
+    if (linkChanged) writeYue2LinkedAtomic(before);
+    restoreDb();
+  };
 }
 
 /** The run directory an MM3 adapter reference belongs to: the first segment
@@ -409,41 +486,94 @@ function mm3RunOf(ref: string): string {
   return String(ref ?? '').split(/[\\/]/).filter(Boolean)[0]?.toLowerCase() ?? '';
 }
 
-/**
- * An MM3 training run on dataset `ds` just finished with its final checkpoint
- * at `newRef` (relative to the mm3-lm-adapters root, the reference the
- * mm3LmAdapter request param carries). Point the album presets that belong to
- * this dataset at it (2026-09-11, Rob: "just like AS1.5 training does"):
+/** True when an album preset should follow dataset `ds` to the MM3 adapter
+ *  `ref` (relative to the mm3-lm-adapters root, the reference the mm3LmAdapter
+ *  request param carries):
  *   - the preset of the lyrics set this dataset exported to (the direct link,
  *     `training_datasets.lyrics_set_id`), whatever it held before;
- *   - any preset whose MM3 column points at an OLDER run of the same dataset
- *     (run dirs are `<slug>-<stamp>`), so re-exports and hand-linked albums
- *     follow the newest training too.
- * Presets pointing at other datasets' adapters are never touched. Returns the
- * number updated; never throws (called from a job's success path).
+ *   - any preset whose MM3 column points at another checkpoint of any run of
+ *     this dataset (run dirs are `<slug>-<stamp>`), so re-exports and
+ *     hand-linked albums follow too.
+ *  A preset already on `ref`, or on another dataset's adapter, is left alone. */
+export function mm3PresetFollows(preset: { lyrics_set_id?: unknown; mm3_adapter_path?: unknown },
+                                 ds: { slug: string; lyricsSetId?: number }, ref: string): boolean {
+  const norm = (v: string) => v.replace(/\\/g, '/').toLowerCase();
+  const stored = typeof preset.mm3_adapter_path === 'string' ? preset.mm3_adapter_path : '';
+  if (stored && norm(stored) === norm(ref)) return false;
+  if (ds.lyricsSetId && preset.lyrics_set_id === ds.lyricsSetId) return true;
+  const slugLower = String(ds.slug || '').toLowerCase();
+  return !!stored && !!slugLower && mm3RunOf(stored).startsWith(slugLower + '-');
+}
+
+/**
+ * Point the album presets that belong to dataset `ds` at the MM3 adapter
+ * `ref` (see mm3PresetFollows for which). Called when a run finishes, with its
+ * final checkpoint (2026-09-11, Rob: "just like AS1.5 training does"), and by
+ * "Use this checkpoint" on the ladder with the chosen one. Idempotent; picking
+ * another checkpoint moves the same presets again. Records the dataset's
+ * selection first, even without presets, using YuE2's atomic JSON pattern.
+ * Returns the number of presets updated; throws if the link cannot be saved.
  */
-export function refreshMm3PresetsForNewRun(ds: { slug: string; lyricsSetId?: number }, newRef: string): number {
+export function pointMm3PresetsAt(ds: { slug: string; lyricsSetId?: number }, ref: string): number {
+  // As with YuE2, a successful link must survive without any album presets.
+  const slug = ds.slug.toLowerCase();
+  if (!slug) throw new Error('Dataset has no slug');
+  const all = readMm3Linked();
+  all[slug] = { ref, at: new Date().toISOString() };
+  writeMm3Linked(all);
   let updated = 0;
   try {
-    const newRun = mm3RunOf(newRef);
-    const slugLower = String(ds.slug || '').toLowerCase();
-    const isRunOfDataset = (run: string) => !!slugLower && run.startsWith(slugLower + '-');
     for (const preset of getAllPresets()) {
-      const stored = typeof preset.mm3_adapter_path === 'string' ? preset.mm3_adapter_path : '';
-      if (stored && stored.replace(/\\/g, '/').toLowerCase() === newRef.replace(/\\/g, '/').toLowerCase()) continue;
-      const direct = !!ds.lyricsSetId && preset.lyrics_set_id === ds.lyricsSetId;
-      const older  = !!stored && mm3RunOf(stored) !== newRun && isRunOfDataset(mm3RunOf(stored));
-      if (!direct && !older) continue;
+      if (!mm3PresetFollows(preset, ds, ref)) continue;
       const data = presetDataFromRow(preset);
-      data.mm3AdapterPath = newRef;
+      data.mm3AdapterPath = ref;
       upsertPreset(preset.lyrics_set_id, data);
       updated++;
-      console.log(`[Training] Album preset (lyrics set ${preset.lyrics_set_id}) mm3_adapter_path → ${newRef}`);
+      console.log(`[Training] Album preset (lyrics set ${preset.lyrics_set_id}) mm3_adapter_path → ${ref}`);
     }
   } catch (err: any) {
-    console.warn(`[Training] MM3 preset refresh after training failed: ${err?.message ?? err}`);
+    console.warn(`[Training] MM3 preset update failed: ${err?.message ?? err}`);
   }
   return updated;
+}
+
+/** MM3 counterpart of yue2-linked.json, keyed by dataset slug. */
+export interface Mm3LinkedCheckpoint { ref: string; at: string }
+const mm3LinkedFile = () => path.join(config.training.dir, 'mm3-linked.json');
+export function readMm3Linked(): Record<string, Mm3LinkedCheckpoint> {
+  try { return JSON.parse(fs.readFileSync(mm3LinkedFile(), 'utf-8')); }
+  catch (err: any) { if (err.code === 'ENOENT') return {}; throw err; }
+}
+function writeMm3Linked(all: Record<string, Mm3LinkedCheckpoint>): void {
+  fs.mkdirSync(path.dirname(mm3LinkedFile()), { recursive: true });
+  const tmp = `${mm3LinkedFile()}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(all, null, 2), 'utf-8');
+    fs.renameSync(tmp, mm3LinkedFile());
+  } finally { fs.rmSync(tmp, { force: true }); }
+}
+export function clearMm3LinkedRun(runName: string): void {
+  const all = readMm3Linked();
+  for (const [slug, pick] of Object.entries(all)) {
+    if (mm3RunOf(pick.ref) === runName.toLowerCase()) delete all[slug];
+  }
+  writeMm3Linked(all);
+}
+/** Older installations retain their preset selection until the next pick. */
+export function mm3LinkedRefFor(ds: { slug: string; lyricsSetId?: number }): string | null {
+  return readMm3Linked()[ds.slug.toLowerCase()]?.ref ?? mm3PresetRefFor(ds);
+}
+
+/** The MM3 adapter the dataset's album presets use now: the direct preset's
+ *  when it holds one of this dataset's runs, else the first preset that does.
+ *  Null when no preset links one. */
+export function mm3PresetRefFor(ds: { slug: string; lyricsSetId?: number }): string | null {
+  const slugLower = String(ds.slug || '').toLowerCase();
+  if (!slugLower) return null;
+  const ours = getAllPresets()
+    .filter(p => typeof p.mm3_adapter_path === 'string' && mm3RunOf(p.mm3_adapter_path).startsWith(slugLower + '-'));
+  const direct = ours.find(p => ds.lyricsSetId && p.lyrics_set_id === ds.lyricsSetId);
+  return (direct ?? ours[0])?.mm3_adapter_path ?? null;
 }
 
 /** Windows-safe path identity for run-dir comparison. */
@@ -512,7 +642,7 @@ export async function commitLyricStudioExport(
 ): Promise<LyricStudioExportResult> {
   const split = splitSamples(samples);
   if (!split.included.length) {
-    throw new LyricStudioExportError('No exportable songs — every sample is excluded, instrumental, or has no lyrics.');
+    throw new LyricStudioExportError('No exportable songs: every sample is excluded or is a vocal track without lyrics.');
   }
 
   // Only when the caller did NOT name both: the manual path posts explicit
@@ -565,15 +695,19 @@ export async function commitLyricStudioExport(
   if (input.linkAdapters !== false) {
     const dit = findDitAdapter(ds);
     const lm = findLmAdapter(ds);
+    const mm3 = mm3LinkedRefFor(ds);
+    const yue2 = readYue2Linked()[ds.slug.toLowerCase()];
     const data = presetDataFromRow(getPreset(lyricsSetId));
     // A reference the user chose by hand outranks our pick; one pointing at
     // a file that has since gone does not.
     const refStale = !data.referenceTrackPath
       || !fs.existsSync(data.referenceTrackPath);
     const ref = refStale ? pickReferenceTrack(samples) : null;
-    if (dit || lm || ref) {
+    if (dit || lm || mm3 || yue2 || ref) {
       if (dit) data.adapterPath = dit.path;
       if (lm) data.lmAdapterPath = lm.path;
+      if (mm3) data.mm3AdapterPath = mm3;
+      if (yue2?.arPath && yue2?.narPath) { data.yue2ArAdapterPath = yue2.arPath; data.yue2NarAdapterPath = yue2.narPath; }
       if (ref) data.referenceTrackPath = ref;
       upsertPreset(lyricsSetId, data);
       presetUpdated = true;

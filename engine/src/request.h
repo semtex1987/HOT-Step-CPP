@@ -53,12 +53,22 @@ struct AceRequest {
                                // 32 bits. Stored in int64_t to land positive
                                // after rd(). Range [0, UINT32_MAX], matches the
                                // Python ACE-Step reference (random.randint(0, 2**32 - 1)).
+    int64_t seed_b;            // -1 = off. Seed breeding: second DiT noise seed.
+    float   seed_blend;        // 0 = seed A only, 1 = seed B only (slerp of initial noise)
+    float   seed_blend_end;    // -1 = off; else seed morph: blend goes seed_blend -> this along time
+
+    int64_t retake_seed;     // -1 = random; resolved and echoed when variance > 0
+    float retake_variance;   // 0 = unchanged, 1 = independent retake seed
 
     // LM control
     float       lm_temperature;      // 0.85
     float       lm_cfg_scale;        // 2.0
     float       lm_cfg_cutoff_ratio; // 1.0 (1.0 = full CFG, 0.5 = CFG for first 50% of tokens)
     float       lm_top_p;            // 0.9
+    float       lm_min_p;            // 0 = off. Code phase: drop codes under min_p x the top one
+    float       lm_cfg_min_p;        // 0 = off. CFG plausibility mask (lm-cfg-extras.h)
+    bool        lm_cfg_logprob;      // false. Blend CFG in log-prob space
+    float       lm_cfg_rescale;      // 0 = off. Pull the CFG row's spread back toward cond
     int         lm_top_k;            // 0 = disabled (matches Python None)
     float       lm_rep_penalty;      // 1.0 = off. Windowed repetition penalty
                                      // over recently emitted audio codes; breaks
@@ -110,6 +120,8 @@ struct AceRequest {
     // DiT control (0 = auto-detect from model: turbo vs base/sft)
     int   inference_steps;  // 0 = auto (turbo: 8, base/sft: 50)
     float guidance_scale;   // 0 = auto (1.0 for all models)
+    float cfg_interval_start; // 0; inclusive diffusion timestep lower bound
+    float cfg_interval_end;   // 1; inclusive diffusion timestep upper bound
     float shift;            // 0 = auto (turbo: 3.0, base/sft: 1.0)
 
     // Self-attention sliding-window override for the DiT's layer_type=0 layers.
@@ -138,6 +150,8 @@ struct AceRequest {
 
     // cover mode (active when source audio is provided)
     float audio_cover_strength;  // 1.0 (0-1, fraction of DiT steps using source context)
+    bool timbre_reference_window;  // false; join centred 10 s segments from each third
+    float timbre_reference_strength;  // 1.0; 0 = no reference, clamped to [0, 1]
     float cover_noise_strength;  // 0.0 (0-1, how close to source: 0=pure noise, 1=source)
     std::string cover_noise_method;  // "" = truncate (default), "rescale" = rebuild schedule
 

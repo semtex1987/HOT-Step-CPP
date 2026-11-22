@@ -1,3 +1,4 @@
+import { probeServerHealth, revealDownload, exportSongsZip } from './services/shellTransport';
 // App.tsx — Root application component
 //
 // Ported from hot-step-9000: 3-panel resizable layout with
@@ -7,35 +8,55 @@
 // DOM hosts and wires their callbacks to the store.
 
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
+import { viewFromUrl, urlForView } from './app/viewRoutes';
+import { RestartingOverlay, ServerOfflineOverlay } from './app/ServerOverlays';
+import { UpdateReconnectOverlay, UpdateRestartContext } from './components/settings/UpdateReconnectOverlay';
+import type { UpdateRestartAttempt } from './services/updatesApi';
 import { useTranslation } from 'react-i18next';
 import { useAuth } from './context/AuthContext';
 import { GlobalParamsProvider, useGlobalParams } from './context/GlobalParamsContext';
 import { usePersistedState } from './hooks/usePersistedState';
 import { useTheme } from './hooks/useTheme';
-import { songApi } from './services/api';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { songApi, shutdownApi } from './services/api';
+import { apiClient } from './services/httpClient';
+import { useJobProgressWatcher, requestNotifyPermissionFromGesture } from './hooks/useJobProgress';
+import { bridgeEvents } from './queries/sseBridge';
+import { SONG_VIEWS, invalidateSongs, patchLibrary, patchSong, removeSongs, songOptions, songsOptions } from './queries/shell-queue/songs';
+import { waitForQuery } from './queries/wait';
 import { Sidebar } from './components/sidebar/Sidebar';
 import { CreatePanel } from './components/create/CreatePanel';
+import { CreateBuildTab, CreateTabs } from './components/create/CreateBuildTab';
 import { SongList } from './components/library/SongList';
 import { StreamWaveform } from './components/player/StreamWaveform';
 import { mm3StreamEnsureTakes, useMm3StreamAudio } from './stores/mm3StreamStore';
 import { enqueueSimpleGen, useResumeQueue, useAudioGenQueueSelector, clearFinishedFromAudioQueue } from './stores/audioGenQueueStore';
+import { useAudioQueueProjection } from './queries/shell-queue/projection';
+import { NoModelsBanner } from './components/shared/NoModelsBanner';
 import { RestoredQueueBanner } from './components/shared/RestoredQueueBanner';
-import { clearRecentSongsCache } from './components/shared/UnifiedRecentSongs';
+import { AudioQueueMigrationBanner } from './components/shared/AudioQueueMigrationBanner';
+import { ErrorBoundary } from './components/shared/ErrorBoundary';
 import { PostProcessDock } from './components/shared/PostProcessActivity';
 import { ActivitySidebar } from './components/shared/ActivitySidebar';
 import { Player } from './components/player/Player';
 import { Waveform } from './components/player/Waveform';
 import { getElement as getPlayerElement, subscribeFrame } from './audio/engine';
 import { SectionMarkers } from './components/player/SectionMarkers';
+import { LyricTimelineMarks } from './components/player/LyricTimelineMarks';
 import { LyricsBar } from './components/player/LyricsBar';
-import { TrimControls } from './components/player/TrimControls';
+import { CropFadeControls } from './components/player/CropFadeControls';
 import { SpectrumAnalyzer } from './components/player/SpectrumAnalyzer';
 import { StreamSpectrum } from './components/player/StreamSpectrum';
 import { RightSidebar } from './components/details/RightSidebar';
+import { SongDetailsSlideOver } from './components/details/SongDetailsSlideOver';
 import { MetadataEditorModal } from './components/details/MetadataEditorModal';
 import { CoverArtPromptModal } from './components/library/CoverArtPromptModal';
 import { ImportTracksModal } from './components/library/ImportTracksModal';
-import { Toast, type ToastType } from './components/shared/Toast';
+import { notify, type ToastType } from './components/shared/Toast';
+import { toast } from 'react-toastify';
+import { HotkeyHelpModal } from './components/shared/HotkeyHelpModal';
+import { CommandPalette, OPEN_PALETTE_EVENT } from './components/shared/CommandPalette';
+import { useGlobalHotkeys } from './hooks/useGlobalHotkeys';
 import { ConfirmDialog } from './components/shared/ConfirmDialog';
 import { downloadTrack, downloadTrackVersion } from './utils/downloadTrack';
 import { SettingsPanel, type AppSettings, DEFAULT_SETTINGS } from './components/settings/SettingsPanel';
@@ -49,7 +70,10 @@ import { SongBuilder } from './components/song-builder/SongBuilder';
 import { StormPage } from './components/storm/StormPage';
 import { MidiStudio } from './components/midi-studio/MidiStudio';
 import { TrainingStudio } from './components/training-studio/TrainingStudio';
+import { CompareStudio } from './components/compare-studio/CompareStudio';
+import { setPendingCompareSongs } from './services/compareApi';
 import { GlobalParamBar } from './components/global-bar/GlobalParamBar';
+import { MobilePlaylistOverlay } from './components/playlist/MobilePlaylistOverlay';
 import { InstaGenPanel } from './components/insta-gen/InstaGenPanel';
 import {
   usePlaybackSelector,
@@ -64,9 +88,8 @@ import {
   cycleRepeat as pbCycleRepeat,
   setSpectrumEnabled as pbSetSpectrumEnabled,
   setPlaybackVariant as pbSetPlaybackVariant,
-  setTrimMode as pbSetTrimMode,
-  handleTrimClick as pbHandleTrimClick,
-  reloadCurrentTrack as pbReloadCurrentTrack,
+  setEditMode as pbSetEditMode,
+  setEndCrop as pbSetEndCrop,
   toggleAB as pbToggleAB,
   exitABMode as pbExitABMode,
   stop as pbStop,
@@ -75,97 +98,19 @@ import {
   play as pbPlay,
 } from './stores/playbackStore';
 import type { Song, GenerationParams } from './types';
-import { addToPlaylist } from './components/lyric-studio/playlistStore';
+import type { CreateIntent } from '../../server/src/contracts/resolution';
+import { addToPlaylist, usePlaylist, DELETE_CONFIRM_KEY, type PlaylistItem } from './components/lyric-studio/playlistStore';
 import { DisguiseModeProvider } from './hooks/useDisguiseMode';
 import { ABCompareModal } from './components/shared/ABCompareModal';
 import { useABCompareSelector, playAB, openModal as openABModal, clear as clearAB } from './stores/abCompareStore';
 import { useDiscoMode, toggleDiscoMode, setDiscoPlaying, setDiscoDataUrl, syncStems, updateMainTime } from './stores/discoStore';
 import { DiscoPulseWrapper } from './components/shared/DiscoPulseWrapper';
+import { Toggle } from './components/shared/Toggle';
 
 import { HiHatParticles } from './components/shared/HiHatParticles';
+import { subscribeEventSource } from './services/sharedEventSource';
 
 // Inlined: the file could not be fetched from a server that has just died.
-import serverOfflineImage from './assets/server-offline.webp?inline';
-/** Derive top-level view from the browser URL */
-function viewFromUrl(path = window.location.pathname): string {
-  if (path.startsWith('/insta-gen')) return 'insta-gen';
-  if (path.startsWith('/lyric-studio')) return 'lyric-studio';
-  if (path.startsWith('/cover-studio')) return 'cover-studio';
-  if (path.startsWith('/stem-studio')) return 'stem-studio';
-  if (path.startsWith('/stem-builder')) return 'stem-builder';
-  if (path.startsWith('/song-builder')) return 'song-builder';
-  if (path.startsWith('/storm')) return 'storm';
-  if (path.startsWith('/midi-studio')) return 'midi-studio';
-  if (path.startsWith('/training-studio')) return 'training-studio';
-  if (path.startsWith('/repaint')) return 'repaint';
-  if (path.startsWith('/library')) return 'library';
-  if (path.startsWith('/settings')) return 'settings';
-  return 'create';
-}
-
-/** Map view names to URL paths */
-function urlForView(view: string): string {
-  if (view === 'insta-gen') return '/insta-gen';
-  if (view === 'lyric-studio') {
-    // Restore the last deep URL (artist/album/tab) if we have one
-    try {
-      const saved = localStorage.getItem('hs-lastLyricStudioUrl');
-      if (saved) return saved;
-    } catch { /* ignore */ }
-    return '/lyric-studio';
-  }
-  if (view === 'cover-studio') return '/cover-studio';
-  if (view === 'stem-studio') return '/stem-studio';
-  if (view === 'stem-builder') return '/stem-builder';
-  if (view === 'song-builder') return '/song-builder';
-  if (view === 'storm') return '/storm';
-  if (view === 'midi-studio') return '/midi-studio';
-  if (view === 'training-studio') {
-    // Restore the last deep URL (dataset/phase) if we have one
-    try {
-      const saved = localStorage.getItem('hs-lastTrainingStudioUrl');
-      if (saved) return saved;
-    } catch { /* ignore */ }
-    return '/training-studio';
-  }
-  if (view === 'repaint') return '/repaint';
-  if (view === 'library') return '/library';
-  if (view === 'settings') return '/settings';
-  return '/';
-}
-
-/** Poll after either kind of disconnect, then reload once the server answers. */
-function useServerHealthReload(startDelayMs: number, onWaiting?: () => void, onReconnected?: () => void): void {
-  useEffect(() => {
-    let cancelled = false;
-    let checking = false;
-    let poll: number | undefined;
-    let reload: number | undefined;
-    const start = window.setTimeout(() => {
-      onWaiting?.();
-      poll = window.setInterval(async () => {
-        if (checking) return;
-        checking = true;
-        try {
-          const res = await fetch('/api/health', { signal: AbortSignal.timeout(2000) });
-          if (res.ok && !cancelled) {
-            window.clearInterval(poll);
-            onReconnected?.();
-            reload = window.setTimeout(() => window.location.reload(), 500);
-          }
-        } catch { /* The server is still offline. */ }
-        finally { checking = false; }
-      }, 2000);
-    }, startDelayMs);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(start);
-      window.clearInterval(poll);
-      window.clearTimeout(reload);
-    };
-  }, [startDelayMs, onWaiting, onReconnected]);
-}
-
 // Which recent-songs feed the activity column shows, per view. Views that are
 // not listed — library, settings, training — show every source.
 const ACTIVITY_SOURCE: Record<string, string | undefined> = {
@@ -174,47 +119,6 @@ const ACTIVITY_SOURCE: Record<string, string | undefined> = {
   'lyric-studio': 'lyric-studio',
   'cover-studio': 'cover-studio',
   'repaint': 'repaint',
-};
-
-/** Restarting overlay — polls /api/health and reloads when the server is back */
-const RestartingOverlay: React.FC = () => {
-  const { t } = useTranslation();
-  const [status, setStatus] = useState(t('app.restarting.stopping'));
-  const [dots, setDots] = useState('');
-
-  // Animate dots
-  useEffect(() => {
-    const iv = setInterval(() => {
-      setDots(prev => prev.length >= 3 ? '' : prev + '.');
-    }, 500);
-    return () => clearInterval(iv);
-  }, []);
-
-  const onWaiting = useCallback(() => setStatus(t('app.restarting.waiting')), [t]);
-  const onReconnected = useCallback(() => setStatus(t('app.restarting.reconnected')), [t]);
-  useServerHealthReload(3000, onWaiting, onReconnected);
-
-  return (
-    <div className="fixed inset-0 z-[200] flex flex-col items-center justify-center bg-white dark:bg-black text-zinc-900 dark:text-white">
-      {/* Animated spinner */}
-      <div className="relative mb-8">
-        <div className="w-16 h-16 rounded-full border-4 border-amber-500/20" />
-        <div className="absolute inset-0 w-16 h-16 rounded-full border-4 border-transparent border-t-amber-400 animate-spin" />
-      </div>
-      <h1 className="text-2xl font-bold mb-2">{t('app.restarting.title')}</h1>
-      <p className="text-zinc-600 dark:text-zinc-400 text-lg">{status}{dots}</p>
-      <p className="text-zinc-600 text-sm mt-4">{t('app.restarting.message')}</p>
-    </div>
-  );
-};
-
-const ServerOfflineOverlay: React.FC = () => {
-  useServerHealthReload(0);
-  return (
-    <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black">
-      <img src={serverOfflineImage} alt="Server offline. Please restart or close tab" className="max-w-[90vw] max-h-[90vh] object-contain" />
-    </div>
-  );
 };
 
 /** Compact A/B comparison bar — shows above the player when both tracks are pinned */
@@ -257,23 +161,47 @@ const ABMiniBar: React.FC = () => {
 };
 
 /** Extract the source tag from a song's generation params */
+/** A stable empty library, so memo and callback deps don't churn before load. */
+const NO_SONGS: Song[] = [];
+
 function getSongSource(song: Song): string {
   return (song.generationParams as any)?.source || (song.generation_params as any)?.source || 'create';
 }
 
 /** Inner app content — must be rendered inside GlobalParamsProvider */
+// Tab title "(N) 43% · HOT-Step" + done notification while the tab is hidden.
+// Own component so the queue subscription re-renders only this, not AppContent.
+const JobProgressWatcher: React.FC = () => {
+  const { t } = useTranslation();
+  const doneBody = useCallback((name: string) => t('jobs.doneBody', { name }), [t]);
+  useJobProgressWatcher(t('jobs.doneTitle'), doneBody);
+  return null;
+};
+
 const AppContent: React.FC = () => {
   const { t } = useTranslation();
-  const { token, isLoading } = useAuth();
+  // sessionEpoch re-renders this component when the auth-scoped keys move.
+  const { token, sessionEpoch, isLoading } = useAuth();
+  void sessionEpoch;
+  const queryClient = useQueryClient();
   const [activeView, setActiveView] = useState(() => viewFromUrl());
-  const [songs, setSongs] = useState<Song[]>([]);
+  const songsQuery = useQuery({ ...songsOptions(), enabled: !!token });
+  const songs = songsQuery.data?.songs ?? NO_SONGS;
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [mobilePlaylistOpen, setMobilePlaylistOpen] = useState(false);
+  const [pendingDeleteItem, setPendingDeleteItem] = useState<PlaylistItem | null>(null);
+  const [deleteConfirmDismissed, setDeleteConfirmDismissed] = useState(false);
   const [selectedSong, setSelectedSong] = useState<Song | null>(null);
+  const { remove: removeFromPlaylist } = usePlaylist();
 
   // Resizable panel widths (persisted)
   const [createPanelWidth, setCreatePanelWidth] = usePersistedState('ace-createPanelWidth', 490);
   const [rightSidebarWidth, setRightSidebarWidth] = usePersistedState('ace-rightSidebarWidth', 360);
   const [activitySidebarWidth, setActivitySidebarWidth] = usePersistedState('hs-activitySidebarWidth', 420);
-  const [showRightSidebar, setShowRightSidebar] = useState(true);
+  // Song Details opens only from a track's i button (or a notification);
+  // once open it follows whichever track is clicked or played.
+  const [showRightSidebar, setShowRightSidebar] = useState(false);
+  const showDetails = useCallback((song: Song) => { setSelectedSong(song); setShowRightSidebar(true); }, []);
 
   // Assistant panel state (persisted)
   const [showAssistant, setShowAssistant] = usePersistedState('hs-showAssistant', false);
@@ -307,10 +235,8 @@ const AppContent: React.FC = () => {
   const spectrumEnabled = usePlaybackSelector(s => s.spectrumEnabled);
   const shuffle = usePlaybackSelector(s => s.shuffle);
   const repeat = usePlaybackSelector(s => s.repeat);
-  const trimMode = usePlaybackSelector(s => s.trimMode);
-  const trimInPoint = usePlaybackSelector(s => s.trimInPoint);
-  const trimOutPoint = usePlaybackSelector(s => s.trimOutPoint);
-  const trimClickCount = usePlaybackSelector(s => s.trimClickCount);
+  const editMode = usePlaybackSelector(s => s.editMode);
+  const endEdit = usePlaybackSelector(s => s.endEdit);
   const abMode = usePlaybackSelector(s => s.abMode);
   const abActiveLabel = usePlaybackSelector(s => s.playMastered && s.abMode ? 'B' as const : 'A' as const);
   const discoMode = useDiscoMode();
@@ -360,54 +286,46 @@ const AppContent: React.FC = () => {
     // If disco extraction is on and this track has no disco data, trigger extraction
     if (settings.discoKickExtract && currentTrack?.id && !discoUrl) {
       console.log(`[Disco] Track ${currentTrack.id} has no disco data — triggering extraction`);
-      let cancelled = false;
+      const controller = new AbortController();
+      const jobId = currentTrack.id;
       (async () => {
         try {
-          const res = await fetch(`/api/songs/${currentTrack.id}/extract-kick`, { method: 'POST' });
-          const data = await res.json();
-          if (cancelled) return;
+          const data = await apiClient.post<{ status?: string; discoDataUrl?: string }>(
+            `/songs/${jobId}/extract-kick`,
+            undefined,
+            { signal: controller.signal, silent: true },
+          );
+          if (controller.signal.aborted) return;
           if (data.status === 'exists' && data.discoDataUrl) {
-            console.log(`[Disco] Disco data already exists for ${currentTrack.id}`);
+            console.log(`[Disco] Disco data already exists for ${jobId}`);
             setDiscoDataUrl(data.discoDataUrl);
             return;
           }
           if (data.status !== 'started') return;
-          console.log(`[Disco] Stem extraction started for ${currentTrack.id}`);
+          console.log(`[Disco] Stem extraction started for ${jobId}`);
 
-          // Poll until disco data URL appears on the song
-          for (let i = 0; i < 360 && !cancelled; i++) {
-            await new Promise(r => setTimeout(r, 5000));
-            if (cancelled) return;
-            try {
-              const songRes = await fetch(`/api/songs/${currentTrack.id}`);
-              const songData = await songRes.json();
-              const s = songData.song || songData;
-              const ddUrl = s.disco_data_url || '';
-              if (ddUrl) {
-                console.log(`[Disco] Disco data ready for ${currentTrack.id}: ${ddUrl}`);
-                setDiscoDataUrl(ddUrl);
-                return;
-              }
-            } catch { /* keep polling */ }
-          }
+          // Poll the canonical song snapshot until the URL lands. The waiter
+          // owns the cadence, the cache entry and cancellation.
+          const { song } = await waitForQuery<{ song: { disco_data_url?: string } }>(songOptions(jobId), s => !s.song.disco_data_url, ({ song: s }) => {
+            if (s.disco_data_url) setDiscoDataUrl(s.disco_data_url);
+          }, { pollMs: 5000, timeoutMs: 30 * 60 * 1000, signal: controller.signal });
+          console.log(`[Disco] Disco data ready for ${jobId}: ${song.disco_data_url}`);
+          // The library list now carries a new disco URL; refresh it so the
+          // player and other views see the same snapshot this wait resolved on.
+          void invalidateSongs(queryClient);
         } catch (err) {
-          console.warn('[Disco] On-demand extraction failed:', err);
+          if ((err as Error)?.name !== 'AbortError') console.warn('[Disco] On-demand extraction failed:', err);
         }
       })();
-      return () => { cancelled = true; };
+      return () => controller.abort();
     }
-  }, [currentTrack?.id, currentTrack?.discoDataUrl, settings.discoKickExtract]);
+  }, [currentTrack?.id, currentTrack?.discoDataUrl, settings.discoKickExtract, queryClient]);
 
   // Wrap seek to also sync kick stem
   const handleSeek = useCallback((time: number) => {
     pbSeek(time);
     syncStems('seek', time);
   }, []);
-
-  // Toast state
-  const [toast, setToast] = useState<{ message: string; type: ToastType; isVisible: boolean }>({
-    message: '', type: 'success', isVisible: false,
-  });
 
   // Confirm dialog state
   const [confirmDialog, setConfirmDialog] = useState<{
@@ -417,38 +335,30 @@ const AppContent: React.FC = () => {
   const [isShutdown, setIsShutdown] = useState(false);
   const [isRestarting, setIsRestarting] = useState(false);
   const [isOffline, setIsOffline] = useState(false);
+  const [updateAttempt, setUpdateAttempt] = useState<UpdateRestartAttempt | null>(null);
 
   // Presence beacon: the launcher asks /api/health whether any tab is already
-  // open before opening a new one. SSE reconnects at the network layer, so a
-  // background tab (whose timers Chrome throttles) still re-registers within
-  // seconds of the server coming back. A non-200 (Vite proxy error while the
-  // server is down) closes an EventSource for good, hence the manual reopen.
+  // open before opening a new one. The server counts each tab's /api/logs
+  // stream, the one the Terminal reads, so a tab holds a single connection
+  // (Chrome allows six per host across all tabs). SSE reconnects at the
+  // network layer, so a background tab (whose timers Chrome throttles) still
+  // re-registers within seconds of the server coming back; the shared stream
+  // reopens itself after a non-200 (Vite proxy error while the server is down).
   useEffect(() => {
-    let es: EventSource | null = null;
-    let retry: number | undefined;
     let checking = false;
     let disposed = false;
     const confirmOffline = async () => {
       if (checking) return;
       checking = true;
       try {
-        const res = await fetch('/api/health', { signal: AbortSignal.timeout(2000) });
+        const res = await probeServerHealth();
         if (!res.ok && !disposed) setIsOffline(true);
       } catch {
         if (!disposed) setIsOffline(true);
       } finally { checking = false; }
     };
-    const open = () => {
-      es = new EventSource('/api/health/presence');
-      es.onerror = () => {
-        void confirmOffline();
-        if (es?.readyState === EventSource.CLOSED && retry === undefined) {
-          retry = window.setTimeout(() => { retry = undefined; if (!disposed) open(); }, 3000);
-        }
-      };
-    };
-    open();
-    return () => { disposed = true; window.clearTimeout(retry); es?.close(); };
+    const unsubscribe = subscribeEventSource('/api/logs', { error: () => void confirmOffline() }, { reconnect: true });
+    return () => { disposed = true; unsubscribe(); };
   }, []);
 
   // Settings' own "Restart now" button posts to /api/shutdown/restart from deep
@@ -457,8 +367,14 @@ const AppContent: React.FC = () => {
   // never reloaded when it came back (issue #153).
   useEffect(() => {
     const onRestarting = () => setIsRestarting(true);
+    // A refused restart (the server is still up) drops the overlay again.
+    const onRestartCancelled = () => setIsRestarting(false);
     window.addEventListener('hotstep:restarting', onRestarting);
-    return () => window.removeEventListener('hotstep:restarting', onRestarting);
+    window.addEventListener('hotstep:restart-cancelled', onRestartCancelled);
+    return () => {
+      window.removeEventListener('hotstep:restarting', onRestarting);
+      window.removeEventListener('hotstep:restart-cancelled', onRestartCancelled);
+    };
   }, []);
 
   // ── URL-based routing ──────────────────────────────────────
@@ -488,9 +404,29 @@ const AppContent: React.FC = () => {
   // Direct download helper (reads settings from localStorage)
   const handleDownload = useCallback((song: Song) => downloadTrack(song), []);
 
-  const showToast = (message: string, type: ToastType = 'success') => {
-    setToast({ message, type, isVisible: true });
-  };
+  // App toasts share the react-toastify stack (top right, auto-dismiss) with the rest of the app.
+  const showToast = (message: string, type: ToastType = 'success') => notify(message, type);
+
+  // downloadTrack.ts saves into the DOWNLOAD_DIR folder when one is set; say where it went.
+  useEffect(() => {
+    const onSaved = (e: Event) => {
+      const { path, error } = (e as CustomEvent<{ path?: string; error?: string }>).detail;
+      if (error) { toast.error(t('download.saveFailed', 'Download failed: {{error}}', { error })); return; }
+      toast.success(
+        <div className="flex flex-col gap-1">
+          <span className="break-all">{t('download.savedTo', 'Saved to {{path}}', { path })}</span>
+          <button
+            className="self-start text-sm font-medium text-pink-500 hover:text-pink-400 underline"
+            onClick={() => { void revealDownload(path); }}
+          >
+            {t('download.openFolder', 'Open folder')}
+          </button>
+        </div>,
+      );
+    };
+    window.addEventListener('hotstep:download-saved', onSaved);
+    return () => window.removeEventListener('hotstep:download-saved', onSaved);
+  }, [t]);
 
   // Disco mode toggle — prompt to enable stem extraction if needed
   const handleToggleDisco = useCallback(() => {
@@ -516,17 +452,16 @@ const AppContent: React.FC = () => {
     }
   }, [discoMode, settings.discoKickExtract]);
 
-  // Song created callback — add to library + trigger sidebar refresh
-  const [songCreatedCount, setSongCreatedCount] = useState(0);
+  // Song created callback — show it in the library now, then refetch every
+  // song view (library, details, recent feeds).
   const handleSongCreated = useCallback((song: Song) => {
-    setSongs(prev => [song, ...prev.filter(s => s.id !== song.id)]);
-    setSongCreatedCount(c => c + 1);
+    patchLibrary(queryClient, prev => [song, ...prev.filter(s => s.id !== song.id)]);
+    void invalidateSongs(queryClient);
 
     // Auto-extract drum stems + disco data for disco mode if setting enabled
     if (settings.discoKickExtract && song.id && !song.disco_data_url) {
       console.log(`[Disco] Auto-extracting drum stems for song ${song.id}`);
-      fetch(`/api/songs/${song.id}/extract-kick`, { method: 'POST' })
-        .then(r => r.json())
+      apiClient.post<{ status?: string }>(`/songs/${song.id}/extract-kick`, undefined, { silent: true })
         .then(data => {
           if (data.status === 'started') {
             console.log(`[Disco] Stem extraction + analysis started for ${song.id}`);
@@ -534,10 +469,14 @@ const AppContent: React.FC = () => {
         })
         .catch(err => console.warn('[Disco] Stem extraction failed:', err));
     }
-  }, [settings.discoKickExtract]);
+  }, [settings.discoKickExtract, queryClient]);
 
   // Play a song from the library (used by SongList, RightSidebar)
   const playSong = useCallback((song: Song) => {
+    if (currentTrack?.id === song.id) {
+      pbTogglePlay();
+      return;
+    }
     // A live render is played on its own, not inside a list: it is not in
     // `songs` (it has no row yet), so playFromList would place it at index 0 of
     // somebody else's list and skip/next would jump into the library the moment
@@ -547,12 +486,26 @@ const AppContent: React.FC = () => {
       return;
     }
     setSelectedSong(song);
-    setShowRightSidebar(true);
     playFromList(songToTrack(song), songs.map(songToTrack), 'library');
-  }, [songs]);
+  }, [currentTrack?.id, songs]);
+
+  // Notification click: open the finished song in the details panel.
+  useEffect(() => {
+    const onOpen = async (e: Event) => {
+      const songId = (e as CustomEvent).detail?.songId as string | undefined;
+      if (!songId) return;
+      try {
+        const { song } = await songApi.get(songId);
+        if (song) { setSelectedSong(song); setShowRightSidebar(true); }
+      } catch { /* song gone */ }
+    };
+    window.addEventListener('hotstep:open-song', onOpen);
+    return () => window.removeEventListener('hotstep:open-song', onOpen);
+  }, []);
 
   // Shared audio generation queue — resume on mount, subscribe only to active count
   useResumeQueue(token || undefined);
+  useAudioQueueProjection(token || undefined);
   const activeJobCount = useAudioGenQueueSelector(s =>
     s.items.filter(i => i.status === 'pending' || i.status === 'loading-adapter' || i.status === 'generating').length
   );
@@ -635,56 +588,130 @@ const AppContent: React.FC = () => {
   }, [mm3StreamState.jobId, mm3StreamState.chunks, mm3StreamState.playing, streamingSong]);
 
 
-  // Load songs on mount
-  useEffect(() => {
-    if (!token) return;
-    songApi.list(token)
-      .then(({ songs }) => setSongs(songs))
-      .catch(err => console.error('[App] Failed to load songs:', err));
-  }, [token]);
-
-  // Refresh songs (kept for future use — e.g. after external DB changes)
-  // const refreshSongsList = useCallback(() => {
-  //   if (!token) return;
-  //   songApi.list(token)
-  //     .then(({ songs }) => setSongs(songs))
-  //     .catch(err => console.error('[App] Refresh failed:', err));
-  // }, [token]);
+  // The library is the shared songs query above. When the server comes back
+  // after a drop (the shared /api/logs stream reopens), refetch every song
+  // view: songs may have changed while this tab could not hear about it. The
+  // log lines themselves are not parsed here.
+  useEffect(() => bridgeEvents(queryClient, {
+    url: '/api/logs',
+    reconnect: true,
+    parse: () => undefined,
+    map: () => undefined,
+    reconnectInvalidate: SONG_VIEWS,
+  }), [queryClient]);
 
   // Global params from context
   const globalParams = useGlobalParams();
 
+  // Content params (from CreatePanel) merged with the global engine params and the settings a render carries.
+  // The Build by section tab starts its session from the same params.
+  const createParamsRef = useRef<(() => Partial<GenerationParams>) | null>(null);
+  const enrichCreateParams = useCallback((contentParams: Partial<GenerationParams>) => ({
+    ...globalParams.getGlobalParams(),
+    ...contentParams,
+    source: 'create',
+    coResident: settings.coResident,
+    cacheLmCodes: settings.cacheLmCodes,
+    parallelWhisper: settings.parallelWhisper,
+    parallelQualityEval: settings.parallelQualityEval,
+    parallelCoverArt: settings.parallelCoverArt,
+  }), [globalParams, settings]);
+  const savedBuildSessions = useMemo(() => new Set(songs.flatMap(s => {
+    const id = ((s.generationParams ?? (s as any).generation_params) as any)?.yue2Build?.session;
+    return typeof id === 'string' ? [id] : [];
+  })), [songs]);
+  const [createTab, setCreateTab] = usePersistedState<'oneshot' | 'build'>('hs-createTab', 'oneshot');
+
   // Handle generation — merges content params (from CreatePanel) with global engine params (from context)
-  const handleGenerate = useCallback((contentParams: Partial<GenerationParams>) => {
+  const handleGenerate = useCallback((contentParams: Partial<GenerationParams>, contentIntent?: CreateIntent) => {
     if (!token) return;
+    // First Generate click is a user gesture: ask once for done notifications.
+    void requestNotifyPermissionFromGesture();
     // Merge: global engine params + content-specific params + settings
     const engineParams = globalParams.getGlobalParams();
-    const enrichedParams = {
-      ...engineParams,
-      ...contentParams,
-      source: 'create',
-      coResident: settings.coResident,
-      cacheLmCodes: settings.cacheLmCodes,
-      parallelWhisper: settings.parallelWhisper,
-      parallelQualityEval: settings.parallelQualityEval,
-      parallelCoverArt: settings.parallelCoverArt,
-    };
+    const enrichedParams = enrichCreateParams(contentParams);
 
     enqueueSimpleGen(
       enrichedParams,
       token,
       handleSongCreated,
+      contentIntent ? { ...contentIntent, params: { ...engineParams, ...contentIntent.params,
+        source: 'create', coResident: settings.coResident, cacheLmCodes: settings.cacheLmCodes,
+        parallelWhisper: settings.parallelWhisper, parallelQualityEval: settings.parallelQualityEval,
+        parallelCoverArt: settings.parallelCoverArt } } : undefined,
     );
-  }, [token, settings, globalParams, handleSongCreated]);
+  }, [token, settings, globalParams, enrichCreateParams, handleSongCreated]);
 
   // Handle delete
   const handleDelete = useCallback(async (song: Song) => {
     if (!token) return;
-    await songApi.delete(song.id, token);
-    setSongs(prev => prev.filter(s => s.id !== song.id));
+    await songApi.delete(song.id);
+    void removeSongs(queryClient, [song.id]);
     if (selectedSong?.id === song.id) setSelectedSong(null);
     showToast(`Deleted "${song.title}"`, 'success');
-  }, [token, selectedSong]);
+  }, [token, selectedSong, queryClient]);
+
+  // ── Mobile playlist swipe handlers ──────────────────────────────
+  const handleDeleteFromPlaylist = useCallback(async (item: PlaylistItem) => {
+    if (!token) return;
+    try {
+      // Pause first if this is the currently playing track — prevents the
+      // playback engine from racing with the deletion and skipping tracks.
+      if (currentTrack?.id === item.id && isPlaying) {
+        pbTogglePlay(); // pause
+        await new Promise(r => setTimeout(r, 100)); // let the pause settle
+      }
+      await songApi.delete(item.id);
+      removeFromPlaylist(item.id);
+      if (currentTrack?.id === item.id) pbNext();
+      void removeSongs(queryClient, [item.id]);
+      showToast(`Deleted "${item.title}"`, 'success');
+    } catch (err: any) {
+      showToast(`Delete failed: ${err.message}`, 'error');
+    }
+  }, [token, currentTrack?.id, isPlaying, queryClient, removeFromPlaylist]);
+
+  const handleSwipeLeft = useCallback((item: PlaylistItem) => {
+    if (localStorage.getItem(DELETE_CONFIRM_KEY) === 'true') {
+      void handleDeleteFromPlaylist(item);
+    } else {
+      setPendingDeleteItem(item);
+      setDeleteConfirmDismissed(false);
+    }
+  }, [handleDeleteFromPlaylist]);
+
+  const handleSwipeRight = useCallback((item: PlaylistItem) => {
+    removeFromPlaylist(item.id);
+  }, [removeFromPlaylist]);
+
+  const handleDeleteConfirm = useCallback(() => {
+    if (!pendingDeleteItem) return;
+    if (deleteConfirmDismissed) {
+      localStorage.setItem(DELETE_CONFIRM_KEY, 'true');
+    } else {
+      localStorage.removeItem(DELETE_CONFIRM_KEY);
+    }
+    const item = pendingDeleteItem;
+    setPendingDeleteItem(null);
+    void handleDeleteFromPlaylist(item);
+  }, [pendingDeleteItem, deleteConfirmDismissed, handleDeleteFromPlaylist]);
+
+  const handleDeleteCancel = useCallback(() => {
+    setPendingDeleteItem(null);
+  }, []);
+
+  // Global desktop hotkeys (see utils/hotkeys.ts); "?" opens the cheat sheet.
+  const [showHotkeyHelp, setShowHotkeyHelp] = useState(false);
+  const openHotkeyHelp = useCallback(() => setShowHotkeyHelp(true), []);
+  const closeHotkeyHelp = useCallback(() => setShowHotkeyHelp(false), []);
+  const [showPalette, setShowPalette] = useState(false);
+  const openPalette = useCallback(() => setShowPalette(true), []);
+  const closePalette = useCallback(() => setShowPalette(false), []);
+  useEffect(() => {
+    window.addEventListener(OPEN_PALETTE_EVENT, openPalette);
+    return () => window.removeEventListener(OPEN_PALETTE_EVENT, openPalette);
+  }, [openPalette]);
+  useGlobalHotkeys(openHotkeyHelp, openPalette);
 
   // Handle bulk delete
   const handleBulkDelete = useCallback((ids: string[]) => {
@@ -697,9 +724,9 @@ const AppContent: React.FC = () => {
       onConfirm: async () => {
         setConfirmDialog(null);
         try {
-          await songApi.bulkDelete(ids, token);
+          await songApi.bulkDelete(ids);
           const idSet = new Set(ids);
-          setSongs(prev => prev.filter(s => !idSet.has(s.id)));
+          void removeSongs(queryClient, ids);
           if (selectedSong && idSet.has(selectedSong.id)) setSelectedSong(null);
           showToast(`Deleted ${ids.length} track${ids.length !== 1 ? 's' : ''}`, 'success');
         } catch (err: any) {
@@ -707,14 +734,20 @@ const AppContent: React.FC = () => {
         }
       },
     });
-  }, [token, selectedSong]);
+  }, [token, selectedSong, queryClient]);
 
   // Reuse handler
-  const [reuseData, setReuseData] = useState<{ song: Song; timestamp: number } | null>(null);
-  const handleReuse = useCallback((song: Song) => {
-    setReuseData({ song, timestamp: Date.now() });
+  const [reuseData, setReuseData] = useState<{ song: Song; timestamp: number; scoreOnly?: boolean } | null>(null);
+  const handleReuse = useCallback((song: Song, scoreOnly?: boolean) => {
+    setReuseData({ song, timestamp: Date.now(), scoreOnly });
     navigateTo('create');
   }, [navigateTo]);
+  // "Reuse score" from the shared song menu (SongActionsMenu).
+  useEffect(() => {
+    const handler = (e: Event) => handleReuse((e as CustomEvent).detail.song, true);
+    window.addEventListener('song-reuse-score', handler);
+    return () => window.removeEventListener('song-reuse-score', handler);
+  }, [handleReuse]);
 
   // Send-to-Cover handler — loads a library track into Cover Studio (#61)
   const [coverSource, setCoverSource] = useState<{ song: Song; timestamp: number } | null>(null);
@@ -729,18 +762,17 @@ const AppContent: React.FC = () => {
 
   // Song update handler
   const handleSongUpdate = useCallback((updatedSong: Song) => {
-    setSongs(prev => prev.map(s => s.id === updatedSong.id ? updatedSong : s));
+    patchLibrary(queryClient, prev => prev.map(s => s.id === updatedSong.id ? updatedSong : s));
+    void invalidateSongs(queryClient);
     if (selectedSong?.id === updatedSong.id) setSelectedSong(updatedSong);
-  }, [selectedSong]);
+  }, [selectedSong, queryClient]);
 
   // Listen for cover art completion events (fired by SongList context menu)
   useEffect(() => {
     const handler = (e: Event) => {
       const { songId, coverUrl } = (e as CustomEvent).detail;
       if (!songId || !coverUrl) return;
-      setSongs(prev => prev.map(s =>
-        s.id === songId ? { ...s, coverUrl, cover_url: coverUrl } : s
-      ));
+      void patchSong(queryClient, songId, { coverUrl, cover_url: coverUrl });
       // Also update selected song if it's the one that got cover art
       setSelectedSong(prev =>
         prev?.id === songId ? { ...prev, coverUrl, cover_url: coverUrl } as Song : prev
@@ -748,7 +780,7 @@ const AppContent: React.FC = () => {
     };
     window.addEventListener('cover-art-updated', handler);
     return () => window.removeEventListener('cover-art-updated', handler);
-  }, []);
+  }, [queryClient]);
 
   // Listen for post-processing completion (fired by postProcessStore after a
   // "Run Post-Processing" finishes). The song now has a mastered file, which
@@ -757,11 +789,7 @@ const AppContent: React.FC = () => {
     const handler = (e: Event) => {
       const { songId, masteredAudioUrl } = (e as CustomEvent).detail;
       if (!songId || !masteredAudioUrl) return;
-      setSongs(prev => prev.map(s =>
-        s.id === songId
-          ? { ...s, masteredAudioUrl, mastered_audio_url: masteredAudioUrl }
-          : s
-      ));
+      void patchSong(queryClient, songId, { masteredAudioUrl, mastered_audio_url: masteredAudioUrl });
       setSelectedSong(prev =>
         prev?.id === songId
           ? { ...prev, masteredAudioUrl, mastered_audio_url: masteredAudioUrl } as Song
@@ -770,16 +798,14 @@ const AppContent: React.FC = () => {
     };
     window.addEventListener('song-postprocessed', handler);
     return () => window.removeEventListener('song-postprocessed', handler);
-  }, []);
+  }, [queryClient]);
 
   // ...and the reverse, when a processed version is thrown away.
   useEffect(() => {
     const handler = (e: Event) => {
       const { songId } = (e as CustomEvent).detail || {};
       if (!songId) return;
-      setSongs(prev => prev.map(s =>
-        s.id === songId ? { ...s, masteredAudioUrl: '', mastered_audio_url: '' } : s
-      ));
+      void patchSong(queryClient, songId, { masteredAudioUrl: '', mastered_audio_url: '' });
       setSelectedSong(prev =>
         prev?.id === songId
           ? { ...prev, masteredAudioUrl: '', mastered_audio_url: '' } as Song
@@ -788,7 +814,19 @@ const AppContent: React.FC = () => {
     };
     window.addEventListener('song-postprocess-reverted', handler);
     return () => window.removeEventListener('song-postprocess-reverted', handler);
-  }, []);
+  }, [queryClient]);
+
+  // A rename from the shared song menu (SongActionsMenu) — already saved.
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const { songId, title } = (e as CustomEvent).detail || {};
+      if (!songId || !title) return;
+      void patchSong(queryClient, songId, { title });
+      setSelectedSong(prev => (prev?.id === songId ? { ...prev, title } as Song : prev));
+    };
+    window.addEventListener('song-renamed', handler);
+    return () => window.removeEventListener('song-renamed', handler);
+  }, [queryClient]);
 
   // Listen for song-created events (fired by audioGenQueueStore on completion)
   // This covers Lyric Studio, Cover Studio, and resumed queue items.
@@ -805,7 +843,7 @@ const AppContent: React.FC = () => {
   // Rename handler — PATCH title to server + update local state
   const handleRename = useCallback(async (song: Song, newTitle: string) => {
     try {
-      const { song: updated } = await songApi.update(song.id, { title: newTitle }, token!);
+      const { song: updated } = await songApi.update(song.id, { title: newTitle });
       const normalized = { ...song, ...updated, title: newTitle };
       handleSongUpdate(normalized);
     } catch (err: any) {
@@ -841,6 +879,13 @@ const AppContent: React.FC = () => {
     );
   }
 
+  // Update recovery owns its health polling and waits for a matching receipt.
+  // Never mount the ordinary liveness screens, which reload on health alone.
+  if (updateAttempt) {
+    return <div className="fixed inset-0 bg-white dark:bg-black">
+      <UpdateReconnectOverlay attempt={updateAttempt} />
+    </div>;
+  }
   if (isRestarting) {
     return <RestartingOverlay />;
   }
@@ -848,23 +893,52 @@ const AppContent: React.FC = () => {
     return <ServerOfflineOverlay />;
   }
   // Main content renderer
+  // The Song Details column, shared by Create, Generations and Library.
+  // It slides in from the right and the centre column reflows as it does.
+  const renderSongDetails = (hideNarrow: boolean) => (
+    <SongDetailsSlideOver
+      open={showRightSidebar && !!selectedSong}
+      width={rightSidebarWidth}
+      onResize={setRightSidebarWidth}
+      hideNarrow={hideNarrow}
+    >
+      {selectedSong && (
+        <DiscoPulseWrapper hue={DISCO.rightSidebar}
+          className="h-full bg-zinc-50 dark:bg-suno z-10 border-l border-zinc-200 dark:border-white/5"
+        >
+          <RightSidebar
+            song={selectedSong}
+            onClose={() => setShowRightSidebar(false)}
+            onReuse={handleReuse} onSendToCover={handleSendToCover} onEditMetadata={handleEditMetadata}
+            onDelete={handleDelete}
+            onPlay={playSong}
+            isPlaying={isPlaying && currentTrack?.id === selectedSong?.id}
+            onDownload={handleDownload}
+            onRename={handleRename}
+          />
+        </DiscoPulseWrapper>
+      )}
+    </SongDetailsSlideOver>
+  );
+
   const renderContent = () => {
     if (activeView === 'settings') {
       return (
         <DiscoPulseWrapper hue={DISCO.activity} className="flex-1 overflow-y-auto">
-          <SettingsPanel
-            settings={settings}
-            onSettingsChange={setSettings}
-            onNukeComplete={() => {
-              setSongs([]);
-              setSelectedSong(null);
-              // Queue + Recent Songs live outside library state: the queue is a
-              // persisted singleton store, Recent Songs a module-level cache —
-              // both survive the nuke unless explicitly cleared.
-              clearFinishedFromAudioQueue();
-              clearRecentSongsCache();
-            }}
-          />
+          <UpdateRestartContext.Provider value={{ attempt: updateAttempt, setAttempt: setUpdateAttempt }}>
+            <SettingsPanel
+              settings={settings}
+              onSettingsChange={setSettings}
+              onNukeComplete={() => {
+                patchLibrary(queryClient, () => []);
+                void invalidateSongs(queryClient);
+                setSelectedSong(null);
+                // The queue is a persisted singleton store outside the song
+                // cache, so it survives the nuke unless explicitly cleared.
+                clearFinishedFromAudioQueue();
+              }}
+            />
+          </UpdateRestartContext.Provider>
         </DiscoPulseWrapper>
       );
     }
@@ -921,6 +995,14 @@ const AppContent: React.FC = () => {
       return (
         <DiscoPulseWrapper hue={DISCO.trainingStudio} className="flex-1 overflow-hidden">
           <TrainingStudio />
+        </DiscoPulseWrapper>
+      );
+    }
+
+    if (activeView === 'compare-studio') {
+      return (
+        <DiscoPulseWrapper hue={DISCO.playlist} className="flex-1 overflow-hidden">
+          <CompareStudio />
         </DiscoPulseWrapper>
       );
     }
@@ -990,7 +1072,8 @@ const AppContent: React.FC = () => {
               onPlay={playSong}
               onDelete={handleDelete}
               onBulkDelete={handleBulkDelete}
-              onSelect={(s) => { setSelectedSong(s); setShowRightSidebar(true); }}
+              onSelect={setSelectedSong}
+              onShowDetails={showDetails}
               onReuse={handleReuse} onSendToCover={handleSendToCover} onEditMetadata={handleEditMetadata}
               onDownload={handleDownload}
               onRename={handleRename}
@@ -1016,50 +1099,7 @@ const AppContent: React.FC = () => {
 
 
           {/* Right Sidebar — Song detail (same as Create) */}
-          {showRightSidebar && selectedSong && (
-            <>
-              {/* Right resize handle */}
-              <div
-                className="flex-shrink-0 w-1.5 h-full cursor-col-resize group z-20 flex items-center hover:bg-pink-500/20 active:bg-pink-500/30 transition-colors"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  const startX = e.clientX;
-                  const startW = rightSidebarWidth;
-                  const onMove = (ev: MouseEvent) => {
-                    const newW = Math.min(600, Math.max(280, startW + startX - ev.clientX));
-                    setRightSidebarWidth(newW);
-                  };
-                  const onUp = () => {
-                    document.removeEventListener('mousemove', onMove);
-                    document.removeEventListener('mouseup', onUp);
-                    document.body.style.cursor = '';
-                    document.body.style.userSelect = '';
-                  };
-                  document.body.style.cursor = 'col-resize';
-                  document.body.style.userSelect = 'none';
-                  document.addEventListener('mousemove', onMove);
-                  document.addEventListener('mouseup', onUp);
-                }}
-              >
-                <div className="w-0.5 h-8 rounded-full bg-zinc-600 group-hover:bg-pink-400 transition-colors" />
-              </div>
-              <DiscoPulseWrapper hue={DISCO.rightSidebar}
-                className="flex-shrink-0 h-full bg-zinc-50 dark:bg-suno z-10 border-l border-zinc-200 dark:border-white/5"
-                style={{ width: rightSidebarWidth }}
-              >
-                <RightSidebar
-                  song={selectedSong}
-                  onClose={() => setShowRightSidebar(false)}
-                  onReuse={handleReuse} onSendToCover={handleSendToCover} onEditMetadata={handleEditMetadata}
-                  onDelete={handleDelete}
-                  onPlay={(song) => playFromList(songToTrack(song), songs.map(songToTrack), 'library')}
-                  isPlaying={isPlaying && currentTrack?.id === selectedSong?.id}
-                  onDownload={handleDownload}
-                  onRename={handleRename}
-                />
-              </DiscoPulseWrapper>
-            </>
-          )}
+          {renderSongDetails(false)}
         </div>
       );
     }
@@ -1074,7 +1114,23 @@ const AppContent: React.FC = () => {
               onPlay={playSong}
               onDelete={handleDelete}
               onBulkDelete={handleBulkDelete}
-              onSelect={(s) => { setSelectedSong(s); setShowRightSidebar(true); }}
+              onCompare={(ids) => { setPendingCompareSongs(ids); navigateTo('compare-studio'); }}
+              onExportZip={async (ids) => {
+                try {
+                  const res = await exportSongsZip(ids, token);
+                  if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || `HTTP ${res.status}`);
+                  const blob = await res.blob();
+                  const name = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '')?.[1] || 'hotstep-library.zip';
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+                  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+                } catch (e) {
+                  showToast(t('library.exportZipFailed', 'Zip export failed: {{error}}', { error: (e as Error).message }), 'error');
+                }
+              }}
+              onSelect={setSelectedSong}
+              onShowDetails={showDetails}
               onReuse={handleReuse} onSendToCover={handleSendToCover} onEditMetadata={handleEditMetadata}
               onDownload={handleDownload}
               onRename={handleRename}
@@ -1097,69 +1153,57 @@ const AppContent: React.FC = () => {
           </DiscoPulseWrapper>
 
           {/* Right Sidebar — Song detail */}
-          {showRightSidebar && selectedSong && (
-            <>
-              {/* Resize handle */}
-              <div
-                className="flex-shrink-0 w-1.5 h-full cursor-col-resize group z-20 flex items-center hover:bg-pink-500/20 active:bg-pink-500/30 transition-colors"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  const startX = e.clientX;
-                  const startW = rightSidebarWidth;
-                  const onMove = (ev: MouseEvent) => {
-                    const newW = Math.min(600, Math.max(280, startW + startX - ev.clientX));
-                    setRightSidebarWidth(newW);
-                  };
-                  const onUp = () => {
-                    document.removeEventListener('mousemove', onMove);
-                    document.removeEventListener('mouseup', onUp);
-                    document.body.style.cursor = '';
-                    document.body.style.userSelect = '';
-                  };
-                  document.body.style.cursor = 'col-resize';
-                  document.body.style.userSelect = 'none';
-                  document.addEventListener('mousemove', onMove);
-                  document.addEventListener('mouseup', onUp);
-                }}
-              >
-                <div className="w-0.5 h-8 rounded-full bg-zinc-600 group-hover:bg-pink-400 transition-colors" />
-              </div>
-              <DiscoPulseWrapper hue={DISCO.rightSidebar}
-                className="flex-shrink-0 h-full bg-zinc-50 dark:bg-suno z-10 border-l border-zinc-200 dark:border-white/5"
-                style={{ width: rightSidebarWidth }}
-              >
-                <RightSidebar
-                  song={selectedSong}
-                  onClose={() => setShowRightSidebar(false)}
-                  onReuse={handleReuse} onSendToCover={handleSendToCover} onEditMetadata={handleEditMetadata}
-                  onDelete={handleDelete}
-                  onPlay={(song) => playFromList(songToTrack(song), songs.map(songToTrack), 'library')}
-                  isPlaying={isPlaying && currentTrack?.id === selectedSong?.id}
-                  onDownload={handleDownload}
-                  onRename={handleRename}
-                />
-              </DiscoPulseWrapper>
-            </>
-          )}
+          {renderSongDetails(false)}
         </div>
       );
     }
 
-    // Default: create view
+    // Default: create view, a studio with two tabs: One-shot (the page below) and Build by section.
+    // The one-shot page stays mounted under the Build tab, since it holds the form the build starts from.
+    // Layout: side-by-side on wide landscape, stacked vertically on narrow (<1024px)
+    // and on portrait screens >= 1024px (e.g. 1080x1920 at 100%).
     return (
-      <div className="flex flex-1 overflow-hidden">
-        {/* Create Panel — resizable */}
-        <DiscoPulseWrapper hue={DISCO.createPanel} className="flex-shrink-0 h-full border-r border-zinc-200 dark:border-white/5" style={{ width: createPanelWidth }}>
+      <div className="flex flex-1 min-w-0 min-h-0 flex-col">
+      <CreateTabs tab={createTab} onTab={setCreateTab} />
+      {createTab === 'build' && <CreateBuildTab token={token} getParams={() => {
+        const content = createParamsRef.current?.();
+        return content ? enrichCreateParams(content) as Record<string, unknown> : null;
+      }} onSave={(params) => {
+        if (!token) return;
+        const body = enrichCreateParams(params as Partial<GenerationParams>);
+        // An intent like the one-shot's; false keeps the build session's own YuE2 dials.
+        void enqueueSimpleGen(body, token, handleSongCreated, { kind: 'create', params: body }, false);
+      }}
+        savedSessions={savedBuildSessions}
+        onOneShot={() => setCreateTab('oneshot')} />}
+      <div className={`flex flex-1 min-w-0 min-h-0
+        min-[1024px]:flex-row max-[1023px]:flex-col
+        min-[1024px]:overflow-clip max-[1023px]:overflow-visible
+        portrait-wide:flex-col
+        portrait-wide:overflow-visible ${createTab === 'build' ? 'hidden' : ''}`}>
+        {/* Create Panel — resizable on wide landscape, full-width on narrow/portrait.
+            Tailwind's ! prefix generates !important which overrides inline style. */}
+        <DiscoPulseWrapper
+          hue={DISCO.createPanel}
+          className="flex-shrink-0 min-w-0 border-zinc-200 dark:border-white/5
+            min-[1024px]:h-full min-[1024px]:border-r min-[1024px]:max-xl:max-w-[32vw]
+            max-[1023px]:!w-full max-[1023px]:border-b max-[1023px]:h-auto max-[1023px]:border-r-0
+            portrait-wide:!w-full portrait-wide:border-b portrait-wide:border-r-0 portrait-wide:h-auto portrait-wide:max-w-none"
+          style={{ width: createPanelWidth }}
+        >
           <CreatePanel
             onGenerate={handleGenerate}
             activeJobCount={activeJobCount}
             reuseData={reuseData}
+            paramsRef={createParamsRef}
           />
         </DiscoPulseWrapper>
 
-        {/* Left resize handle */}
+        {/* Left resize handle — hidden on narrow and portrait */}
         <div
-          className="flex-shrink-0 w-1.5 h-full cursor-col-resize group z-20 flex items-center hover:bg-pink-500/20 active:bg-pink-500/30 transition-colors"
+          className="flex-shrink-0 w-1.5 cursor-col-resize group z-20 flex items-center hover:bg-pink-500/20 active:bg-pink-500/30 transition-colors
+            min-[1024px]:h-full max-[1023px]:hidden
+            portrait-wide:hidden"
           onMouseDown={(e) => {
             e.preventDefault();
             const startX = e.clientX;
@@ -1197,7 +1241,8 @@ const AppContent: React.FC = () => {
             onPlay={playSong}
             onDelete={handleDelete}
             onBulkDelete={handleBulkDelete}
-            onSelect={(s) => { setSelectedSong(s); setShowRightSidebar(true); }}
+            onSelect={setSelectedSong}
+            onShowDetails={showDetails}
             onReuse={handleReuse} onSendToCover={handleSendToCover} onEditMetadata={handleEditMetadata}
             onDownload={handleDownload}
             onRename={handleRename}
@@ -1222,70 +1267,39 @@ const AppContent: React.FC = () => {
         </DiscoPulseWrapper>
 
 
-        {/* Right Sidebar — resizable */}
-        {showRightSidebar && selectedSong && (
-          <>
-            {/* Right resize handle */}
-            <div
-              className="flex-shrink-0 w-1.5 h-full cursor-col-resize group z-20 flex items-center hover:bg-pink-500/20 active:bg-pink-500/30 transition-colors"
-              onMouseDown={(e) => {
-                e.preventDefault();
-                const startX = e.clientX;
-                const startW = rightSidebarWidth;
-                const onMove = (ev: MouseEvent) => {
-                  const newW = Math.min(600, Math.max(280, startW + startX - ev.clientX));
-                  setRightSidebarWidth(newW);
-                };
-                const onUp = () => {
-                  document.removeEventListener('mousemove', onMove);
-                  document.removeEventListener('mouseup', onUp);
-                  document.body.style.cursor = '';
-                  document.body.style.userSelect = '';
-                };
-                document.body.style.cursor = 'col-resize';
-                document.body.style.userSelect = 'none';
-                document.addEventListener('mousemove', onMove);
-                document.addEventListener('mouseup', onUp);
-              }}
-            >
-              <div className="w-0.5 h-8 rounded-full bg-zinc-600 group-hover:bg-pink-400 transition-colors" />
-            </div>
-            <DiscoPulseWrapper hue={DISCO.rightSidebar}
-              className="flex-shrink-0 h-full bg-zinc-50 dark:bg-suno z-10 border-l border-zinc-200 dark:border-white/5"
-              style={{ width: rightSidebarWidth }}
-            >
-              <RightSidebar
-                song={selectedSong}
-                onClose={() => setShowRightSidebar(false)}
-                onReuse={handleReuse} onSendToCover={handleSendToCover} onEditMetadata={handleEditMetadata}
-                onDelete={handleDelete}
-                onPlay={(song) => playFromList(songToTrack(song), songs.map(songToTrack), 'library')}
-                isPlaying={isPlaying && currentTrack?.id === selectedSong?.id}
-                onDownload={handleDownload}
-                onRename={handleRename}
-              />
-            </DiscoPulseWrapper>
-          </>
-        )}
+        {/* Right Sidebar — resizable; hidden on narrow / portrait stacked layout */}
+        {renderSongDetails(true)}
+      </div>
       </div>
     );
   };
 
   return (
-    <div className="flex flex-col h-screen bg-white dark:bg-suno text-zinc-900 dark:text-white font-sans antialiased selection:bg-pink-500/30 transition-all duration-300">
-      {/* Global Parameter Bar — full width, above everything */}
-      <GlobalParamBar />
+    <div className="flex flex-col h-[100dvh] bg-white dark:bg-suno text-zinc-900 dark:text-white font-sans antialiased selection:bg-pink-500/30 transition-all duration-300">
+      {/* Global Parameter Bar — full width, above everything.
+          The mobile compact row (hamburger + Settings) lives inside
+          GlobalParamBar so both desktop and mobile bars share the same
+          backdrop and z-level. */}
+      <JobProgressWatcher />
+      <GlobalParamBar
+        onOpenMobileNav={() => { setMobileNavOpen(true); setMobilePlaylistOpen(false); }}
+        onOpenMobilePlaylist={() => { setMobilePlaylistOpen(true); setMobileNavOpen(false); }}
+      />
 
       {/* Asks before running a generation queue restored from a previous
           session, rather than starting it unattended (issue #100). Renders
           nothing when there is nothing waiting. */}
+      <NoModelsBanner />
       <RestoredQueueBanner />
+      <AudioQueueMigrationBanner />
 
-      <div className="flex-1 flex overflow-hidden">
+      <div className="flex-1 min-h-0 flex overflow-clip">
         <DiscoPulseWrapper hue={DISCO.sidebar}>
         <Sidebar
           activeView={activeView}
           onViewChange={navigateTo}
+          mobileOpen={mobileNavOpen}
+          onMobileClose={() => setMobileNavOpen(false)}
           onQuit={() => {
             setConfirmDialog({
               title: t('app.quitDialog.title'),
@@ -1294,7 +1308,7 @@ const AppContent: React.FC = () => {
               danger: true,
               onConfirm: async () => {
                 setConfirmDialog(null);
-                try { await fetch('/api/shutdown', { method: 'POST' }); } catch { /* shutting down */ }
+                try { await shutdownApi.quit(); } catch { /* shutting down */ }
                 setIsShutdown(true);
               },
             });
@@ -1308,7 +1322,7 @@ const AppContent: React.FC = () => {
               onConfirm: async () => {
                 setConfirmDialog(null);
                 setIsRestarting(true);
-                try { await fetch('/api/shutdown/restart', { method: 'POST' }); } catch { /* restarting */ }
+                try { await shutdownApi.restart(); } catch { /* restarting */ }
               },
             });
           }}
@@ -1319,12 +1333,21 @@ const AppContent: React.FC = () => {
         />
         </DiscoPulseWrapper>
 
+        <MobilePlaylistOverlay
+          isOpen={mobilePlaylistOpen}
+          onClose={() => setMobilePlaylistOpen(false)}
+          onSwipeLeft={handleSwipeLeft}
+          onSwipeRight={handleSwipeRight}
+        />
+
         {/* Left stack — everything the activity column does NOT cover. The
             player lives in here rather than spanning the window, so the
             column runs the full height and the transport stops at its edge. */}
-        <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
-        <main className="flex-1 flex overflow-hidden relative">
-          {renderContent()}
+        <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-clip">
+        <main className="flex-1 min-w-0 min-h-0 flex min-[1024px]:overflow-clip max-[1023px]:overflow-y-auto portrait-wide:overflow-y-auto relative">
+          <ErrorBoundary resetKey={activeView}>
+            {renderContent()}
+          </ErrorBoundary>
         </main>
 
           {/* ── Bottom Player Area: Markers → Waveform → Transport ── */}
@@ -1335,8 +1358,8 @@ const AppContent: React.FC = () => {
             <div
               style={{
                 display: 'grid',
-                gridTemplateRows: (playerActive || trimMode) ? '1fr' : '0fr',
-                opacity: (playerActive || trimMode) ? 1 : 0,
+                gridTemplateRows: (playerActive || editMode) ? '1fr' : '0fr',
+                opacity: (playerActive || editMode) ? 1 : 0,
                 transition: 'grid-template-rows 0.4s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.3s ease',
               }}
             >
@@ -1352,15 +1375,10 @@ const AppContent: React.FC = () => {
                 isPlaying={isPlaying}
               />
               <StreamSpectrum visible={spectrumEnabled && playerActive && isStreamTrack} />
-              {trimMode && (
-                <TrimControls
-                  trimInPoint={trimInPoint}
-                  trimOutPoint={trimOutPoint}
-                  trimClickCount={trimClickCount}
+              {editMode && (
+                <CropFadeControls
                   songId={currentTrack?.id ?? null}
                   audioUrl={currentTrack?.audioUrl ?? null}
-                  onReload={pbReloadCurrentTrack}
-                  onCancel={() => pbSetTrimMode(false)}
                 />
               )}
               {/* One waveform. The live-render canvas replaces it rather than
@@ -1372,9 +1390,17 @@ const AppContent: React.FC = () => {
                 ) : (
                   <Waveform
                     height={56}
-                    trimIn={trimMode ? trimInPoint : null}
-                    trimOut={trimMode ? trimOutPoint : null}
-                    onClickTime={trimMode ? pbHandleTrimClick : undefined}
+                    edit={editMode ? endEdit : null}
+                    onDragTime={editMode ? pbSetEndCrop : undefined}
+                  />
+                )}
+                {/* Where each syllable starts, over the bars. Clicks pass
+                    through, so the waveform still owns seeking. */}
+                {!isStreamTrack && !editMode && (
+                  <LyricTimelineMarks
+                    audioUrl={currentTrack?.audioUrl ?? undefined}
+                    duration={duration}
+                    currentTime={currentTime}
                   />
                 )}
               </div>
@@ -1385,6 +1411,8 @@ const AppContent: React.FC = () => {
               audioUrl={currentTrack?.audioUrl ?? undefined}
               currentTime={currentTime}
               isPlaying={isPlaying}
+              duration={duration}
+              title={currentSong?.title}
             />
             {/* Global A/B comparison mini-bar — visible from any view when both tracks are pinned */}
             <ABMiniBar />
@@ -1422,8 +1450,8 @@ const AppContent: React.FC = () => {
               onDownloadVariant={(v) => currentSong && downloadTrackVersion(currentSong as Song, v)}
               spectrumEnabled={spectrumEnabled}
               onToggleSpectrum={() => pbSetSpectrumEnabled(!spectrumEnabled)}
-              trimMode={trimMode}
-              onToggleTrimMode={() => pbSetTrimMode(!trimMode)}
+              editMode={editMode}
+              onToggleEditMode={() => pbSetEditMode(!editMode)}
               abMode={abMode}
               abActiveLabel={abActiveLabel}
               onToggleAB={pbToggleAB}
@@ -1439,7 +1467,7 @@ const AppContent: React.FC = () => {
             every view, so the queue and the engine log are never more than a
             glance away regardless of which studio is open. */}
         <div
-          className="flex-shrink-0 w-1.5 h-full cursor-col-resize group z-20 flex items-center hover:bg-pink-500/20 active:bg-pink-500/30 transition-colors"
+          className="flex-shrink-0 w-1.5 h-full cursor-col-resize group z-20 flex items-center hover:bg-pink-500/20 active:bg-pink-500/30 transition-colors max-[1023px]:hidden portrait-wide:hidden"
           onMouseDown={(e) => {
             e.preventDefault();
             const startX = e.clientX;
@@ -1462,15 +1490,16 @@ const AppContent: React.FC = () => {
           <div className="w-0.5 h-8 rounded-full bg-zinc-600 group-hover:bg-pink-400 transition-colors" />
         </div>
         <DiscoPulseWrapper hue={DISCO.activity}
-          className="h-full flex-shrink-0 border-l border-zinc-200 dark:border-white/5 overflow-hidden"
+          className="h-full flex-shrink-0 border-l border-zinc-200 dark:border-white/5 overflow-hidden max-xl:max-w-[30vw] max-[1023px]:hidden portrait-wide:hidden"
           style={{ width: activitySidebarWidth }}
         >
           <ActivitySidebar
             source={ACTIVITY_SOURCE[activeView]}
             showToast={showToast}
-            refreshKey={songCreatedCount}
             compact={activitySidebarWidth < 380}
             showTerminal
+            onPlaylistSwipeLeft={handleSwipeLeft}
+            onPlaylistSwipeRight={handleSwipeRight}
           />
         </DiscoPulseWrapper>
 
@@ -1502,7 +1531,7 @@ const AppContent: React.FC = () => {
               <div className="w-0.5 h-8 rounded-full bg-zinc-600 group-hover:bg-violet-400 transition-colors" />
             </div>
             <DiscoPulseWrapper hue={DISCO.assistant}
-              className="flex-shrink-0 h-full border-l border-zinc-200 dark:border-white/5"
+              className="flex-shrink-0 h-full border-l border-zinc-200 dark:border-white/5 max-xl:max-w-[26vw]"
               style={{ width: assistantWidth }}
             >
               <AssistantPanel onClose={() => setShowAssistant(false)} activeView={activeView} />
@@ -1513,12 +1542,24 @@ const AppContent: React.FC = () => {
       </div>
 
       {/* Modals */}
-      <Toast
-        message={toast.message}
-        type={toast.type}
-        isVisible={toast.isVisible}
-        onClose={() => setToast(prev => ({ ...prev, isVisible: false }))}
-      />
+      {showHotkeyHelp && <HotkeyHelpModal onClose={closeHotkeyHelp} />}
+      {showPalette && (
+        <CommandPalette
+          onClose={closePalette}
+          onNavigate={navigateTo}
+          songs={songs}
+          onPickSong={(id) => {
+            const song = songs.find(s => s.id === id);
+            if (song) {
+              navigateTo('library');
+              playFromList(songToTrack(song), songs.map(songToTrack), 'library');
+              setSelectedSong(song);
+            } else {
+              navigateTo('library');
+            }
+          }}
+        />
+      )}
       <ConfirmDialog
         isOpen={confirmDialog !== null}
         title={confirmDialog?.title ?? ''}
@@ -1528,6 +1569,44 @@ const AppContent: React.FC = () => {
         onConfirm={() => confirmDialog?.onConfirm()}
         onCancel={() => setConfirmDialog(null)}
       />
+
+      {/* Mobile playlist delete confirm dialog — custom inline with "Don't ask again" */}
+      {pendingDeleteItem && (
+        <div className="fixed inset-0 z-[150] flex items-center justify-center">
+          <div
+            className="absolute inset-0 bg-black/30 dark:bg-black/60 backdrop-blur-sm drawer-backdrop-in"
+            onClick={handleDeleteCancel}
+          />
+          <div className="relative bg-white dark:bg-zinc-900 border border-zinc-300 dark:border-white/10 rounded-2xl p-6 max-w-md w-full mx-4 shadow-2xl drawer-slide-in-right">
+            <h3 className="text-lg font-bold text-zinc-900 dark:text-white mb-2">Delete song?</h3>
+            <p className="text-sm text-zinc-700 dark:text-zinc-300 mb-4">
+              Delete "{pendingDeleteItem.title}"{pendingDeleteItem.artistName ? ` by ${pendingDeleteItem.artistName}` : ''}? This cannot be undone.
+            </p>
+            <Toggle
+              size="sm"
+              className="mb-6"
+              checked={deleteConfirmDismissed}
+              onChange={setDeleteConfirmDismissed}
+              label="Don't ask again"
+              info="From now on a left swipe on the phone playlist deletes the song without asking, in this browser only. Clearing the site's data in the browser brings the prompt back."
+            />
+            <div className="flex items-center justify-end gap-3">
+              <button
+                onClick={handleDeleteCancel}
+                className="px-4 py-2 rounded-lg bg-zinc-100 dark:bg-zinc-800 text-zinc-800 dark:text-zinc-200 font-semibold hover:bg-zinc-300 dark:hover:bg-zinc-700 transition-colors"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                onClick={handleDeleteConfirm}
+                className="px-4 py-2 rounded-lg font-semibold transition-colors bg-red-600 text-white hover:bg-red-500"
+              >
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <ABCompareModal />
 
@@ -1540,7 +1619,6 @@ const AppContent: React.FC = () => {
       {metadataEditSong && token && (
         <MetadataEditorModal
           song={metadataEditSong}
-          token={token}
           onClose={() => setMetadataEditSong(null)}
           onSaved={(s) => { handleSongUpdate(s); setMetadataEditSong(null); }}
         />

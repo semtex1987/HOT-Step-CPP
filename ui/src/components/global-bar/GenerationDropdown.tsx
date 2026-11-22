@@ -1,9 +1,10 @@
+import { useReferenceTracks } from '../../queries/global-models/hooks';
 // GenerationDropdown.tsx — DiT generation settings for the global param bar
 //
 // Adapted from the DiT section of create/GenerationSettings.tsx.
 // Reads from GlobalParamsContext instead of props.
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useCallback, useMemo } from 'react';
 // Seed input uses local string state to avoid parseInt("-") → NaN → -1 snap-back
 import { useTranslation } from 'react-i18next';
 import { RotateCcw, ChevronDown, Music2, Upload, Trash2, Zap } from 'lucide-react';
@@ -14,7 +15,6 @@ import { StyledSelect } from '../shared/StyledSelect';
 import { Toggle } from '../shared/Toggle';
 import { formatScheduler, formatReferenceName } from './modelLabels';
 import { usePersistedState } from '../../hooks/usePersistedState';
-import { masteringApi } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import { usePluginRegistry } from '../../hooks/usePluginRegistry';
 import { PluginControls } from './PluginControls';
@@ -23,6 +23,21 @@ import { GLOBAL_PARAM_DEFAULTS } from '../../stores/globalParamsStore';
 
 const selectClasses = "w-full px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-800 border border-zinc-300 dark:border-white/10 text-sm text-zinc-800 dark:text-zinc-200 focus:border-pink-500/50 focus:ring-1 focus:ring-pink-500/20 outline-none transition-colors cursor-pointer";
 const inputClasses = "w-full px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-800 border border-zinc-300 dark:border-white/10 text-sm text-zinc-800 dark:text-zinc-200 focus:border-pink-500/50 focus:ring-1 focus:ring-pink-500/20 outline-none transition-colors";
+
+/** Accordion header that holds its own switch/buttons: a div, not a button, so nothing nests inside a
+ *  button. Enter/Space toggle only when the header itself has focus, not a control inside it. */
+const accordionHeader = (open: boolean, toggle: () => void) => ({
+  role: 'button' as const,
+  tabIndex: 0,
+  'aria-expanded': open,
+  onClick: toggle,
+  onKeyDown: (e: React.KeyboardEvent) => {
+    if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      toggle();
+    }
+  },
+});
 
 export const GenerationDropdown: React.FC = () => {
   const gp = useGlobalParams();
@@ -47,32 +62,15 @@ export const GenerationDropdown: React.FC = () => {
   const { token } = useAuth();
 
   // ── Timbre reference file management ──
-  interface ReferenceTrack { name: string; size: number; url: string; }
-  const [timbreRefs, setTimbreRefs] = useState<ReferenceTrack[]>([]);
-  const [timbreUploading, setTimbreUploading] = useState(false);
+  const { references: timbreRefs, upload: timbreUploadMut } = useReferenceTracks();
+  const timbreUploading = timbreUploadMut.isPending;
 
-  useEffect(() => {
-    masteringApi.listReferences()
-      .then(data => setTimbreRefs(data.references))
-      .catch(() => {});
-  }, []);
-
-  const handleTimbreUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleTimbreUpload = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !token) return;
-    try {
-      setTimbreUploading(true);
-      const result = await masteringApi.uploadReference(file, token);
-      gp.setTimbreAudioPath(result.name);
-      const data = await masteringApi.listReferences();
-      setTimbreRefs(data.references);
-    } catch (err) {
-      console.error('[Timbre] Upload failed:', err);
-    } finally {
-      setTimbreUploading(false);
-      e.target.value = '';
-    }
-  }, [token, gp]);
+    timbreUploadMut.mutate(file, { onSuccess: result => gp.setTimbreAudioPath(result.name) });
+    e.target.value = '';
+  }, [token, gp, timbreUploadMut]);
 
   // Resolve scheduler dropdown value from the composite string representation
   const schedulerKey = gp.scheduler.startsWith('composite') ? 'composite'
@@ -362,10 +360,9 @@ export const GenerationDropdown: React.FC = () => {
         };
         return (
           <div className="rounded-xl border border-purple-500/20 bg-purple-500/5 transition-all overflow-hidden">
-            <button
-              type="button"
-              onClick={() => setCompositeOpen(!compositeOpen)}
-              className="w-full flex items-center justify-between px-3 py-2 hover:bg-purple-500/5 transition-colors"
+            <div
+              {...accordionHeader(compositeOpen, () => setCompositeOpen(!compositeOpen))}
+              className="w-full flex items-center justify-between px-3 py-2 hover:bg-purple-500/5 transition-colors cursor-pointer"
             >
               <div className="flex items-center gap-2">
                 <ChevronDown size={12} className={`text-purple-400 transition-transform duration-200 ${compositeOpen ? 'rotate-180' : ''}`} />
@@ -375,7 +372,7 @@ export const GenerationDropdown: React.FC = () => {
                 className="flex items-center gap-1 text-[10px] text-purple-400 hover:text-purple-300 transition-colors">
                 <RotateCcw size={10} /> Reset
               </button>
-            </button>
+            </div>
             {compositeOpen && (
               <div className="px-3 pb-3 space-y-3">
                 <div className="grid grid-cols-2 gap-3">
@@ -442,10 +439,32 @@ export const GenerationDropdown: React.FC = () => {
             registry.guidance.map(g => ({ value: g.name, label: g.display }))
           ) : [
             { value: 'apg', label: 'APG (Default)' },
+            { value: 'adg', label: 'ADG' },
             { value: 'cfg_pp', label: 'CFG++' },
             { value: 'dynamic_cfg', label: 'Dynamic CFG' },
             { value: 'rescaled_cfg', label: 'Rescaled CFG' },
           ]} />
+      </div>
+
+      <div className="space-y-3">
+        <Slider label="CFG interval start" value={gp.cfgIntervalStart}
+          onChange={gp.setCfgIntervalStart} min={0} max={1} step={0.01} showInput
+          defaultValue={0} infoMeta="default 0 · range 0-1"
+          info="Lowest diffusion timestep where guidance applies. Sampling runs from 1 (noise) down to 0 (clean). Raise this to stop guidance before the final detail steps. Requires guidance above 1; an inverted interval disables guidance." />
+        <Slider label="CFG interval end" value={gp.cfgIntervalEnd}
+          onChange={gp.setCfgIntervalEnd} min={0} max={1} step={0.01} showInput
+          defaultValue={1} infoMeta="default 1 · range 0-1"
+          info="Highest diffusion timestep where guidance applies. Lower this to leave the early noisy steps unguided. The existing CFG cutoff still limits which steps can use guidance." />
+        <Slider label="Retake variance" value={gp.retakeVariance}
+          onChange={gp.setRetakeVariance} min={0} max={1} step={0.01} showInput
+          defaultValue={0} infoMeta="default 0 · range 0-1"
+          info="Mixes fresh seeded noise into the starting noise. Zero keeps the original take; one uses the retake seed alone. Intermediate values make variations while preserving noise variance. Keep the prompt, codes and main seed fixed to compare takes." />
+        <label className="flex flex-col gap-1">
+          <ParamLabel label="Retake seed" meta="default -1 · -1 = random"
+            info="Seed for the second noise draw. A fixed value makes retakes reproducible. Minus one chooses a fresh seed, which is saved with the generation. Ignored when retake variance is zero." />
+          <input type="number" min={-1} max={4294967295} step={1} value={gp.retakeSeed}
+            className={selectClasses} onChange={e => gp.setRetakeSeed(Number(e.target.value))} />
+        </label>
       </div>
 
       {/* ── APG Sub-Controls (native C++ path — always show for APG) ── */}
@@ -559,6 +578,13 @@ export const GenerationDropdown: React.FC = () => {
               </div>
             )}
 
+            {(gp.timbreAudioPath || (gp.timbreReference && gp.masteringReference)) && (
+              <Slider label="Reference Strength" value={gp.timbreReferenceStrength}
+                onChange={gp.setTimbreReferenceStrength} min={0} max={1} step={0.05} showInput
+                defaultValue={GLOBAL_PARAM_DEFAULTS.timbreReferenceStrength} infoMeta="default 1 · range 0-1"
+                info="How much the timbre reference pulls the render. 1 is the full pull, 0 is the same as no reference, and values between blend the two. ACE-Step only." />
+            )}
+
             {/* Upload button */}
             <div className="flex items-center gap-2">
               <input
@@ -589,10 +615,9 @@ export const GenerationDropdown: React.FC = () => {
 
       {/* ── DCW Correction (Accordion with checkbox in title) ── */}
       <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 transition-all overflow-hidden">
-        <button
-          type="button"
-          onClick={() => setDcwOpen(!dcwOpen)}
-          className="w-full flex items-center justify-between px-3 py-2 hover:bg-emerald-500/5 transition-colors"
+        <div
+          {...accordionHeader(dcwOpen, () => setDcwOpen(!dcwOpen))}
+          className="w-full flex items-center justify-between px-3 py-2 hover:bg-emerald-500/5 transition-colors cursor-pointer"
         >
           <div className="flex items-center gap-2">
             <ChevronDown size={12} className={`text-emerald-400 transition-transform duration-200 ${dcwOpen ? 'rotate-180' : ''}`} />
@@ -614,7 +639,7 @@ export const GenerationDropdown: React.FC = () => {
               <RotateCcw size={10} /> Reset
             </span>
           )}
-        </button>
+        </div>
         {dcwOpen && gp.dcwEnabled && (
           <div className="px-3 pb-3 space-y-3">
             <div>
@@ -650,10 +675,9 @@ export const GenerationDropdown: React.FC = () => {
 
       {/* ── Duration Buffer / Auto-Trim (Accordion with toggle) ── */}
       <div className="rounded-xl border border-amber-500/20 bg-amber-500/5 transition-all overflow-hidden">
-        <button
-          type="button"
-          onClick={() => setAutoTrimOpen(!autoTrimOpen)}
-          className="w-full flex items-center justify-between px-3 py-2 hover:bg-amber-500/5 transition-colors"
+        <div
+          {...accordionHeader(autoTrimOpen, () => setAutoTrimOpen(!autoTrimOpen))}
+          className="w-full flex items-center justify-between px-3 py-2 hover:bg-amber-500/5 transition-colors cursor-pointer"
         >
           <div className="flex items-center gap-2">
             <ChevronDown size={12} className={`text-amber-400 transition-transform duration-200 ${autoTrimOpen ? 'rotate-180' : ''}`} />
@@ -674,7 +698,7 @@ export const GenerationDropdown: React.FC = () => {
               <RotateCcw size={10} /> Reset
             </span>
           )}
-        </button>
+        </div>
         {autoTrimOpen && gp.autoTrimEnabled && (
           <div className="px-3 pb-3 space-y-3">
             <Slider label="Duration Buffer (seconds)" value={gp.durationBuffer}
@@ -737,10 +761,9 @@ export const GenerationDropdown: React.FC = () => {
 
       {/* ── Post-VAE Spectral Denoiser (Accordion with toggle) ── */}
       <div className="rounded-xl border border-amber-500/20 bg-amber-500/5 transition-all overflow-hidden">
-        <button
-          type="button"
-          onClick={() => setDenoiserOpen(!denoiserOpen)}
-          className="w-full flex items-center justify-between px-3 py-2 hover:bg-amber-500/5 transition-colors"
+        <div
+          {...accordionHeader(denoiserOpen, () => setDenoiserOpen(!denoiserOpen))}
+          className="w-full flex items-center justify-between px-3 py-2 hover:bg-amber-500/5 transition-colors cursor-pointer"
         >
           <div className="flex items-center gap-2">
             <ChevronDown size={12} className={`text-amber-400 transition-transform duration-200 ${denoiserOpen ? 'rotate-180' : ''}`} />
@@ -762,7 +785,7 @@ export const GenerationDropdown: React.FC = () => {
               <RotateCcw size={10} /> Reset
             </span>
           )}
-        </button>
+        </div>
         {denoiserOpen && gp.denoiseStrength > 0 && (
           <div className="px-3 pb-3 space-y-3">
             <Slider label="Strength" value={gp.denoiseStrength}
@@ -786,10 +809,9 @@ export const GenerationDropdown: React.FC = () => {
 
       {/* ── LSS: Latent Spectral Suppressor (Accordion with toggle) ── */}
       <div className="rounded-xl border border-teal-500/20 bg-teal-500/5 transition-all overflow-hidden">
-        <button
-          type="button"
-          onClick={() => setLssOpen(!lssOpen)}
-          className="w-full flex items-center justify-between px-3 py-2 hover:bg-teal-500/5 transition-colors"
+        <div
+          {...accordionHeader(lssOpen, () => setLssOpen(!lssOpen))}
+          className="w-full flex items-center justify-between px-3 py-2 hover:bg-teal-500/5 transition-colors cursor-pointer"
         >
           <div className="flex items-center gap-2">
             <ChevronDown size={12} className={`text-teal-400 transition-transform duration-200 ${lssOpen ? 'rotate-180' : ''}`} />
@@ -811,7 +833,7 @@ export const GenerationDropdown: React.FC = () => {
               <RotateCcw size={10} /> Reset
             </span>
           )}
-        </button>
+        </div>
         {lssOpen && lssStrength > 0 && (
           <div className="px-3 pb-3 space-y-3">
             <Slider label="Strength" value={lssStrength}
@@ -843,7 +865,7 @@ export const GenerationDropdown: React.FC = () => {
         onChange={gp.setBatchSize} min={1} max={9} step={1}
         defaultValue={GLOBAL_PARAM_DEFAULTS.batchSize}
         infoMeta="default 1 · range 1-9"
-        info="How many takes to render from one request. The LM plans that many variations, then the DiT renders each in turn as its own song. With the LM off, or for cover and repaint tasks, extra takes reuse the same plan with a different random seed each." />
+        info="How many takes to render from one request. The LM plans once and every take reuses that plan with its own random DiT seed, the same as with the LM off or for cover and repaint tasks. The DiT renders the takes one after another as separate songs." />
     </div>
   );
 };

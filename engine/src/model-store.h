@@ -62,6 +62,15 @@
 
 struct ModelStore;
 
+// MiniMax-Music3 latent refiner modules (engine/src/minimax/mm3-refiner*.h). Opaque
+// here: only model-store.cpp and the refiner include their definitions, so this
+// header stays light for every other translation unit.
+struct MM3Enc;
+struct Mm3Mert;
+struct Mm3RefinerDit;
+struct Mm3RefVoc;
+struct Mm3Clap;
+
 enum ModelKind {
     MODEL_LM,         // Qwen3LM        from acestep-5Hz-lm-*.gguf
     MODEL_TEXT_ENC,   // Qwen3GGML      from Qwen3-Embedding-*.gguf
@@ -71,7 +80,12 @@ enum ModelKind {
     MODEL_VAE_DEC,    // VAEGGML        from vae.gguf (decoder.*)
     MODEL_FSQ_TOK,    // TokGGML        from acestep-v15-*.gguf (tokenizer.*)
     MODEL_FSQ_DETOK,  // DetokGGML      from acestep-v15-*.gguf (detokenizer.*)
-    MODEL_SA3_GGML,    // Sa3GgmlRefine from models root, 4 sa3-*.gguf (GGML backend)
+    MODEL_SA3_GGML,    // Sa3GgmlRefine: generation DiT + 3 sa3-*.gguf beside it (GGML backend)
+    MODEL_MM3_ENC,           // MM3Enc        from mm3-enc-*.gguf (DAV encoder, audio -> latents)
+    MODEL_MM3_REFINER_MERT,  // Mm3Mert       from mm3-refiner-mert-*.gguf (+ layer statistics from the refiner GGUF)
+    MODEL_MM3_REFINER_DIT,   // Mm3RefinerDit from mm3-refiner-refiner-*.gguf
+    MODEL_MM3_REFINER_VOC,   // Mm3RefVoc     from mm3-voc-*.gguf (DAV decoder, latents -> audio)
+    MODEL_MM3_REFINER_CLAP,  // Mm3Clap       from mm3-refiner-clap-*.gguf (CLAP audio tower, window style vector)
 };
 
 struct ModelKey {
@@ -129,7 +143,22 @@ CondGGML *   store_require_cond_enc(ModelStore * s, const ModelKey & k);
 DiTGGML *    store_require_dit(ModelStore * s, const ModelKey & k);
 VAEEncoder * store_require_vae_enc(ModelStore * s, const ModelKey & k);
 VAEGGML *    store_require_vae_dec(ModelStore * s, const ModelKey & k);
-Sa3GgmlRefine * store_require_sa3_ggml(ModelStore * s, const ModelKey & k);  // k.path = models root DIRECTORY (4 sa3-*.gguf)
+Sa3GgmlRefine * store_require_sa3_ggml(ModelStore * s, const ModelKey & k);  // k.path = DiT GGUF path; the other 3 sa3-*.gguf sit in its directory
+// MM3 latent refiner modules. They share no VRAM with each other under EVICT_STRICT, so the
+// refiner requires, uses and releases them one phase at a time. Null on failure; the reason
+// is store_mm3_last_error() on the same thread.
+//   MM3Enc:        k.path = mm3-enc GGUF
+//   Mm3Mert:       k.path = MERT GGUF, k.adapter_path = refiner GGUF (normalization.layer_{mean,std})
+//   Mm3RefinerDit: k.path = refiner GGUF
+//   Mm3RefVoc:     k.path = mm3-voc GGUF (or a legacy bundle holding voc.*)
+//   Mm3Clap:       k.path = mm3-refiner-clap GGUF
+MM3Enc *        store_require_mm3_enc(ModelStore * s, const ModelKey & k);
+Mm3Mert *       store_require_mm3_refiner_mert(ModelStore * s, const ModelKey & k);
+Mm3RefinerDit * store_require_mm3_refiner_dit(ModelStore * s, const ModelKey & k);
+Mm3RefVoc *     store_require_mm3_refiner_voc(ModelStore * s, const ModelKey & k);
+Mm3Clap *       store_require_mm3_refiner_clap(ModelStore * s, const ModelKey & k);
+std::string     store_mm3_last_error();
+
 TokGGML *    store_require_fsq_tok(ModelStore * s, const ModelKey & k);
 DetokGGML *  store_require_fsq_detok(ModelStore * s, const ModelKey & k);
 
@@ -170,6 +199,10 @@ BPETokenizer *  store_bpe(ModelStore * s, const char * lm_path);
 const float *   store_silence(ModelStore * s, const char * dit_path);
 MetadataFSM *   store_fsm(ModelStore * s, const char * lm_path, int vocab_size);
 const DiTMeta * store_dit_meta(ModelStore * s, const char * dit_path);
+
+// null_condition_emb as f32 from a safetensors DiT folder (BF16 or F32).
+// Needs no other sidecar. False and `out` empty when the tensor is absent.
+bool st_read_null_cond(const char * st_dir, std::vector<float> & out);
 
 // Observability: sum of currently resident GPU module weight buffers, and
 // the count of loaded GPU modules. Used by test-model-store to assert

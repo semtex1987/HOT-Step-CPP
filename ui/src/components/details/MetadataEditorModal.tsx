@@ -8,14 +8,15 @@
 
 import React, { useState, useRef } from 'react';
 import ReactDOM from 'react-dom';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { X, Image as ImageIcon, Loader2, Save } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { Song } from '../../types';
 import { songApi } from '../../services/api';
+import { events, useUpload, writeAndInvalidate } from '../../queries/writes';
 
 interface MetadataEditorModalProps {
   song: Song;
-  token: string;
   onClose: () => void;
   onSaved: (song: Song) => void;
 }
@@ -34,7 +35,7 @@ const Field: React.FC<{ label: string; value: string; onChange: (v: string) => v
   </div>
 );
 
-export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({ song, token, onClose, onSaved }) => {
+export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({ song, onClose, onSaved }) => {
   const { t } = useTranslation();
   const gp: any = song.generationParams || {};
   const overrides: any = (() => {
@@ -55,28 +56,15 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({ song, 
   const [lyrics, setLyrics] = useState(song.lyrics || '');
   const [coverUrl, setCoverUrl] = useState(song.coverUrl || song.cover_url || '');
 
-  const [uploading, setUploading] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
+  const queryClient = useQueryClient();
+  const { mutate: uploadCover, isPending: uploading } = useUpload<{ cover_url?: string }>();
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const handleCoverFile = async (file: File) => {
-    setUploading(true); setError('');
-    try {
-      const form = new FormData();
-      form.append('image', file);
-      const res = await fetch('/api/upload/cover-image', { method: 'POST', body: form });
-      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'Upload failed');
-      const d = await res.json();
-      if (d.cover_url) setCoverUrl(d.cover_url);
-    } catch (e: any) {
-      setError(e.message || 'Cover upload failed');
-    } finally { setUploading(false); }
-  };
-
-  const handleSave = async () => {
-    setSaving(true); setError('');
-    try {
+  // Save and the cover upload both fail through the transport's one notifier
+  // (the interceptor toasts command failures), so the modal keeps no error
+  // state of its own — an inline copy of the same message was a double toast.
+  const saveMut = useMutation({
+    mutationFn: async () => {
       const payload: any = {
         title,
         caption: genre,
@@ -91,12 +79,20 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({ song, 
           comment: comment.trim() || undefined,
         },
       };
-      const { song: updated } = await songApi.update(song.id, payload, token);
-      onSaved(updated);
-      onClose();
-    } catch (e: any) {
-      setError(e.message || 'Save failed');
-    } finally { setSaving(false); }
+      return writeAndInvalidate(queryClient, () => songApi.update(song.id, payload), events('song:written'));
+    },
+    onSuccess: ({ song: updated }) => { onSaved(updated); onClose(); },
+  });
+  // Named zero-arg handler so the button can pass it straight to onClick —
+  // mutate itself takes `void` variables, which a click event is not.
+  const save = () => saveMut.mutate();
+
+  const handleCoverFile = (file: File) => {
+    uploadCover({
+      path: '/upload/cover-image',
+      files: [{ field: 'image', file }],
+      onSuccess: d => { if (d.cover_url) setCoverUrl(d.cover_url); },
+    });
   };
 
   return ReactDOM.createPortal(
@@ -170,8 +166,6 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({ song, 
               className="w-full text-sm rounded-lg bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-white/10 px-3 py-2 text-zinc-800 dark:text-zinc-200 outline-none focus:border-cyan-500 resize-y"
             />
           </div>
-
-          {error && <p className="text-xs text-red-400">{error}</p>}
         </div>
 
         <div className="flex items-center justify-end gap-2 px-5 py-4 border-t border-zinc-200 dark:border-white/10">
@@ -179,11 +173,11 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({ song, 
             {t('common.cancel', 'Cancel')}
           </button>
           <button
-            onClick={handleSave}
-            disabled={saving || uploading}
+            onClick={save}
+            disabled={saveMut.isPending || uploading}
             className="flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold bg-cyan-500 hover:bg-cyan-400 text-white transition-colors disabled:opacity-50"
           >
-            {saving ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />}
+            {saveMut.isPending ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />}
             {t('common.save', 'Save')}
           </button>
         </div>

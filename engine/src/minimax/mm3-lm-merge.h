@@ -100,6 +100,15 @@ static std::string mm3_lm_merge_make_tag(const std::string & path, int64_t mtime
     return path + buf + (mm3_lm_merge_device_enabled(requested_gpu) ? "|device-experimental" : "|host-reference");
 }
 
+// Whether a merged adapter can still fade (MM3ArOptions::lm_adapter_merged):
+// the graph takes the delta back out as (mult - 1)*s*BA, which is exact only
+// for a plain low-rank pair (PiSSA delta files load as one). DoRA rescales by
+// a norm of the merged weight, LoHa and HiRA have no runtime form, and LoKr
+// does not merge at all.
+static bool mm3_lm_merge_fade_ok(const MM3LmAdapter * ad) {
+    return ad && !ad->is_lokr && !ad->is_loha && !ad->is_hira && ad->dora_n == 0;
+}
+
 // The base LM tensor an adapter module targets.
 static ggml_tensor * mm3_lm_merge_target(const MM3Model & m, int layer, int module) {
     const MM3LmLayer & b = m.lm.blk[(size_t) layer];
@@ -259,6 +268,7 @@ static bool mm3_lm_merge_apply(MM3Model * m, const MM3LmAdapter * ad, const MM3L
             ggml_tensor * a_t    = ggml_cont(ctx, ggml_transpose(ctx, p.a));            // [r, in] f16
             ggml_tensor * b32    = ggml_cast(ctx, p.b, GGML_TYPE_F32);                  // [r, out]
             ggml_tensor * delta  = ggml_mul_mat(ctx, a_t, b32);                         // [in, out] f32
+            ggml_mul_mat_set_prec(delta, GGML_PREC_F32);
             ggml_tensor * basef  = ggml_cast(ctx, w, GGML_TYPE_F32);                    // [in, out]
             ggml_tensor * merged = nullptr;
             if (p.has_loha()) {
@@ -267,6 +277,7 @@ static bool mm3_lm_merge_apply(MM3Model * m, const MM3LmAdapter * ad, const MM3L
                 ggml_tensor * a2t = ggml_cont(ctx, ggml_transpose(ctx, p.a2));
                 ggml_tensor * b2f = ggml_cast(ctx, p.b2, GGML_TYPE_F32);
                 ggml_tensor * d2  = ggml_mul_mat(ctx, a2t, b2f);
+                ggml_mul_mat_set_prec(d2, GGML_PREC_F32);
                 merged = ggml_add(ctx, basef, ggml_scale(ctx, ggml_mul(ctx, delta, d2), s));
             } else if (ad->is_hira) {
                 // HiRA: W' = W + W (.) (s*BA). Modulating the update by the base

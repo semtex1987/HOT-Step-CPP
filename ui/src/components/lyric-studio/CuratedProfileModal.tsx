@@ -1,7 +1,9 @@
+import { openCuratedProfile } from '../../services/curatedProfileTransport';
+import { useQueries } from '@tanstack/react-query';
+import { changed, snapshotOptions } from '../../queries/cover-lyrics/reads';
 import React, { useState, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { X, Loader2, Sparkles, ChevronDown, ChevronRight, Check, Disc3, FileText, CheckSquare, Square } from 'lucide-react';
-import { lireekApi } from '../../services/lireekApi';
 import type { LyricsSet, SongLyric, Profile } from '../../services/lireekApi';
 import { loadSelections } from './ProviderSelector';
 
@@ -44,26 +46,11 @@ export const CuratedProfileModal: React.FC<CuratedProfileModalProps> = ({
     }
   }, [isOpen]);
 
-  const [fullAlbums, setFullAlbums] = useState<LyricsSet[]>([]);
-  const [loadingAlbums, setLoadingAlbums] = useState(false);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const load = async () => {
-      setLoadingAlbums(true);
-      try {
-        const results = await Promise.all(
-          albums.map(a => lireekApi.getLyricsSet(a.id))
-        );
-        setFullAlbums(results);
-      } catch (err) {
-        console.error('Failed to load album details:', err);
-      } finally {
-        setLoadingAlbums(false);
-      }
-    };
-    load();
-  }, [isOpen, albums]);
+  const albumQueries = useQueries({ queries: albums.map(album => ({
+    ...snapshotOptions<LyricsSet>('lireek', `/lireek/lyrics-sets/${album.id}`), enabled: isOpen,
+  })) });
+  const fullAlbums = albumQueries.flatMap(query => query.data ? [query.data] : []);
+  const loadingAlbums = albumQueries.some(query => query.isPending);
 
   const toggleSong = useCallback((albumId: number, songIdx: number) => {
     setSelections(prev => {
@@ -79,12 +66,13 @@ export const CuratedProfileModal: React.FC<CuratedProfileModalProps> = ({
     const album = fullAlbums.find(a => a.id === albumId);
     if (!album) return;
     const songs = parseSongs(album.songs);
+    const lyricIndices = songs.flatMap((song, index) => !song.instrumental && song.lyrics?.trim() ? [index] : []);
     setSelections(prev => {
       const next = { ...prev };
       const currentSet = next[albumId] || new Set();
-      next[albumId] = currentSet.size === songs.length
+      next[albumId] = currentSet.size === lyricIndices.length
         ? new Set()
-        : new Set(songs.map((_, i) => i));
+        : new Set(lyricIndices);
       return next;
     });
   }, [fullAlbums]);
@@ -107,17 +95,7 @@ export const CuratedProfileModal: React.FC<CuratedProfileModalProps> = ({
     const { profiling } = loadSelections();
 
     try {
-      // TODO: Backend curated-profile endpoint needs implementation
-      const res = await fetch('/api/lireek/curated-profile', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          artist_id: artistId,
-          selections: selectionList,
-          provider: profiling.provider,
-          model: profiling.model || undefined,
-        }),
-      });
+      const res = await openCuratedProfile(artistId, selectionList, profiling.provider, profiling.model || undefined);
 
       if (!res.ok) {
         const err = await res.json().catch(() => ({ error: res.statusText }));
@@ -149,6 +127,7 @@ export const CuratedProfileModal: React.FC<CuratedProfileModalProps> = ({
                   } else if (parsed.result) {
                     setBuilding(false);
                     showToast('Curated profile built successfully!');
+                    await changed('lireek');
                     onComplete(parsed.result.lyrics_set, parsed.result.profile);
                     onClose();
                     return;
@@ -165,6 +144,7 @@ export const CuratedProfileModal: React.FC<CuratedProfileModalProps> = ({
         const data = await res.json();
         setBuilding(false);
         showToast('Curated profile built successfully!');
+        await changed('lireek');
         onComplete(data.lyrics_set, data.profile);
         onClose();
       }
@@ -213,7 +193,8 @@ export const CuratedProfileModal: React.FC<CuratedProfileModalProps> = ({
               const songs = parseSongs(album.songs);
               const isExpanded = expandedAlbumId === album.id;
               const selectedInAlbum = selections[album.id]?.size || 0;
-              const allSelected = selectedInAlbum === songs.length && songs.length > 0;
+              const lyricCount = songs.filter(song => !song.instrumental && song.lyrics?.trim()).length;
+              const allSelected = selectedInAlbum === lyricCount && lyricCount > 0;
 
               return (
                 <div key={album.id} className="rounded-xl border border-zinc-200 dark:border-white/5 overflow-hidden">
@@ -237,6 +218,7 @@ export const CuratedProfileModal: React.FC<CuratedProfileModalProps> = ({
                         {allSelected ? t('lyric.deselectAll') : t('lyric.selectAll')}
                       </button>
                       {songs.map((song, idx) => {
+                        if (song.instrumental || !song.lyrics?.trim()) return null;
                         const isSelected = selections[album.id]?.has(idx) || false;
                         return (
                           <button key={idx}

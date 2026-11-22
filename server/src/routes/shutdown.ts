@@ -2,18 +2,25 @@
 //
 // POST /api/shutdown — stops ace-server, Vite (dev only) and the Node process tree
 // POST /api/restart  — stops and relaunches (writes marker for the loop wrapper)
+// exitForLauncher()  — the updater shutdown: stops for the stable launcher
+//                      (release/updater/launcher.mjs), which installs an update
 //
-// SAFETY: we only kill processes we own — the ace-server child (via
-// stopAceServer), the dev Vite server on :3000 (only when dev.bat set
+// SAFETY: we only kill processes we own — the ace-server children (via
+// stopAllEngines), the dev Vite server on :3000 (only when dev.bat set
 // HOT_STEP_DEV), and our own parent on Windows (tsx / tsx watch).
 
 import { Router } from 'express';
 import { execSync, spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
-import { PROJECT_ROOT, PORTABLE_MODE } from '../config.js';
+import { RESTART_MARKER_PATH, PORTABLE_MODE, LAUNCHER_PROTOCOL } from '../config.js';
+import { closeDb } from '../db/database.js';
+import { getDataLocation, getBusyBlockers } from '../dataroot/pointer.js';
+import { closeLogger } from '../services/logger.js';
 import { killActiveChildren } from '../services/training/labelingQueue.js';
-import { stopAceServer } from '../services/aceEngineProcess.js';
+import { stopAllEngines } from '../services/aceEngineProcess.js';
+import { stopInstance } from '../services/instance.js';
+import type { ShutdownResponse, RestartResponse } from '../contracts/shutdown.js';
 
 const router = Router();
 
@@ -119,45 +126,94 @@ function killSelf(): void {
     try {
       spawn('taskkill', ['/PID', String(parentPid), '/T', '/F'], {
         detached: true, stdio: 'ignore', windowsHide: true,
-      }).unref();
+      }).on('error', err => console.error(`[Shutdown] taskkill of ${parentPid} failed: ${err.message}`))
+        .on('exit', (code, signal) => console.log(`[Shutdown] taskkill of ${parentPid} exited: code=${code}, signal=${signal}`)).unref();
     } catch { /* fallback: process.exit below still runs */ }
   }, 500);
 }
 
 async function stopEverything(restart: boolean): Promise<void> {
+  // Resolve the queue at shutdown: its generation/backend imports form a cycle
+  // with the worker updater, which imports this restart helper.
+  const { audioIntentQueue } = await import('./audioQueue.js');
+  audioIntentQueue().stop();
   killTrainingChildren();
   // Through the owning module so the exit handler knows this was deliberate —
   // the old port-based taskkill made it log "crash 1/3, restarting in 3 s".
-  await stopAceServer(restart ? 'Server restarting' : 'Server shutting down', 15_000, { suspend: false });
+  await stopAllEngines(restart ? 'Server restarting' : 'Server shutting down', 15_000, { suspend: false });
+  closeDb();
   if (!restart) killVite();
   // Portable restart: HOT-Step.bat runs node directly, so our parent IS the
-  // restart loop — exiting is enough there. Every other case needs the tree kill.
-  if (!restart || !PORTABLE_MODE) killSelf();
+  // restart loop — exiting is enough there. Every other case needs the tree
+  // kill, except under the stable launcher: it is our parent, it must outlive
+  // us (restart marker, updates), and it sees our exit.
+  if (!LAUNCHER_PROTOCOL && (!restart || !PORTABLE_MODE)) killSelf();
   setTimeout(() => {
     console.log(restart ? '[Server] Exiting for restart.' : '[Server] Exiting.');
+    // Keep the log open for the delayed taskkill callbacks until final exit.
+    closeLogger();
     process.exit(0);
   }, 1000);
+}
+
+/** The updater shutdown: the launcher installs an update, or stops a candidate
+ *  that failed its health check, once this process is gone. Every owned child,
+ *  the DB and the logger close; engines are suspended so nothing respawns; no
+ *  restart marker is written and the launcher (our parent) is never touched.
+ *  Tells the launcher whether the stop was clean, then exits 0. */
+let exiting = false;
+export async function exitForLauncher(): Promise<void> {
+  if (exiting) return;
+  exiting = true;
+  const problems: string[] = [];
+  try {
+    const { audioIntentQueue } = await import('./audioQueue.js');
+    audioIntentQueue().stop();
+  } catch (e) { problems.push(`audio queue: ${(e as Error).message}`); }
+  killTrainingChildren();
+  if (!await stopAllEngines('Installing an update', 15_000)) problems.push('an engine process did not exit');
+  try { stopInstance(); } catch (e) { console.error('[Shutdown] stopInstance failed:', e); }
+  try { closeDb(); } catch (e) { problems.push(`database: ${(e as Error).message}`); }
+  console.log(problems.length ? `[Server] Stopped for the updater, not cleanly: ${problems.join('; ')}` : '[Server] Stopped for the updater.');
+  closeLogger();
+  const exit = () => process.exit(0);
+  setTimeout(exit, 5_000).unref();
+  if (typeof process.send === 'function') process.send({ type: 'stopped', clean: !problems.length, problems }, exit);
+  else exit();
+}
+
+/** Used by a completed worker bundle update after its builds have finished. */
+export function requestWorkerRestart(): void {
+  fs.mkdirSync(path.dirname(RESTART_MARKER_PATH), { recursive: true });
+  fs.writeFileSync(RESTART_MARKER_PATH, new Date().toISOString(), 'utf8');
+  setTimeout(() => void stopEverything(true), 300);
 }
 
 // POST /api/shutdown — terminate everything
 router.post('/', (_req, res) => {
   console.log('[Server] Shutdown requested via API');
-  res.json({ success: true, message: 'Shutting down...' });
+  res.json({ success: true, message: 'Shutting down...' } satisfies ShutdownResponse);
   setTimeout(() => void stopEverything(false), 300);
 });
 
 // POST /api/restart — restart server (loop wrapper relaunches)
 router.post('/restart', (_req, res) => {
   console.log('[Server] Restart requested via API');
-  const markerPath = path.join(PROJECT_ROOT, '.restart-requested');
   try {
-    fs.writeFileSync(markerPath, new Date().toISOString(), 'utf8');
-    console.log(`[Server] Wrote restart marker: ${markerPath}`);
+    if (getDataLocation().pending) {
+      const blockers = getBusyBlockers();
+      if (blockers.length) {
+        res.status(409).json({ error: `Wait for running work to finish: ${blockers.join('; ')}`, blockers });
+        return;
+      }
+    }
+    requestWorkerRestart();
+    console.log('[Server] Wrote restart marker');
+    res.json({ success: true, message: 'Restarting...' } satisfies RestartResponse);
   } catch (err: any) {
     console.error(`[Server] Failed to write restart marker: ${err.message}`);
+    res.status(500).json({ error: err.message });
   }
-  res.json({ success: true, message: 'Restarting...' });
-  setTimeout(() => void stopEverything(true), 300);
 });
 
 export default router;

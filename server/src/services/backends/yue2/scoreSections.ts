@@ -1,9 +1,10 @@
-import { barsIn, isVocalVoice, lyricSectionTags, scoreBarSegments, withoutLyricSectionTags } from './scoreHealth.js';
+import { barsIn, isScoreVocalVoice, lyricSectionTags, scoreBarSegments, vocalVoiceIds } from './scoreHealth.js';
 
 export interface Yue2ScoreSection { label: string; startBar: number }
 
 /** Count Vocal bars the same way scoreHealth does; Ins mirrors them. */
 export function scoreSections(abc: string): Yue2ScoreSection[] {
+  const vocalIds = vocalVoiceIds(abc);
   const sections: Yue2ScoreSection[] = [];
   let inVocal = false;
   let bars = 0;
@@ -16,7 +17,7 @@ export function scoreSections(abc: string): Yue2ScoreSection[] {
       continue;
     }
     if (/^V:/.test(line)) {
-      inVocal = isVocalVoice(line);
+      inVocal = isScoreVocalVoice(line, vocalIds);
       continue;
     }
     if (/^[A-Za-z]:/.test(line) || !inVocal) continue;
@@ -43,12 +44,4 @@ export function lintScoreSections(sections: Yue2ScoreSection[], lyrics: string):
   const detail = firstMismatch < 0 ? ''
     : `; score section ${firstMismatch + 1} is ${sections[firstMismatch]?.label ?? 'missing'}, lyric tag ${firstMismatch + 1} is ${tags[firstMismatch] ?? 'missing'}`;
   return { ok: false, scoreCount, lyricCount, message: countText + detail };
-}
-
-/** Place every lyric line below the first new tag for manual redistribution. */
-export function insertScoreSectionTags(sections: Yue2ScoreSection[], lyrics: string): string {
-  if (!sections.length) return lyrics;
-  const body = withoutLyricSectionTags(lyrics).trim();
-  const [first, ...rest] = sections.map(section => `[${section.label}]`);
-  return `${first}${body ? `\n${body}` : ''}${rest.length ? `\n\n${rest.join('\n\n')}` : ''}`;
 }

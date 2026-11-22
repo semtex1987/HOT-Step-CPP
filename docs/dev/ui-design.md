@@ -1,5 +1,9 @@
 # UI design rules
 
+The track menu's **Measure BPM and key** dialog compares saved metadata with
+CPU estimates before its explicit **Replace saved values** action. Analysis
+alone never saves; failed or unavailable estimates cannot clear fields.
+
 Read this before adding or changing any control under `ui/src/`. It exists because the same three
 mistakes kept coming back: a native `<select>` that renders as a grey OS widget with white text, a
 native checkbox where the app uses a toggle everywhere else, and a knob with no explanation. Each
@@ -33,7 +37,11 @@ import { StyledSelect } from '../shared/StyledSelect';
 ```
 
 `hint` is the second line of a panel row; it never shows on the trigger. `disabled` on an option
-greys it out. `size="sm"` for dense rows. `searchable` forces the filter box on or off.
+greys it out, and `disabled` on the select disables the trigger. `size="sm"` for dense rows.
+`searchable` forces the filter box on or off; `searchPlaceholder` and `emptyLabel` set its
+placeholder and its no-match line. `triggerLabel` shows a fixed label (such as "Presets") on the
+trigger instead of the selected option, and the trigger then sizes to that label; `panelWidth`
+sets a minimum panel width in pixels, right-aligned to the trigger when wider.
 
 ### 2. An on/off setting is `Toggle`
 
@@ -58,7 +66,8 @@ import { Toggle } from '../shared/Toggle';
 ```
 
 `size="md"` (default) is the settings and studio-form size; `size="sm"` is the global bar's dense
-row size. `disabled` dims it and ignores clicks.
+row size. `disabled` dims it and ignores clicks. With `label`, `meta` adds the default/range line
+to the hover card, as it does on `ParamLabel`.
 
 The older names `Toggle` in `settings/SettingsPrimitives.tsx` and `ToggleSwitch` in
 `global-bar/BarSection.tsx` are thin wrappers over this component. Do not add to them; import
@@ -90,8 +99,32 @@ they move it. "Timestep bias" explains nothing; "Which part of the denoising the
 Higher values spend more steps on the noisy end, which shapes structure; lower values on the clean
 end, which shapes detail" does. Keep the tone of [writing-style.md](writing-style.md).
 
+A control that is already its own button is explained by passing it as `children`: the card opens
+from the control, `label` is its heading, and no native `title` is used. `HintButton` is the
+short version for buttons, so a toolbar explains itself the way a field does:
+
+```tsx
+<HintButton label={t('x.split', 'Split line')} info={t('x.splitInfo', '...')} className={btnSmall} onClick={split}>
+  <Scissors size={12} /> {t('x.split', 'Split line')}
+</HintButton>
+```
+
+```tsx
+<ParamLabel label={t('x.split', 'Split line')} info={t('x.splitInfo', 'Start a new line at the selected word. ...')}>
+  <button className={btnSmall} onClick={split}><Scissors size={12} /> {t('x.split', 'Split line')}</button>
+</ParamLabel>
+```
+
+`className` styles the label text (the studios' field-label style by default) and
+`rootClassName` the wrapper, so margins and `block` go there. `underline` (on by default) draws
+the dotted hint under an explainable label; section headings turn it off.
+
 Inside a panel that closes when the pointer leaves it (the global bar's dropdowns), mark the panel
 `data-hovercard-boundary` so the card lands beside the panel instead of covering the knobs.
+
+The card opens after a 500 ms hover, or at once on keyboard focus or a click on the `?`. Only one
+card shows at a time, and while one is up the next hover opens without the delay. Do not add a
+delay of your own around a `ParamLabel` or `HintButton`.
 
 ### Reset to default
 
@@ -107,7 +140,9 @@ primitive to do the wiring.
 ```
 
 Show the icon only while the value differs from its default. `Slider`/`Toggle`/`EditableSlider` do
-this automatically from `defaultValue`; a bare `ParamLabel` needs the guard written by hand:
+this automatically from `defaultValue`. They also take their own `onReset`, called instead of
+`onChange(defaultValue)` when the icon is clicked, for the server-default overlay forms below. A
+bare `ParamLabel` needs the guard written by hand:
 
 ```tsx
 <ParamLabel label={t('gen.solver')} info={solverMeta?.description}
@@ -139,6 +174,9 @@ written value freezes that field at today's default and stops following the serv
 one thing a field the user never touched should keep doing. Pair the icon with a sibling
 `reset(k)` next to the existing `set(k, v)`, gated on `edits[k] !== undefined && edits[k] !== base[k]`
 (the same comparison `value !== defaultValue` reduces to once `form` is `{ ...base, ...edits }`).
+On a `Slider`, `EditableSlider` or `Toggle`, pass `defaultValue={base.steps}` and
+`onReset={() => reset('steps')}`: the primitive does the comparison and calls `reset` instead of
+writing the default.
 A dependent-field coupling on `onChange` (DiT method's PiSSA forcing HOT-PiZZA off, MM3 train's
 same pair) needs the identical coupling on reset — check the delta between the two would-be
 states and apply whatever the `onChange` handler would, not a delete-and-hope.
@@ -149,6 +187,40 @@ props and pass it straight through, one level of plumbing, not a new component. 
 toggle's own field, never on anything the section contains: an accordion's `onReset` and its
 content's own per-field resets (or an inner group "Reset" button) stay independent, each touching
 only what it says it does.
+
+## Collapsible sections
+
+`Fold` (`ui/src/components/shared/Fold.tsx`) is a titled section that opens and closes from its
+header row and remembers that state across page loads in localStorage under `storageKey`.
+`defaultOpen` sets the state on a first visit. Create and Cover Studio use it for their optional
+blocks (drafts, the negative prompt, dataset caption options). Give each fold its own key.
+
+```tsx
+<Fold title={t('studioDrafts.title', 'Drafts')} storageKey="hs-create-fold-drafts">
+  ...
+</Fold>
+```
+
+## Phone bottom sheets
+
+Use `BottomSheet` for phone song actions; desktop actions keep their dropdown.
+The responsive parameter bar already provides phone sections, so `BarSection`
+keeps its desktop dropdown without a separate phone sheet.
+
+Sheet backdrop/content use z-index 59/60, above settings at 55 and below child
+dialogs at 70. A visible higher portal suspends the sheet's Tab and Escape
+handlers and backdrop dismissal. Closing the sheet returns focus to its opener.
+See [PWA and phone sheets](../../ui/PWA.md) for the full contract and production
+fixture, including child-dialog keyboard and focus checks.
+
+## Error boundaries
+
+A render-time throw no longer blanks the tab. `ErrorBoundary`
+(`ui/src/components/shared/ErrorBoundary.tsx`) wraps the whole app in `main.tsx`, and the studio
+area in `App.tsx` with `resetKey={activeView}`. A broken studio shows the error with Try again and
+Reload page, the sidebar and player keep working, and switching studio clears it. Wrap a new
+independent region in its own boundary only if one failing part should not take its neighbours
+with it.
 
 ## Accent colour
 
@@ -168,18 +240,19 @@ Every label, hint and `info` goes through `t('key', 'English default')` with the
 
 ## The check
 
-`node tools/docs/check-docs.mjs` counts native `<select` and `type="checkbox"` per file under
-`ui/src` and compares them with `tools/docs/ui-primitives-baseline.json`, the list of files that
-still had them when the rule was written. A file with more than its baseline allows, or a file not
-in the baseline with any, fails the check. It runs in CI (`docs.yml`) and inside
-`check-release-prereqs.mjs`.
+`node tools/docs/check-docs.mjs` counts native `<select` and `type="checkbox"` per `.tsx` file
+under `ui/src`, with comments stripped first, and compares them with
+`tools/docs/ui-primitives-baseline.json`, the list of files that still had them when the rule
+was written. A file with more than its baseline allows, or a file not in the baseline with any,
+fails the check. It runs in CI (`docs.yml`) and inside `check-release-prereqs.mjs`.
 
-When you convert a file, run `node tools/docs/check-docs.mjs --update-ui-baseline` so the
-baseline shrinks with it; the check warns while an entry is stale. The baseline only ever goes
+The baseline has been empty (`{}`) since every file was converted in `b6eff9e3`, so any native
+`<select>` or checkbox in a `.tsx` file now fails the check. Replace it with `StyledSelect` or
+`Toggle`; never run `--update-ui-baseline` to make a new one pass. The baseline only ever goes
 down.
 
 ## Verifying a change
 
 Type-check (`npx tsc -b` from `ui/`), then ask the user to look at the screen; never use a browser
-agent for visual checks ([AGENTS.md](../../AGENTS.md#ui--browser-verification)). Say which page and
+agent for visual checks. Say which page and
 which control.

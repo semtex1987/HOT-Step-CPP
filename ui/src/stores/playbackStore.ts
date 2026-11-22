@@ -1,7 +1,7 @@
 /**
  * playbackStore.ts — what is playing, and what plays next.
  *
- * Track list, navigation, shuffle and repeat, trim mode, A/B pairs, and the
+ * Track list, navigation, shuffle and repeat, crop and fade mode, A/B pairs, and the
  * preferences that persist. It decides WHAT to play. Making sound is
  * audio/engine.ts's job and this file does not reach past its front door.
  *
@@ -32,10 +32,29 @@ import {
 import { setPitchRatio } from '../audio/pitchShift';
 import { forgetPeaks } from '../audio/peaksClient';
 import * as engine from '../audio/engine';
+import { endEditGainAt, type EndEdit, type FadeCurve, type FadeKind } from '../../../server/src/contracts/fade';
+import i18n from '../i18n';
 
 /** VST monitoring and the global player are mutually exclusive — they'd play
  *  two tracks at once. Whenever global playback starts, stop the VST monitor. */
+// Players outside this store (the Compare studio's Web Audio engine) register a
+// pause callback so starting global playback silences them: only one player
+// is ever audible.
+const _externalPausers = new Set<() => void>();
+
+/** Register a pause callback for a player outside this store. Returns unregister. */
+export function registerExternalPlayer(pause: () => void): () => void {
+  _externalPausers.add(pause);
+  return () => { _externalPausers.delete(pause); };
+}
+
+/** Pause global playback if it is playing (used by external players before they start). */
+export function pauseGlobalPlayback(): void {
+  if (_state.isPlaying) togglePlay();
+}
+
 function stopVstMonitorIfActive(): void {
+  _externalPausers.forEach(fn => { try { fn(); } catch { /* ignore */ } });
   try {
     const vst = useVstChainStore.getState();
     if (vst.monitoring) vst.stopMonitor();
@@ -148,11 +167,11 @@ export interface PlaybackState {
   pitch441: boolean;
   spectrumEnabled: boolean;
 
-  // ── Trim Mode ──
-  trimMode: boolean;
-  trimInPoint: number | null;
-  trimOutPoint: number | null;
-  trimClickCount: number;  // 0 = waiting for IN, 1 = waiting for OUT, 2 = both set
+  // ── Crop & fade mode ──
+  editMode: boolean;
+  /** Which end the waveform drag and the fade controls act on. */
+  editEnd: FadeKind;
+  endEdit: EndEdit;
 
   // ── A/B Comparison Mode ──
   abMode: boolean;
@@ -278,10 +297,9 @@ let _state: PlaybackState = {
   hasNoAdapter: false,
   currentAudioUrl: null,
 
-  trimMode: false,
-  trimInPoint: null,
-  trimOutPoint: null,
-  trimClickCount: 0,
+  editMode: false,
+  editEnd: 'out',
+  endEdit: { cropIn: 0, cropOut: null, fadeIn: 0, fadeOut: 0, curveIn: 'linear', curveOut: 'linear' },
 
   abMode: false,
   abTrackA: null,
@@ -311,6 +329,11 @@ function setState(updates: Partial<PlaybackState>): void {
 function subscribe(cb: () => void): () => void {
   _listeners.add(cb);
   return () => _listeners.delete(cb);
+}
+
+/** Non-reactive read of the current playback state (for event handlers). */
+export function getPlaybackState(): PlaybackState {
+  return _state;
 }
 
 function getSnapshot(): PlaybackState {
@@ -569,10 +592,8 @@ export function stop(): void {
     hasNoAdapter: false,
     playNoAdapter: false,
     currentAudioUrl: null,
-    trimMode: false,
-    trimInPoint: null,
-    trimOutPoint: null,
-    trimClickCount: 0,
+    editMode: false,
+    endEdit: clearedEdit(_state.endEdit),
     abMode: false,
     abTrackA: null,
     abTrackB: null,
@@ -780,32 +801,61 @@ export function setSpectrumEnabled(v: boolean): void {
   persistPrefs();
 }
 
-// ── Trim Mode ────────────────────────────────────────────────────────────────
+// ── Crop & fade mode ─────────────────────────────────────────────────────────
+//
+// One mode for both ends of the track. Pick Intro or Outro; a drag on the
+// waveform sets where that end is cut, and a fade length and curve shape it
+// from the cut inwards. Each end keeps its own settings, so both can be set
+// before Done writes them. While the mode is on the player follows the edit:
+// silent where it would be cut, faded where it would fade.
 
-export function setTrimMode(on: boolean): void {
-  setState({ trimMode: on, trimInPoint: null, trimOutPoint: null, trimClickCount: 0 });
+/** No crop and no fade, keeping the last curves picked. */
+function clearedEdit(e: EndEdit): EndEdit {
+  return { ...e, cropIn: 0, cropOut: null, fadeIn: 0, fadeOut: 0 };
 }
 
-/** Handle a click on the waveform during trim mode */
-export function handleTrimClick(timeSec: number): void {
-  const { trimClickCount, trimInPoint, trimOutPoint, duration } = _state;
-  if (trimClickCount === 0) {
-    setState({ trimInPoint: timeSec, trimClickCount: 1 });
-  } else if (trimClickCount === 1) {
-    let inP = _state.trimInPoint ?? 0;
-    let outP = timeSec;
-    if (inP > outP) [inP, outP] = [outP, inP];
-    setState({ trimInPoint: inP, trimOutPoint: outP, trimClickCount: 2 });
+engine.setGainShape((t, duration) => {
+  const { editMode, endEdit } = _state;
+  return editMode ? endEditGainAt(endEdit, duration, t) : 1;
+});
+
+function currentDuration(): number {
+  return engine.getSnapshot().duration || _state.duration;
+}
+
+export function setEditMode(on: boolean): void {
+  setState({ editMode: on, endEdit: clearedEdit(_state.endEdit) });
+}
+
+export function setEditEnd(end: FadeKind): void {
+  setState({ editEnd: end });
+}
+
+/** A click or drag on the waveform: move the active end's cut to the pointer.
+ *  At least a second is always kept between the two cuts. */
+export function setEndCrop(timeSec: number): void {
+  const { editEnd, endEdit: e } = _state;
+  const duration = currentDuration();
+  const MIN_KEEP = 1;
+  if (editEnd === 'in') {
+    const limit = (e.cropOut ?? duration) - MIN_KEEP;
+    setState({ endEdit: { ...e, cropIn: Math.max(0, Math.min(limit, timeSec)) } });
   } else {
-    // Subsequent clicks move whichever marker is nearer.
-    const inP = trimInPoint ?? 0;
-    const outP = trimOutPoint ?? duration;
-    const moveIn = Math.abs(timeSec - inP) <= Math.abs(timeSec - outP);
-    let newIn = moveIn ? timeSec : inP;
-    let newOut = moveIn ? outP : timeSec;
-    if (newIn > newOut) [newIn, newOut] = [newOut, newIn];
-    setState({ trimInPoint: newIn, trimOutPoint: newOut });
+    const out = Math.min(duration, Math.max(e.cropIn + MIN_KEEP, timeSec));
+    // Dragged to the very end means no cut there.
+    setState({ endEdit: { ...e, cropOut: out >= duration - 0.05 ? null : out } });
   }
+}
+
+export function setEndFade(lengthSec: number): void {
+  const e = _state.endEdit;
+  const v = Math.max(0, lengthSec);
+  setState({ endEdit: _state.editEnd === 'in' ? { ...e, fadeIn: v } : { ...e, fadeOut: v } });
+}
+
+export function setEndCurve(curve: FadeCurve): void {
+  const e = _state.endEdit;
+  setState({ endEdit: _state.editEnd === 'in' ? { ...e, curveIn: curve } : { ...e, curveOut: curve } });
 }
 
 /** Reload the current track's audio after it has been rewritten on disk (a
@@ -833,7 +883,7 @@ export function reloadCurrentTrack(newDuration?: number): void {
   );
 
   if (newDuration !== undefined) setState({ duration: newDuration });
-  setTrimMode(false);
+  setEditMode(false);
 }
 
 // ── React Hooks ──────────────────────────────────────────────────────────────
@@ -870,3 +920,75 @@ export function usePlaybackSelector<T>(selector: (state: PlaybackState) => T): T
 
   return useSyncExternalStore(subscribe, getSelectedSnapshot);
 }
+
+// ── Media Session (lock screen, headset keys, OS media overlay) ──
+// Mirrors the current track into navigator.mediaSession and routes the OS
+// transport buttons back into this store.
+let _msTrackId: string | null = null;
+let _msPlaying: boolean | null = null;
+let _msLastPos = -10;
+
+function mediaSessionSync(): void {
+  const ms = navigator.mediaSession;
+  const s = _state;
+  const track = s.currentTrack;
+  if (!track) {
+    if (_msTrackId !== null) {
+      ms.metadata = null;
+      ms.playbackState = 'none';
+      try { ms.setPositionState(); } catch { /* unsupported position state */ }
+      _msTrackId = null;
+    }
+    _msPlaying = null;
+    _msLastPos = -10;
+    return;
+  }
+  if (track.id !== _msTrackId) {
+    _msTrackId = track.id;
+    _msLastPos = -10;
+    const backend = track.generationParams?.backend as string | undefined;
+    ms.metadata = new MediaMetadata({
+      title: track.title || i18n.t('player.mediaSession.defaultTitle'),
+      artist: track.artistName || backend || i18n.t('player.mediaSession.unknownArtist'),
+      album: backend && track.artistName ? backend : undefined,
+      artwork: track.coverUrl
+        ? [{ src: new URL(track.coverUrl, window.location.href).href, sizes: '512x512' }]
+        : [],
+    });
+  }
+  if (s.isPlaying !== _msPlaying) {
+    _msPlaying = s.isPlaying;
+    ms.playbackState = s.isPlaying ? 'playing' : 'paused';
+    _msLastPos = -10;
+  }
+  // Position updates are throttled; the OS extrapolates between them.
+  if (Math.abs(s.currentTime - _msLastPos) >= 1 && s.duration > 0 && Number.isFinite(s.duration)) {
+    _msLastPos = s.currentTime;
+    try {
+      ms.setPositionState({
+        duration: s.duration,
+        position: Math.min(Math.max(0, s.currentTime), s.duration),
+        playbackRate: s.playbackRate > 0 ? s.playbackRate : 1,
+      });
+    } catch { /* invalid state during track switch */ }
+  }
+}
+
+function installMediaSession(): void {
+  if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+  const ms = navigator.mediaSession;
+  const set = (action: MediaSessionAction, handler: MediaSessionActionHandler) => {
+    try { ms.setActionHandler(action, handler); } catch { /* unsupported action */ }
+  };
+  set('play', () => { if (!_state.isPlaying) togglePlay(); });
+  set('pause', () => { if (_state.isPlaying) togglePlay(); });
+  set('previoustrack', () => previous());
+  set('nexttrack', () => next());
+  set('seekto', (d) => { if (d.seekTime != null) seek(d.seekTime); });
+  set('seekbackward', (d) => seek(Math.max(0, _state.currentTime - (d.seekOffset ?? 10))));
+  set('seekforward', (d) => seek(Math.min(_state.duration || Infinity, _state.currentTime + (d.seekOffset ?? 10))));
+  subscribe(mediaSessionSync);
+  mediaSessionSync();
+}
+
+installMediaSession();

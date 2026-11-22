@@ -28,12 +28,21 @@
 //   batch; each set carries its own absolute positions.
 
 #include "yue2-lm-graph.h"
+#include "yue2-lyric-schedule.h"
 #include "yue2-model.h"
 #include "yue2-nar-graph.h"
 #include "yue2-request.h"
 #include "yue2-sample.h"
 #include "yue2-tokenizer.h"
 #include "yue2-vae-graph.h"
+#include "train/yue2-loudness.h"  // yue2_peak_scale
+
+// ---- HOT-Step: Lua postprocess hook (fork addition) ----
+// The SAME registry, plugins and dispatch entry points ACE/MM3/SA3 use for
+// their own postprocess hooks (see sa3-refine.h's identical include for
+// precedent). Nothing in engine/plugins/ knows YuE2 exists.
+#include "lua-plugin-registry.h"
+// ---- end HOT-Step: Lua postprocess hook ----
 
 #include <algorithm>
 #include <atomic>
@@ -43,6 +52,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <iterator>
 #include <numeric>
@@ -84,6 +94,7 @@ struct Yue2TrackResult {
     // semantic carry a terminator/limit concept at all; nar/vae stay "").
     std::string stage_end_reason[4];
     int64_t     total_frames = 0;  // NAR latent frame count (== semantic codec token count)
+    int64_t     audio_from   = 0;  // codec frame the audio starts at (render_from_frame, clamped)
 
     // "completed" | "limit_hit" | "preview_limit" -- derived per track by
     // yue2_pipeline_run from the stage reasons (06-engine-port-plan.md §7).
@@ -183,6 +194,12 @@ static std::vector<std::pair<int64_t, int64_t>> yue2_chunk_ranges(int64_t frames
     return out;
 }
 
+// The codec frame a song's NAR and VAE start at: render_from_frame, kept
+// inside the stream so at least one frame renders.
+static int64_t yue2_render_from(int64_t render_from_frame, int64_t frames) {
+    return std::max<int64_t>(0, std::min<int64_t>(render_from_frame, frames - 1));
+}
+
 static uint64_t yue2_token_hash(const std::vector<int32_t> & ids) {
     uint64_t hash = UINT64_C(14695981039346656037);
     for (int32_t id : ids) {
@@ -238,6 +255,7 @@ static Yue2SamplingParams yue2_stage_params(const Yue2LmConfig::Stage & st, cons
     sp.penalty_window     = o.penalty_window >= 0 ? o.penalty_window : (int) st.penalty_window;
     sp.min_tokens          = o.min_tokens >= 0 ? o.min_tokens : (int) st.min_tokens;
     sp.max_tokens          = o.max_tokens > 0 ? o.max_tokens : (int) st.max_tokens;
+    sp.min_p               = o.min_p > 0.0f ? o.min_p : 0.0f;  // not a checkpoint field
     return sp;
 }
 
@@ -268,10 +286,6 @@ static bool yue2_run_plan_stage(Yue2Model & m, const BPETokenizer & tok, const Y
         sg.score_abc.clear();
     }
 
-    if (req.cot == YUE2_COT_OFF) {
-        for (auto & sg : songs) sg.stage_end_reason[YUE2_STAGE_PLAN] = "skipped";
-        return true;
-    }
     // Songs that brought a score skip the model; the rest plan together as one
     // batch, set p of the cache holding song plan_idx[p]. A coalesced batch
     // mixes both freely (an approved preview beside a fresh prompt).
@@ -279,7 +293,20 @@ static bool yue2_run_plan_stage(Yue2Model & m, const BPETokenizer & tok, const Y
     for (int b = 0; b < B; b++) {
         Yue2SongState & sg = songs[(size_t) b];
         if (!sg.abc_given) {
-            plan_idx.push_back(b);
+            // cot=off plans nothing; a song that brought an abc still gets its
+            // score_abc below so the Lua yue2 plan table is populated.
+            if (req.cot == YUE2_COT_OFF || !req.codec_ids.empty()) {
+                sg.stage_end_reason[YUE2_STAGE_PLAN] = "skipped";
+            } else {
+                plan_idx.push_back(b);
+            }
+            continue;
+        }
+        if (req.cot == YUE2_COT_OFF) {
+            // cot=off has no ABC span: expose the supplied plan to Lua via
+            // score_abc only, without encoding or validating it.
+            sg.score_abc = sg.abc_text;
+            sg.stage_end_reason[YUE2_STAGE_PLAN] = "skipped";
             continue;
         }
         try {
@@ -290,6 +317,10 @@ static bool yue2_run_plan_stage(Yue2Model & m, const BPETokenizer & tok, const Y
                 *err = std::string("plan stage: ") + e.what();
             }
             return false;
+        }
+        if (req.plan_continue) {
+            plan_idx.push_back(b);  // plans on from the supplied prefix
+            continue;
         }
         sg.score_abc = sg.abc_text;
         sg.stage_end_reason[YUE2_STAGE_PLAN] = "skipped";
@@ -304,6 +335,9 @@ static bool yue2_run_plan_stage(Yue2Model & m, const BPETokenizer & tok, const Y
     for (int p = 0; p < P; p++) {
         const Yue2SongState & sg = songs[(size_t) plan_idx[(size_t) p]];
         prefixes[(size_t) p] = yue2_token_prefixes(&tok, sg.style, sg.lyrics, req.cot, nullptr);
+        if (req.plan_continue) {
+            prefixes[(size_t) p].insert(prefixes[(size_t) p].end(), sg.abc_ids.begin(), sg.abc_ids.end());
+        }
         max_prefix = std::max<int64_t>(max_prefix, (int64_t) prefixes[(size_t) p].size());
     }
 
@@ -350,7 +384,20 @@ static bool yue2_run_plan_stage(Yue2Model & m, const BPETokenizer & tok, const Y
         logits.insert(logits.end(), pre.logits.begin(), pre.logits.end());
     }
 
+    // plan_continue: history starts at the prefix's ABC ids, so the sampler's
+    // step (history size), repetition window and min_tokens see what they
+    // would have seen had the planner reached this section by itself. The
+    // decoded text grows per token for the section stop rule.
     std::vector<std::vector<int32_t>> history((size_t) P);
+    std::vector<std::string>          text((size_t) P);
+    std::vector<size_t>               cut((size_t) P, std::string::npos);
+    if (req.plan_continue) {
+        for (int p = 0; p < P; p++) {
+            const Yue2SongState & sg = songs[(size_t) plan_idx[(size_t) p]];
+            history[(size_t) p] = sg.abc_ids;
+            text[(size_t) p]    = sg.abc_text;
+        }
+    }
     std::vector<bool>                 done((size_t) P, false);
     std::vector<int32_t>              next_ids((size_t) P, YUE2_ABC_END);
     std::vector<int32_t>              surv_ids;
@@ -377,7 +424,7 @@ static bool yue2_run_plan_stage(Yue2Model & m, const BPETokenizer & tok, const Y
             }
             // The row is this step's scratch: the next decode overwrites it.
             const int64_t tok_id = base + yue2_sample_row(logits.data() + (size_t) p * (size_t) W, W, sp, YUE2_ABC_END, 0,
-                                                          YUE2_EOD, history[(size_t) p], step, /*legacy_off=*/false,
+                                                          YUE2_EOD, history[(size_t) p], (int64_t) history[(size_t) p].size(), /*legacy_off=*/false,
                                                           base, sg.rng, &surv_ids, &surv_vals);
             if (tok_id == YUE2_ABC_END) {
                 done[(size_t) p] = true;
@@ -387,6 +434,18 @@ static bool yue2_run_plan_stage(Yue2Model & m, const BPETokenizer & tok, const Y
             }
             history[(size_t) p].push_back((int32_t) tok_id);
             next_ids[(size_t) p] = (int32_t) tok_id;
+            if (req.plan_continue) {
+                std::string & t    = text[(size_t) p];
+                const size_t  from = t.size();
+                t += yue2_bpe_decode(&tok, { (int32_t) tok_id });
+                cut[(size_t) p] = yue2_plan_section_cut(t, from);
+                if (cut[(size_t) p] != std::string::npos) {
+                    done[(size_t) p] = true;
+                    sg.stage_end_reason[YUE2_STAGE_PLAN] = "section_end";
+                    next_ids[(size_t) p] = YUE2_ABC_END;
+                    continue;
+                }
+            }
             n_active++;
         }
         if (progress) {
@@ -406,7 +465,10 @@ static bool yue2_run_plan_stage(Yue2Model & m, const BPETokenizer & tok, const Y
         const int       b  = plan_idx[(size_t) p];
         Yue2SongState & sg = songs[(size_t) b];
         sg.abc_ids   = history[(size_t) p];
-        sg.score_abc = yue2_bpe_decode(&tok, sg.abc_ids);
+        // plan_continue: the supplied prefix byte-for-byte plus the new
+        // section, cut before the next label (the cut can fall inside a token).
+        sg.score_abc = req.plan_continue ? text[(size_t) p].substr(0, cut[(size_t) p])
+                                         : yue2_bpe_decode(&tok, sg.abc_ids);
         if (!done[(size_t) p]) sg.stage_end_reason[YUE2_STAGE_PLAN] = "limit_hit";
         fprintf(stderr, "[YuE2-AR-Tokens] plan song=%d n=%zu hash=%016llx\n", b, sg.abc_ids.size(),
                 (unsigned long long) yue2_token_hash(sg.abc_ids));
@@ -508,6 +570,101 @@ static int64_t yue2_plan_seconds(const std::string & abc) {
     return (int64_t) std::llround((double) bars * beats * 60.0 / tempo);
 }
 
+// Plan metadata for Lua NAR plugins (model_context.yue2). Same bar counting as
+// yue2_plan_seconds above (vocal voice, Z<n> = n bars, chord-only segments
+// count), plus: "% name" comment lines open a section, and a vocal bar counts
+// toward vocal_bars when its quote-stripped text holds a note letter. Section
+// times assume a constant tempo and meter (the last Q:/M: seen).
+static LuaYue2Plan yue2_plan_info(const std::string & abc) {
+    LuaYue2Plan info;
+    bool in_vocal = false;
+    auto lower = [](std::string s) {
+        for (char & ch : s) ch = (char) std::tolower((unsigned char) ch);
+        return s;
+    };
+    size_t pos = 0;
+    while (pos <= abc.size()) {
+        size_t nl = abc.find('\n', pos);
+        if (nl == std::string::npos) nl = abc.size();
+        std::string line = abc.substr(pos, nl - pos);
+        pos = nl + 1;
+        const size_t a = line.find_first_not_of(" \t\r");
+        if (a == std::string::npos) continue;
+        line = line.substr(a, line.find_last_not_of(" \t\r") - a + 1);
+        if (line[0] == '%') {
+            if (line.size() > 1 && line[1] == '%') continue;  // %% directives
+            const size_t n0 = line.find_first_not_of(" \t", 1);
+            if (n0 == std::string::npos) continue;
+            if (!info.sections.empty()) info.sections.back().end_bar = info.bars;
+            LuaYue2Section sec;
+            sec.name      = lower(line.substr(n0));
+            sec.start_bar = info.bars;
+            sec.end_bar   = info.bars;
+            info.sections.push_back(sec);
+            continue;
+        }
+        if (line.size() >= 2 && line[1] == ':' && std::isalpha((unsigned char) line[0])) {
+            if (line[0] == 'Q') {
+                const size_t eq = line.find('=');
+                if (eq != std::string::npos) {
+                    const char * p = line.c_str() + eq + 1;
+                    while (*p == ' ' || *p == '\t') p++;
+                    if (std::isdigit((unsigned char) *p)) info.tempo = std::strtod(p, nullptr);
+                }
+            } else if (line[0] == 'M') {
+                const size_t m0 = line.find_first_not_of(" \t", 2);
+                info.meter = m0 == std::string::npos ? "" : line.substr(m0);
+                const int n = std::atoi(line.c_str() + 2);
+                info.beats_per_bar = n > 0 ? n : 4;
+            } else if (line[0] == 'V') {
+                const std::string rest  = line.substr(2);
+                const size_t      s0    = rest.find_first_not_of(" \t");
+                const std::string first = s0 == std::string::npos ? "" : rest.substr(s0, rest.find_first_of(" \t", s0) - s0);
+                in_vocal = lower(first).find("vocal") != std::string::npos ||
+                           lower(line).find("name=\"vocal") != std::string::npos;
+            }
+            continue;
+        }
+        if (!in_vocal) continue;
+        size_t s = 0;
+        while (s <= line.size()) {
+            size_t e = line.find('|', s);
+            if (e == std::string::npos) e = line.size();
+            std::string seg;
+            bool        quoted = false;
+            for (size_t i = s; i < e; i++) {
+                if (line[i] == '"') quoted = !quoted;
+                else if (!quoted) seg += line[i];
+            }
+            const size_t t0 = seg.find_first_not_of(" \t");
+            if (line.find_first_not_of(" \t", s) < e) {
+                int64_t n = 1;
+                if (t0 != std::string::npos) {
+                    const std::string t = seg.substr(t0, seg.find_last_not_of(" \t") - t0 + 1);
+                    if (t[0] == 'Z' && t.find_first_not_of("0123456789", 1) == std::string::npos && t.size() > 1) {
+                        n = std::max<int64_t>(1, std::atoll(t.c_str() + 1));
+                    }
+                }
+                bool note = false;
+                for (char ch : seg) {
+                    if ((ch >= 'A' && ch <= 'G') || (ch >= 'a' && ch <= 'g')) { note = true; break; }
+                }
+                info.bars += n;
+                if (note) info.vocal_bars += n;
+            }
+            s = e + 1;
+        }
+    }
+    if (!info.sections.empty()) info.sections.back().end_bar = info.bars;
+    const double spb = info.tempo > 0.0 ? (double) info.beats_per_bar * 60.0 / info.tempo : 0.0;
+    info.total_s = (double) info.bars * spb;
+    for (auto & sec : info.sections) {
+        sec.start_s = (double) sec.start_bar * spb;
+        sec.end_s   = (double) sec.end_bar * spb;
+    }
+    return info;
+}
+
 // Where a stream counts as a runaway: plan_cutoff x the plan's length + 20 s,
 // never past the stage cap and never before min_tokens + 10 s.
 static int64_t yue2_plan_cap_frames(const Yue2Request & req, const Yue2SamplingParams & sp, const std::string & abc) {
@@ -542,6 +699,28 @@ struct Yue2SemanticPass {
 
 static bool yue2_stream_clean(const std::string & reason) {
     return reason == "eos" || reason == "eos_threshold";
+}
+
+// Why a lyric_schedule run can't go ahead on these songs, or nullptr.
+static const char * yue2_lyric_schedule_refusal(bool have_abc, const std::vector<Yue2SongState> & songs) {
+    if (!have_abc || !songs[0].abc_given) return "needs a supplied score (abc)";
+    for (size_t b = 1; b < songs.size(); b++) {
+        if (songs[b].prefix_ids != songs[0].prefix_ids) return "needs every song of the batch to share one prompt";
+    }
+    return nullptr;
+}
+
+// What a recomposition draw inherits from the song it redraws. The supplied
+// score has to come along, or a lyric_schedule redraw is refused (#234).
+static void yue2_recompose_copy(Yue2SongState & ds, const Yue2SongState & sg) {
+    ds.src_song   = sg.src_song;
+    ds.style      = sg.style;
+    ds.lyrics     = sg.lyrics;
+    ds.abc_text   = sg.abc_text;
+    ds.abc_given  = sg.abc_given;
+    ds.abc_ids    = sg.abc_ids;
+    ds.score_abc  = sg.score_abc;
+    ds.noise_seed = sg.noise_seed;
 }
 
 static bool yue2_run_semantic_stage(Yue2Model & m, const BPETokenizer & tok, const Yue2Request & req,
@@ -587,17 +766,71 @@ static bool yue2_run_semantic_stage(Yue2Model & m, const BPETokenizer & tok, con
         if (use_cfg) max_prefix = std::max<int64_t>(max_prefix, (int64_t) neg_prefix[(size_t) b].size());
     }
 
+    // C6: map the lyric schedule onto prompt rows once; the decode loop picks
+    // the hidden rows per frame. Every stream must share the one prompt.
+    const Yue2LyricSchedule & lsched = req.lyric_schedule;
+    Yue2ScheduleRows          lsched_rows;
+    if (lsched.on) {
+        if (const char * why = yue2_lyric_schedule_refusal(have_abc, songs)) {
+            if (err) *err = std::string("lyric_schedule ") + why;
+            return false;
+        }
+        const Yue2SongState & s0 = songs[0];
+        // Under guidance the negative prompt carries the same score after the
+        // bare instruction (yue2_negative_prefix): [EOD] + instruction + [ABC_START].
+        const int64_t neg_abc_base = use_cfg && req.cot != YUE2_COT_OFF
+            ? 1 + (int64_t) yue2_bpe_encode(&tok, yue2_instruction(req.cot)).size() + 1 : -1;
+        if (!yue2_schedule_rows(&tok, lsched, s0.style, s0.lyrics, req.cot, s0.abc_text, s0.abc_ids, &lsched_rows, err,
+                                neg_abc_base)) {
+            return false;
+        }
+        for (size_t k = 0; k < lsched.sections.size(); k++) {
+            std::string r;
+            for (const auto & x : lsched_rows.rows[k]) r += " [" + std::to_string(x.first) + "," + std::to_string(x.second) + ")";
+            fprintf(stderr, "[YuE2-C6] section %zu first note %.3fs rows%s\n", k, lsched.sections[k].start_sec, r.c_str());
+        }
+        for (size_t k = 0; k < lsched.blind.size(); k++) {
+            std::string r;
+            for (const auto & x : lsched_rows.blind[k]) r += " [" + std::to_string(x.first) + "," + std::to_string(x.second) + ")";
+            fprintf(stderr, "[YuE2-C6] blind %.3fs..%.3fs rows%s\n", lsched.blind[k].from_sec, lsched.blind[k].to_sec, r.c_str());
+        }
+        fprintf(stderr, "[YuE2-C6] bias %g, abc %s, lead %.3fs, behind %d, prefix %zu\n", (double) lsched.bias,
+                lsched.abc ? "on" : "off", lsched.lead_sec, lsched.behind, s0.prefix_ids.size());
+    }
+
     Yue2SamplingParams sp = yue2_stage_params(m.lm_cfg.semantic, req.semantic);
     const bool preview_capped = req.preview_max_frames > 0 && req.preview_max_frames < sp.max_tokens;
     if (preview_capped) sp.max_tokens = req.preview_max_frames;
+    // A long cap plus a long prompt can pass the trained context: past it the
+    // RoPE positions are ones the model never saw. Shorten the song instead,
+    // the way the reference node does, and say so.
+    const int64_t ctx_room = (int64_t) m.lm_cfg.context_length - max_prefix - 4;
+    if (ctx_room < sp.max_tokens) {
+        if (ctx_room <= sp.min_tokens) {
+            if (err) *err = "prompt too long: " + std::to_string(max_prefix) + " tokens leave no room for a song in the model context of " +
+                            std::to_string(m.lm_cfg.context_length);
+            return false;
+        }
+        fprintf(stderr, "[YuE2] music budget reduced to %lld frames (%.0f s) to fit the %lld-token prompt in the %u-token context\n",
+                (long long) ctx_room, (double) ctx_room / 25.0, (long long) max_prefix, m.lm_cfg.context_length);
+        sp.max_tokens = (int) ctx_room;
+    }
     const bool legacy_off  = (req.cot == YUE2_COT_OFF);
     const int64_t legal_lo = YUE2_CODEC_OFFSET;
     const int64_t legal_hi = YUE2_CODEC_OFFSET + YUE2_CODEC_SIZE;
 
     Yue2ArKvCache & cache = *cache_out;
     const int64_t supplied_n = (int64_t) req.codec_ids.size();
-    if (supplied_n > 0 && (B != 1 || use_cfg)) {
-        if (err) *err = "codec_ids needs a single song and cfg_scale 1 (the stream is not sampled)";
+    const bool resume = supplied_n > 0 && req.continue_codec_ids;
+    // A round trip is not sampled, so a batch would render one stream B
+    // times. A resumed batch gives every song the same prefix and lets each
+    // song's own seed compose what follows.
+    if (supplied_n > 0 && !resume && B != 1) {
+        if (err) *err = "codec_ids needs a single song (the stream is not sampled)";
+        return false;
+    }
+    if (resume && req.semantic_retries > 0) {
+        if (err) *err = "continue_codec_ids cannot be combined with semantic_retries (a retry redraws the whole stream)";
         return false;
     }
     // The supplied stream is prefilled in one graph at positions after the
@@ -611,15 +844,23 @@ static bool yue2_run_semantic_stage(Yue2Model & m, const BPETokenizer & tok, con
     std::vector<int64_t> cap((size_t) B);
     int64_t              max_cap = 0;
     for (int b = 0; b < B; b++) {
-        cap[(size_t) b] = yue2_plan_cap_frames(req, sp, songs[(size_t) b].score_abc);
+        // cot=off never caps on a plan (its score_abc is informational only).
+        cap[(size_t) b] = legacy_off ? sp.max_tokens : yue2_plan_cap_frames(req, sp, songs[(size_t) b].score_abc);
         max_cap         = std::max(max_cap, cap[(size_t) b]);
+    }
+    for (int b = 0; resume && b < B; b++) {
+        if (supplied_n >= std::min<int64_t>(cap[(size_t) b], sp.max_tokens)) {
+            if (err) *err = "continue_codec_ids: the " + std::to_string(supplied_n) + "-frame prefix already reaches the stage cap of " +
+                            std::to_string(std::min<int64_t>(cap[(size_t) b], sp.max_tokens)) + " frames";
+            return false;
+        }
     }
     // Rows per set: the prompt plus the longest stream any set may reach.
     const int64_t rows = max_prefix + std::max<int64_t>(max_cap, supplied_n) + 4;
     // The spare slot for compaction. Without room for it the stage still
     // runs; ended streams just stay in the decode.
     bool compact = false;
-    if (B > 1 && supplied_n == 0) {
+    if (B > 1 && (supplied_n == 0 || resume)) {
         std::string spare_err;
         compact = yue2_ar_kv_cache_alloc(m, rows, &cache, &spare_err, S + per);
         if (!compact) fprintf(stderr, "[YuE2] no room for the spare set (%s): ended songs stay in the decode\n", spare_err.c_str());
@@ -635,18 +876,17 @@ static bool yue2_run_semantic_stage(Yue2Model & m, const BPETokenizer & tok, con
     // Prefill every set. A prompt identical to an earlier set's is copied
     // rather than forwarded again (cot=off: every song shares one prompt; a
     // retry pass: every draw of a song shares its prompt).
+    auto prompt_of = [&](int s) -> const std::vector<int32_t> & {
+        const int b = s / per;
+        return use_cfg && s == songs[(size_t) b].neg_set ? neg_prefix[(size_t) b] : songs[(size_t) b].prefix_ids;
+    };
     int64_t            W = 0;
     std::vector<float> logits;  // [S, W]
     for (int s = 0; s < S; s++) {
-        const int  b   = s / per;
-        const bool neg = use_cfg && (s == songs[(size_t) b].neg_set);
-        const std::vector<int32_t> & ids = neg ? neg_prefix[(size_t) b] : songs[(size_t) b].prefix_ids;
+        const std::vector<int32_t> & ids = prompt_of(s);
         int twin = -1;
         for (int t = 0; t < s; t++) {
-            const int  tb   = t / per;
-            const bool tneg = use_cfg && (t == songs[(size_t) tb].neg_set);
-            const std::vector<int32_t> & tids = tneg ? neg_prefix[(size_t) tb] : songs[(size_t) tb].prefix_ids;
-            if (tids == ids) {
+            if (prompt_of(t) == ids) {
                 twin = t;
                 break;
             }
@@ -670,19 +910,88 @@ static bool yue2_run_semantic_stage(Yue2Model & m, const BPETokenizer & tok, con
         logits.insert(logits.end(), pre.logits.begin(), pre.logits.end());
     }
 
+    std::vector<int32_t> supplied_ids;  // with CODEC_OFFSET
     if (supplied_n > 0) {
         // Round trip: forward the supplied stream teacher-forced, exactly the
         // rows sampling would have left in the cache, and skip the draw.
-        Yue2SongState & sg = songs[0];
-        std::vector<int32_t> ids;
-        ids.reserve((size_t) supplied_n);
-        for (int32_t c : req.codec_ids) ids.push_back(c + YUE2_CODEC_OFFSET);
-        Yue2ArForwardResult dummy;
-        if (!yue2_ar_prefill(m, cache, ids, {}, {}, &dummy, err, sg.cond_set)) {
-            yue2_ar_kv_cache_free(&cache);
-            return false;
+        // continue_codec_ids keeps the last row's logits and samples on, and
+        // every song of a resumed batch starts from the same prefix.
+        supplied_ids.reserve((size_t) supplied_n);
+        for (int32_t c : req.codec_ids) supplied_ids.push_back(c + YUE2_CODEC_OFFSET);
+        if (resume && lsched.on && yue2_schedule_touches_prefix(lsched, lsched_rows, supplied_n)) {
+            // A C6 schedule changes the attention of every codec row, so the
+            // prefix is replayed through the scheduled decode one frame at a
+            // time, as sampling would have run it: token i under the spans
+            // due at frame i + 1. A plain prefill would build unmasked rows.
+            // The schedule needs one shared prompt (checked above), so every
+            // set replays the same frame, a negative set under its own spans.
+            std::vector<int32_t> frame_ids((size_t) S);
+            for (int64_t i = 0; i < supplied_n; i++) {
+                if (cancel && cancel->load()) {
+                    if (err) *err = "cancelled";
+                    yue2_ar_kv_cache_free(&cache);
+                    return false;
+                }
+                cache.prompt_bias.assign((size_t) S, {});
+                for (const Yue2SongState & sg : songs) {
+                    yue2_schedule_spans(lsched, lsched_rows, (double) (i + 1) * 0.04,
+                                        &cache.prompt_bias[(size_t) sg.cond_set]);
+                    if (use_cfg) yue2_schedule_spans(lsched, lsched_rows, (double) (i + 1) * 0.04,
+                                                     &cache.prompt_bias[(size_t) sg.neg_set], true);
+                }
+                std::fill(frame_ids.begin(), frame_ids.end(), supplied_ids[(size_t) i]);
+                if (!yue2_ar_decode_batch(m, cache, frame_ids.data(), &logits, err, S)) {
+                    yue2_ar_kv_cache_free(&cache);
+                    return false;
+                }
+            }
+        } else {
+            // Under guidance the negative set decodes the same sampled frames
+            // as the positive one (the decode loop feeds both the one draw),
+            // so a resumed stream prefills it too; each set's last row is the
+            // next frame's logits, in set order as the blend reads them. A set
+            // whose prompt matches an earlier one's gets that set's rows and
+            // logits copied instead of a second prefill.
+            const std::vector<int64_t> keep = resume ? std::vector<int64_t>{ supplied_n - 1 } : std::vector<int64_t>{};
+            std::vector<int> sets;
+            if (resume) {
+                for (int s = 0; s < S; s++) sets.push_back(s);
+            } else {
+                sets.push_back((int) songs[0].cond_set);
+            }
+            std::vector<float> next_rows(resume ? (size_t) S * (size_t) W : 0);
+            for (size_t k = 0; k < sets.size(); k++) {
+                const int set  = sets[k];
+                int       twin = -1;
+                for (size_t t = 0; t < k && twin < 0; t++) {
+                    if (prompt_of(sets[t]) == prompt_of(set)) twin = sets[t];
+                }
+                if (twin >= 0) {
+                    if (!yue2_ar_kv_cache_copy_set(m, cache, twin, set, cache.filled[(size_t) twin], err)) {
+                        yue2_ar_kv_cache_free(&cache);
+                        return false;
+                    }
+                    std::copy(next_rows.begin() + (size_t) twin * (size_t) W, next_rows.begin() + (size_t) (twin + 1) * (size_t) W,
+                              next_rows.begin() + (size_t) set * (size_t) W);
+                    continue;
+                }
+                Yue2ArForwardResult pre;
+                if (!yue2_ar_prefill(m, cache, supplied_ids, keep, {}, &pre, err, set)) {
+                    yue2_ar_kv_cache_free(&cache);
+                    return false;
+                }
+                if (resume) std::copy(pre.logits.begin(), pre.logits.begin() + W, next_rows.begin() + (size_t) set * (size_t) W);
+            }
+            if (resume) logits = std::move(next_rows);
         }
-        sg.codec_ids = req.codec_ids;
+        for (Yue2SongState & sg : songs) sg.codec_ids = req.codec_ids;
+        if (resume) {
+            fprintf(stderr, "[YuE2] continuing %d song(s) after a %lld-frame codec prefix (hash %016llx)\n", B,
+                    (long long) supplied_n, (unsigned long long) yue2_token_hash(req.codec_ids));
+        }
+    }
+    if (supplied_n > 0 && !resume) {
+        Yue2SongState & sg = songs[0];
         sg.stage_end_reason[YUE2_STAGE_SEMANTIC] = "supplied";
         fprintf(stderr, "[YuE2-AR-Tokens] semantic song=0 n=%zu hash=%016llx (supplied)\n", sg.codec_ids.size(),
                 (unsigned long long) yue2_token_hash(sg.codec_ids));
@@ -690,6 +999,21 @@ static bool yue2_run_semantic_stage(Yue2Model & m, const BPETokenizer & tok, con
         return true;
     }
 
+    // Source guide (yue2-guide.h): read once, shared by every song in the batch.
+    Yue2Guide  guide;
+    const bool guide_on = !req.guide.path.empty();
+    if (guide_on) {
+        if (!yue2_guide_read(req.guide.path, &guide, err)) {
+            yue2_ar_kv_cache_free(&cache);
+            return false;
+        }
+        fprintf(stderr,
+                "[YuE2-Guide] %lld frames x top-%lld | k %d scale %.2f outside %.1f offset %.2fs%s%s%s\n",
+                (long long) guide.T, (long long) guide.K, req.guide.k, req.guide.scale, req.guide.outside,
+                req.guide.offset_sec, req.guide.allow_end ? " allow_end" : "",
+                req.guide.schedule.empty() ? "" : (" schedule " + req.guide.schedule).c_str(),
+                req.guide.lfo.empty() ? "" : (" lfo " + req.guide.lfo).c_str());
+    }
     std::vector<std::vector<int32_t>> history((size_t) B);
     std::vector<bool>    done((size_t) B, false), by_threshold((size_t) B, false), dropped((size_t) B, false),
                          capped((size_t) B, false), abandoned((size_t) B, false);
@@ -705,6 +1029,12 @@ static bool yue2_run_semantic_stage(Yue2Model & m, const BPETokenizer & tok, con
     static const char * end_trace_path = std::getenv("YUE2_END_TRACE");
     const bool trace = end_trace_path && *end_trace_path && B == 1;
     int64_t step = 0;
+    if (resume) {
+        // Frame clock, caps, min_tokens and the repetition window all carry on
+        // from the prefix as if this stream had sampled it.
+        for (auto & h : history) h = supplied_ids;
+        step = supplied_n;
+    }
     for (; step < sp.max_tokens; step++) {
         if (cancel && cancel->load()) {
             if (err) {
@@ -728,8 +1058,12 @@ static bool yue2_run_semantic_stage(Yue2Model & m, const BPETokenizer & tok, con
             }
             float * row = logits.data() + (size_t) sg.cond_set * (size_t) W;
             if (use_cfg) {
-                yue2_cfg_blend_into(row, logits.data() + (size_t) sg.neg_set * (size_t) W, (size_t) W, req.cfg_scale,
-                                    scratch.data());
+                const float * neg = logits.data() + (size_t) sg.neg_set * (size_t) W;
+                if (req.cfg_x.any()) {
+                    lm_cfg_blend_extras(row, neg, (size_t) W, req.cfg_scale, req.cfg_x, scratch.data());
+                } else {
+                    yue2_cfg_blend_into(row, neg, (size_t) W, req.cfg_scale, scratch.data());
+                }
                 row = scratch.data();
             }
             // Ending controls (yue2-request.h). The bias lands on the raw logit
@@ -747,6 +1081,9 @@ static bool yue2_run_semantic_stage(Yue2Model & m, const BPETokenizer & tok, con
                 if (w > 0.0f && std::isfinite(row[end_rel])) {
                     row[end_rel] += w * req.end_bias;
                 }
+            }
+            if (guide_on) {
+                yue2_guide_apply(row, W, base, legal_lo, legal_hi, YUE2_MUSIC_END, guide, req.guide, step);
             }
             // YUE2_END_TRACE=<path>: per-step record of MUSIC_END's probability
             // and rank BEFORE the sampler chain (softmax over the legal ids +
@@ -876,6 +1213,17 @@ static bool yue2_run_semantic_stage(Yue2Model & m, const BPETokenizer & tok, con
                 next_ids[(size_t) (i * per + k)] = done[(size_t) b] ? YUE2_MUSIC_END : next_tok[(size_t) b];
             }
         }
+        // C6: the rows hidden while composing each live stream's next frame.
+        if (lsched.on) {
+            cache.prompt_bias.assign((size_t) S, {});
+            for (int i = 0; i < n_slots; i++) {
+                const Yue2SongState & sg = songs[(size_t) slot_song[(size_t) i]];
+                yue2_schedule_spans(lsched, lsched_rows, (double) sg.codec_ids.size() * 0.04,
+                                    &cache.prompt_bias[(size_t) sg.cond_set]);
+                if (use_cfg) yue2_schedule_spans(lsched, lsched_rows, (double) sg.codec_ids.size() * 0.04,
+                                                 &cache.prompt_bias[(size_t) sg.neg_set], true);
+            }
+        }
         // The last content token is forwarded even on the final step so the
         // cache holds every codec row the NAR reads (upstream 2d21090f found
         // the budget-capped case reading a stale row without this).
@@ -885,6 +1233,16 @@ static bool yue2_run_semantic_stage(Yue2Model & m, const BPETokenizer & tok, con
         }
     }
 
+    cache.prompt_bias.clear();
+    for (int b = 0; resume && b < B; b++) {
+        const std::vector<int32_t> & got = songs[(size_t) b].codec_ids;
+        if (got.size() < req.codec_ids.size() || !std::equal(req.codec_ids.begin(), req.codec_ids.end(), got.begin())) {
+            if (err) *err = "continue_codec_ids: song " + std::to_string(songs[(size_t) b].src_song) +
+                            "'s composed stream does not start with the supplied prefix (internal error)";
+            yue2_ar_kv_cache_free(&cache);
+            return false;
+        }
+    }
     for (int b = 0; b < B; b++) {
         Yue2SongState & sg = songs[(size_t) b];
         sg.stage_end_reason[YUE2_STAGE_SEMANTIC] =
@@ -921,7 +1279,7 @@ struct Yue2ChunkPlan {
 
 static bool yue2_seal_chunks(Yue2Model & m, std::vector<Yue2SongState> & songs, Yue2ArKvCache & sem_cache,
                              Yue2ArKvCache * nar_cache, std::vector<Yue2ChunkPlan> * plan, std::string * err,
-                             int64_t chunk_cap = 0) {
+                             int64_t chunk_cap = 0, int64_t render_from_frame = 0) {
     plan->clear();
     int64_t capacity = 0;
     for (int b = 0; b < (int) songs.size(); b++) {
@@ -932,7 +1290,11 @@ static bool yue2_seal_chunks(Yue2Model & m, std::vector<Yue2SongState> & songs, 
             if (err) *err = "NAR stage: semantic stage produced zero codec frames";
             return false;
         }
-        const auto ranges = yue2_chunk_ranges(frames, prefix_len, (int64_t) m.lm_cfg.context_length, chunk_cap);
+        // Chunks cover [from, frames). Every chunk already attends over the prompt and
+        // its own frames only, so starting later drops no context the NAR would read.
+        const int64_t from = yue2_render_from(render_from_frame, frames);
+        auto ranges = yue2_chunk_ranges(frames - from, prefix_len, (int64_t) m.lm_cfg.context_length, chunk_cap);
+        for (auto & r : ranges) { r.first += from; r.second += from; }
         if (ranges.empty()) {
             if (err) *err = "NAR stage: chunk_ranges computed size < 1 (prompt too long for the context window)";
             return false;
@@ -1045,6 +1407,19 @@ static bool yue2_run_nar_stage(Yue2Model & m, const Yue2Request & req, std::vect
         progress({ YUE2_STAGE_NAR, 0, nar_steps_total });
     }
 
+    // Plan metadata for Lua plugins (model_context.yue2), parsed once per song.
+    std::vector<LuaYue2Plan> plan_info;
+    std::vector<int>         chunk_seen((size_t) B, 0), chunk_total((size_t) B, 0);
+    if (plugins) {
+        plan_info.reserve((size_t) B);
+        for (int b = 0; b < B; b++) {
+            plan_info.push_back(yue2_plan_info(songs[(size_t) b].score_abc));
+            plan_info.back().song        = b;
+            plan_info.back().song_frames = (int64_t) songs[(size_t) b].codec_ids.size();
+        }
+        for (const auto & cp : plan) chunk_total[(size_t) cp.song]++;
+    }
+
     for (size_t ci = 0; ci < plan.size(); ci++) {
         if (cancel && cancel->load()) {
             if (err) *err = "cancelled";
@@ -1052,6 +1427,14 @@ static bool yue2_run_nar_stage(Yue2Model & m, const Yue2Request & req, std::vect
         }
         const Yue2ChunkPlan & cp = plan[ci];
         const int64_t chunk_len  = cp.b - cp.a;
+        LuaYue2Plan * chunk_info = nullptr;
+        if (plugins) {
+            chunk_info = &plan_info[(size_t) cp.song];
+            chunk_info->chunk_index       = chunk_seen[(size_t) cp.song]++;
+            chunk_info->chunk_count       = chunk_total[(size_t) cp.song];
+            chunk_info->chunk_start_frame = cp.a;
+            chunk_info->chunk_end_frame   = cp.b;
+        }
         double nar_solve_ms = 0.0, velocity_ms = 0.0;
         int    velocity_calls = 0;
         for (int j0 = 0; j0 < n_var; j0 += group) {
@@ -1059,6 +1442,39 @@ static bool yue2_run_nar_stage(Yue2Model & m, const Yue2Request & req, std::vect
             Yue2NarChunk chunk;
             if (!yue2_nar_chunk_bind(nar_cache, cp.set, chunk_len, M, &chunk, err)) {
                 return false;
+            }
+            // CADS conditioning noise (plugin_params yue2:cads_*); strength 0 = off.
+            {
+                auto pf = [&](const char * k, float d) {
+                    auto it = req.plugin_params.find(k);
+                    if (it == req.plugin_params.end()) return d;
+                    try { return std::stof(it->second); } catch (...) { return d; }
+                };
+                chunk.cads_strength = std::clamp(pf("yue2:cads_strength", 0.0f), 0.0f, 1.0f);
+                chunk.cads_t1       = std::clamp(pf("yue2:cads_t1", 0.6f), 0.0f, 1.0f);
+                chunk.cads_t2       = std::clamp(pf("yue2:cads_t2", 0.9f), 0.0f, 1.0f);
+                const auto rs       = req.plugin_params.find("yue2:cads_rescale");
+                chunk.cads_rescale  = rs == req.plugin_params.end() ||
+                                      !(rs->second == "0" || rs->second == "false");
+                chunk.plan_w_start  = pf("yue2:plan_w_start", 1.0f);
+                chunk.plan_w_end    = pf("yue2:plan_w_end", 1.0f);
+                const auto pc       = req.plugin_params.find("yue2:plan_w_curve");
+                chunk.plan_cfg      = std::clamp(pf("yue2:plan_cfg", 1.0f), 1.0f, 8.0f);
+                chunk.plan_cfg_t1   = std::clamp(pf("yue2:plan_cfg_t1", 0.0f), 0.0f, 1.0f);
+                chunk.plan_cfg_t2   = std::clamp(pf("yue2:plan_cfg_t2", 1.0f), 0.0f, 1.0f);
+                chunk.plan_cfg_rescale = std::clamp(pf("yue2:plan_cfg_rescale", 0.7f), 0.0f, 1.0f);
+                if (chunk.plan_cfg_t1 > chunk.plan_cfg_t2) {
+                    fprintf(stderr, "[YuE2-NAR] WARNING: plan_cfg_t1 %.2f > plan_cfg_t2 %.2f, swapping\n",
+                            chunk.plan_cfg_t1, chunk.plan_cfg_t2);
+                    std::swap(chunk.plan_cfg_t1, chunk.plan_cfg_t2);
+                }
+                if (chunk.plan_cfg > 1.0f) {
+                    fprintf(stderr, "[YuE2-NAR] plan CFG %.2f for t in [%.2f, %.2f], rescale %.2f (2 forwards per velocity call)\n",
+                            chunk.plan_cfg, chunk.plan_cfg_t1, chunk.plan_cfg_t2, chunk.plan_cfg_rescale);
+                }
+                chunk.plan_w_cosine = pc != req.plugin_params.end() && pc->second == "cosine";
+                chunk.cads_seed     = (uint64_t) yue2_chunk_solver_seed(
+                    (songs[(size_t) cp.song].noise_seed + (uint64_t) j0) ^ 0xCAD5CAD5CAD5CAD5ull, (uint64_t) cp.a);
             }
             std::vector<float> noise_slice;
             noise_slice.reserve((size_t) (M * chunk_len * LD));
@@ -1085,7 +1501,14 @@ static bool yue2_run_nar_stage(Yue2Model & m, const Yue2Request & req, std::vect
                                           req.nar_cache_ratio, on_step)
                 : yue2_nar_solve_plugins(m, chunk, noise_slice, req.ode_steps,
                                          req.nar_solver, req.nar_scheduler, req.plugin_params, &solve, err,
-                                         on_step);
+                                         on_step,
+                                         // Plugin RNG seed: this variation's NAR noise seed, mixed with
+                                         // the chunk's start frame so each chunk draws its own solver
+                                         // noise (a shared seed repeated churn noise every chunk).
+                                         // Keyed on cp.a, not ci, so batch coalescing can't shift it.
+                                         yue2_chunk_solver_seed(songs[(size_t) cp.song].noise_seed + (uint64_t) j0,
+                                                                (uint64_t) cp.a),
+                                         chunk_info);
             nar_solve_ms += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - nar_solve_start).count();
             velocity_ms += solve.total_velocity_ms;
@@ -1108,6 +1531,41 @@ static bool yue2_run_nar_stage(Yue2Model & m, const Yue2Request & req, std::vect
         fprintf(stderr, "[YuE2-NAR-Chunk] song=%d index=%zu frames=%lld prefix_tokens=%lld solve_ms=%.1f velocity_ms=%.1f calls=%d variations=%d\n",
                 cp.song, ci, (long long) chunk_len, (long long) nar_cache.filled[(size_t) cp.set], nar_solve_ms,
                 velocity_ms, velocity_calls, n_var);
+    }
+
+    // ---- HOT-Step: plan CFG level match (fork addition) ----
+    // Plan CFG (even std-rescaled) pushes the NAR latent RMS well above the
+    // no-CFG level (1.33 vs ~0.935 at cfg 2), which the VAE turns into
+    // +3.6 LU (cfg 2) / +9 LU (cfg 3). With yue2:plan_cfg_level_match on
+    // (default) and plan_cfg > 1, scale each finished song/variation latent by
+    // one scalar so its whole-song RMS equals YUE2_NOCFG_LATENT_RMS, the
+    // measured no-CFG level. Whole-song, not per chunk: one gain keeps the
+    // chunk-to-chunk dynamics the model produced. cfg 1 never enters this
+    // block, so that path stays byte-identical.
+    {
+        auto it_cfg = req.plugin_params.find("yue2:plan_cfg");
+        float cfg = 1.0f;
+        if (it_cfg != req.plugin_params.end()) { try { cfg = std::stof(it_cfg->second); } catch (...) {} }
+        const auto it_lm = req.plugin_params.find("yue2:plan_cfg_level_match");
+        const bool lm = it_lm == req.plugin_params.end() ||
+                        !(it_lm->second == "0" || it_lm->second == "false");
+        constexpr float YUE2_NOCFG_LATENT_RMS = 0.935f;  // same measurement as YUE2_LATENT_RMS (VAE stage)
+        if (cfg > 1.0f && lm) {
+            for (int b = 0; b < B; b++) {
+                for (int j = 0; j < n_var; j++) {
+                    auto & lat = (*latents_out)[(size_t) b][(size_t) j];
+                    if (lat.empty()) continue;
+                    double s2 = 0.0;
+                    for (float v : lat) s2 += (double) v * (double) v;
+                    const double rms = std::sqrt(s2 / (double) lat.size());
+                    if (!(rms > 1e-6)) continue;
+                    const float g = (float) (YUE2_NOCFG_LATENT_RMS / rms);
+                    for (float & v : lat) v *= g;
+                    fprintf(stderr, "[YuE2-NAR] plan CFG level match: song=%d var=%d rms %.4f -> %.4f (gain %.2f dB)\n",
+                            b, j, rms, (double) YUE2_NOCFG_LATENT_RMS, 20.0 * std::log10((double) g));
+                }
+            }
+        }
     }
     return true;
 }
@@ -1147,15 +1605,125 @@ static bool yue2_run_vae_stage(Yue2Model & m, const Yue2Request & req, const std
     const int64_t core = std::min<int64_t>((int64_t) m.vae_cfg.decode_core_frames, 512);
     const int64_t halo = (int64_t) m.vae_cfg.decode_halo_frames;
     const int64_t n_tiles = core > 0 ? (total_frames + core - 1) / core : 1;
-    if (progress) {
-        progress({ YUE2_STAGE_VAE, 0, n_tiles });
+
+    // ---- HOT-Step: Lua postprocess hook (fork addition) ----
+    // Routes the latent->audio decode through a Lua postprocess plugin
+    // instead of the built-in yue2_vae_decode_tiled path below. Mirrors
+    // sa3-refine.h's identical hook (grep "lua_call_postprocess" there) and
+    // ACE's ops_vae_decode_postprocess (pipeline-synth-ops.cpp). Gated
+    // entirely on req.postprocess_plugin being non-empty; runs BEFORE the
+    // native decode so the native path is skipped whenever the plugin
+    // succeeds (pp_ok). When no plugin is requested (or it fails), pp_ok
+    // stays false and the native path below runs exactly as upstream did,
+    // same relative progress() order, byte-identical for that path.
+    bool pp_ok = false;
+    if (!req.postprocess_plugin.empty()) {
+        LuaPlugin * pp_plugin = PluginRegistry::instance().postprocess_lookup(req.postprocess_plugin.c_str());
+        if (!pp_plugin) {
+            fprintf(stderr, "[YuE2] Postprocess WARNING: plugin '%s' not found, keeping native decode\n",
+                    req.postprocess_plugin.c_str());
+        } else {
+            // yue2_ctx.latent_rms: measured 2026-09-28 from [YuE2-Latent] logs
+            // over three renders (rms 0.9358, 0.9285, 0.9402; 64-ch NAR
+            // latents before VAE decode). Mean ~0.935. Compare SA3 (0.685)
+            // and MM3 (2.35).
+            constexpr float YUE2_LATENT_RMS = 0.935f;
+
+            LuaModelContext yue2_ctx;
+            yue2_ctx.native_sr       = 48000;
+            yue2_ctx.latent_fps      = 25;
+            yue2_ctx.latent_channels = (int) LD;
+            yue2_ctx.model_id        = "yue2";
+            yue2_ctx.latent_rms      = YUE2_LATENT_RMS;
+
+            // song_latents is already time-major [T][LD] -- the exact layout
+            // lua_call_postprocess expects (unlike SA3, which is native
+            // channel-major and must transpose first; see sa3-refine.h
+            // CONVENTION 2). No transpose needed for this call.
+            //
+            // decode_fn: yue2_vae_decode_tiled only decodes a whole latent
+            // buffer handed to it, with no separate "sub-range of an
+            // already-loaded song" mode -- so a plugin-requested tile
+            // [T_lat][LD] is decoded by transposing that slice to
+            // channel-major and running it through the SAME tiled decode
+            // path as the whole-song call above, into a fresh output buffer.
+            PostprocessVaeDecodeFn decode_fn =
+                [&m, core, halo, LD](const float * latent_tm, int T_lat, float * aud_out, int max_T) -> int {
+                    // Short-tile diagnostic (mirrors sa3-refine.h's identical check):
+                    // below core+halo, the tiled decode has no cross-tile context to
+                    // draw on for this slice.
+                    if ((int64_t) T_lat < core + halo) {
+                        fprintf(stderr,
+                                "[YuE2] Postprocess tile decode: T_lat=%lld below core+halo (%lld), "
+                                "no cross-tile context\n",
+                                (long long) T_lat, (long long) (core + halo));
+                    }
+                    std::vector<float> slice_ct((size_t) (LD * T_lat));
+                    for (int64_t t = 0; t < T_lat; t++) {
+                        for (int64_t c = 0; c < LD; c++) {
+                            slice_ct[(size_t) (c * T_lat + t)] = latent_tm[(size_t) (t * LD + c)];
+                        }
+                    }
+                    std::vector<float> slice_audio;
+                    int64_t             slice_samples = 0;
+                    std::string         decode_err;
+                    if (!yue2_vae_decode_tiled(m, slice_ct.data(), T_lat, core, halo, &slice_audio, &slice_samples,
+                                               nullptr, &decode_err)) {
+                        fprintf(stderr, "[YuE2] Postprocess tile decode failed: %s\n", decode_err.c_str());
+                        return -1;
+                    }
+                    int t_audio = (int) slice_samples;
+                    if (t_audio > max_T) {
+                        t_audio = max_T;
+                    }
+                    memcpy(aud_out,         slice_audio.data(),                 sizeof(float) * (size_t) t_audio);
+                    memcpy(aud_out + max_T, slice_audio.data() + slice_samples, sizeof(float) * (size_t) t_audio);
+                    // Zero-fill the tail beyond t_audio (up to max_T) per channel,
+                    // so the lua-plugin.h bridge and any plugin that ignores the
+                    // returned count both read clean silence, not stale heap data.
+                    if (t_audio < max_T) {
+                        std::fill(aud_out + t_audio, aud_out + max_T, 0.0f);
+                        std::fill(aud_out + max_T + t_audio, aud_out + 2 * max_T, 0.0f);
+                    }
+                    return t_audio;
+                };
+
+            const int          max_T_audio = (int) (total_frames * 1920);
+            std::vector<float> pp_audio((size_t) 2 * max_T_audio);
+            int T_audio = lua_call_postprocess(*pp_plugin, song_latents.data(), (int) total_frames, (int) LD, 2,
+                                               pp_audio.data(), max_T_audio, decode_fn, req.plugin_params, yue2_ctx);
+            if (T_audio > 0) {
+                int n = T_audio < max_T_audio ? T_audio : max_T_audio;
+                audio_planar_out->assign((size_t) 2 * n, 0.0f);
+                memcpy(audio_planar_out->data(),     pp_audio.data(),               sizeof(float) * (size_t) n);
+                memcpy(audio_planar_out->data() + n, pp_audio.data() + max_T_audio, sizeof(float) * (size_t) n);
+                *samples_out = n;
+                pp_ok = true;
+                fprintf(stderr, "[YuE2] Postprocess '%s' decode: T_audio=%lld (T_latent=%lld)\n",
+                        req.postprocess_plugin.c_str(), (long long) n, (long long) total_frames);
+            } else {
+                fprintf(stderr, "[YuE2] Postprocess '%s' failed, keeping native decode\n",
+                        req.postprocess_plugin.c_str());
+            }
+        }
     }
-    if (!yue2_vae_decode_tiled(m, latent_ct.data(), total_frames, core, halo, audio_planar_out, samples_out, nullptr,
-                               err)) {
-        return false;
-    }
-    if (progress) {
-        progress({ YUE2_STAGE_VAE, n_tiles, n_tiles });
+    // ---- end HOT-Step: Lua postprocess hook ----
+
+    // Native tiled VAE decode -- skipped when the plugin above already
+    // produced audio (pp_ok). Same two progress() calls in the same
+    // relative order around the decode as upstream, so the no-plugin path
+    // (pp_ok always false) is byte-identical to before this hook existed.
+    if (!pp_ok) {
+        if (progress) {
+            progress({ YUE2_STAGE_VAE, 0, n_tiles });
+        }
+        if (!yue2_vae_decode_tiled(m, latent_ct.data(), total_frames, core, halo, audio_planar_out, samples_out,
+                                   nullptr, err)) {
+            return false;
+        }
+        if (progress) {
+            progress({ YUE2_STAGE_VAE, n_tiles, n_tiles });
+        }
     }
     return true;
 }
@@ -1323,12 +1891,7 @@ static bool yue2_pipeline_run_ar(Yue2Model & m, const BPETokenizer & tok, Yue2Re
             const Yue2SongState & sg = songs[(size_t) runaway[r]];
             for (int d = 0; d < want[r]; d++) {
                 Yue2SongState ds;
-                ds.src_song   = sg.src_song;
-                ds.style      = sg.style;
-                ds.lyrics     = sg.lyrics;
-                ds.abc_ids    = sg.abc_ids;
-                ds.score_abc  = sg.score_abc;
-                ds.noise_seed = sg.noise_seed;
+                yue2_recompose_copy(ds, sg);
                 // Try n of a song draws with its seed + n x 1000003, the step
                 // the server reads its recompose count back from.
                 ds.seed = sg.seed + 1000003ull * (uint64_t) (tries[(size_t) runaway[r]] + d + 1);
@@ -1426,7 +1989,8 @@ static bool yue2_pipeline_run_ar(Yue2Model & m, const BPETokenizer & tok, Yue2Re
         if (err) *err = "cancelled";
         return false;
     }
-    if (!yue2_seal_chunks(m, songs, sem_cache, &ho->nar_cache, &ho->plan, err, (int64_t) req.nar_chunk_frames)) {
+    if (!yue2_seal_chunks(m, songs, sem_cache, &ho->nar_cache, &ho->plan, err, (int64_t) req.nar_chunk_frames,
+                          (int64_t) req.render_from_frame)) {
         yue2_ar_kv_cache_free(&sem_cache);
         return false;
     }
@@ -1489,19 +2053,19 @@ static bool yue2_pipeline_run_nar(Yue2Model & m, const Yue2Request & req, Yue2Ar
             tr.score_abc    = songs[(size_t) b].score_abc;
             tr.semantic_ids = songs[(size_t) b].codec_ids;
             tr.total_frames = (int64_t) songs[(size_t) b].codec_ids.size();
+            tr.audio_from   = yue2_render_from(req.render_from_frame, tr.total_frames);
             for (int s = 0; s < 4; s++) tr.stage_end_reason[s] = songs[(size_t) b].stage_end_reason[s];
-            if (!yue2_run_vae_stage(m, req, latents[(size_t) b][(size_t) j], tr.total_frames, progress,
+            if (!yue2_run_vae_stage(m, req, latents[(size_t) b][(size_t) j], tr.total_frames - tr.audio_from, progress,
                                     &tr.audio_planar, &tr.samples, err)) {
                 return false;
             }
-            // Final [-1,1] clamp is pipeline-level, not decoder-level (03-reference-
-            // numerics.md §4.5 — the decoder's own last module is Identity).
-            for (float & v : tr.audio_planar) {
-                if (v < -1.0f) {
-                    v = -1.0f;
-                } else if (v > 1.0f) {
-                    v = 1.0f;
-                }
+            // The reference clamps to [-1,1] here (03-reference-numerics.md §4.5 —
+            // the decoder's own last module is Identity). We peak-scale instead:
+            // the decoder overshoots loud material by ~4 dB and a clamp flat-tops it.
+            const double over_db = yue2_peak_scale(tr.audio_planar.data(), tr.audio_planar.size());
+            if (over_db != 0.0) {
+                fprintf(stderr, "[YuE2] track %d.%d over full scale: scaled %.1f dB to -0.3 dBFS peak\n", b, j,
+                        over_db);
             }
             const bool limit = tr.stage_end_reason[YUE2_STAGE_PLAN] == "limit_hit" ||
                                tr.stage_end_reason[YUE2_STAGE_SEMANTIC] == "limit_hit";

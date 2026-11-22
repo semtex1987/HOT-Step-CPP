@@ -90,6 +90,7 @@ static void yue2_json_add_file(yyjson_mut_doc * doc, yyjson_mut_val * parent, co
 
 static void yue2_handle_props(const httplib::Request &, httplib::Response & res) {
     std::lock_guard<std::mutex> lock(g_yue2_mutex);
+    yue2_discover_missing_vae(&g_yue2);  // a VAE downloaded since startup
 
     yyjson_mut_doc * doc  = yyjson_mut_doc_new(NULL);
     yyjson_mut_val * root = yyjson_mut_obj(doc);
@@ -124,6 +125,8 @@ static void yue2_handle_props(const httplib::Request &, httplib::Response & res)
     yyjson_mut_obj_add_int(doc, root, "max_lm_batch", YUE2_MAX_LM_BATCH);
     yyjson_mut_obj_add_int(doc, root, "max_synth_batch", YUE2_MAX_SYNTH_BATCH);
     yyjson_mut_obj_add_int(doc, root, "max_plan_batch", YUE2_MAX_PLAN_BATCH);
+    // plan_only + plan_continue + abc plans one section on from a kept score.
+    yyjson_mut_obj_add_bool(doc, root, "plan_continue", true);
     // The checkpoint's own sampler defaults per stage, so the LM tab can show
     // and reset to them (yue2.sampling.<stage>.* in the GGUF).
     if (g_yue2.lm_file.probe_ok) {
@@ -161,6 +164,8 @@ static void yue2_handle_props(const httplib::Request &, httplib::Response & res)
     }
     yue2_json_add_file(doc, files, "vae_standard", g_yue2.vae_file[YUE2_VAE_STANDARD]);
     yue2_json_add_file(doc, files, "vae_legacy", g_yue2.vae_file[YUE2_VAE_LEGACY]);
+    yue2_json_add_file(doc, files, "vae_dec2x", g_yue2.vae_file[YUE2_VAE_DEC2X]);
+    yue2_json_add_file(doc, files, "vae_rs_x3", g_yue2.vae_file[YUE2_VAE_RS_X3]);
 
     // Quant catalogue — what the UI's LM quant picker is built from. Mirrors
     // minimax/mm3-server.h's own "variants" block (add_role), scoped to just
@@ -228,6 +233,10 @@ static void yue2_handle_props(const httplib::Request &, httplib::Response & res)
             yyjson_mut_obj_add_strcpy(doc, o, "path", me.path.c_str());
             yyjson_mut_obj_add_strcpy(doc, o, "family", me.family.c_str());
             yyjson_mut_obj_add_uint(doc, o, "tensors", (uint64_t) me.tensors);
+            // Basin re-base: trained on another variant ("" = the loaded one),
+            // and the file it was re-based onto ("" = not installed, none done).
+            yyjson_mut_obj_add_strcpy(doc, o, "rebase_variant", me.rebase_variant.c_str());
+            yyjson_mut_obj_add_strcpy(doc, o, "rebase_file", me.rebase_file.c_str());
             yyjson_mut_arr_add_val(ents, o);
         }
     }
@@ -315,7 +324,9 @@ static void yue2_handle_unload(const httplib::Request &, httplib::Response & res
 // defaults to 1.0 INDEPENDENTLY of "scale" (which is the master), so an entry
 // that names only "scale" behaves exactly as it did before they existed. A
 // stack covering both halves is the normal case now that the UI has an AR slot
-// and a NAR slot: two entries, each with its own six dials.
+// and a NAR slot: two entries, each with its own six dials. "rebase" (0 to 1,
+// default 0.75) is the basin re-base beta, read only for an adapter trained on
+// another YuE2 variant (yue2_apply_rebase).
 //
 // `*given` distinguishes an OMITTED field (leave the current pick alone) from
 // an explicit "" (clear it) — the same distinction lm_type already makes, and
@@ -384,6 +395,7 @@ static bool yue2_parse_adapter_field(yyjson_val * root, std::vector<Yue2AdapterS
             { "scale_early", &spec.scales.early  },
             { "scale_mid",   &spec.scales.mid    },
             { "scale_late",  &spec.scales.late   },
+            { "rebase",      &spec.scales.rebase },
         };
         for (const auto & d : dials) {
             yyjson_val * sv = yyjson_obj_get(e, d.key);
@@ -396,6 +408,7 @@ static bool yue2_parse_adapter_field(yyjson_val * root, std::vector<Yue2AdapterS
             }
             *d.dst = (float) yyjson_get_num(sv);
         }
+        spec.scales.rebase = std::min(1.0f, std::max(0.0f, spec.scales.rebase));
         if (!spec.path.empty()) {
             out->push_back(spec);
         }
@@ -469,10 +482,8 @@ static void yue2_handle_select_model(const httplib::Request & req, httplib::Resp
         }
     }
     Yue2VaeVariant variant_req = YUE2_VAE_STANDARD;
-    if (variant_str == "legacy") {
-        variant_req = YUE2_VAE_LEGACY;
-    } else if (!variant_str.empty() && variant_str != "standard") {
-        yue2_json_error(res, 400, "vae_variant must be \"standard\"|\"legacy\"");
+    if (!variant_str.empty() && !yue2_vae_variant_from_name(variant_str, &variant_req)) {
+        yue2_json_error(res, 400, YUE2_VAE_VARIANT_ERROR);
         return;
     }
 
@@ -881,7 +892,13 @@ static void yue2_handle_align(const httplib::Request & req, httplib::Response & 
 
     Yue2MmsfaGraph     g;
     std::vector<float> em;
-    bool ok = yue2_mmsfa_emissions(m, &g, pcm.data(), (int64_t) pcm.size(), &em, Yue2MmsfaOptions{}, nullptr, &err);
+    // The health probe after the forward try-locks the job locks (#242), in
+    // their order: g_yue2_mutex, then g_yue2_nar_mutex; a running job holds
+    // them, so the probe is skipped then. Neither is held here.
+    Yue2MmsfaOptions   mopt;
+    mopt.probe_lock  = &g_yue2_mutex;
+    mopt.probe_lock2 = &g_yue2_nar_mutex;
+    bool ok = yue2_mmsfa_emissions(m, &g, pcm.data(), (int64_t) pcm.size(), &em, mopt, nullptr, &err);
     const auto         t1     = std::chrono::steady_clock::now();
     const int64_t      frames = ok ? (int64_t) em.size() / C : 0;
     std::vector<float> rows5;
@@ -983,7 +1000,7 @@ static void yue2_register_routes(httplib::Server & svr, const char * models_dir)
     svr.Post("/yue2/tokenize-check", yue2_handle_tokenize_check);
     svr.Post("/yue2/synth", yue2_handle_synth);
     svr.Post("/yue2/imatrix", yue2_handle_imatrix);
-    svr.Post("/yue2/align", yue2_handle_align);
+    svr.Post("/yue2/align", on_worker(yue2_handle_align));
     fprintf(stderr, "[Server] YuE2 routes registered (models_dir=%s, available=%s)\n", models_dir,
             yue2_available(g_yue2) ? "yes" : "no");
 }

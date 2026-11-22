@@ -168,6 +168,26 @@ input[type="number"]:focus {
   display: none;
 }
 
+/* Thin, visible scrollbar for the sidebar nav list. Unlike hide-scrollbar this
+   tells the user there are more items when the rail is shorter than its menu. */
+.sidebar-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(161, 161, 170, 0.35) transparent;
+}
+
+.sidebar-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.sidebar-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.sidebar-scroll::-webkit-scrollbar-thumb {
+  background: rgba(161, 161, 170, 0.35);
+  border-radius: 9999px;
+}
+
 /* ========================================
    Gradient Text
    ======================================== */
@@ -302,6 +322,27 @@ input[type="range"]::-webkit-slider-thumb:hover {
 }
 
 /* ========================================
+   react-toastify in dark mode
+   The container uses toastify's light theme; under the app's `dark` class
+   its variables switch to the suno palette, so toasts follow the theme
+   toggle live. `html.dark` outranks toastify's :root block, which is
+   injected at runtime after this file.
+   ======================================== */
+html.dark {
+  --toastify-color-light: #18181b;
+  --toastify-text-color-light: #e4e4e7;
+  --toastify-spinner-color: #a1a1aa;
+  --toastify-spinner-color-empty-area: #3f3f46;
+  --toastify-toast-shadow: 0px 4px 16px rgba(0, 0, 0, 0.5);
+}
+html.dark .Toastify__toast-theme--light {
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+html.dark .Toastify__close-button--light {
+  color: #fff;
+}
+
+/* ========================================
    Toast Animation
    ======================================== */
 
@@ -411,6 +452,9 @@ input[type="range"]::-webkit-slider-thumb:hover {
    ======================================== */
 
 /* Wrapper: establishes stacking context for glow ring + scale pulse */
+/* In @layer components so utilities like max-[1023px]:hidden can override
+   display:flex (unlayered, it won and kept "hidden" panels visible). */
+@layer components {
 .disco-wrapper {
   position: relative;
   isolation: isolate;
@@ -419,6 +463,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
   will-change: transform;
   transform-origin: center center;
   transition: transform 0.06s ease-out;
+}
 }
 
 /* Glow ring: spinning gradient masked to a border frame.

@@ -125,6 +125,16 @@ struct Yue2VaeConfig {
     uint32_t    channels            = 0;  // 64 (base channel count both sides)
     std::vector<int32_t> strides;         // [2,2,4,4,5,6], encoder forward order
     std::vector<int32_t> res_dilations;   // [1,3,9]
+    // Decoder's own per-block dilations (yue2vae.dec_res_dilations). Absent in
+    // the shipped files, where it equals res_dilations; a grown fine-tuned
+    // decoder carries more units ([1,3,9] repeated) while its encoder stays at 3.
+    std::vector<int32_t> dec_res_dilations;
+    // Residual units at the latent rate between dec.conv_in and the first
+    // block (yue2vae.dec_pre_dilations, dec.pre.<i>.*). Empty for all but rs-x3.
+    std::vector<int32_t> dec_pre_dilations;
+    // yue2vae.strict_f32: every decoder GEMM runs in true F32 (no TF32), as the
+    // rs-x3 release requires to stay within its 1e-4 verify tolerance.
+    bool        strict_f32          = false;
     bool        use_snake           = false;
     std::string snake_type;               // "vanilla" (SnakeBeta)
     float       snake_eps            = 0.0f;  // 1e-9
@@ -235,6 +245,7 @@ struct Yue2VaeWeights {
     // Decoder — always loaded, this is what generation actually runs.
     ggml_tensor * dec_conv_in_w = nullptr;  // [7, latent_dim, C0]
     ggml_tensor * dec_conv_in_b = nullptr;  // [C0]
+    std::vector<Yue2VaeResUnit> dec_pre;    // latent-rate units at C0, dec_pre_dilations.size()
     std::vector<Yue2VaeDecBlock> dec_blk;   // 6 entries, strides.size()
     ggml_tensor * dec_snake_out_alpha = nullptr;
     ggml_tensor * dec_snake_out_beta  = nullptr;
@@ -280,13 +291,41 @@ struct Yue2Variant {
     uint64_t    bytes = 0;
 };
 
-enum Yue2VaeVariant { YUE2_VAE_STANDARD = 0, YUE2_VAE_LEGACY = 1, YUE2_VAE_VARIANT_COUNT };
+// dec2x: a locally fine-tuned standard VAE whose decoder has 9 residual units per
+// block (tools/yue2-vae-train). Same encoder and latent space as standard.
+// rs-x3: Ruach Studio's YuE2-VAE-RS x3 decoder (3 latent-rate units after
+// conv_in, 6 units per block, 60-frame halo, strict F32), Standard's encoder.
+enum Yue2VaeVariant {
+    YUE2_VAE_STANDARD = 0,
+    YUE2_VAE_LEGACY   = 1,
+    YUE2_VAE_DEC2X    = 2,
+    YUE2_VAE_RS_X3    = 3,
+    YUE2_VAE_VARIANT_COUNT
+};
 
-static const char * const YUE2_VAE_VARIANT_NAME[YUE2_VAE_VARIANT_COUNT] = { "standard", "legacy" };
+static const char * const YUE2_VAE_VARIANT_NAME[YUE2_VAE_VARIANT_COUNT] = { "standard", "legacy", "dec2x", "rs-x3" };
+
+// Name ("standard", "rs-x3", ...) -> variant. False for an unknown name.
+static bool yue2_vae_variant_from_name(const std::string & s, Yue2VaeVariant * out) {
+    for (int v = 0; v < YUE2_VAE_VARIANT_COUNT; v++) {
+        if (s == YUE2_VAE_VARIANT_NAME[v]) {
+            *out = (Yue2VaeVariant) v;
+            return true;
+        }
+    }
+    return false;
+}
+
+static const char * const YUE2_VAE_VARIANT_ERROR = "vae_variant must be \"standard\"|\"legacy\"|\"dec2x\"|\"rs-x3\"";
 
 // ── The model ────────────────────────────────────────────────────────────────
 
+struct Yue2VaeGraph;
+
 struct Yue2Model {
+    // The decoder supplies the deleter, keeping its graph definition out of
+    // the loader header. Destroy compute buffers before weights/backends.
+    std::shared_ptr<Yue2VaeGraph> vae_decode_cache;
     // discovery + probe (cheap, header-only)
     std::string               models_dir;
     std::vector<std::string>  search_dirs;
@@ -358,6 +397,11 @@ struct Yue2Model {
         std::string path;
         std::string family;   // "ar" or "nar"
         int         tensors = 0;
+        // Basin re-base: the variant it was trained on ("base" for the base
+        // model) when that differs from the loaded LM's, and the installed file
+        // it was re-based onto ("" = that variant is not installed, so none).
+        std::string rebase_variant;
+        std::string rebase_file;
     };
     std::vector<MergedAdapter> lm_adapter_merged;
 
@@ -613,7 +657,13 @@ static void yue2_parse_vae_config(const GGUFModel & gf, Yue2VaeConfig * c) {
     c->channels             = gf_get_u32(gf, "yue2vae.channels");
     c->strides              = yue2_get_i32_arr(gf, "yue2vae.strides");
     c->res_dilations        = yue2_get_i32_arr(gf, "yue2vae.res_dilations");
-    c->use_snake            = gf_get_bool(gf, "yue2vae.use_snake");
+    c->dec_res_dilations    = yue2_get_i32_arr(gf, "yue2vae.dec_res_dilations");
+    if (c->dec_res_dilations.empty()) {
+        c->dec_res_dilations = c->res_dilations;
+    }
+    c->dec_pre_dilations    = yue2_get_i32_arr(gf, "yue2vae.dec_pre_dilations");
+    c->strict_f32           = gf_get_bool(gf, "yue2vae.strict_f32");
+    c->use_snake          = gf_get_bool(gf, "yue2vae.use_snake");
     c->snake_type           = gf_get_str(gf, "yue2vae.snake_type");
     c->snake_eps            = gf_get_f32(gf, "yue2vae.snake_eps");
     c->snake_formula        = gf_get_str(gf, "yue2vae.snake_formula");
@@ -654,6 +704,9 @@ static void yue2_validate_vae_config(const Yue2VaeConfig & c, std::vector<std::s
     };
     need(!c.strides.empty(), "yue2vae.strides is empty or missing");
     need(c.res_dilations.size() == 3, "yue2vae.res_dilations is not 3 entries");
+    need(!c.dec_res_dilations.empty() && c.dec_res_dilations.size() <= 32,
+         "yue2vae.dec_res_dilations is empty or longer than 32 entries");
+    need(c.dec_pre_dilations.size() <= 32, "yue2vae.dec_pre_dilations is longer than 32 entries");
     need(c.channels > 0, "yue2vae.channels is 0 or missing");
     need(c.latent_dim > 0, "yue2vae.latent_dim is 0 or missing");
     need(c.audio_channels > 0, "yue2vae.audio_channels is 0 or missing");
@@ -881,6 +934,21 @@ static bool yue2_weights_present(const char * models_dir) {
 // type probed in turn (bf16 as reference, then each quantize.cpp output),
 // not always the best one on disk. nullptr/empty preserves the normal
 // best-first behavior for every other caller.
+// Probe every VAE variant slot that has no file yet. Header reads only, and a
+// slot already found is left alone, so it is safe while a VAE is resident:
+// GET /yue2/props calls it so a VAE downloaded after startup shows up without
+// an engine restart.
+static void yue2_discover_missing_vae(Yue2Model * m) {
+    for (int v = 0; v < YUE2_VAE_VARIANT_COUNT; v++) {
+        std::string path;
+        const std::string stem = std::string("vae-") + YUE2_VAE_VARIANT_NAME[v];
+        if (!m->vae_file[v].found && yue2_find_variant(m->search_dirs, stem, &path)) {
+            Yue2VaeConfig cfg;  // scratch — the model's own vae_cfg is filled at load time
+            yue2_probe_file(path, &m->vae_file[v], /*is_lm=*/false, nullptr, &cfg, &m->meta_errors);
+        }
+    }
+}
+
 static void yue2_discover(Yue2Model * m, const char * models_dir, const char * lm_type_override = nullptr) {
     m->lm_type_want = lm_type_override ? lm_type_override : "";
     m->models_dir = models_dir ? models_dir : "";
@@ -952,14 +1020,7 @@ static void yue2_discover(Yue2Model * m, const char * models_dir, const char * l
         m->lm_variants.push_back({"convrot", m->convrot_path,
                                   yue2_basename(m->convrot_path), yue2_file_size(m->convrot_path)});
     }
-    for (int v = 0; v < YUE2_VAE_VARIANT_COUNT; v++) {
-        std::string path;
-        const std::string stem = std::string("vae-") + YUE2_VAE_VARIANT_NAME[v];
-        if (yue2_find_variant(m->search_dirs, stem, &path)) {
-            Yue2VaeConfig cfg;  // scratch — the model's own vae_cfg is filled at load time
-            yue2_probe_file(path, &m->vae_file[v], /*is_lm=*/false, nullptr, &cfg, &m->meta_errors);
-        }
-    }
+    yue2_discover_missing_vae(m);
 }
 
 static bool yue2_available(const Yue2Model & m) {
@@ -1105,15 +1166,17 @@ static bool yue2_load_vae_tensors(Yue2Model * m, const GGUFModel & gf, bool want
                                   std::vector<std::string> * errs) {
     const Yue2VaeConfig & c  = m->vae_cfg;
     const size_t           NB = c.strides.size();
-    const size_t           NR = c.res_dilations.size();  // always 3
+    const size_t           NR = c.res_dilations.size();      // encoder: always 3
+    const size_t           NRD = c.dec_res_dilations.size();  // decoder: 3, or more when grown
 
     const std::vector<int64_t> ew = yue2_vae_encoder_widths(c);  // size NB+1, index 0..NB
     // Decoder widths are the exact reverse: dw[i] = ew[NB-i].
     auto dw = [&](size_t i) { return ew[NB - i]; };
 
-    // Budget: dec (2 conv_in + NB*(2 snake_pre + 2 upsample + NR*8) + 2 snake_out + 1 conv_out)
+    // Budget: dec (2 conv_in + NB*(2 snake_pre + 2 upsample + NRD*8) + 2 snake_out + 1 conv_out)
     // + optionally enc (mirror shape, minus the dec asymmetries).
-    const int n_dec = 2 + (int) NB * (2 + 2 + (int) NR * 8) + 2 + 1;
+    const size_t NPRE = c.dec_pre_dilations.size();  // decoder latent-rate units: 0, or 3 for rs-x3
+    const int n_dec = 2 + (int) NPRE * 8 + (int) NB * (2 + 2 + (int) NRD * 8) + 2 + 1;
     const int n_enc = want_encoder ? 2 + (int) NB * ((int) NR * 8 + 2 + 2) + 2 + 2 : 0;
     wctx_init(&m->wctx_vae, n_dec + n_enc);
     Yue2Loader ld{ &m->wctx_vae, &gf, &m->tmap_vae, errs };
@@ -1121,6 +1184,21 @@ static bool yue2_load_vae_tensors(Yue2Model * m, const GGUFModel & gf, bool want
     // ── decoder ──
     m->vae.dec_conv_in_w = ld.req("dec.conv_in.weight", 7, c.latent_dim, dw(0));
     m->vae.dec_conv_in_b = ld.req("dec.conv_in.bias", dw(0));
+
+    m->vae.dec_pre.assign(NPRE, Yue2VaeResUnit{});
+    for (size_t r = 0; r < NPRE && errs->empty(); r++) {
+        Yue2VaeResUnit & ru = m->vae.dec_pre[r];
+        const int        ri = (int) r;
+        const int64_t    ch = dw(0);
+        ru.snake1_alpha = ld.req(yue2_fmt("dec.pre.%d.snake1.alpha", ri), ch);
+        ru.snake1_beta  = ld.req(yue2_fmt("dec.pre.%d.snake1.beta", ri), ch);
+        ru.conv1_w      = ld.req(yue2_fmt("dec.pre.%d.conv1.weight", ri), 7, ch, ch);
+        ru.conv1_b      = ld.req(yue2_fmt("dec.pre.%d.conv1.bias", ri), ch);
+        ru.snake2_alpha = ld.req(yue2_fmt("dec.pre.%d.snake2.alpha", ri), ch);
+        ru.snake2_beta  = ld.req(yue2_fmt("dec.pre.%d.snake2.beta", ri), ch);
+        ru.conv2_w      = ld.req(yue2_fmt("dec.pre.%d.conv2.weight", ri), 1, ch, ch);
+        ru.conv2_b      = ld.req(yue2_fmt("dec.pre.%d.conv2.bias", ri), ch);
+    }
 
     m->vae.dec_blk.assign(NB, Yue2VaeDecBlock{});
     for (size_t bi = 0; bi < NB && errs->empty(); bi++) {
@@ -1137,8 +1215,8 @@ static bool yue2_load_vae_tensors(Yue2Model * m, const GGUFModel & gf, bool want
 
         // Dilation (1/3/9 across r=0..2) affects conv1's receptive field at
         // graph-build time, not its stored tensor shape — nothing to check here.
-        db.res.assign(NR, Yue2VaeResUnit{});
-        for (size_t r = 0; r < NR && errs->empty(); r++) {
+        db.res.assign(NRD, Yue2VaeResUnit{});
+        for (size_t r = 0; r < NRD && errs->empty(); r++) {
             Yue2VaeResUnit & ru = db.res[r];
             ru.snake1_alpha = ld.req(yue2_fmt2("dec.blk.%d.res.%d.snake1.alpha", b, (int) r), cout);
             ru.snake1_beta  = ld.req(yue2_fmt2("dec.blk.%d.res.%d.snake1.beta", b, (int) r), cout);
@@ -1279,6 +1357,7 @@ static void yue2_evict_half(Yue2Model * m, bool ar, bool nar) {
 }
 
 static void yue2_unload(Yue2Model * m) {
+    m->vae_decode_cache.reset();
     if (!m->backend_ref && !m->lm_resident && !m->nar_resident && !m->vae_resident && !m->wctx_lm.ctx &&
         !m->wctx_nar.ctx && !m->wctx_vae.ctx) {
         return;
@@ -1411,6 +1490,26 @@ static bool yue2_apply_companion(Yue2Model * m, const GGUFModel & gf, std::vecto
     if (!m->companion_enabled) {
         return true;
     }
+    // The companion was trained on the base model's decoder. A fine-tune that
+    // retrained the NAR (the YuE2-RS merges) renders garbled vocals under it:
+    // on RS-TW 2.0x0.9 it cut Whisper's lyric recall from ~0.98 to under 0.15
+    // on half the seeds, with the same codes. So only the base variant gets it.
+    const std::string variant = yue2_lm_variant(yue2_lm_type_of(m->lm_file.path));
+    if (!variant.empty()) {
+        fprintf(stderr, "[YuE2-Companion] skipped: %s is a fine-tune (variant %s), not the decoder it was trained on\n",
+                m->lm_file.name.c_str(), variant.c_str());
+        return true;
+    }
+    // An adapter trained on another tokenizer's codes (WannabeTokenizer) was
+    // trained without the companion, so the decoder it renders with goes
+    // without it too. Any one such adapter in the pick decides.
+    for (const Yue2AdapterSpec & spec : m->lm_adapter_want) {
+        if (!yue2_adapter_wants_companion(spec.path)) {
+            fprintf(stderr, "[YuE2-Companion] skipped: %s was trained on codes that render without it\n",
+                    spec.path.c_str());
+            return true;
+        }
+    }
     std::string path;
     for (const auto & dir : m->search_dirs) {
         const std::string cand = dir + YUE2_SEP + YUE2_COMPANION_FILE;
@@ -1527,9 +1626,70 @@ static bool yue2_apply_companion(Yue2Model * m, const GGUFModel & gf, std::vecto
     return true;
 }
 
+// Basin re-base (yue2-adapter.h, yue2_rebase_nudge) for every adapter in this
+// load trained on another variant, before the companion or any adapter merges.
+// The home file is the loaded quant in the adapter's variant when installed,
+// else that variant's best-first file. A variant that is not installed is not
+// an error: the adapter merges onto the loaded LM as it did before re-base
+// existed, and the log and /yue2/props say so. A tensor two adapters target is
+// nudged once, by the first.
+static bool yue2_apply_rebase(Yue2Model * m, const GGUFModel & gf, std::vector<std::string> * errs, bool ar, bool nar,
+                              std::map<std::string, std::pair<std::string, std::string>> * homes) {
+    const std::string     loaded   = yue2_lm_type_of(m->lm_file.path);
+    const std::string     variant  = yue2_lm_variant(loaded);
+    const std::string     quant    = variant.empty() ? loaded : loaded.substr(variant.size() + 1);
+    const int             n_blocks = (int) gf_get_u32(gf, "yue2.block_count");
+    std::set<std::string> nudged;
+    for (const Yue2AdapterSpec & spec : m->lm_adapter_want) {
+        const std::string probe = yue2_adapter_probe_family(spec.path);
+        WeightCtx * wctx = probe == "ar" && ar ? &m->wctx_lm : probe == "nar" && nar ? &m->wctx_nar : nullptr;
+        std::string              home_type;
+        std::vector<std::string> names;
+        if (!wctx || spec.scales.rebase <= 0.0f ||
+            !yue2_adapter_rebase_targets(spec.path, spec.scales, n_blocks, &home_type, &names)) {
+            continue;
+        }
+        const std::string want = yue2_lm_variant(home_type);
+        if (want == variant) {
+            continue;
+        }
+        const std::string label = want.empty() ? "base" : want;
+        std::string       file, path;
+        for (const Yue2Variant & v : m->lm_variants) {
+            if (yue2_lm_variant(v.type) != want) continue;
+            if (v.type == (want.empty() ? quant : want + "-" + quant)) { file = v.name; path = v.path; break; }
+            if (file.empty()) { file = v.name; path = v.path; }  // lm_variants is best-first
+        }
+        (*homes)[spec.path] = { label, file };
+        if (path.empty()) {
+            fprintf(stderr, "[YuE2-Adapter] %s was trained on the %s model, which is not installed: merging it onto %s "
+                            "without re-base\n", spec.path.c_str(), label.c_str(), m->lm_file.name.c_str());
+            continue;
+        }
+        std::vector<std::string> todo;
+        for (const auto & n : names) {
+            if (nudged.insert(n).second) todo.push_back(n);
+        }
+        Timer       t;
+        std::string err;
+        const int   n = yue2_rebase_nudge(wctx, gf, path, todo, spec.scales.rebase, m->backend, &err);
+        if (n < 0) {
+            errs->push_back("adapter " + spec.path + ": basin re-base onto " + file + ": " + err);
+            return false;
+        }
+        fprintf(stderr, "[YuE2-Adapter] %s: trained on %s, %d tensor(s) re-based toward %s at beta %.2f in %.1f ms\n",
+                spec.path.c_str(), label.c_str(), n, file.c_str(), (double) spec.scales.rebase, t.ms());
+    }
+    return true;
+}
+
 static bool yue2_apply_adapters(Yue2Model * m, const GGUFModel & gf, std::vector<std::string> * errs,
                                 bool ar = true, bool nar = true) {
     yue2_forget_merged(m, ar, nar);
+    std::map<std::string, std::pair<std::string, std::string>> homes;  // path -> (variant, file)
+    if (!yue2_apply_rebase(m, gf, errs, ar, nar, &homes)) {
+        return false;
+    }
     // Under every NAR load, before any user adapter: the companion is part of
     // the decoder, and user NAR adapters are trained on top of it.
     if (nar && !yue2_apply_companion(m, gf, errs)) {
@@ -1573,7 +1733,9 @@ static bool yue2_apply_adapters(Yue2Model * m, const GGUFModel & gf, std::vector
                             "yue2.blk.N.attn_q/ffn_*.lora_A.weight for an AR one)");
             return false;
         }
-        m->lm_adapter_merged.push_back({ spec.path, fam, n });
+        const auto home = homes.find(spec.path);
+        m->lm_adapter_merged.push_back({ spec.path, fam, n, home == homes.end() ? "" : home->second.first,
+                                         home == homes.end() ? "" : home->second.second });
     }
     // Recompute the aggregate from the merged list (both halves' entries): a
     // stack covering both halves is legal and disjoint — the AR and NAR blocks
@@ -1606,6 +1768,7 @@ static bool yue2_load_parts(Yue2Model * m, bool want_lm, bool want_vae, Yue2VaeV
 static bool yue2_load_parts(Yue2Model * m, bool want_ar, bool want_nar, bool want_vae, Yue2VaeVariant variant,
                             bool want_encoder, std::string * err_out) {
     if (want_vae && m->vae_resident && m->vae_loaded_variant != variant) {
+        m->vae_decode_cache.reset();
         wctx_free(&m->wctx_vae);
         m->vae             = Yue2VaeWeights{};
         m->tmap_vae.clear();
@@ -1787,7 +1950,7 @@ static bool yue2_load_parts(Yue2Model * m, bool want_ar, bool want_nar, bool wan
     fprintf(stderr, "[YuE2] Loaded%s%s%s: AR %.2f + NAR %.2f + VAE(%s) %.2f = %.2f GB in %.0f ms\n",
             need_ar ? " ar" : "", need_nar ? " nar" : "", need_vae ? " vae" : "",
             (double) m->vram_lm / (1024.0 * 1024.0 * 1024.0), (double) m->vram_nar / (1024.0 * 1024.0 * 1024.0),
-            YUE2_VAE_VARIANT_NAME[m->vae_loaded_variant], (double) m->vram_vae / (1024.0 * 1024.0 * 1024.0),
+            m->vae_resident ? YUE2_VAE_VARIANT_NAME[m->vae_loaded_variant] : "none", (double) m->vram_vae / (1024.0 * 1024.0 * 1024.0),
             (double) yue2_vram_bytes(*m) / (1024.0 * 1024.0 * 1024.0), m->load_ms);
     return true;
 }

@@ -1,33 +1,42 @@
 name: RunPod image
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
-  push:
-    branches: [master]
-    paths:
-      - '.github/workflows/runpod-image.yml'
-      - '.dockerignore'
-      - 'Dockerfile'
-      - 'docker/entrypoint.sh'
-      - 'engine/**'
-      - 'server/**'
-      - 'ui/**'
-      - 'plugins/**'
-      - 'noise_samples/**'
 
 permissions:
   contents: read
   packages: write
 
 concurrency:
-  group: runpod-image-${{ github.ref }}
-  cancel-in-progress: true
+  group: runpod-image
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
+      - name: Select release image tags
+        id: version
+        shell: bash
+        env:
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          if [[ "$GITHUB_REF_TYPE" != tag || ! "$GITHUB_REF_NAME" =~ ^v[0-9][0-9A-Za-z._-]*$ || ${#GITHUB_REF_NAME} -gt 128 ]]; then
+            echo "::error::Run this workflow on a v* release tag, not a branch."
+            exit 1
+          fi
+          # Under the release event GITHUB_REF is refs/tags/<release tag>, same as a tag push.
+          # Prereleases and hyphenated tags (-CI-Test) get their own tag but never move :latest.
+          images="ghcr.io/scragnog/hot-step-cpp:$GITHUB_REF_NAME"
+          if [[ "$RELEASE_PRERELEASE" != true && "$GITHUB_REF_NAME" != *-* ]]; then
+            images+=$'\n'"ghcr.io/scragnog/hot-step-cpp:latest"
+          fi
+          echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          { echo "images<<EOF"; echo "$images"; echo "EOF"; } >> "$GITHUB_OUTPUT"
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -36,10 +45,8 @@ jobs:
       - name: Initialize required submodules
         run: |
           git submodule update --init engine/ggml engine/vendor/vst3sdk
-          cd engine/vendor/vst3sdk
-          git submodule update --init base cmake pluginterfaces public.sdk
+          git -C engine/vendor/vst3sdk submodule update --init base cmake pluginterfaces public.sdk
 
-      # Standard runners have 14 GB of free disk. CUDA build layers need more.
       - name: Free runner disk space
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache
@@ -56,17 +63,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Generate image tags
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=sha,format=long
-            type=raw,value=master,enable=${{ github.ref == 'refs/heads/master' }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-
       - name: Build and publish RunPod image
         uses: docker/build-push-action@v7
         with:
@@ -75,8 +71,11 @@ jobs:
           target: runpod
           platforms: linux/amd64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ steps.version.outputs.images }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/scragnog/HOT-Step-CPP
+            org.opencontainers.image.version=${{ steps.version.outputs.tag }}
+            org.opencontainers.image.revision=${{ github.sha }}
           build-args: |
             CUDA_ARCHS=75-virtual;80-virtual;86-real;89-real;90-real;120a-real
             ENABLE_TRT=0

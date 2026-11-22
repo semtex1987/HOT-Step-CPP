@@ -7,9 +7,14 @@
 // Uses the SAME hs-* localStorage keys -- zero migration needed.
 
 import { create } from 'zustand';
-import type { GenerationParams, LmRepMode, StableStepBackend, StableStepBlendMode } from '../types';
+import { GENERATION_DEFAULTS as GLOBAL_PARAM_DEFAULTS } from '../../../server/src/contracts/generationControls';
+import type { GenerationParams, LmRepMode, StableStepBackend } from '../types';
 import { DEFAULT_SETTINGS, type AppSettings } from '../components/settings/SettingsPanel';
 import { useBackendStore } from './backendStore';
+import { normalizeSeed, type Seed } from '../utils/seed';
+
+const STRING_SEED_BACKENDS = new Set(['heartmula', 'yue2']);
+import { apiClient } from '../services/httpClient';
 
 // -- Types --
 
@@ -35,153 +40,26 @@ function writeKey<T>(key: string, value: T): void {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* full */ }
 }
 
-// -- Default values --
-//
-// Every field's localStorage fallback, in one place, so a control can show a
-// "reset to default" affordance without hard-coding the literal a second time.
-// Values here must match what readKey() below actually falls back to; this
-// table is a move, not an edit.
-export const GLOBAL_PARAM_DEFAULTS = {
-  ditModel: '',
-  lmModel: '',
-  vaeModel: '',
-  lmAdapter: '',
-  lmAdapterScale: 1.0,
-  embeddingModel: '',
-  adapter: '',
-  adapterScale: 1.0,
-  adapterStack: [] as { path: string; scale: number }[],
-  adapterStackMode: 'blend',
-  adapterStackBudget: 0.75,
-  adapterSectionAlignAt: 0.55,
-  adapterSectionIsolation: 0.5,
-  adapterMode: 'runtime',
-  adapterRuntimeQuant: 'bf16',
-  adapterMergeLowVram: false,
-  adapterGroupScales: {
-    self_attn: 1.0, cross_attn: 1.0, mlp: 1.0, cond_embed: 1.0, time_embed: 0.0, proj_in: 0.0,
-  },
-  rebaseSource: '',
-  rebaseBeta: 0.75,
-  adapterFolder: '',
-  lmAdapterFolder: '',
-  advancedAdapters: false,
-  noAdapterRender: false,
-  adaptersOpen: false,
-  inferenceSteps: 12,
-  guidanceScale: 9.0,
-  cfgCutoffRatio: 1.0,
-  lmCfgCutoffRatio: 1.0,
-  cacheRatio: 0,
-  shift: 3.0,
-  // Backend-scoped (see BACKEND_SCOPED_FIELDS below).
-  inferMethod: 'euler',
-  scheduler: 'linear',
-  guidanceMode: 'apg',
-  pluginParams: {} as Record<string, string>,
-  backendParams: {} as Record<string, unknown>,
-  seed: 42,
-  randomSeed: true,
-  lmSeed: 42,
-  lmSeedFollowsDit: true,
-  batchSize: 1,
-  storkSubsteps: 10,
-  beatStability: 0.25,
-  frequencyDamping: 0.4,
-  temporalSmoothing: 0.13,
-  apgMomentum: 0.75,
-  apgNormThreshold: 2.5,
-  dcwEnabled: false,
-  dcwMode: 'double',
-  // Legacy fallback chain lives at the hs-dcwLowScaler readKey call below; this
-  // is the value that chain ultimately falls back to.
-  dcwLowScaler: 0.2,
-  dcwHighScaler: 0.2,
-  latentShift: 0.0,
-  latentRescale: 1.0,
-  customTimesteps: '',
-  denoiseStrength: 0.0,
-  denoiseSmoothing: 0.7,
-  denoiseMix: 0.25,
-  lssStrength: 0.0,
-  lssVarThresh: 0.15,
-  lssDcRemove: true,
-  autoTrimEnabled: false,
-  durationBuffer: 15,
-  autoTrimFadeMs: 2000,
-  skipLm: false,
-  skipLrc: false,
-  useCotCaption: true,
-  lmTemperature: 0.8,
-  lmCfgScale: 2.2,
-  lmTopK: 0,
-  lmTopP: 0.92,
-  lmRepPenalty: 1.1,
-  lmRepWindow: 64,
-  lmRepMode: 'presence' as LmRepMode,
-  lmDryBase: 1.75,
-  lmDryMinLen: 3,
-  lmNegativePrompt: 'NO USER INPUT',
-  lmCodesStrength: 1.0,
-  lmCodesMode: 'ratio' as 'ratio' | 'steps',
-  lmCodesSteps: 6,
-  postProcessingEnabled: true,
-  spectralLifterEnabled: false,
-  slDenoiseStrength: 0.3,
-  slNoiseFloor: 0.1,
-  slHfMix: 0.0,
-  slTransientBoost: 0.0,
-  slShimmerReduction: 6.0,
-  masteringEnabled: false,
-  masteringReference: '',
-  timbreReference: false,
-  timbreAudioPath: '',
-  vocalNaturalizerEnabled: false,
-  gainOffsetDb: 0,
-  naturalizeAmount: 0.5,
-  natVibratoRate: 4.5,
-  natVibratoDepth: 1.0,
-  natFormantStrength: 1.0,
-  natMetallicReduction: 1.0,
-  natQuantizationMask: 0.0,
-  natTransitionSmooth: 1.0,
-  ppVaeReencode: false,
-  ppVaeBlend: 0.0,
-  stableStepOn: false,
-  stableStepStrength: 0.3,
-  stableStepBackend: 'auto' as StableStepBackend,
-  stableStepAdapters: [] as Array<{ name: string; scale: number; enabled: boolean }>,
-  stableStepPreserveDynamics: true,
-  stableStepVocalPpVae: false,
-  stableStepVocalTrimDb: 0,
-  stableStepBlendMode: 'off' as StableStepBlendMode,
-  stableStepCrossoverHz: 250,
-  stableStepCrossoverWidthHz: 200,
-  stableStepMix: 1.0,
-  stableStepSeed: 4242,
-  stableStepSeedFollowsDit: true,
-  stableStepSteps: 8,
-  stableStepSolver: '',
-  stableStepScheduler: '',
-  stableStepGuidanceMode: '',
-  stableStepGuidanceScale: 1.0,
-  coverArtEnabled: false,
-  coverArtSubject: '',
-  qualityEvalEnabled: false,
-  qualityEvalTarget: 'unmastered',
-  whisperLyricsEnabled: false,
-  whisperModel: '',
-  whisperLanguage: 'auto',
-  whisperBeamSize: 5,
-  whisperIsolateVocals: false,
-  yue2AlignLyrics: false,
-  postprocessEnabled: false,
-  postprocessPlugin: '',
-  lufsEnabled: false,
-  lufsPreset: 'spotify',
-  lufsTarget: -14,
-  lufsCeilingDb: -1,
-};
+type Mm3RefinerSettings = Pick<GenerationParams, 'mm3RefinerEnabled' | 'mm3RefinerSteps'
+  | 'mm3RefinerWindowSeconds' | 'mm3RefinerOverlapSeconds' | 'mm3RefinerMix'>;
+
+/** Use the same bounds for committed settings, profiles and request assembly. */
+export function normalizeMm3RefinerSettings(raw: Mm3RefinerSettings): Required<Mm3RefinerSettings> {
+  const number = (v: number | undefined, fallback: number) =>
+    typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+  const window = Math.max(0, number(raw.mm3RefinerWindowSeconds, GLOBAL_PARAM_DEFAULTS.mm3RefinerWindowSeconds));
+  const overlap = Math.max(0, number(raw.mm3RefinerOverlapSeconds, GLOBAL_PARAM_DEFAULTS.mm3RefinerOverlapSeconds));
+  return {
+    mm3RefinerEnabled: raw.mm3RefinerEnabled === true,
+    mm3RefinerSteps: Math.max(1, Math.min(64, Math.round(number(raw.mm3RefinerSteps, GLOBAL_PARAM_DEFAULTS.mm3RefinerSteps)))),
+    mm3RefinerWindowSeconds: window,
+    mm3RefinerOverlapSeconds: window > 0 && overlap >= window ? Math.max(0, window - 0.1) : overlap,
+    mm3RefinerMix: Math.max(0, Math.min(1, number(raw.mm3RefinerMix, GLOBAL_PARAM_DEFAULTS.mm3RefinerMix))),
+  };
+}
+
+// Re-export for existing control reset affordances.
+export { GLOBAL_PARAM_DEFAULTS };
 
 export function normalizeModelSelection(field: 'vaeModel', value: unknown): string;
 export function normalizeModelSelection(field: 'stableStepBackend', value: unknown): StableStepBackend;
@@ -243,6 +121,26 @@ export function scopedKey(base: string, backendId: string = activeBackendId()): 
   return backendId === 'ace' ? base : `${base}@${backendId}`;
 }
 
+/** setBackendParam for `backendId`'s bag, whichever backend is active: a
+ *  training ladder's "Use this checkpoint" sets MM3's adapter from any mode. */
+export function setBackendParamFor(backendId: string, key: string, v: unknown): void {
+  if (activeBackendId() === backendId) { useGlobalParamsStore.getState().setBackendParam(key, v); return; }
+  writeKey(scopedKey('hs-backendParams', backendId), { ...readScoped<Record<string, unknown>>('hs-backendParams', {}, backendId), [key]: v });
+}
+
+/** The YuE2 LM tab's planner/composer sampler settings and CFG, whichever
+ *  backend is active: training previews render with them. */
+export function yue2SamplerSnapshot(): Record<string, number | string> {
+  const bp = (activeBackendId() === 'yue2'
+    ? useGlobalParamsStore.getState().backendParams
+    : readScoped<Record<string, unknown>>('hs-backendParams', {}, 'yue2')) ?? {};
+  const out: Record<string, number | string> = {};
+  for (const [k, v] of Object.entries(bp)) {
+    if (/^yue2(Plan|Sem|End)[A-Za-z]+$|^yue2CfgScale$/.test(k) && (typeof v === 'number' || typeof v === 'string') && v !== '') out[k] = v;
+  }
+  return out;
+}
+
 function readScoped<T>(base: string, fallback: T, backendId: string = activeBackendId()): T {
   const key = scopedKey(base, backendId);
   if (key !== base) {
@@ -284,11 +182,11 @@ function hydrateBackendScoped(backendId: string = activeBackendId()): Record<str
  */
 function mirrorActiveModels(patch: Record<string, string>): void {
   try {
-    void fetch('/api/training/active-models', {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(patch),
-    }).catch(() => { /* offline / server down — retried on the next change and at boot */ });
+    // silent: this is a best-effort mirror with no UI of its own — failures are
+    // retried on the next change and at boot, so the global toast would only
+    // be noise.
+    void apiClient.put('/training/active-models', patch, { silent: true })
+      .catch(() => { /* offline / server down — retried on the next change and at boot */ });
   } catch { /* never let a model change throw */ }
 }
 
@@ -323,6 +221,7 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
   // Runtime adapter delta VRAM precision: 'bf16' (full), 'q8_0' (~½), 'q4_k' (~¼).
   // Lets many stacked adapters fit in VRAM; runtime mode only.
   adapterRuntimeQuant: readKey("hs-adapterRuntimeQuant", GLOBAL_PARAM_DEFAULTS.adapterRuntimeQuant),
+  adapterRuntimeDora: readKey("hs-adapterRuntimeDora", GLOBAL_PARAM_DEFAULTS.adapterRuntimeDora),
   // Merge (low VRAM): re-encode merged weights to the base's native quant instead
   // of F32 promotion (~¼ the merged-DiT VRAM on a Q8 base). Merge mode only.
   adapterMergeLowVram: readKey("hs-adapterMergeLowVram", GLOBAL_PARAM_DEFAULTS.adapterMergeLowVram),
@@ -343,6 +242,10 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
   adaptersOpen: readKey("hs-adaptersOpen", GLOBAL_PARAM_DEFAULTS.adaptersOpen),
   inferenceSteps: readKey("hs-inferenceSteps", GLOBAL_PARAM_DEFAULTS.inferenceSteps),
   guidanceScale: readKey("hs-guidanceScale", GLOBAL_PARAM_DEFAULTS.guidanceScale),
+  cfgIntervalStart: readKey("hs-cfgIntervalStart", GLOBAL_PARAM_DEFAULTS.cfgIntervalStart),
+  cfgIntervalEnd: readKey("hs-cfgIntervalEnd", GLOBAL_PARAM_DEFAULTS.cfgIntervalEnd),
+  retakeSeed: readKey("hs-retakeSeed", GLOBAL_PARAM_DEFAULTS.retakeSeed),
+  retakeVariance: readKey("hs-retakeVariance", GLOBAL_PARAM_DEFAULTS.retakeVariance),
   cfgCutoffRatio: readKey("hs-cfgCutoffRatio", GLOBAL_PARAM_DEFAULTS.cfgCutoffRatio),
   lmCfgCutoffRatio: readKey("hs-lmCfgCutoffRatio", GLOBAL_PARAM_DEFAULTS.lmCfgCutoffRatio),
   cacheRatio: readKey("hs-cacheRatio", GLOBAL_PARAM_DEFAULTS.cacheRatio),
@@ -359,7 +262,7 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
   // re-read on every backend switch by the subscription at the bottom of this
   // file. Changing a solver in MiniMax-Music3 mode must not touch ACE-Step's.
   ...hydrateBackendScoped(),
-  seed: readKey("hs-seed", GLOBAL_PARAM_DEFAULTS.seed),
+  seed: normalizeSeed(readKey<Seed>("hs-seed", GLOBAL_PARAM_DEFAULTS.seed)),
   randomSeed: readKey("hs-randomSeed", GLOBAL_PARAM_DEFAULTS.randomSeed),
   // `backendParams` -- backend-declared knobs (capabilities().extensions),
   // keyed by the schema's `key`. One persisted bag rather than a named field
@@ -401,6 +304,10 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
   lmTopK: readKey("hs-lmTopK", GLOBAL_PARAM_DEFAULTS.lmTopK),
   lmTopP: readKey("hs-lmTopP", GLOBAL_PARAM_DEFAULTS.lmTopP),
   lmRepPenalty: readKey("hs-lmRepPenalty", GLOBAL_PARAM_DEFAULTS.lmRepPenalty),
+  lmMinP: readKey("hs-lmMinP", GLOBAL_PARAM_DEFAULTS.lmMinP),
+  lmCfgMinP: readKey("hs-lmCfgMinP", GLOBAL_PARAM_DEFAULTS.lmCfgMinP),
+  lmCfgLogprob: readKey("hs-lmCfgLogprob", GLOBAL_PARAM_DEFAULTS.lmCfgLogprob),
+  lmCfgRescale: readKey("hs-lmCfgRescale", GLOBAL_PARAM_DEFAULTS.lmCfgRescale),
   lmRepWindow: readKey("hs-lmRepWindow", GLOBAL_PARAM_DEFAULTS.lmRepWindow),
   lmRepMode: readKey<LmRepMode>("hs-lmRepMode", GLOBAL_PARAM_DEFAULTS.lmRepMode),
   lmDryBase: readKey("hs-lmDryBase", GLOBAL_PARAM_DEFAULTS.lmDryBase),
@@ -423,6 +330,7 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
   masteringReference: readKey("hs-masteringReference", GLOBAL_PARAM_DEFAULTS.masteringReference),
   timbreReference: readKey("hs-timbreReference", GLOBAL_PARAM_DEFAULTS.timbreReference),
   timbreAudioPath: readKey("hs-timbreAudioPath", GLOBAL_PARAM_DEFAULTS.timbreAudioPath),
+  timbreReferenceStrength: readKey("hs-timbreReferenceStrength", GLOBAL_PARAM_DEFAULTS.timbreReferenceStrength),
   vocalNaturalizerEnabled: readKey("hs-vocalNaturalizerEnabled", GLOBAL_PARAM_DEFAULTS.vocalNaturalizerEnabled),
   gainOffsetDb: readKey("hs-gainOffsetDb", GLOBAL_PARAM_DEFAULTS.gainOffsetDb),
   naturalizeAmount: readKey("hs-naturalizeAmount", GLOBAL_PARAM_DEFAULTS.naturalizeAmount),
@@ -434,6 +342,13 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
   natTransitionSmooth: readKey("hs-natTransitionSmooth", GLOBAL_PARAM_DEFAULTS.natTransitionSmooth),
   ppVaeReencode: readKey("hs-ppVaeReencode", GLOBAL_PARAM_DEFAULTS.ppVaeReencode),
   ppVaeBlend: readKey("hs-ppVaeBlend", GLOBAL_PARAM_DEFAULTS.ppVaeBlend),
+  ...normalizeMm3RefinerSettings({
+    mm3RefinerEnabled: readKey('hs-mm3RefinerEnabled', GLOBAL_PARAM_DEFAULTS.mm3RefinerEnabled),
+    mm3RefinerSteps: readKey('hs-mm3RefinerSteps', GLOBAL_PARAM_DEFAULTS.mm3RefinerSteps),
+    mm3RefinerWindowSeconds: readKey('hs-mm3RefinerWindowSeconds', GLOBAL_PARAM_DEFAULTS.mm3RefinerWindowSeconds),
+    mm3RefinerOverlapSeconds: readKey('hs-mm3RefinerOverlapSeconds', GLOBAL_PARAM_DEFAULTS.mm3RefinerOverlapSeconds),
+    mm3RefinerMix: readKey('hs-mm3RefinerMix', GLOBAL_PARAM_DEFAULTS.mm3RefinerMix),
+  }),
   stableStepOn: readKey("hs-stableStepOn", GLOBAL_PARAM_DEFAULTS.stableStepOn),
   stableStepStrength: readKey("hs-stableStepStrength", GLOBAL_PARAM_DEFAULTS.stableStepStrength),
   // Engine backend for the SA3 refine: 'auto' or 'gguf', both using GGML.
@@ -544,6 +459,7 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
   setAdapterSectionIsolation: (v: any) => { set({ adapterSectionIsolation: v }); writeKey("hs-adapterSectionIsolation", v); },
   setAdapterMode: (v: any) => { set({ adapterMode: v }); writeKey("hs-adapterMode", v); },
   setAdapterRuntimeQuant: (v: any) => { set({ adapterRuntimeQuant: v }); writeKey("hs-adapterRuntimeQuant", v); },
+  setAdapterRuntimeDora: (v: boolean) => { set({ adapterRuntimeDora: v }); writeKey("hs-adapterRuntimeDora", v); },
   setAdapterMergeLowVram: (v: any) => { set({ adapterMergeLowVram: v }); writeKey("hs-adapterMergeLowVram", v); },
   setAdapterGroupScales: (v: any) => { set({ adapterGroupScales: v }); writeKey("hs-adapterGroupScales", v); },
   setRebaseSource: (v: any) => { set({ rebaseSource: v }); writeKey("hs-rebaseSource", v); },
@@ -555,6 +471,10 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
   setAdaptersOpen: (v: any) => { set({ adaptersOpen: v }); writeKey("hs-adaptersOpen", v); },
   setInferenceSteps: (v: any) => { set({ inferenceSteps: v }); writeKey("hs-inferenceSteps", v); },
   setGuidanceScale: (v: any) => { set({ guidanceScale: v }); writeKey("hs-guidanceScale", v); },
+  setCfgIntervalStart: (v: number) => { set({ cfgIntervalStart: v }); writeKey("hs-cfgIntervalStart", v); },
+  setCfgIntervalEnd: (v: number) => { set({ cfgIntervalEnd: v }); writeKey("hs-cfgIntervalEnd", v); },
+  setRetakeSeed: (v: number) => { set({ retakeSeed: v }); writeKey("hs-retakeSeed", v); },
+  setRetakeVariance: (v: number) => { set({ retakeVariance: v }); writeKey("hs-retakeVariance", v); },
   setCfgCutoffRatio: (v: any) => { set({ cfgCutoffRatio: v }); writeKey("hs-cfgCutoffRatio", v); },
   setLmCfgCutoffRatio: (v: any) => { set({ lmCfgCutoffRatio: v }); writeKey("hs-lmCfgCutoffRatio", v); },
   setCacheRatio: (v: any) => { set({ cacheRatio: v }); writeKey("hs-cacheRatio", v); },
@@ -564,7 +484,7 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
   setInferMethod: (v: any) => { set({ inferMethod: v }); writeKey(scopedKey("hs-inferMethod"), v); },
   setScheduler: (v: any) => { set({ scheduler: v }); writeKey(scopedKey("hs-scheduler"), v); },
   setGuidanceMode: (v: any) => { set({ guidanceMode: v }); writeKey(scopedKey("hs-guidanceMode"), v); },
-  setSeed: (v: any) => { set({ seed: v }); writeKey("hs-seed", v); },
+  setSeed: (v: any) => { const seed = normalizeSeed(v); set({ seed }); writeKey("hs-seed", seed); },
   setBackendParam: (key: string, v: any) => {
     const next = { ...(get().backendParams || {}), [key]: v };
     set({ backendParams: next });
@@ -610,6 +530,10 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
   setLmTopK: (v: any) => { set({ lmTopK: v }); writeKey("hs-lmTopK", v); },
   setLmTopP: (v: any) => { set({ lmTopP: v }); writeKey("hs-lmTopP", v); },
   setLmRepPenalty: (v: any) => { set({ lmRepPenalty: v }); writeKey("hs-lmRepPenalty", v); },
+  setLmMinP: (v: any) => { set({ lmMinP: v }); writeKey("hs-lmMinP", v); },
+  setLmCfgMinP: (v: any) => { set({ lmCfgMinP: v }); writeKey("hs-lmCfgMinP", v); },
+  setLmCfgLogprob: (v: any) => { set({ lmCfgLogprob: v }); writeKey("hs-lmCfgLogprob", v); },
+  setLmCfgRescale: (v: any) => { set({ lmCfgRescale: v }); writeKey("hs-lmCfgRescale", v); },
   setLmRepMode: (v: any) => { set({ lmRepMode: v }); writeKey("hs-lmRepMode", v); },
   setLmDryBase: (v: any) => { set({ lmDryBase: v }); writeKey("hs-lmDryBase", v); },
   setLmDryMinLen: (v: any) => { set({ lmDryMinLen: v }); writeKey("hs-lmDryMinLen", v); },
@@ -629,6 +553,7 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
   setMasteringReference: (v: any) => { set({ masteringReference: v }); writeKey("hs-masteringReference", v); },
   setTimbreReference: (v: any) => { set({ timbreReference: v }); writeKey("hs-timbreReference", v); },
   setTimbreAudioPath: (v: any) => { set({ timbreAudioPath: v }); writeKey("hs-timbreAudioPath", v); },
+  setTimbreReferenceStrength: (v: any) => { set({ timbreReferenceStrength: v }); writeKey("hs-timbreReferenceStrength", v); },
   setVocalNaturalizerEnabled: (v: any) => { set({ vocalNaturalizerEnabled: v }); writeKey("hs-vocalNaturalizerEnabled", v); },
   setGainOffsetDb: (v: any) => { set({ gainOffsetDb: v }); writeKey("hs-gainOffsetDb", v); },
   setNaturalizeAmount: (v: any) => { set({ naturalizeAmount: v }); writeKey("hs-naturalizeAmount", v); },
@@ -640,6 +565,16 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
   setNatTransitionSmooth: (v: any) => { set({ natTransitionSmooth: v }); writeKey("hs-natTransitionSmooth", v); },
   setPpVaeReencode: (v: any) => { set({ ppVaeReencode: v }); writeKey("hs-ppVaeReencode", v); },
   setPpVaeBlend: (v: any) => { set({ ppVaeBlend: v }); writeKey("hs-ppVaeBlend", v); },
+  setMm3RefinerSettings: (patch: Mm3RefinerSettings) => {
+    const next = normalizeMm3RefinerSettings({ ...get(), ...patch });
+    set(next);
+    for (const [key, value] of Object.entries(next)) writeKey(`hs-${key}`, value);
+  },
+  setMm3RefinerEnabled: (v: boolean) => get().setMm3RefinerSettings({ mm3RefinerEnabled: v }),
+  setMm3RefinerSteps: (v: number) => get().setMm3RefinerSettings({ mm3RefinerSteps: v }),
+  setMm3RefinerWindowSeconds: (v: number) => get().setMm3RefinerSettings({ mm3RefinerWindowSeconds: v }),
+  setMm3RefinerOverlapSeconds: (v: number) => get().setMm3RefinerSettings({ mm3RefinerOverlapSeconds: v }),
+  setMm3RefinerMix: (v: number) => get().setMm3RefinerSettings({ mm3RefinerMix: v }),
   setStableStepOn: (v: any) => { set({ stableStepOn: v }); writeKey("hs-stableStepOn", v); },
   setStableStepStrength: (v: any) => { set({ stableStepStrength: v }); writeKey("hs-stableStepStrength", v); },
   setStableStepBackend: (v: any) => { const backend = normalizeModelSelection('stableStepBackend', v); set({ stableStepBackend: backend }); writeKey("hs-stableStepBackend", backend); },
@@ -712,7 +647,11 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
   // up by both paths automatically.
   getGlobalParams: (overrides?: Record<string, any>): Partial<GenerationParams> => {
     const s = overrides ? { ...get(), ...overrides } : get();
+    const refiner = normalizeMm3RefinerSettings(s);
     const settings: AppSettings = readKey('ace-settings', DEFAULT_SETTINGS);
+    const backendState = useBackendStore.getState();
+    const heartmulaModels = backendState.activeBackendId === 'heartmula'
+      ? backendState.models.heartmula?.defaults : undefined;
 
     // Effective adapter stack: the multi-adapter list when in Advanced mode,
     // otherwise the single `adapter` folded into a one-element stack. `primary`
@@ -783,6 +722,17 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
       // object literal, so a backend can never shadow a core field by picking a
       // colliding key.
       ...(s.backendParams || {}),
+      ...(backendState.activeBackendId === 'heartmula' ? { backendOverride: 'heartmula' } : {}),
+      // Freeze component choices with queued requests, including an explicit
+      // empty adapter so a later selection cannot change a base-model job.
+      ...(heartmulaModels ? {
+        heartmulaVariant: String(heartmulaModels.variant ?? ''),
+        heartmulaGlobalModel: String(heartmulaModels.global ?? ''),
+        heartmulaLocalModel: String(heartmulaModels.local ?? ''),
+        heartmulaFlowModel: String(heartmulaModels.flow ?? ''),
+        heartmulaScalarDecoderModel: String(heartmulaModels.scalar_decoder ?? ''),
+        heartmulaAdapter: String(heartmulaModels.lmAdapter ?? ''),
+      } : {}),
       // Multi-backend: which engine backend this request targets. Read directly
       // from backendStore (not a globalParamsStore field) so it's always the
       // live active id; defaults to 'ace' for installs with no second backend
@@ -808,6 +758,7 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
       adapterSectionIsolation: stack.length >= 2 ? s.adapterSectionIsolation : undefined,
       adapterGroupScales: primary ? s.adapterGroupScales : undefined,
       adapterMode: primary ? s.adapterMode : 'merge',
+      adapterRuntimeDora: s.adapterRuntimeDora === true ? true : undefined,
       // Runtime delta quantization (VRAM saver) — relevant in both runtime modes
       // (lowrank still stores full-size re-base corrections / Conv1d fallbacks).
       // Also sent when timestep windows are active: they force runtime mode
@@ -835,13 +786,20 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
       inferenceSteps: s.inferenceSteps, guidanceScale: s.guidanceScale, shift: s.shift,
       // ditSlidingWindow deliberately not sent while the feature is parked, so
       // requests are byte-identical to pre-feature generations.
+      cfgIntervalStart: s.cfgIntervalStart !== 0.0 ? s.cfgIntervalStart : undefined,
+      cfgIntervalEnd: s.cfgIntervalEnd !== 1.0 ? s.cfgIntervalEnd : undefined,
+      retakeSeed: s.retakeSeed !== -1 ? s.retakeSeed : undefined,
+      retakeVariance: s.retakeVariance !== 0.0 ? s.retakeVariance : undefined,
       cfgCutoffRatio: s.cfgCutoffRatio < 1.0 ? s.cfgCutoffRatio : undefined,
       lmCfgCutoffRatio: s.lmCfgCutoffRatio < 1.0 ? s.lmCfgCutoffRatio : undefined,
       cacheRatio: s.cacheRatio > 0 ? s.cacheRatio : undefined,
       inferMethod: s.inferMethod, scheduler: s.scheduler, guidanceMode: s.guidanceMode,
-      seed: s.seed, randomSeed: s.randomSeed,
+      // HeartMuLa and YuE2 take a uint64 seed as a decimal string; ACE and MM3
+      // read only JSON numbers and would treat the string as "random".
+      seed: STRING_SEED_BACKENDS.has(backendState.activeBackendId) ? s.seed : Number(s.seed),
+      randomSeed: s.randomSeed,
       lmSeed: s.lmSeed, lmSeedFollowsDit: s.lmSeedFollowsDit,
-      batchSize: s.batchSize,
+      batchSize: Math.min(s.batchSize, backendState.capabilities[backendState.activeBackendId]?.core.batch.max ?? s.batchSize),
       storkSubsteps: (s.inferMethod === 'stork2' || s.inferMethod === 'stork4') ? s.storkSubsteps : undefined,
       beatStability: s.inferMethod === 'jkass_fast' ? s.beatStability : undefined,
       frequencyDamping: s.inferMethod === 'jkass_fast' ? s.frequencyDamping : undefined,
@@ -853,6 +811,10 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
       lmTemperature: s.lmTemperature, lmCfgScale: s.lmCfgScale,
       lmTopK: s.lmTopK, lmTopP: s.lmTopP, lmNegativePrompt: s.lmNegativePrompt,
       lmRepPenalty: s.lmRepPenalty > 1.0 ? s.lmRepPenalty : undefined,
+      lmMinP: s.lmMinP > 0 ? s.lmMinP : undefined,
+      lmCfgMinP: s.lmCfgMinP > 0 ? s.lmCfgMinP : undefined,
+      lmCfgLogprob: s.lmCfgLogprob || undefined,
+      lmCfgRescale: s.lmCfgRescale > 0 ? s.lmCfgRescale : undefined,
       lmRepWindow: s.lmRepPenalty > 1.0 ? s.lmRepWindow : undefined,
       lmRepMode: s.lmRepPenalty > 1.0 ? s.lmRepMode : undefined,
       lmDryBase: (s.lmRepPenalty > 1.0 && s.lmRepMode === 'dry') ? s.lmDryBase : undefined,
@@ -870,6 +832,8 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
       timbreReference: s.timbreAudioPath
         ? s.timbreAudioPath
         : (s.postProcessingEnabled && s.masteringEnabled && s.timbreReference && s.masteringReference) ? true : undefined,
+      timbreReferenceStrength: (s.timbreAudioPath || (s.postProcessingEnabled && s.masteringEnabled && s.timbreReference && s.masteringReference)) && s.timbreReferenceStrength !== 1
+        ? s.timbreReferenceStrength : undefined,
       dcwEnabled: s.dcwEnabled,
       dcwMode: s.dcwEnabled ? s.dcwMode : undefined,
       // Route the correct scaler to dcw_scaler based on mode:
@@ -902,6 +866,11 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
       natTransitionSmooth: (s.postProcessingEnabled && s.vocalNaturalizerEnabled) ? s.natTransitionSmooth : undefined,
       ppVaeReencode: (s.postProcessingEnabled && s.ppVaeReencode) || undefined,
       ppVaeBlend: (s.postProcessingEnabled && s.ppVaeReencode && s.ppVaeBlend > 0) ? s.ppVaeBlend : undefined,
+      mm3RefinerEnabled: (s.postProcessingEnabled && s.mm3RefinerEnabled) || undefined,
+      mm3RefinerSteps: (s.postProcessingEnabled && s.mm3RefinerEnabled) ? refiner.mm3RefinerSteps : undefined,
+      mm3RefinerWindowSeconds: (s.postProcessingEnabled && s.mm3RefinerEnabled) ? refiner.mm3RefinerWindowSeconds : undefined,
+      mm3RefinerOverlapSeconds: (s.postProcessingEnabled && s.mm3RefinerEnabled) ? refiner.mm3RefinerOverlapSeconds : undefined,
+      mm3RefinerMix: (s.postProcessingEnabled && s.mm3RefinerEnabled) ? refiner.mm3RefinerMix : undefined,
       stableStepOn: (s.postProcessingEnabled && s.stableStepOn) || undefined,
       stableStepStrength: (s.postProcessingEnabled && s.stableStepOn) ? s.stableStepStrength : undefined,
       stableStepBackend: (s.postProcessingEnabled && s.stableStepOn && s.stableStepBackend === 'gguf')

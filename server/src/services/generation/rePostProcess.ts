@@ -27,6 +27,7 @@ import {
 } from '../logger.js';
 import { runOnGpuLane, gpuLaneBusy, gpuLaneDepth } from './gpuLane.js';
 import { runPostProcessingChain, normalizePpParams, type PostProcessParams } from './postProcessing.js';
+import { registerJobsBusyCheck, trackBusy } from '../../dataroot/pointer.js';
 
 export interface RePostProcessJob {
   id: string;
@@ -34,26 +35,29 @@ export interface RePostProcessJob {
   status: 'pending' | 'running' | 'succeeded' | 'failed';
   stage: string;
   error?: string;
+  warnings?: string[];
   /** Set on success — the URL now stored in songs.mastered_audio_url. */
   masteredAudioUrl?: string;
   createdAt: number;
+  /** Set when the job reaches a terminal state; the TTL runs from here. */
+  finishedAt?: number;
 }
 
 const jobs = new Map<string, RePostProcessJob>();
+registerJobsBusyCheck('post-processing', jobs);
 
 /** Songs with a re-run in flight, so a double-click cannot start two. */
 const inFlight = new Set<string>();
 
 // Terminal jobs are only kept long enough for the browser to poll the result.
-const JOB_TTL_MS = 30 * 60 * 1000;
-setInterval(() => {
-  const now = Date.now();
-  for (const [id, job] of jobs) {
-    if ((job.status === 'succeeded' || job.status === 'failed') && now - job.createdAt > JOB_TTL_MS) {
-      jobs.delete(id);
-    }
+export const JOB_TTL_MS = 30 * 60 * 1000;
+/** Drops terminal jobs older than the TTL, counted from when they finished. */
+export function pruneJobs(map: Map<string, RePostProcessJob>, now = Date.now()): void {
+  for (const [id, job] of map) {
+    if (job.finishedAt !== undefined && now - job.finishedAt > JOB_TTL_MS) map.delete(id);
   }
-}, 5 * 60 * 1000).unref();
+}
+setInterval(() => pruneJobs(jobs), 5 * 60 * 1000).unref();
 
 export function getRePostProcessJob(jobId: string): RePostProcessJob | undefined {
   return jobs.get(jobId);
@@ -77,13 +81,15 @@ export function findRePostProcessJobBySong(songId: string): RePostProcessJob | u
  */
 export function requestedPpStages(params: PostProcessParams): string[] {
   const stages: string[] = [];
+  if (params.mm3RefinerEnabled && params.mm3RefinerMix !== 0) stages.push('MM3 refiner');
   if (params.stableStepOn ?? params.stableStep) stages.push('StableStep');
   if (params.ppVaeReencode) stages.push('PP-VAE re-encode');
   if (params.spectralLifterEnabled) stages.push('Spectral Lifter');
   if (params.vocalNaturalizerEnabled && !params.instrumental) stages.push('Vocal Naturalizer');
   if ((params.gainOffsetDb ?? 0) !== 0) stages.push('Gain Offset');
-  if (vstChainActive()) stages.push('VST chain');
-  if (params.masteringEnabled && params.masteringReference) stages.push('Mastering');
+  const albumMaster = params.masterToAlbumLyricsSet !== undefined && params.masterToAlbumLyricsSet !== null;
+  if (!albumMaster && vstChainActive()) stages.push('VST chain');
+  if (params.masteringEnabled && (params.masteringReference || albumMaster)) stages.push('Mastering');
   if (params.lufsEnabled && params.lufsTarget !== undefined) stages.push('Final Normalizer');
   return stages;
 }
@@ -279,7 +285,7 @@ export function startRePostProcess(song: any, params: PostProcessParams): RePost
   const lane = cpuOnly
     ? (fn: () => Promise<void>) => fn()
     : (fn: () => Promise<void>) => runOnGpuLane(fn, { label: 'postprocess:' + jobId });
-  void lane(async () => {
+  void trackBusy('post-processing', lane(async () => {
     job.status = 'running';
     job.stage = 'Starting...';
 
@@ -293,6 +299,13 @@ export function startRePostProcess(song: any, params: PostProcessParams): RePost
     );
 
     const masteredUrl = result.masteredUrls[0] || '';
+    if (result.warnings?.length) job.warnings = result.warnings;
+    if (!masteredUrl && result.warnings?.length) {
+      job.status = 'succeeded';
+      job.stage = result.warnings.join('; ');
+      finishGenerationLog(jobId, 'postprocess');
+      return;
+    }
     if (!masteredUrl) {
       // Every requested stage declined to run — a missing model, or a VST that
       // failed to load. Reporting success here would leave the user wondering
@@ -325,8 +338,9 @@ export function startRePostProcess(song: any, params: PostProcessParams): RePost
     failGenerationLog(jobId, msg, 'postprocess');
     console.error(`[PostProcess] Song ${song.id} failed: ${msg}`);
   }).finally(() => {
+    job.finishedAt = Date.now();
     inFlight.delete(song.id);
-  });
+  }));
 
   return job;
 }

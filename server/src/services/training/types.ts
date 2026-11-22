@@ -9,6 +9,21 @@
 // ─── Core enums ────────────────────────────────────────────────────────────
 export type TagPosition = 'prepend' | 'append' | 'replace';
 
+/** SA3 Medium DoRA-rows. Resume uses the saved recipe and prepared snapshot;
+ * only the total step target may be increased. */
+export interface StartSa3TrainingRequest {
+  adapterName?: string;
+  steps?: number;
+  rank?: number;
+  alpha?: number;
+  learningRate?: number;
+  duration?: number;
+  seed?: number;
+  checkpointEvery?: number;
+  exportEvery?: number;
+  resumeRun?: string;
+}
+
 export type MergePolicy =
   | 'fill_missing'        // default: only write fields currently empty
   | 'overwrite_caption'
@@ -16,8 +31,10 @@ export type MergePolicy =
   | 'overwrite_all';
 
 export type TrainingJobKind =
-  | 'label' | 'enhance-genius' | 'enhance-caption' | 'enhance-yue2-caption' | 'build'
-  | 'preprocess' | 'train-lm' | 'train-dit'
+  | 'label' | 'enhance-genius' | 'enhance-caption' | 'enhance-yue2-caption' | 'normalise-lyrics' | 'build'
+  | 'preprocess' | 'train-lm' | 'train-dit' | 'sa3-train'
+  // HeartMuLa backbone LoRA (contracts/heartmulaTraining.ts); GPU-lane.
+  | 'heartmula-prepare' | 'heartmula-train'
   | 'audition' | 'lm-calibrate' | 'dit-calibrate'
   // MiniMax-Music3 (docs/plans/2026-08-20-mm3-training-server-design.md §2.1).
   // Both are GPU-lane and both stop the engine: an MM3 training step peaks at
@@ -125,6 +142,9 @@ export interface Mm3TrainLmRequest {
   preview?: Mm3PreviewOptions;
   /** Prior preservation. Omitted or `every: 0` = off. */
   regularisation?: Mm3RegularisationOptions;
+  /** 'full' (default) | 'fast' (--weights bf16) | 'fastest' (also --attn
+   *  flash-bf16 under flash). Anything else is a 400. */
+  trainPrecision?: 'full' | 'fast' | 'fastest';
 }
 
 /** Prior preservation: train some steps against the FROZEN BASE MODEL'S OWN
@@ -197,6 +217,11 @@ export interface Mm3PreviewOptions {
   /** Companion to scaleMlp. Left at 1.0 by default: attention is where identity
    *  lives, and turning it down is a different experiment. */
   scaleAttn?: number;
+  /** The checkpoint steps that render, when not all of them: a multiple of
+   *  everySteps pauses only if it is listed, and the final checkpoint renders
+   *  only if the run's last step is listed. Absent = every rung. The minute
+   *  cadence and the baseline ignore it. */
+  rungs?: number[];
 }
 
 /** One rendered preview. The audio is served by
@@ -223,11 +248,21 @@ export interface TrainingPreview {
   bytes: number;
   /** Wall time of the render itself. */
   ms: number;
+  /** Wall time the training pause around this take cost: trainer exit, engine
+   *  restart, render, reload up to the next step. Set on the last take of a
+   *  checkpoint, by a second frame once training has resumed. */
+  pauseMs?: number;
   ts: number;
 }
 
 /** Checkpoint preview controls for the YuE2 joint trainer (plan 27). */
 export interface Yue2JointPreviewOptions {
+  /** Music adapter strength for previews. The sound adapter stays at 1. */
+  arScale?: number;
+  /** The Create panel's YuE2 planner/composer sampler settings and CFG
+   *  (yue2Plan*, yue2Sem*, yue2End*, yue2CfgScale), snapshotted by the UI when
+   *  the run starts or a render is asked for. Absent = engine defaults. */
+  sampler?: Record<string, number | string>;
   enabled: boolean;
   /** Steps between preview pauses; 0 with a KL-rung run = one pause per rung. */
   everySteps: number;
@@ -279,7 +314,7 @@ export type SampleLabelStatus =
   | 'processing'  // currently being labeled
   | 'error';      // last label attempt failed (see `error`)
 
-export type FieldSource = 'sidecar' | 'understand' | 'essentia' | 'genius' | 'llm' | 'tags' | 'filename' | 'user';
+export type FieldSource = 'sidecar' | 'understand' | 'essentia' | 'beat_this' | 'sheetsage' | 'genius' | 'hf-genius' | 'lrclib' | 'flamingo' | 'llm' | 'tags' | 'filename' | 'user';
 
 // ─── Dataset ──────────────────────────────────────────────────────────────
 export interface TrainingDatasetSummary {
@@ -408,7 +443,10 @@ export interface TrainingDatasetDetail extends TrainingDatasetSummary {
 }
 
 // ─── Jobs ─────────────────────────────────────────────────────────────────
+export interface Mm3CoverPrepResult { lyrics?: string; mm3Caption?: string }
+
 export interface TrainingJobSummary {
+  result?: Mm3CoverPrepResult;
   id: string;
   datasetId: string;
   kind: TrainingJobKind;
@@ -450,6 +488,9 @@ export interface TrainingCapabilities {
    * and `missing` says which so the UI can tell the user the right thing.
    */
   moss: { available: boolean; missing: string };
+  /** Music Flamingo: the second local audio model (captions, and the lyric
+   *  transcriber behind LabelOptions.localLyrics). Same probe as `moss`. */
+  flamingo: { available: boolean; missing: string };
   llm: {
     configured: boolean;
     defaultProvider: string;
@@ -492,6 +533,9 @@ export interface TrainingMetricEvent {
   totalSteps?: number;
   loss?: number;
   lr?: number;
+  /** YuE2 joint: raw planner and cursor cross-entropy, absent on frozen steps. */
+  arCe?: number;
+  cursorCe?: number;
   /** YuE2 joint: the planner's KL to base for this step (the kl stop target). */
   arKl?: number;
   /** YuE2 joint: the decoder's flow loss for this step; the only loss once
@@ -499,6 +543,9 @@ export interface TrainingMetricEvent {
   narMse?: number;
   /** YuE2 joint: true on decoder-only steps after the planner froze. */
   plannerFrozen?: boolean;
+  /** YuE2 joint: the `loss` above is the decoder's alone (planner frozen) and
+   *  is not comparable with the composite a planner step reports. */
+  decoderOnly?: boolean;
   /** YuE2 joint, at a checkpoint: the decoder's reconstruction meter and its
    *  drift from base (meters.json). */
   narRecon?: number;
@@ -512,6 +559,8 @@ export interface TrainingMetricEvent {
   trainMs?: number;
   /** eval: how many fixed held-out crops the number averages. */
   crops?: number;
+  /** YuE2 joint, on `eval`: one planner-gate reading (held-out CE). */
+  plannerGate?: { ce: number; best: number; bestStep: number; stale: number; patience: number; armed: boolean; epoch: number; items: number };
   etaMs?: number;
   ms?: number;
   best?: boolean;
@@ -644,8 +693,18 @@ export interface UnderstandOverrides {
 export interface LabelOptions {
   sampleIds?: string[];
   scope?: 'all' | 'unlabeled';
-  useEssentia?: boolean;   // default true  — local BPM/key
-  useGenius?: boolean;     // default false — canonical lyrics (needs token)
+  useEssentia?: boolean;   // default true  — local BPM/key (the analysis pass, whatever its sources)
+  essentiaTempo?: { minTempo?: number; maxTempo?: number };
+  /** Where BPM comes from; the other source is the fallback. Default beat_this (HOTSTEP-730). */
+  tempoSource?: 'beat_this' | 'essentia';
+  /** Where key comes from; sheetsage also saves the lead sheet beside the audio. Default sheetsage. */
+  keySource?: 'sheetsage' | 'essentia';
+  useGenius?: boolean;     // default false — Genius lyrics (needs token; scraper, fragile)
+  /** Transcribe lyrics locally with Music Flamingo for every target that still has
+   *  none after the Genius step (or all of them, without Genius); under an
+   *  overwrite merge policy, existing lyrics are re-transcribed too.
+   *  Section-tagged. Default ON when Music Flamingo is installed. */
+  localLyrics?: boolean;
   useCaption?: boolean;    // default false — LLM caption+genre (audio-grounded on gemini)
   useUnderstand?: boolean; // default false — LEGACY /understand path (2026-07-27 pivot)
   mergePolicy?: MergePolicy;
@@ -659,6 +718,13 @@ export interface LabelOptions {
    *  labelling. Set by the bulk pipeline, for which an already-labelled dataset
    *  is a completed stage rather than a failure. */
   allowEmpty?: boolean;
+}
+
+export interface NormaliseLyricsOptions {
+  sampleIds?: string[];
+  /** Untagged lyrics: recover sections from the audio (Music Flamingo transcript,
+   *  aligned word by word; the existing words are kept). Needs the GPU. */
+  retag?: boolean;
 }
 
 export interface GeniusOptions {
@@ -864,7 +930,7 @@ export interface TrainLmOptions {
   /** Micro-batch size 1..8, or 'auto' (largest of {1,2,4} that fits without
    *  dropping a song). >1 forces low-VRAM mode. */
   batch?: number | 'auto';           // default 1
-  /** MUL_MAT activation-gradient formulation (engine/patches/mm-backward.patch).
+  /** MUL_MAT activation-gradient formulation (HOT-ggml mm-backward).
    *  'outprod' is upstream ggml — out_prod(W, transpose(grad)) — which ggml-cuda
    *  implements F32-only, forcing an F32 weight and dragging the forward mul_mat
    *  onto TF32 too. 'mm' emits mul_mat(cont(transpose(W)), grad) instead:
@@ -1004,7 +1070,7 @@ export interface TrainDitOptions {
   hira?: boolean;
   /** LoHa (LyCORIS): two LoRA pairs, Hadamard-combined. LoRA type only; not with dora/hira. */
   loha?: boolean;
-  /** PiSSA init: A/B start on the weight's principal directions; exported as a rank-2r LoRA. Plain LoRA only; not resumable. */
+  /** PiSSA init: A/B start on the weight's principal directions; exported as a rank-2r LoRA. Plain LoRA only. */
   pissa?: boolean;
   /** HRA: orthogonal fine-tuning by `rank` Householder reflections (even); exported as an exact rank-r LoRA. Plain LoRA slot only. */
   hra?: boolean;
@@ -1086,7 +1152,7 @@ export interface TrainDitOptions {
    *  The bf16 half needs the CUDA backend either way; on CPU/Vulkan the engine
    *  warns and falls back to 'f32' itself (dit-train-run.h). */
   mirror?: 'f32' | 'bf16' | 'bf16-f32';   // server default 'bf16'; the UI sends 'bf16-f32'
-  /** MUL_MAT activation-gradient formulation (engine/patches/mm-backward.patch).
+  /** MUL_MAT activation-gradient formulation (HOT-ggml mm-backward).
    *  'outprod' is upstream ggml — out_prod(W, transpose(grad)) — which ggml-cuda
    *  implements F32-only, forcing an F32 weight and dragging the forward mul_mat
    *  onto TF32 too. 'mm' emits mul_mat(cont(transpose(W)), grad) instead:
@@ -1343,6 +1409,7 @@ export interface SampleAuditionResponse {
 export type LyricStudioFieldSource = 'tags' | 'default' | 'filename' | 'folder' | 'dataset-name';
 
 export interface LyricStudioExportSong {
+  instrumental: boolean;
   sampleId: string;
   title: string;
   album: string;              // per-song album (own tag first, set album else)
@@ -1354,6 +1421,7 @@ export interface LyricStudioExportSong {
 export type LyricStudioAdapterHit = TrainingAdapterHit;
 
 export interface LyricStudioExportPreview {
+  mm3Adapter: string | null;
   artist: string;             // detected, pre-fills the override field
   album: string;
   artistSource: LyricStudioFieldSource;
@@ -1442,8 +1510,13 @@ export interface PipelineLabelOptions {
    *  default scope finds zero targets and the stage silently no-ops. */
   scope?: 'all' | 'unlabeled';
   useEssentia?: boolean;
+  tempoSource?: LabelOptions['tempoSource'];
+  keySource?: LabelOptions['keySource'];
+  essentiaTempo?: LabelOptions['essentiaTempo'];
   useGenius?: boolean;
+  localLyrics?: boolean;
   useCaption?: boolean;
+  caption?: { provider?: string; model?: string };
   mergePolicy?: MergePolicy;
 }
 

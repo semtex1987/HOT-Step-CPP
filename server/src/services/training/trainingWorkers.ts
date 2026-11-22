@@ -5,14 +5,17 @@
 // dataset here, pushes its files to the worker under the same dataset id and
 // slug, and queues it on the worker's own YuE2 batch. Every path the pipeline
 // passes to ace-train, the engine and the run catalogue stays local to the
-// machine that trains; nothing is path-mapped. The Training Studio reaches the
-// worker through proxyToWorker, so its batches, ladders, previews and rung
-// scores are the worker's. pullLinked brings each linked AR/NAR pair back and
-// points this machine's Lyric Studio presets at it.
-
+// machine that trains; nothing is path-mapped.
+//
+// The worker only trains and renders previews. Everything else — review,
+// scoring, blind labels, linking — runs on this machine against its own index
+// (ui/src/services/trainingApi.ts's LOCAL_BASE): yue2Mirror.ts copies each
+// worker run here as its checkpoints and previews land, after which it is an
+// ordinary local run tagged `origin`. pullLinked brings back a pair a ladder
+// finish linked on the worker itself.
 import fs from 'fs';
 import path from 'path';
-import { timingSafeEqual } from 'crypto';
+import { timingSafeEqual, createHash } from 'crypto';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import type { NextFunction, Request, Response } from 'express';
@@ -21,14 +24,19 @@ import * as repo from './datasetsRepo.js';
 import * as queue from './labelingQueue.js';
 import { isInside, labelsDir, slugify, trainingBaseDir } from './paths.js';
 import { detailFor, syncCounters } from './datasetDetail.js';
-import { readYue2Linked, refreshYue2PresetsForJointCheckpoint } from './lyricStudioExport.js';
+import { readYue2Linked, refreshYue2PresetsForJointCheckpoint, type Yue2LinkedPair } from './lyricStudioExport.js';
+import { getAllPresets } from '../../db/lireekDb.js';
 import { latestGenerationLyrics, PUSHED_PREVIEW_LYRICS } from './yue2JointTrainRunner.js';
 import { samplesMissingYue2Caption } from './yue2CaptionJob.js';
+import { countMm3Captions } from './mm3Train.js';
+import { mm3AdapterRoot, readMm3RunManifest } from './mm3Runs.js';
 import type { TrainingDatasetRow } from './types.js';
-import { getYue2AlbumScore, importYue2RungScores, listYue2RungScores, scoreYue2Album, scoreYue2Rung, type Yue2RungScore } from './yue2RungScores.js';
-import { jointRunForAdapter, type Yue2AitkRunRecord } from './yue2AitkRuns.js';
-import type { Yue2JointPreviewRecord } from './yue2JointPreview.js';
+import { deleteYue2AitkRun, jointRunForAdapter, listAllYue2AitkRuns, yue2RunFinished, type Yue2AitkRunRecord } from './yue2AitkRuns.js';
+import { listYue2JointPreviews, resolveYue2JointPreview, type Yue2JointPreviewRecord } from './yue2JointPreview.js';
 import { listYue2TrainLogs, noteYue2TrainLog, trainLogArchiveDir } from './datasetProfile.js';
+import { classifyCommit, currentCommit } from './workerUpdate.js';
+import { hasActiveBatch } from './yue2BatchRunner.js';
+import { gpuLaneBusy, gpuLaneDepth } from '../generation/gpuLane.js';
 
 export const TOKEN_HEADER = 'x-hotstep-worker-token';
 const LABELS_PREFIX = '__labels/';
@@ -80,12 +88,19 @@ function tokenMatches(given: string | undefined, expected: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+/** Loopback socket, and every hop the dev proxy (Vite, `xfwd`) forwarded
+ *  for is loopback too: a LAN browser on :3000 reaches us over loopback. */
+function isLocal(req: Request): boolean {
+  const hops = req.get('x-forwarded-for')?.split(',').map(h => h.trim()) ?? [];
+  return [req.socket.remoteAddress ?? '', ...hops].every(a => LOOPBACK.has(a));
+}
+
 /** WORKER_TOKEN set: API calls from other machines must carry it. The
  *  worker's own batch runner calls itself over loopback, as does a browser
  *  on the worker itself. */
 export function workerTokenGate(req: Request, res: Response, next: NextFunction): void {
   const token = config.workers.acceptToken;
-  if (!token || LOOPBACK.has(req.socket.remoteAddress ?? '') || tokenMatches(req.get(TOKEN_HEADER), token)) { next(); return; }
+  if (!token || isLocal(req) || tokenMatches(req.get(TOKEN_HEADER), token)) { next(); return; }
   res.status(401).json({ error: 'This HOT-Step is a training worker: the request needs its WORKER_TOKEN' });
 }
 
@@ -179,6 +194,202 @@ export function workerAdapterFile(rel: string): string {
   return abs;
 }
 
+// The mirror (yue2Mirror.ts on the controller) copies each run down here file
+// by file as it lands: the manifest says what exists, the file route serves
+// one entry of it, the delete route drops the worker's copy once mirrored.
+
+export interface MirrorFile { rel: string; size: number; mtimeMs: number }
+export interface MirrorRun {
+  jobId: string; datasetId: string; datasetSlug: string;
+  /** Basename of the run's output folder on the worker. */
+  folder: string;
+  status: Yue2AitkRunRecord['status'];
+  createdAt: number; updatedAt: number;
+  options: Record<string, unknown>; blindLabels?: Record<string, string>;
+  /** A preview of this run is still rendering on the worker right now. */
+  previewsBusy: boolean;
+  /** Forward-slash paths relative to the run folder. */
+  files: MirrorFile[];
+  previews: Yue2JointPreviewRecord[];
+}
+
+/** What the controller needs of a run: its loss logs, style norms, every
+ *  complete checkpoint's weights and meters, and every rendered preview. Never
+ *  optimizer.resume or adapter.safetensors: nothing on the controller reads
+ *  them. ace-train writes a checkpoint into a temp folder and renames it into
+ *  place (yue2-aitk-runtime.cpp, save_checkpoint), so a checkpoint folder
+ *  holding both weight files is complete. */
+function mirrorFiles(run: Yue2AitkRunRecord, previews: Yue2JointPreviewRecord[]): MirrorFile[] {
+  const out: MirrorFile[] = [];
+  const add = (abs: string) => {
+    try {
+      const st = fs.statSync(abs);
+      if (st.isFile()) out.push({ rel: path.relative(run.output, abs).split(path.sep).join('/'), size: st.size, mtimeMs: Math.round(st.mtimeMs) });
+    } catch { /* not there (yet) */ }
+  };
+  for (const log of listYue2TrainLogs(run.output)) add(log.file);
+  add(path.join(run.output, 'style-norms.json'));
+  for (const c of run.checkpoints) {
+    if (!c.arPath || !c.narPath) continue;
+    for (const file of [c.arPath, c.narPath, path.join(c.dir, 'meters.json')]) add(file);
+  }
+  for (const p of previews) {
+    const wav = p.status === 'done' && p.file ? resolveYue2JointPreview(run.output, p.file) : null;
+    if (!wav) continue;
+    add(wav);
+    add(wav.replace(/\.wav$/i, '.score.abc'));
+  }
+  return out;
+}
+
+/** Every run still in play on this worker. A run already finished here (a
+ *  `finished` marker, or a NAR-further run under refined/) is left out: the
+ *  controller would land it as an ordinary unfinished ladder, which its next
+ *  cleanup sweeps away, and the worker would drop its own copy. Such a pair
+ *  reaches the controller through pullLinked instead. */
+export function workerMirrorManifest(): MirrorRun[] {
+  return listAllYue2AitkRuns().filter(run => !yue2RunFinished(run.output)).map(run => {
+    // Previews render inside the run's training job or on the GPU lane. A
+    // 'rendering' record with neither alive was cut off by a restart or crash
+    // and will never finish: report it failed, so it neither shows as
+    // rendering forever on the controller nor keeps the run from retiring.
+    const live = !!queue.activeJobForDataset(run.datasetId) || gpuLaneBusy() || gpuLaneDepth() > 0;
+    const previews = listYue2JointPreviews(run.output).map(p => p.status === 'rendering' && !live
+      ? { ...p, status: 'failed' as const, error: p.error ?? 'Render interrupted on the worker' } : p);
+    return {
+      jobId: run.jobId, datasetId: run.datasetId, datasetSlug: run.datasetSlug, folder: path.basename(run.output),
+      status: run.status, createdAt: run.createdAt, updatedAt: run.updatedAt, options: run.options, blindLabels: run.blindLabels,
+      previewsBusy: previews.some(p => p.status === 'rendering'), files: mirrorFiles(run, previews), previews,
+    };
+  });
+}
+
+const mirrorHashes = new Map<string, string>();
+
+/** sha256 of the first `size` bytes, streamed so a large file never blocks
+ *  the event loop, and cached per file state: hashed once per worker process. A log
+ *  still growing is served (and hashed) only up to the size it had when asked. */
+async function mirrorHash(abs: string, size: number, mtimeMs: number): Promise<string> {
+  const key = `${abs}|${size}|${mtimeMs}`;
+  const known = mirrorHashes.get(key);
+  if (known) return known;
+  const hash = createHash('sha256');
+  if (size > 0) for await (const chunk of fs.createReadStream(abs, { start: 0, end: size - 1 })) hash.update(chunk as Buffer);
+  const hex = hash.digest('hex');
+  mirrorHashes.set(key, hex);
+  return hex;
+}
+
+/** One manifest entry of one run, re-derived from the worker's own index:
+ *  `rel` is matched against the list, never joined onto a path. */
+export async function workerMirrorFile(jobId: string, rel: string): Promise<{ abs: string; size: number; mtimeMs: number; sha256: string }> {
+  const run = listAllYue2AitkRuns().find(r => r.jobId === jobId);
+  if (!run) throw Object.assign(new Error('Run not found'), { status: 404 });
+  const entry = mirrorFiles(run, listYue2JointPreviews(run.output)).find(f => f.rel === rel);
+  if (!entry) throw Object.assign(new Error('Not a mirrored file of this run'), { status: 404 });
+  return servedFile(path.join(run.output, ...entry.rel.split('/')));
+}
+
+async function servedFile(abs: string): Promise<{ abs: string; size: number; mtimeMs: number; sha256: string }> {
+  const st = fs.statSync(abs);
+  const mtimeMs = Math.round(st.mtimeMs);
+  return { abs, size: st.size, mtimeMs, sha256: await mirrorHash(abs, st.size, mtimeMs) };
+}
+
+// MM3 runs are self-describing folders under mm3-lm-adapters/<run> (their
+// hotstep-run.json names the dataset), so the controller lands each one as
+// is. Only runs of datasets pushed here are offered. The worker keeps its copy.
+
+export interface Mm3MirrorRun { run: string; datasetId: string; live: boolean; files: MirrorFile[] }
+
+const MM3_CKPT = /^ckpt-\d+$/;
+const MM3_FILE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/** The manifest, logs, every finished checkpoint and every preview. Never
+ *  resume-state.*: the optimizer state is gigabytes and resuming stays here.
+ *  The engine writes ckpt-N/ in place and its weights' .json sidecar last,
+ *  so a checkpoint is offered once that sidecar exists. */
+function mm3MirrorFiles(dir: string): MirrorFile[] {
+  const out: MirrorFile[] = [];
+  const add = (rel: string) => {
+    try {
+      const st = fs.statSync(path.join(dir, ...rel.split('/')));
+      if (st.isFile()) out.push({ rel, size: st.size, mtimeMs: Math.round(st.mtimeMs) });
+    } catch { /* not there (yet) */ }
+  };
+  const names = (sub: string) => { try { return fs.readdirSync(path.join(dir, sub)).filter(n => MM3_FILE.test(n)); } catch { return []; } };
+  for (const f of ['hotstep-run.json', 'train-log.jsonl', 'train-console.log']) add(f);
+  for (const ck of names('').filter(n => MM3_CKPT.test(n))) {
+    const files = names(ck);
+    if (files.some(n => n === 'adapter_model.safetensors.json' || n === 'lokr_weights.safetensors.json')) for (const n of files) add(`${ck}/${n}`);
+  }
+  for (const n of names('previews')) if (/\.(?:wav|json)$/i.test(n)) add(`previews/${n}`);
+  return out;
+}
+
+function pushedMm3RunDir(run: string): { dir: string; datasetId: string } | null {
+  if (!MM3_FILE.test(run)) return null;
+  const dir = path.join(mm3AdapterRoot(), run);
+  const datasetId = readMm3RunManifest(dir)?.datasetId;
+  const ds = datasetId ? repo.getDataset(datasetId) : undefined;
+  return ds && isInside(workerDatasetsDir(), ds.sourceDir) ? { dir, datasetId: ds.id } : null;
+}
+
+export function workerMm3MirrorManifest(): Mm3MirrorRun[] {
+  let runs: string[] = [];
+  try { runs = fs.readdirSync(mm3AdapterRoot(), { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name); } catch { /* none yet */ }
+  const lane = gpuLaneBusy() || gpuLaneDepth() > 0;
+  return runs.flatMap(run => {
+    const found = pushedMm3RunDir(run);
+    // Live: training, or a preview may still be rendering into it.
+    return found ? [{ run, datasetId: found.datasetId, live: lane || !!queue.activeJobForDataset(found.datasetId), files: mm3MirrorFiles(found.dir) }] : [];
+  });
+}
+
+/** One manifest entry of one MM3 run; `rel` is matched against the list. */
+export async function workerMm3MirrorFile(run: string, rel: string): Promise<{ abs: string; size: number; mtimeMs: number; sha256: string }> {
+  const found = pushedMm3RunDir(run);
+  if (!found) throw Object.assign(new Error('Run not found'), { status: 404 });
+  if (!mm3MirrorFiles(found.dir).some(f => f.rel === rel)) throw Object.assign(new Error('Not a mirrored file of this run'), { status: 404 });
+  return servedFile(path.join(found.dir, ...rel.split('/')));
+}
+
+/** A run that just ended may be about to seed a chained stage: a batch's
+ *  refine stage, or the training runner's automatic refinement (posted 1.5 s
+ *  after the job ends). Both resume from its optimizer.resume. */
+const CHAIN_GRACE_MS = 2 * 60_000;
+
+/** Drop a run's folder and index entry on this worker once the controller
+ *  has mirrored it (or discarded it). Refuses while the run is still
+ *  training, while a batch is active or the run ended moments ago (the next
+ *  chained stage may resume from it), or while any other job for its dataset
+ *  is queued or running —
+ *  a NAR follow-up or GPU preview job can read this run's checkpoint/output
+ *  while the run record itself already shows 'done'; dataset-scoped because
+ *  the reading job's own record rarely points back at this folder. Also
+ *  refuses a run whose `output` resolves outside the worker's own ladder
+ *  tree, guarding against a corrupted index entry. */
+export function deleteWorkerMirrorRun(jobId: string): void {
+  const run = listAllYue2AitkRuns().find(r => r.jobId === jobId);
+  if (!run) throw Object.assign(new Error('Run not found'), { status: 404 });
+  if (run.status === 'running') throw Object.assign(new Error('Run is still training'), { status: 409 });
+  if (hasActiveBatch() || Date.now() - run.updatedAt < CHAIN_GRACE_MS) throw Object.assign(new Error('A chained training stage may still resume from this run'), { status: 409 });
+  if (queue.activeJobForDataset(run.datasetId)) throw Object.assign(new Error('A job is running for this dataset on the worker'), { status: 409 });
+  // A manual preview render (training.ts's yue2-joint-previews/render) runs on
+  // the GPU lane directly, not through the labeling queue, so
+  // activeJobForDataset above never sees it. The lane has no per-dataset
+  // tag, so any current or queued reader blocks any delete.
+  if (gpuLaneBusy() || gpuLaneDepth() > 0) throw Object.assign(new Error('The GPU is busy rendering on this worker'), { status: 409 });
+  const ladderRoot = path.resolve(path.join(config.aceServer.adapters, 'yue2-joint-adapters'));
+  const output = path.resolve(run.output);
+  // Strict descendant only — isInside treats the root itself as "inside", which
+  // would let a corrupted record whose output IS the root delete every ladder.
+  if (output === ladderRoot || !isInside(ladderRoot, output)) {
+    throw Object.assign(new Error(`Refusing to delete outside the joint adapters folder: ${output}`), { status: 400 });
+  }
+  deleteYue2AitkRun(jobId);
+}
+
 // ── Controller side ─────────────────────────────────────────────────────────
 
 export interface WorkerInfo { name: string; url: string }
@@ -197,13 +408,13 @@ export function listWorkers(): WorkerInfo[] {
 
 export const getWorker = (name: string) => listWorkers().find(w => w.name === name);
 
-function workerFetch(w: WorkerInfo, pathAndQuery: string, init: RequestInit & { duplex?: 'half' } = {}): Promise<globalThis.Response> {
+export function workerFetch(w: WorkerInfo, pathAndQuery: string, init: RequestInit & { duplex?: 'half' } = {}): Promise<globalThis.Response> {
   const headers = new Headers(init.headers);
   if (config.workers.token) headers.set(TOKEN_HEADER, config.workers.token);
   return fetch(`${w.url}${pathAndQuery}`, { ...init, headers });
 }
 
-async function workerJson<T>(w: WorkerInfo, pathAndQuery: string, init?: RequestInit): Promise<T> {
+export async function workerJson<T>(w: WorkerInfo, pathAndQuery: string, init?: RequestInit): Promise<T> {
   const r = await workerFetch(w, pathAndQuery, init);
   const body = await r.json().catch(() => ({})) as T & { error?: string };
   if (!r.ok) throw Object.assign(new Error(`${w.name}: ${body.error || `HTTP ${r.status}`}`), { status: r.status });
@@ -212,11 +423,18 @@ async function workerJson<T>(w: WorkerInfo, pathAndQuery: string, init?: Request
 
 const jsonInit = (method: string, body: unknown): RequestInit => ({ method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 
-export async function workerStatus(w: WorkerInfo): Promise<{ name: string; url: string; online: boolean; version?: string; versionMatch?: boolean; engine?: string; error?: string }> {
+export async function workerStatus(w: WorkerInfo): Promise<{ name: string; url: string; online: boolean; version?: string; versionMatch?: boolean; engine?: string; error?: string; commit?: string; dirty?: boolean; relation?: string; behind?: number; engineVersion?: string; engineBuiltAt?: string | null; gpu?: { memoryUsedMiB: number; utilization: number } | null; job?: { kind: string; dataset: string; done: number; total: number; status: string } | null; idle?: boolean }> {
   try {
-    const h = await workerJson<{ version?: string; aceServer?: { status?: string } }>(w, '/api/health', { signal: AbortSignal.timeout(4000) });
-    return { name: w.name, url: w.url, online: true, version: h.version, versionMatch: h.version === APP_VERSION, engine: h.aceServer?.status };
+    const h = await workerJson<{ version?: string; aceServer?: { status?: string; version?: string }; commit?: string; dirty?: boolean; engineBuiltAt?: string | null; gpu?: { memoryUsedMiB: number; utilization: number } | null; job?: { kind: string; dataset: string; done: number; total: number; status: string } | null; idle?: boolean }>(w, '/api/training/worker/status', { signal: AbortSignal.timeout(6000) });
+    const relation = h.commit ? classifyCommit(h.commit, currentCommit()) : undefined;
+    return { name: w.name, url: w.url, online: true, version: h.version, versionMatch: h.version === APP_VERSION, engine: h.aceServer?.status, engineVersion: h.aceServer?.version, engineBuiltAt: h.engineBuiltAt, commit: h.commit, dirty: h.dirty, relation: relation?.relation, behind: relation?.commits, gpu: h.gpu, job: h.job, idle: h.idle };
   } catch (err: any) {
+    if (err?.status === 404) {
+      try {
+        const old = await workerJson<{ version?: string; aceServer?: { status?: string; version?: string } }>(w, '/api/health', { signal: AbortSignal.timeout(4000) });
+        return { name: w.name, url: w.url, online: true, version: old.version, versionMatch: old.version === APP_VERSION, engine: old.aceServer?.status, engineVersion: old.aceServer?.version, error: 'Worker update API unavailable; this worker needs a one-time bootstrap' };
+      } catch { /* report the original status failure below */ }
+    }
     return { name: w.name, url: w.url, online: false, error: err?.cause?.code || err?.message || String(err) };
   }
 }
@@ -250,11 +468,14 @@ export async function pushDataset(w: WorkerInfo, ds: TrainingDatasetRow): Promis
 
 // Dispatch: caption here → push → queue on the worker's batch, per dataset,
 // so the worker starts training the first while the rest are still captioning.
+// MM3 skips the captioning: its `.mm3.txt` captions are made in the Enhance
+// panel beforehand and travel with the audio.
 
+export type DispatchFamily = 'yue2' | 'mm3';
 export type DispatchItemStatus = 'pending' | 'captioning' | 'pushing' | 'queued' | 'failed';
 export interface DispatchItem { datasetId: string; name: string; status: DispatchItemStatus; error: string | null; sent?: number; bytes?: number }
-export interface DispatchState { worker: string; batchId: string | null; items: DispatchItem[]; running: boolean; startedAt: number }
-export interface DispatchInput { datasetIds: string[]; lyricTiming: boolean; clearCache?: boolean; recipe: Record<string, unknown> }
+export interface DispatchState { worker: string; family: DispatchFamily; batchId: string | null; items: DispatchItem[]; running: boolean; startedAt: number }
+export interface DispatchInput { family?: DispatchFamily; datasetIds: string[]; lyricTiming: boolean; clearCache?: boolean; recipe: Record<string, unknown> }
 
 // ponytail: in memory; a restart mid-dispatch loses the queue line (not the
 // worker's batch) and the user dispatches the rest again, which re-sends nothing.
@@ -278,12 +499,15 @@ export function startDispatch(w: WorkerInfo, input: DispatchInput): DispatchStat
     items.push({ datasetId: id, name: ds.name || ds.slug, status: 'pending', error: null });
   }
   if (!items.length) return { error: 'Select at least one dataset' };
+  const family = input.family ?? 'yue2';
   const live = dispatches.get(w.name);
   if (live?.running) {
+    // Joined items take the live dispatch's recipe and batch, so a family mix would train with the wrong one.
+    if (live.family !== family) return { error: `A ${familyName(live.family)} dispatch to ${w.name} is still sending; start this one when it finishes` };
     for (const item of items) if (!live.items.some(i => i.datasetId === item.datasetId && i.status !== 'failed')) live.items.push(item);
     return getDispatch(w.name)!;
   }
-  const state = { worker: w.name, batchId: null, items, running: true, startedAt: Date.now(), input };
+  const state = { worker: w.name, family, batchId: null, items, running: true, startedAt: Date.now(), input };
   dispatches.set(w.name, state);
   void runDispatch(w, state);
   return getDispatch(w.name)!;
@@ -296,7 +520,8 @@ async function runDispatch(w: WorkerInfo, state: DispatchState & { input: Dispat
     try {
       const ds = repo.getDataset(item.datasetId);
       if (!ds) throw new Error('Dataset not found');
-      if (state.input.recipe.autoCaption) { item.status = 'captioning'; await captionHere(ds, state.input.recipe.autoCaption as { provider?: string; model?: string }); }
+      if (state.family === 'mm3') checkMm3Sendable(ds);
+      else if (state.input.recipe.autoCaption) { item.status = 'captioning'; await captionHere(ds, state.input.recipe.autoCaption as { provider?: string; model?: string }); }
       item.status = 'pushing';
       const pushed = await pushDataset(w, ds);
       item.sent = pushed.sent; item.bytes = pushed.bytes;
@@ -327,6 +552,20 @@ async function captionHere(ds: TrainingDatasetRow, want: { provider?: string; mo
   if (left) throw new Error(`${left} track(s) still have no YuE2 caption after ${CAPTION_ATTEMPTS} Gemini passes; not sent to train on the long ACE captions`);
 }
 
+const familyName = (f: string | undefined) => f === 'mm3' ? 'MiniMax-Music3' : f === 'heartmula' ? 'HeartMuLa' : 'YuE2';
+
+/** What the worker's MM3 stages refuse, checked before any audio crosses the
+ *  network: a built manifest at the dataset folder's dataset.json (the push
+ *  sends that folder, nothing outside it) and at least one `.mm3.txt` caption. */
+function checkMm3Sendable(ds: TrainingDatasetRow): void {
+  const manifest = ds.datasetJsonPath;
+  if (!ds.builtAt || !manifest || !fs.existsSync(manifest)) throw new Error('Build the dataset first');
+  // upsertPushedDataset adopts exactly <folder>/dataset.json on the worker.
+  if (path.resolve(manifest) !== path.resolve(ds.sourceDir, 'dataset.json')) throw new Error(`Its manifest is not the dataset folder's dataset.json, so the worker would not find it: ${manifest}`);
+  const c = countMm3Captions(manifest, ds.sourceDir);
+  if (c.total > 0 && c.captioned === 0) throw new Error(`None of its ${c.total} tracks has a MiniMax-Music3 caption; make them in the Enhance panel first`);
+}
+
 async function queueOnWorker(w: WorkerInfo, state: DispatchState & { input: DispatchInput }, datasetId: string): Promise<void> {
   if (state.batchId) {
     const r = await workerFetch(w, `/api/training/yue2-batch/${encodeURIComponent(state.batchId)}/items`, jsonInit('POST', { datasetIds: [datasetId] }));
@@ -334,15 +573,45 @@ async function queueOnWorker(w: WorkerInfo, state: DispatchState & { input: Disp
     // 409: that batch finished before this dataset was ready; start another.
   }
   const { lyricTiming, clearCache, recipe } = state.input;
-  const start = await workerFetch(w, '/api/training/yue2-batch', jsonInit('POST', { datasetIds: [datasetId], lyricTiming, clearCache, recipe: { ...recipe, autoCaption: false } }));
+  const start = state.family === 'mm3'
+    ? await workerFetch(w, '/api/training/mm3-batch', jsonInit('POST', { datasetIds: [datasetId], clearCache, recipe }))
+    : await workerFetch(w, '/api/training/yue2-batch', jsonInit('POST', { datasetIds: [datasetId], lyricTiming, clearCache, recipe: { ...recipe, autoCaption: false } }));
   if (start.ok) { state.batchId = ((await start.json()) as { batch: { id: string } }).batch.id; return; }
   if (start.status !== 409) throw new Error(`${w.name}: ${((await start.json().catch(() => ({}))) as { error?: string }).error || `HTTP ${start.status}`}`);
-  // The worker is already running a batch someone else started: join it.
-  const { batches } = await workerJson<{ batches: Array<{ id: string; status: string }> }>(w, '/api/training/yue2-batch');
+  // The worker is already running a batch someone else started: join it, if it trains the same family.
+  const { batches } = await workerJson<{ batches: Array<{ id: string; status: string; family?: string }> }>(w, '/api/training/yue2-batch');
   const active = batches.find(b => b.status === 'running' || b.status === 'paused');
   if (!active) throw new Error(`${w.name}: batch start refused and no active batch to join`);
+  if ((active.family ?? 'yue2') !== state.family) throw new Error(`${w.name} is running a ${familyName(active.family)} batch; send this once it finishes`);
   await workerJson(w, `/api/training/yue2-batch/${encodeURIComponent(active.id)}/items`, jsonInit('POST', { datasetIds: [datasetId] }));
   state.batchId = active.id;
+}
+
+/** A pull taken before the rung pick brings the worker's provisional link
+ *  (the last rung); the pull after the pick brings the chosen rung into the
+ *  same run folder. Drop the old pair so the folder keeps only the linked
+ *  checkpoint, but only when the worker linked the new pair after this
+ *  machine linked the old one (a later local pick is never undone), the old
+ *  pair is inside the adapters root and in the new pair's own run folder,
+ *  and no link or album preset still names it. */
+function dropSupersededPull(root: string, old: Yue2LinkedPair | undefined, newAr: string, newAt: string): void {
+  if (!old?.arPath || !old.narPath || !(Date.parse(newAt) > Date.parse(old.at))) return;
+  const id = (p: string) => path.resolve(p).toLowerCase();
+  const oldDir = path.dirname(old.arPath);
+  if (id(path.dirname(old.narPath)) !== id(oldDir) || id(oldDir) === id(path.dirname(newAr))) return;
+  const runOf = (p: string) => path.relative(root, p).split(/[\\/]/)[0].toLowerCase();
+  if (!isInside(root, old.arPath) || !isInside(root, old.narPath) || !runOf(newAr) || runOf(old.arPath) !== runOf(newAr)) return;
+  const named = new Set([
+    ...Object.values(readYue2Linked()).flatMap(p => [p.arPath, p.narPath]),
+    ...getAllPresets().flatMap(p => [p.yue2_ar_adapter_path, p.yue2_nar_adapter_path]),
+  ].filter((p): p is string => typeof p === 'string' && !!p).map(id));
+  if (named.has(id(old.arPath)) || named.has(id(old.narPath))) return;
+  for (const f of [old.arPath, old.narPath]) fs.rmSync(f, { force: true });
+  // Empty checkpoint and segment folders go too; anything else stops it.
+  const runDir = id(path.join(root, runOf(newAr)));
+  for (let d = oldDir; id(d) !== runDir && isInside(root, d); d = path.dirname(d)) {
+    try { fs.rmdirSync(d); } catch { break; }
+  }
 }
 
 /** Fetch every linked pair whose dataset exists here and link it to this
@@ -368,7 +637,11 @@ export async function pullLinked(w: WorkerInfo): Promise<Array<{ slug: string; s
       fs.renameSync(`${dest}.part`, dest);
       bytes += f.size;
     }
-    refreshYue2PresetsForJointCheckpoint(ds, local[0], local[1]);
+    const before = readYue2Linked()[ds.slug.toLowerCase()];
+    if (refreshYue2PresetsForJointCheckpoint(ds, local[0], local[1]).linked) {
+      try { dropSupersededPull(root, before, local[0], pair.at); }
+      catch (err: any) { console.warn(`[Training] ${w.name} pull ${ds.slug}: could not remove the superseded pair: ${err?.message || err}`); }
+    }
     bytes += await pullLinkedLogs(w, ds.slug, pair);
     out.push({ slug: pair.slug, status: bytes ? 'fetched' : 'current', bytes });
   }
@@ -420,10 +693,10 @@ export async function proxyToWorker(req: Request, res: Response): Promise<void> 
   const w = getWorker(req.params.name as string);
   if (!w) { res.status(404).json({ error: `No training worker named ${req.params.name}` }); return; }
   if (!req.url.startsWith('/training/')) { res.status(403).json({ error: 'Only training routes are forwarded to a worker' }); return; }
-  const score = /^\/training\/datasets\/([^/?]+)\/(yue2-rung-scores|yue2-album-score)(?:\?|$)/.exec(req.url);
-  if (score && repo.getDataset(decodeURIComponent(score[1]))) {
-    try { await scoreHere(w, req, res, decodeURIComponent(score[1]), score[2] as 'yue2-rung-scores' | 'yue2-album-score'); }
-    catch (err: any) { if (!res.headersSent) res.status(err?.status ?? 400).json({ error: err?.message || String(err) }); }
+  // An operation names its worker in its body and is accepted here; it never
+  // travels through "Train on" (contracts/trainingOperation.ts).
+  if (/^\/training\/ops(\/|\?|$)/.test(req.url)) {
+    res.status(403).json({ error: 'Training operations go to this machine with an explicit worker, not through the worker proxy' });
     return;
   }
   const ac = new AbortController();
@@ -455,59 +728,3 @@ export async function proxyToWorker(req: Request, res: Response): Promise<void> 
   Readable.fromWeb(r.body as any).on('error', () => res.destroy()).pipe(res);
 }
 
-// Scores stay on this machine: the listener scores here, and the calibration
-// report reads this database. A worker's run facts (its record and previews)
-// are fetched to fill the row, and each write is also sent on to the worker,
-// whose Review page and Finish scored read its own copy. Worker datasets carry
-// this machine's ids, so the same dataset id works on both.
-
-async function readJsonBody(req: Request): Promise<Record<string, unknown>> {
-  const chunks: Buffer[] = [];
-  for await (const c of req) chunks.push(typeof c === 'string' ? Buffer.from(c) : c);
-  const text = Buffer.concat(chunks).toString('utf8');
-  return text ? JSON.parse(text) : {};
-}
-
-async function scoreHere(w: WorkerInfo, req: Request, res: Response, datasetId: string, kind: 'yue2-rung-scores' | 'yue2-album-score'): Promise<void> {
-  const ds = repo.getDataset(datasetId)!;
-  const base = `/api/training/datasets/${encodeURIComponent(datasetId)}`;
-  const run = typeof req.query.run === 'string' ? req.query.run : undefined;
-  if (req.method === 'GET') {
-    if (kind === 'yue2-album-score') { res.json({ score: run ? getYue2AlbumScore(run) : null }); return; }
-    // Anything the worker scored before scores lived here comes across once.
-    try {
-      const theirs = await workerJson<{ scores: Yue2RungScore[] }>(w, `${base}/yue2-rung-scores${run ? `?run=${encodeURIComponent(run)}` : ''}`, { signal: AbortSignal.timeout(8000) });
-      importYue2RungScores(theirs.scores ?? []);
-    } catch { /* worker offline: this machine's scores are the ones that count */ }
-    res.json({ scores: listYue2RungScores(ds.id, run) });
-    return;
-  }
-  if (req.method !== 'PUT') { res.status(405).json({ error: 'Method not allowed' }); return; }
-  const b = await readJsonBody(req);
-  if (typeof b.refineRun !== 'string') { res.status(400).json({ error: 'refineRun is required' }); return; }
-  const { runs } = await workerJson<{ runs: Yue2AitkRunRecord[] }>(w, `${base}/yue2-joint-runs`);
-  const record = runs.find(r => r.jobId === b.refineRun);
-  if (!record) { res.status(400).json({ error: `Unknown run on ${w.name}` }); return; }
-  let stored: unknown;
-  if (kind === 'yue2-album-score') {
-    stored = scoreYue2Album({ id: ds.id, slug: ds.slug }, { refineRun: b.refineRun,
-      ...(b.score !== undefined ? { score: b.score === null ? null : Number(b.score) } : {}),
-      ...(b.instruments !== undefined ? { instruments: b.instruments as string | null } : {}),
-      ...(b.vocals !== undefined ? { vocals: b.vocals as string | null } : {}),
-      ...(typeof b.notes === 'string' ? { notes: b.notes } : {}) }, true);
-  } else {
-    if (!Number.isInteger(Number(b.step))) { res.status(400).json({ error: 'step is required' }); return; }
-    const { previews } = await workerJson<{ previews: Yue2JointPreviewRecord[] }>(w, `${base}/yue2-joint-previews?run=${encodeURIComponent(b.refineRun)}`);
-    stored = scoreYue2Rung({ id: ds.id, slug: ds.slug }, { refineRun: b.refineRun, step: Number(b.step),
-      ...(b.likeness !== undefined ? { likeness: b.likeness === null ? null : Number(b.likeness) } : {}),
-      ...(b.corruption !== undefined ? { corruption: b.corruption === null ? null : Number(b.corruption) } : {}),
-      ...(typeof b.notes === 'string' ? { notes: b.notes } : {}),
-      ...(typeof b.blind === 'boolean' ? { blind: b.blind } : {}),
-      ...(typeof b.blindLabel === 'string' ? { blindLabel: b.blindLabel } : {}) }, { run: record, previews: previews ?? [] });
-  }
-  res.json({ score: stored });
-  // The worker's copy, for its own Review page and Finish scored. A worker
-  // too old for the album score answers 404; this machine's copy stands.
-  workerJson(w, `${base}/${kind}`, jsonInit('PUT', b))
-    .catch(err => console.warn(`[Workers] ${w.name} did not take the ${kind} write: ${err?.message || err}`));
-}

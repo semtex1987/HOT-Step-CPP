@@ -141,7 +141,7 @@ export interface BackendFeatureCapabilities {
  *  thing keeping a backend's planner-LM knobs out of the Generation panel.
  *  Absent means 'generation' — the behaviour before groups existed, and the
  *  right default for a backend that never thinks about it. */
-export type BackendExtensionGroup = 'generation' | 'lm';
+export type BackendExtensionGroup = 'generation' | 'lm' | 'adapter';
 
 /** A backend-declared knob. Same schema the Lua plugins use (so one renderer
  *  serves both), plus the cluster it belongs to. */
@@ -196,9 +196,15 @@ export interface BackendModels {
     trigger?: string;
     /** Joint export fallback from the dataset setting, absent from training metadata. */
     triggerInferred?: boolean;
+    /** Typed in the Adapters dropdown: the file, its run and its dataset carry none. */
+    triggerManual?: boolean;
     rank?: number;
     steps?: number;
     bytes?: number;
+    /** HeartMuLa: the adapter carries MLP factors, so its MLP dial does something. */
+    mlp?: boolean;
+    /** HeartMuLa: the variant the adapter was trained on (its home base for re-base). */
+    variant?: string;
     dataset?: string;
     /** The run's final export rather than a mid-run snapshot. */
     final?: boolean;
@@ -208,10 +214,9 @@ export interface BackendModels {
     valLoss?: number;
   }>;
   defaults?: Record<string, unknown>;
-  /** Optional per-bucket display metadata (size on disk, filename), keyed
-   *  bucket -> option value. Purely cosmetic; the UI renders the bare option
-   *  when absent. */
-  meta?: Record<string, Record<string, { label?: string; bytes?: number }>>;
+  /** Optional per-bucket metadata, keyed bucket -> option value.
+   * A disabledReason prevents selection and explains the missing dependency. */
+  meta?: Record<string, Record<string, { label?: string; bytes?: number; disabledReason?: string }>>;
 }
 
 /** Which model each bucket should use, e.g. { lm: 'q8_0', synth: 'Q4_K_M' }.
@@ -331,6 +336,9 @@ export interface GenerationContext {
   nextLaneFamily?: () => string | undefined;
   /** Take the lane again for GPU work after releasing it. */
   runOnLane?: <T>(fn: () => Promise<T>) => Promise<T>;
+  /** A queued job claimed into this job's batch runs on this job's engine
+   *  worker (lead set); one handed back to the queue has none (lead null). */
+  assignFollower?: (follower: GenerationJob, lead: GenerationJob | null) => void;
 }
 
 export interface ResolvedRequest {

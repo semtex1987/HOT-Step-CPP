@@ -164,8 +164,14 @@ export interface Mm3PropsResult {
 }
 
 export interface Mm3SynthRequest {
+  /** Shared opt-in to runtime DiT DoRA rescaling. Default false. */
+  adapter_runtime_dora?: boolean;
   /** DiT renderer. GGML is the portable default; TensorRT needs a prepared engine. */
   dit_backend?: 'ggml' | 'tensorrt' | 'auto';
+  /** TensorRT DiT precision. 'fp8' = the experimental FP8 MLP engine; default 'bf16'. */
+  dit_precision?: 'bf16' | 'fp8';
+  /** FP8 activation calibration JSON; the engine defaults to <models>/mm3/mm3-dit-trt.fp8.json. */
+  dit_fp8_calib?: string;
   /** Depth decoder: fused one-graph frame with GPU sampling (default true). */
   depth_fused?: boolean;
   /** REQUIRED, non-blank. The Structured Caption (see .claude/skills/mm3-captioning). */
@@ -184,14 +190,17 @@ export interface Mm3SynthRequest {
    *  With `require_eos` this is the number of CANDIDATES planned per round, not
    *  the number of songs — see below. */
   takes?: number;
+  /** Planner KV cache at Q8_0. The engine may also switch it on itself when the
+   *  card is short of VRAM (GET /mm3/job `lm_kv_type`). */
+  lm_kv_q8?: boolean;
 
   // ── Natural endings (engine: the require_eos arbitration) ─────────────────
   /** Render only candidates whose plan reached EOS. The engine plans `takes`
    *  candidates in one batched pass; any that hits the frame cap without an
-   *  ending is DROPPED before the flow stage ever sees it. If none of them
-   *  ended, it re-plans the next round (round r uses seed + r*takes + t) up to
-   *  `eos_rounds` times, and only then fails the job with an error containing
-   *  "no candidate ended naturally".
+   *  ending is DROPPED before the flow stage ever sees it. Until `takes` of
+   *  them have ended it re-plans the next round (round r uses seed + r*takes
+   *  + t), keeping the endings so far, up to `eos_rounds` times; if nothing
+   *  ever ended it renders the longest capped plan (`eos_fallback`).
    *
    *  The count that comes back from GET /mm3/job is therefore the number
    *  RENDERED (1..takes) and can differ from what was asked for — which is why
@@ -221,6 +230,9 @@ export interface Mm3SynthRequest {
    *  only on the warmup steps, the final step, and every Nth step, holding the
    *  guidance delta in between — N=2 removes ~22% of the flow forwards. */
   flow_uncond_interval?: number;
+  /** Flow window hop in frames, 100..160. Absent = the checkpoint's 100, the
+   *  exact reference; longer hops overlap less and cut the flow stage. */
+  flow_hop_frames?: number;
   /** 16 | 24 | 32, default 16. */
   get_wav_bits?: number;
   /** Emit LRC lyric timestamps from the LM's alignment heads. Since the
@@ -241,6 +253,15 @@ export interface Mm3SynthRequest {
    *  a flow-stage A/B comparison valid. */
   forced_semantic?: number[];  // [I], entry 0 is the un-emitted iteration
   forced_acoustic?: number[];  // [I * 7], flat, iteration-major
+  /** Audio to audio: the source's DAV latents steer the flow (engine
+   *  mm3-pipeline.h MM3A2aWindow). Absolute WAV/MP3 path; strength 0..1 is
+   *  where the flow starts (1 = the source back), hold 0..1 the fraction of the
+   *  remaining steps that re-impose it. Without forced codes the engine caps
+   *  the length to the source. */
+  a2a_source?: string;
+  a2a_strength?: number;
+  a2a_hold?: number;
+  a2a_source_seconds?: number;
 
   // ── AR cache (engine: minimax/mm3-ar-cache.h) ─────────────────────────────
   /** Reuse the previous render's AR (planner) output when every AR-affecting
@@ -417,6 +438,14 @@ export interface Mm3JobDetail {
    *  the longest capped plan anyway rather than failing the job. The audio is
    *  real, but it stops at the duration cap instead of ending. */
   eos_fallback?: boolean;
+  /** VRAM fit, decided when the job starts: the planner's KV type ("f16" or
+   *  "q8_0") and candidates per round as run (0 while queued). On a card short
+   *  of VRAM the engine may switch to Q8_0 and, for one song, cut candidates;
+   *  `vram_note` then says what changed. A job that cannot fit at all fails
+   *  before loading, with the reason in `error`. */
+  lm_kv_type?: string;
+  fit_takes?: number;
+  vram_note?: string;
   /** Per-take summary. Present whenever there is more than one take, and —
    *  since the ending arbitration — whenever `require_eos` was set, even for a
    *  single surviving take. Take t's audio is at

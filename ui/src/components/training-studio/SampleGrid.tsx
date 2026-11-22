@@ -13,9 +13,10 @@ import { CheckSquare, Columns3, RefreshCw, Square, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { sampleAudioUrl, type TrainingSample } from '../../services/trainingApi';
 import { mergedSample, useTrainingStore } from '../../stores/trainingStore';
-import { Toast } from '../shared/Toast';
+import { toast } from 'react-toastify';
 import { SampleRow } from './SampleRow';
 import { SampleDrawer } from './SampleDrawer';
+import { CaptionReplace } from './CaptionReplace';
 
 export type ColAlign = 'left' | 'center' | 'right';
 export interface ColDef {
@@ -36,7 +37,7 @@ const BASE_COLS: ColDef[] = [
   { id: 'duration',     labelKey: 'trainingStudio.grid.duration',     defaultW: 64,  minW: 44,  align: 'left',   resizable: true },
   { id: 'caption',      labelKey: 'trainingStudio.grid.caption',      defaultW: 360, minW: 120, align: 'left',   resizable: true },
   { id: 'genre',        labelKey: 'trainingStudio.grid.genre',        defaultW: 140, minW: 60,  align: 'left',   resizable: true },
-  { id: 'bpm',          labelKey: 'trainingStudio.grid.bpm',          defaultW: 64,  minW: 44,  align: 'left',   resizable: true },
+  { id: 'bpm',          labelKey: 'trainingStudio.grid.bpm',          defaultW: 150, minW: 125, align: 'left',   resizable: true },
   { id: 'key',          labelKey: 'trainingStudio.grid.key',          defaultW: 110, minW: 50,  align: 'left',   resizable: true },
   { id: 'signature',    labelKey: 'trainingStudio.grid.signature',    defaultW: 60,  minW: 44,  align: 'left',   resizable: true },
   { id: 'language',     labelKey: 'trainingStudio.grid.language',     defaultW: 60,  minW: 44,  align: 'left',   resizable: true },
@@ -78,12 +79,24 @@ type RowFilter = 'all' | 'unlabeled';
 export const SampleGrid: React.FC = () => {
   const { t } = useTranslation();
   const datasetId = useTrainingStore(s => s.selectedDatasetId);
+  const worker = useTrainingStore(s => s.trainingWorker);
+  const [replaceOpen, setReplaceOpen] = useState(false);
+  useEffect(() => setReplaceOpen(false), [datasetId, worker]);
   const samplesById = useTrainingStore(s => s.samplesById);
   const sampleOrder = useTrainingStore(s => s.sampleOrder);
   const pendingEdits = useTrainingStore(s => s.pendingEdits);
   const savingSampleIds = useTrainingStore(s => s.savingSampleIds);
   const saveError = useTrainingStore(s => s.saveError);
   const clearSaveError = useTrainingStore(s => s.clearSaveError);
+  // A failed save shows on the app's toast stack; the row stays marked until it closes.
+  useEffect(() => {
+    if (!saveError) return;
+    const id = toast.error(t('trainingStudio.grid.saveFailed', { message: saveError.message }), {
+      // Only clear the error this toast was for; a newer one keeps its own toast.
+      onClose: () => { if (useTrainingStore.getState().saveError === saveError) clearSaveError(); },
+    });
+    return () => toast.dismiss(id);
+  }, [saveError, clearSaveError, t]);
   const selectedSampleIds = useTrainingStore(s => s.selectedSampleIds);
   const toggleSampleSelected = useTrainingStore(s => s.toggleSampleSelected);
   const setSelectedSampleIds = useTrainingStore(s => s.setSelectedSampleIds);
@@ -253,6 +266,8 @@ export const SampleGrid: React.FC = () => {
           <button className={bulkBtn} onClick={() => void bulkSet({ excluded: true })}>{t('trainingStudio.grid.bulkExclude')}</button>
           <button className={bulkBtn} onClick={() => void bulkSet({ excluded: false })}>{t('trainingStudio.grid.bulkInclude')}</button>
           <button className={bulkBtn} onClick={() => void bulkSet({ isInstrumental: true })}>{t('trainingStudio.grid.bulkInstrumental')}</button>
+          <button className={`${bulkBtn} disabled:opacity-40`} disabled={Object.keys(pendingEdits).length > 0 || savingSampleIds.size > 0}
+            onClick={() => setReplaceOpen(true)}>{t('trainingStudio.replace.title')}</button>
           <button
             className={bulkBtn}
             onClick={() => {
@@ -304,6 +319,9 @@ export const SampleGrid: React.FC = () => {
           </button>
         </div>
       )}
+
+      {replaceOpen && datasetId && <CaptionReplace key={`${worker}:${datasetId}`} datasetId={datasetId} worker={worker}
+        sampleIds={Array.from(selectedSampleIds)} onClose={() => setReplaceOpen(false)} />}
 
       {/* Table */}
       <div className="overflow-x-auto rounded-xl border border-zinc-200 dark:border-white/5">
@@ -379,12 +397,6 @@ export const SampleGrid: React.FC = () => {
 
       {openSampleId && <SampleDrawer sampleId={openSampleId} />}
 
-      <Toast
-        message={saveError ? t('trainingStudio.grid.saveFailed', { message: saveError.message }) : ''}
-        type="error"
-        isVisible={!!saveError}
-        onClose={clearSaveError}
-      />
     </div>
   );
 };

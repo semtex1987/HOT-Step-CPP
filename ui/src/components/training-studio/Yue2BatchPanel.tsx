@@ -8,12 +8,16 @@
 // the batch trains must not drag them back. Rows link to their datasets, and
 // the running stage shows its job progress.
 
-import React, { useEffect, useState } from 'react';
-import { ArrowRight, Check, CircleDashed, Loader2, ListChecks, Pause, Play, StopCircle, X, XCircle } from 'lucide-react';
+import { useQuery } from '@tanstack/react-query';
+import { ArrowRight, Check, CircleDashed, ListChecks, Loader2, Pause, Play, StopCircle, X, XCircle } from 'lucide-react';
+import React, { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Toggle } from '../shared/Toggle';
+import { pollWhile } from '../../queries/contract';
+import { trainingQueries } from '../../queries/training-data/queries';
+import { useRunJob } from '../../queries/training-runs/hooks';
+import { type Yue2BatchItem, type Yue2BatchSummary } from '../../services/trainingApi';
 import { useTrainingStore } from '../../stores/trainingStore';
-import { getJob, type TrainingJobSummary, type Yue2BatchItem, type Yue2BatchSummary } from '../../services/trainingApi';
+import { Toggle } from '../shared/Toggle';
 
 const CARD = 'rounded-xl border border-zinc-200 dark:border-white/5 bg-white dark:bg-suno-card p-4';
 const STAGE_LABEL: Record<string, string> = { captions: 'captions', cache: 'latent cache', codes: 'codes', sheet: 'lead sheets', stems: 'vocal stems', align: 'lyric timing', train: 'joint training', refine: 'refinement', nar: 'NAR further training', finish: 'link + cleanup' };
@@ -35,10 +39,12 @@ let lastFollowed: string | null = null;
 
 export const Yue2BatchPanel: React.FC = () => {
   const { t } = useTranslation();
-  const batches = useTrainingStore(s => s.yue2Batches);
+  const worker = useTrainingStore(s => s.trainingWorker);
+  const batchesQuery = useQuery({ ...trainingQueries.yue2Batches(worker),
+    refetchInterval: pollWhile<Yue2BatchSummary[]>(data => !data || data.some(isActive), 3000) });
+  const batches = batchesQuery.data ?? [];
   const follow = useTrainingStore(s => s.yue2BatchFollow);
   const setFollow = useTrainingStore(s => s.setYue2BatchFollow);
-  const load = useTrainingStore(s => s.loadYue2Batches);
   const pause = useTrainingStore(s => s.pauseYue2Batch);
   const resume = useTrainingStore(s => s.resumeYue2Batch);
   const cancel = useTrainingStore(s => s.cancelYue2Batch);
@@ -49,23 +55,9 @@ export const Yue2BatchPanel: React.FC = () => {
   // Only a running or paused batch has anything to act on; a finished one
   // (done, failed, cancelled) is history and its datasets say how it went.
   const batch = batches.find(isActive);
-  const active = !!batch;
   const runningJobId = batch?.items.find(i => i.status === 'running')?.stages.find(s => s.status === 'running')?.jobId || '';
-  const [job, setJob] = useState<TrainingJobSummary | null>(null);
-
-  useEffect(() => { void load(); }, [load]);
-  useEffect(() => {
-    if (!active) return;
-    const id = window.setInterval(() => void load(), 3000);
-    return () => window.clearInterval(id);
-  }, [active, load]);
-  useEffect(() => {
-    if (!runningJobId) { setJob(null); return; }
-    const tick = () => void getJob(runningJobId).then(setJob).catch(() => {});
-    tick();
-    const id = window.setInterval(tick, 3000);
-    return () => window.clearInterval(id);
-  }, [runningJobId]);
+  const jobQuery = useRunJob(worker, runningJobId);
+  const job = jobQuery.data ?? null;
   // Follow the batch: when it moves to a new dataset, open it so the training
   // card (job adoption + SSE chart) shows the live run. Once per move.
   const current = batch?.status === 'running' ? batch.currentDatasetId : null;
@@ -87,7 +79,7 @@ export const Yue2BatchPanel: React.FC = () => {
         <div className="flex items-center gap-2 min-w-0">
           <ListChecks size={15} className="text-amber-500 flex-shrink-0" />
           <span className="text-sm font-semibold text-zinc-900 dark:text-white">
-            {t('trainingStudio.yue2.batch.title', 'YuE2 batch')} · {batch.status}
+            {batch.family === 'heartmula' ? t('trainingStudio.heartmula.batchTitle', 'HeartMuLa batch') : batch.family === 'mm3' ? t('trainingStudio.mm3.batchTitle', 'MiniMax-Music3 batch') : t('trainingStudio.yue2.batch.title', 'YuE2 batch')} · {batch.status}
           </span>
           <span className="text-[11px] text-zinc-500">{done}/{batch.items.length} done{failed ? ` · ${failed} failed` : ''}</span>
           {current && current !== selectedDatasetId && (
@@ -110,7 +102,13 @@ export const Yue2BatchPanel: React.FC = () => {
           <button type="button" onClick={() => void cancel(batch.id)} className="flex items-center gap-1 text-red-600 dark:text-red-400 hover:underline"><StopCircle size={12} />{t('common.cancel', 'Cancel')}</button>
         </div>
       </div>
-      {Object.keys(recipe).length > 0 && <p className="text-[11px] text-zinc-500">
+      {batch.family === 'mm3' && Object.keys(recipe).length > 0 && <p className="text-[11px] text-zinc-500">
+        {t('trainingStudio.yue2.batch.recipe', 'Recipe')}: {String(recipe.optimizer ?? 'prodigy')} · {String(recipe.adapterType ?? 'lora')} rank {String(recipe.rank ?? '?')}/{String(recipe.alpha ?? '?')}
+        {recipe.lr !== undefined ? ` · lr ${recipe.lr}` : ''}{recipe.basePrecision ? ` · base ${recipe.basePrecision}` : ''}{recipe.maxFrames !== undefined ? ` · crop ${recipe.maxFrames}` : ''}
+        {recipe.stopMode === 'loss' ? ` · until ${recipe.targetLossMetric === 'eval' ? 'held-out' : 'training'} loss ${recipe.targetLoss} (cap ${recipe.steps})` : ` · ${recipe.steps} steps`}
+        {recipe.saveEvery ? ` · checkpoint every ${recipe.saveEvery}` : ''}
+      </p>}
+      {(!batch.family || batch.family === 'yue2') && Object.keys(recipe).length > 0 && <p className="text-[11px] text-zinc-500">
         {t('trainingStudio.yue2.batch.recipe', 'Recipe')}: {String(recipe.optimizer ?? 'adamw')} · rank {String(recipe.rank ?? 32)}/{String(recipe.alpha ?? 32)}
         {recipe.lr !== undefined ? ` · lr ${recipe.lr}` : ''}{recipe.plannerLrScale !== undefined ? ` · planner ×${recipe.plannerLrScale}` : ''}
         {recipe.stopMode === 'kl' ? ` · until AR KL ${recipe.targetKl}${Number(recipe.narExtraSteps) > 0 ? `, then decoder +${recipe.narExtraSteps}` : ''} (cap ${recipe.steps})` : recipe.stopMode === 'loss' ? ` · until loss ${recipe.targetLoss} (cap ${recipe.steps})` : ` · ${recipe.steps} steps`}
@@ -124,7 +122,10 @@ export const Yue2BatchPanel: React.FC = () => {
               <button type="button" className="text-xs text-zinc-800 dark:text-zinc-200 hover:underline truncate text-left"
                 onClick={() => void openDataset(item.datasetId).then(() => setPhase(item.refineRun ? 'refine' : 'train'))}>{item.name}{item.refineRun ? ` (finish${item.pickStep !== undefined ? `, step ${item.pickStep}` : ''})` : ''}</button>
               <span className="text-[11px] text-zinc-500 flex-shrink-0">
-                {item.status === 'running' && item.currentStage ? (STAGE_LABEL[item.currentStage] ?? item.currentStage) : item.status}
+                {item.status === 'running' && item.currentStage ? (batch.family === 'heartmula'
+                  ? item.currentStage === 'prepare' ? t('trainingStudio.heartmula.prepare', 'Prepare HeartMuLa audio') : t('trainingStudio.heartmula.start', 'Start training')
+                  : batch.family === 'mm3' && item.currentStage === 'train' ? 'LoRA training'
+                  : STAGE_LABEL[item.currentStage] ?? item.currentStage) : item.status}
                 {item.status === 'running' && job && job.total > 0 && ` · ${job.done}/${job.total}${job.phase && job.phase !== 'training' && job.phase !== 'train' ? ` (${job.phase})` : ''}`}
               </span>
             </div>

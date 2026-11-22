@@ -22,6 +22,7 @@
 // docs/plans/2026-07-27-lm-trainer-implementation.md §3.4
 
 #include "qwen3-lm.h"
+#include "dora-common.h"
 #include "lokr-common.h"
 #include "qwen3-lora.h"
 #include "train/lm-bf16.h"  // LmWtCollect — Lever A (--weights bf16)
@@ -225,6 +226,7 @@ struct LmLora {
     // init could neither read nor write one. Non-empty selects the DELTA export
     // (rank r, adapter-only) over the standalone rank-2r one.
     std::string pissa_residual;
+    std::vector<float> pissa_fingerprint;  // Identity of the file read/written at init.
     long long   pissa_base_size = 0;   // byte length of the base the residual is tied to
     // HRA (2026-09-05): `rank` Householder reflections on each site's INPUT.
     // A holds the vectors, B is null, so nothing downstream that keys off
@@ -682,12 +684,8 @@ static bool lm_lora_dora_refresh(LmLora * L, ggml_backend_sched_t sched, std::st
                 continue;
             }
             ggml_tensor * w  = lm_slot_weight(&L->model->layers[l], s);
-            ggml_tensor * wf = qwen3_f32(ctx, w);
-            // delta[in, out] = A[in, r] . B[r, out]: mul_mat contracts ne0, so
-            // the left operand is A transposed to [r, in].
-            ggml_tensor * delta = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, pr.A)), pr.B);
-            ggml_tensor * wd    = ggml_add(ctx, wf, ggml_scale(ctx, delta, pr.scale));
-            ggml_tensor * nr    = ggml_sqrt(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, wd)));  // [1, out]
+            // B is an F32 param here, so only the base needs a cast.
+            ggml_tensor * nr = dora_col_norm(ctx, qwen3_f32(ctx, w), pr.A, pr.B, pr.scale);  // [1, out]
             ggml_build_forward_expand(gf, ggml_cpy(ctx, nr, ggml_reshape_2d(ctx, pr.nrm, 1, pr.nrm->ne[0])));
         }
         ggml_backend_sched_reset(sched);
@@ -878,6 +876,10 @@ struct LmLayerOpts {
                                            // nullptr in the P2/P3 forward-collect
                                            // graphs, which have no backward and
                                            // would only carry dead nodes
+    // --pissa-fold: the layer's projections already hold W - s B0 A0 (the
+    // q8_0 -> BF16 weight stage in lm-ckpt.h), so the frozen PiSSA branch is
+    // not emitted. Set only by lm_ckpt_micro_step, next to the stage.
+    bool          pissa_folded = false;
 
     // ── RANK DROPOUT ───────────────────────────────────────────────────────
     //
@@ -1003,10 +1005,25 @@ struct LmLayerOpts {
 // required); materialising them would hand back part of the saving.
 //
 // Mirrors dit_attn_flash in train/dit-train-graph.h op for op.
+//
+// GGML_PREC_BF16 (--attn flash-bf16) is the YuE2 trainer's pattern
+// (yue2-aitk-graph.h): Q/K/V are cast to contiguous BF16 so CUDA takes its BF16
+// kernels, and `causal` (key j visible iff j <= causal + row, or -1 for none)
+// lets those kernels skip reading the mask. The mask stays attached: the hint
+// is ignored without one, and the other kernels still read it.
 static ggml_tensor * lm_attn_flash(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
-                                   ggml_tensor * mask, float scale, ggml_prec prec) {
+                                   ggml_tensor * mask, float scale, ggml_prec prec, int causal = -1) {
+    const bool bf16 = prec == GGML_PREC_BF16;
+    if (bf16) {
+        q = ggml_cast(ctx, q, GGML_TYPE_BF16);
+        k = ggml_cast(ctx, k, GGML_TYPE_BF16);
+        v = ggml_cast(ctx, v, GGML_TYPE_BF16);
+    }
     ggml_tensor * packed = ggml_flash_attn_train(ctx, q, k, v, mask, scale);
     ggml_flash_attn_train_set_prec(packed, prec);
+    if (bf16 && causal >= 0) {
+        ggml_flash_attn_train_set_causal(packed, causal);
+    }
     return ggml_flash_attn_train_get_o(ctx, packed);  // [D,Nh,S]
 }
 
@@ -1095,6 +1112,16 @@ static ggml_tensor * lm_linear(ggml_context * ctx, ggml_tensor * w, const QwLora
     } else {
         // Lever A. src0 stays BF16 -> ggml-cuda.cu's cublasGemmEx(CUDA_R_16BF,
         // CUBLAS_COMPUTE_32F) instead of cublasSgemm/TF32.
+        //
+        // A non-BF16 base (q8_0 and the other quants, F16) is cast to BF16 in
+        // the graph first. ggml-cuda has no direct quant -> BF16 copy, so a
+        // quant goes through F32; gallocr frees the F32 step once the BF16
+        // copy exists. The rewrite map is keyed by the tensor the mul_mat
+        // reads (its out_prod's src[0]), so it must be the cast, not w.
+        if (w->type != GGML_TYPE_BF16) {
+            ggml_tensor * wf = w->type == GGML_TYPE_F16 ? w : ggml_cast(ctx, w, GGML_TYPE_F32);
+            w                = ggml_cast(ctx, wf, GGML_TYPE_BF16);
+        }
         y = ggml_mul_mat(ctx, w, x);
         if (opts.wt && !opts.wt->map.count(w)) {
             // [K,N] -> [N,K], SAME dtype. Consumed ONLY by the rewritten backward
@@ -1137,7 +1164,7 @@ static ggml_tensor * lm_linear(ggml_context * ctx, ggml_tensor * w, const QwLora
             }
             t               = ggml_scale(ctx, t, pr->scale);
             ggml_tensor * d = ggml_mul_mat(ctx, pr->B, t);
-            if (pr->has_pissa()) {
+            if (pr->has_pissa() && !opts.pissa_folded) {
                 // The folded PiSSA residual: subtract the FROZEN init's own
                 // contribution, so the effective weight is (W - s B0 A0) + s B A
                 // and step 0 is exactly W. A0/B0 carry no gradient, so this adds
@@ -1177,8 +1204,13 @@ static ggml_tensor * lm_linear(ggml_context * ctx, ggml_tensor * w, const QwLora
                 if (opts.rank_mask && !pr->hot_pizza) {
                     t0 = ggml_mul(ctx, t0, opts.rank_mask);
                 }
-                t0 = ggml_scale(ctx, t0, pr->scale);
-                d  = ggml_sub(ctx, d, ggml_mul_mat(ctx, B0, t0));
+                // Negated in the [r, S] scale and ADDED, rather than scaled by
+                // +s and subtracted: the same bits (IEEE negation is exact, a
+                // GEMM of a negated input is the negated GEMM, and a - b is
+                // a + (-b)), but SUB's backward is a NEG over [out, S] at every
+                // site, 1.2 % of an MM3 step's kernel time, and ADD's is none.
+                t0 = ggml_scale(ctx, t0, -pr->scale);
+                d  = ggml_add(ctx, d, ggml_mul_mat(ctx, B0, t0));
             }
             y               = ggml_add(ctx, y, d);
             // DoRA. Emits nothing when the pair carries no magnitude, so a plain
@@ -1475,7 +1507,9 @@ static ggml_tensor * lm_train_layer(ggml_context * ctx, const Qwen3LMConfig & c,
         // untouched, so with the flag off this layer emits the byte-identical
         // node sequence it emitted before the flag existed.
         attn = opts.attn_flash
-                   ? lm_attn_flash(ctx, q, k, v, mask, 1.0f / sqrtf((float) D), opts.attn_prec)
+                   ? lm_attn_flash(ctx, q, k, v, mask, 1.0f / sqrtf((float) D), opts.attn_prec,
+                                   // plain causal only: a prefix mask has prompt-row rules
+                                   n_pfx == 0 ? 0 : -1)
                    : qwen3_attn_f32(ctx, q, k, v, mask, 1.0f / sqrtf((float) D));
         attn = ggml_reshape_2d(ctx, attn, Nh * D, S);
     }

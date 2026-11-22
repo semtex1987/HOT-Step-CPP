@@ -1,3 +1,6 @@
+import { useMutation, useQuery } from '@tanstack/react-query';
+import { snapshotOptions } from '../../queries/cover-lyrics/reads';
+import type { AlbumPreset } from '../../services/lireekApi';
 import React, { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { X, Save, Loader2, ChevronDown, ChevronRight, Zap, Music, FolderSearch, FolderOpen, Search, Brain } from 'lucide-react';
@@ -7,6 +10,7 @@ import { StyledSelect, type SelectOption } from '../shared/StyledSelect';
 import { useBackendStore } from '../../stores/backendStore';
 import { MM3_BACKEND_ID } from '../../utils/captionForBackend';
 import { YUE2_BACKEND_ID } from '../../utils/yue2CaptionSource';
+import { QueryError } from '../shared/QueryError';
 
 interface PresetForm {
   adapter_path: string;
@@ -76,8 +80,9 @@ export const PresetSettingsModal: React.FC<PresetSettingsModalProps> = ({
 }) => {
   const [form, setForm] = useState<PresetForm>(DEFAULT_FORM);
   const { t } = useTranslation();
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
+  const presetQuery = useQuery({ ...snapshotOptions<{ preset: AlbumPreset | null }>('lireek', `/lireek/lyrics-sets/${lyricsSetId}/preset`), enabled: isOpen });
+  const loading = presetQuery.isPending;
+
   const [groupsExpanded, setGroupsExpanded] = useState(false);
   const [browserOpen, setBrowserOpen] = useState(false);
   const [browserTarget, setBrowserTarget] = useState<'adapter' | 'lmAdapter' | 'reference' | 'yue2Folder'>('adapter');
@@ -95,9 +100,8 @@ export const PresetSettingsModal: React.FC<PresetSettingsModalProps> = ({
   useEffect(() => {
     if (yue2Mode && !yue2Catalogue) void fetchBackendModels(YUE2_BACKEND_ID);
   }, [yue2Mode, yue2Catalogue, fetchBackendModels]);
-  const [mm3Adapters, setMm3Adapters] = useState<{
-    datasetSlug: string | null; candidates: Mm3PresetAdapter[]; others: Mm3PresetAdapter[];
-  } | null>(null);
+  const mm3Query = useQuery({ ...snapshotOptions<{ datasetSlug: string | null; candidates: Mm3PresetAdapter[]; others: Mm3PresetAdapter[] }>('lireek', `/training/lyrics-sets/${lyricsSetId}/mm3-adapters`), enabled: isOpen && mm3Mode });
+  const mm3Adapters = mm3Query.data ?? null;
 
   // Repointing which folder the two YuE2 halves are picked from — same folder
   // scan the global Adapters picker uses (Yue2LmAdapterDropdown), so adapters
@@ -154,78 +158,52 @@ export const PresetSettingsModal: React.FC<PresetSettingsModalProps> = ({
   // Load existing preset
   useEffect(() => {
     if (!isOpen) return;
-    setLoading(true);
-    lireekApi.getPreset(lyricsSetId)
-      .then(res => {
-        if (res.preset) {
-          setForm({
-            adapter_path: res.preset.adapter_path || '',
-            self_attn: res.preset.adapter_group_scales?.self_attn ?? 1.0,
-            cross_attn: res.preset.adapter_group_scales?.cross_attn ?? 1.0,
-            mlp: res.preset.adapter_group_scales?.mlp ?? 1.0,
-            cond_embed: res.preset.adapter_group_scales?.cond_embed ?? 1.0,
-            reference_track_path: res.preset.reference_track_path || '',
-            lm_adapter_path: res.preset.lm_adapter_path || '',
-            mm3_adapter_path: res.preset.mm3_adapter_path || '',
-            yue2_ar_adapter_path: res.preset.yue2_ar_adapter_path || '',
-            yue2_nar_adapter_path: res.preset.yue2_nar_adapter_path || '',
-          });
-        } else {
-          setForm(DEFAULT_FORM);
-        }
-      })
-      .catch(err => showToast(`Failed to load preset: ${err.message}`))
-      .finally(() => setLoading(false));
-  }, [isOpen, lyricsSetId, showToast]);
-
-  // The MM3 adapters that belong to this album (runs on the dataset it was
-  // exported from), plus every other installed one. Advisory: a failure here
-  // leaves the picker empty, never blocks the modal.
-  useEffect(() => {
-    if (!isOpen || !mm3Mode) return;
-    let cancelled = false;
-    setMm3Adapters(null);
-    lireekApi.mm3AdaptersForLyricsSet(lyricsSetId)
-      .then(res => { if (!cancelled) setMm3Adapters(res); })
-      .catch(() => { if (!cancelled) setMm3Adapters({ datasetSlug: null, candidates: [], others: [] }); });
-    return () => { cancelled = true; };
-  }, [isOpen, mm3Mode, lyricsSetId]);
-
-  const save = async () => {
-    setSaving(true);
-    try {
-      await lireekApi.upsertPreset(lyricsSetId, {
-        // Normalise typed/pasted file paths to their folder on the way out too.
-        adapter_path: stripWeightsFile(form.adapter_path) || undefined,
-        adapter_group_scales: { self_attn: form.self_attn, cross_attn: form.cross_attn, mlp: form.mlp, cond_embed: form.cond_embed },
-        reference_track_path: form.reference_track_path || undefined,
-        lm_adapter_path: stripWeightsFile(form.lm_adapter_path) || undefined,
-        mm3_adapter_path: form.mm3_adapter_path || undefined,
-        yue2_ar_adapter_path: form.yue2_ar_adapter_path || undefined,
-        yue2_nar_adapter_path: form.yue2_nar_adapter_path || undefined,
+    const res = presetQuery.data;
+    if (!res) return;
+    if (res.preset) {
+      setForm({
+        adapter_path: res.preset.adapter_path || '',
+        self_attn: res.preset.adapter_group_scales?.self_attn ?? 1.0,
+        cross_attn: res.preset.adapter_group_scales?.cross_attn ?? 1.0,
+        mlp: res.preset.adapter_group_scales?.mlp ?? 1.0,
+        cond_embed: res.preset.adapter_group_scales?.cond_embed ?? 1.0,
+        reference_track_path: res.preset.reference_track_path || '',
+        lm_adapter_path: res.preset.lm_adapter_path || '',
+        mm3_adapter_path: res.preset.mm3_adapter_path || '',
+        yue2_ar_adapter_path: res.preset.yue2_ar_adapter_path || '',
+        yue2_nar_adapter_path: res.preset.yue2_nar_adapter_path || '',
       });
-      showToast('Preset saved');
-      onClose();
-    } catch (err: any) {
-      showToast(`Save failed: ${err.message}`);
-    } finally {
-      setSaving(false);
+    } else {
+      setForm(DEFAULT_FORM);
     }
-  };
+  }, [isOpen, lyricsSetId, presetQuery.data]);
 
-  const clear = async () => {
-    setSaving(true);
-    try {
-      await lireekApi.deletePreset(lyricsSetId);
+  const saveMut = useMutation({
+    mutationFn: () => lireekApi.upsertPreset(lyricsSetId, {
+      // Normalise typed/pasted file paths to their folder on the way out too.
+      adapter_path: stripWeightsFile(form.adapter_path) || undefined,
+      adapter_group_scales: { self_attn: form.self_attn, cross_attn: form.cross_attn, mlp: form.mlp, cond_embed: form.cond_embed },
+      reference_track_path: form.reference_track_path || undefined,
+      lm_adapter_path: stripWeightsFile(form.lm_adapter_path) || undefined,
+      mm3_adapter_path: form.mm3_adapter_path || undefined,
+      yue2_ar_adapter_path: form.yue2_ar_adapter_path || undefined,
+      yue2_nar_adapter_path: form.yue2_nar_adapter_path || undefined,
+    }),
+    onSuccess: () => { showToast('Preset saved'); onClose(); },
+  });
+
+  const clearMut = useMutation({
+    mutationFn: () => lireekApi.deletePreset(lyricsSetId),
+    onSuccess: () => {
       setForm(DEFAULT_FORM);
       showToast('Preset cleared');
       onClose();
-    } catch (err: any) {
-      showToast(`Failed: ${err.message}`);
-    } finally {
-      setSaving(false);
-    }
-  };
+    },
+  });
+
+  const saving = saveMut.isPending || clearMut.isPending;
+  const save = () => saveMut.mutate();
+  const clear = () => clearMut.mutate();
 
   if (!isOpen) return null;
 
@@ -254,7 +232,12 @@ export const PresetSettingsModal: React.FC<PresetSettingsModalProps> = ({
 
           {/* Content */}
           <div className="px-6 py-5 space-y-5 max-h-[70vh] overflow-y-auto">
-            {loading ? (
+            {presetQuery.isError && !presetQuery.data ? (
+              <QueryError
+                error={presetQuery.error}
+                onRetry={() => void presetQuery.refetch()}
+              />
+            ) : loading ? (
               <div className="flex items-center justify-center py-12">
                 <Loader2 className="w-6 h-6 text-zinc-500 animate-spin" />
               </div>

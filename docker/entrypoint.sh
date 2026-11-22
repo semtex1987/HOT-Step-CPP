@@ -6,25 +6,29 @@
 
 set -e
 
-# The RunPod target keeps generated data on its persistent /workspace volume.
-# The regular runtime target leaves Compose bind mounts in place.
+# Persistent storage is opt-in; Compose keeps its existing bind mounts.
 if [ -n "${HOT_STEP_DATA_ROOT:-}" ]; then
-    mkdir -p "${HOT_STEP_DATA_ROOT}/models" "${HOT_STEP_DATA_ROOT}/adapters" \
-        "${HOT_STEP_DATA_ROOT}/data" "${HOT_STEP_DATA_ROOT}/logs"
-    for mapping in \
-        "/app/models:${HOT_STEP_DATA_ROOT}/models" \
-        "/app/adapters:${HOT_STEP_DATA_ROOT}/adapters" \
-        "/app/server/data:${HOT_STEP_DATA_ROOT}/data" \
-        "/app/logs:${HOT_STEP_DATA_ROOT}/logs"; do
-        link=${mapping%%:*}
-        target=${mapping#*:}
+    case "$HOT_STEP_DATA_ROOT" in
+        /*) ;;
+        *) echo "HOT_STEP_DATA_ROOT must be an absolute path" >&2; exit 1 ;;
+    esac
+    for name in models adapters data logs; do
+        target="${HOT_STEP_DATA_ROOT%/}/$name"
+        case "$name" in
+            data) link=/app/server/data ;;
+            *) link="/app/$name" ;;
+        esac
+        mkdir -p "$target"
         if [ -d "$link" ] && [ ! -L "$link" ]; then
             rmdir "$link" 2>/dev/null || {
-                echo "Cannot link non-empty $link to $target" >&2
+                echo "Cannot link non-empty or mounted $link to $target" >&2
                 exit 1
             }
+        elif [ -e "$link" ] && [ ! -L "$link" ]; then
+            echo "Cannot replace existing file $link" >&2
+            exit 1
         fi
-        ln -sfn "$target" "$link"
+        ln -sfnT "$target" "$link"
     done
 fi
 
@@ -55,7 +59,7 @@ else
     echo "  The build may have failed — check Docker build logs"
 fi
 
-# ── Ensure data directories exist ───────────────────────────────────
+# ── Ensure bind-mount directories exist (in case host dirs are empty) ──
 mkdir -p /app/models /app/adapters /app/server/data
 
 # ── Check for models ────────────────────────────────────────────────
@@ -64,7 +68,7 @@ if [ "$MODEL_COUNT" -gt 0 ]; then
     echo "  Models: ${MODEL_COUNT} GGUF file(s) found"
 else
     echo "  ⚠ No .gguf models found in /app/models"
-    echo "  Download a model pack in the UI or place GGUF files in ${ACESTEPCPP_MODELS:-/app/models}"
+    echo "  Place model files in the ./models/ directory on the host"
 fi
 
 echo ""

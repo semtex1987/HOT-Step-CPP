@@ -40,6 +40,7 @@ import path from 'path';
 import { config } from '../../config.js';
 import { MM3_LM_DEFAULTS, type ResolvedMm3TrainLmOptions } from './mm3Train.js';
 import type { TrainingAdapterHit } from './types.js';
+import type { Mm3PreviewSpec } from './mm3Preview.js';
 
 /** Where every MM3 LM run lives. One level above a run directory. */
 export function mm3AdapterRoot(): string {
@@ -66,6 +67,22 @@ export interface Mm3RunManifest {
    *  recent launch, and how it was picked. Absent when previews are off or the
    *  plan had nothing to render an artist take from. See mm3Preview.ts. */
   previewSong?: { id: string; filename: string; source: 'held' | 'train' | 'explicit' };
+  /** The preview prompt as resolved on the most recent launch (caption with
+   *  trigger, lyrics, seed, length, scales). "Render more" on the ladder
+   *  renders from this, so a later caption edit or a cleared codes cache can't
+   *  change or break what a checkpoint is compared on. */
+  previewPlan?: Mm3RecordedPreviewPlan;
+  /** Blind letter per checkpoint step for the ladder review, given as the
+   *  ladder first lists a step and never changed after (mm3Review.ts). */
+  blindLabels?: Record<string, string>;
+}
+
+export interface Mm3RecordedPreviewPlan {
+  specs: Mm3PreviewSpec[];
+  seconds: number;
+  seed: number;
+  scaleMlp: number;
+  scaleAttn: number;
 }
 
 /** Record what a run was started with, so it can be continued with the same
@@ -75,7 +92,8 @@ export interface Mm3RunManifest {
 export function writeMm3RunManifest(opts: ResolvedMm3TrainLmOptions,
                                     meta: { datasetId: string; datasetSlug: string;
                                             datasetName: string;
-                                            previewSong?: Mm3RunManifest['previewSong'] }): void {
+                                            previewSong?: Mm3RunManifest['previewSong'];
+                                            previewPlan?: Mm3RecordedPreviewPlan }): void {
   try {
     const file = mm3RunManifestPath(opts.outDir);
     const prev = readJson<Mm3RunManifest>(file);
@@ -96,6 +114,8 @@ export function writeMm3RunManifest(opts: ResolvedMm3TrainLmOptions,
       // resume that renders no new artist take (previews off this time)
       // should not erase what the last launch recorded.
       previewSong: meta.previewSong ?? prev?.previewSong,
+      previewPlan: meta.previewPlan ?? prev?.previewPlan,
+      blindLabels: prev?.blindLabels,
     };
     fs.mkdirSync(opts.outDir, { recursive: true });
     fs.writeFileSync(file, JSON.stringify(out, null, 2), 'utf-8');
@@ -167,6 +187,14 @@ interface LogFacts {
  *  and the facts wanted live at both ends of it. */
 function readLog(dir: string): LogFacts {
   const out: LogFacts = { lastStep: 0, milestones: new Map(), ending: 'none', adapterKinds: new Set() };
+  // A checkpoint's loss is the mean of the last 5 pass means, the window the
+  // target-loss stop uses. The milestone's own value is one step, one song's
+  // crop, and swings further between checkpoints than the run improves.
+  const passLoss = new Map<number, number>();
+  const trailingLoss = (): number | undefined => {
+    const v = [...passLoss.values()].slice(-5);
+    return v.length ? v.reduce((a, b) => a + b, 0) / v.length : undefined;
+  };
   let text: string;
   try {
     text = fs.readFileSync(path.join(dir, 'train-log.jsonl'), 'utf-8');
@@ -222,9 +250,21 @@ function readLog(dir: string): LogFacts {
         out.lastStep = Math.max(out.lastStep, num('step') ?? 0);
         out.lastLoss = num('loss') ?? out.lastLoss;
         break;
+      case 'epoch': {
+        const ep = num('epoch'), ls = num('loss');
+        if (ep !== undefined && ls !== undefined) passLoss.set(ep, ls);
+        break;
+      }
+      // A resume replays from its saved pass: passes logged after it by the
+      // interrupted launch are not part of this run's history any more.
+      case 'resumed': {
+        const ep = num('epoch');
+        if (ep !== undefined) for (const k of passLoss.keys()) if (k > ep) passLoss.delete(k);
+        break;
+      }
       case 'milestone': {
         const st = num('step'), ls = num('loss');
-        if (st !== undefined) out.milestones.set(st, ls ?? 0);
+        if (st !== undefined) out.milestones.set(st, trailingLoss() ?? ls ?? 0);
         break;
       }
       case 'best': {

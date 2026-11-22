@@ -1,6 +1,161 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildYue2JointTrainArgs, parseYue2JointEvent, parseYue2JointStopMode, reconKeepDecision } from './yue2JointTrainRunner.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { applyFixedRecipe, relayJsonLine, buildYue2JointTrainArgs, planPlannerGateHoldout, resolvePlannerGateItems, yue2GateSongIds, yue2PlannerGatePreview, legacyYue2DoraError, parseYue2JointEvent, parseYue2JointStopMode, reconKeepDecision, updateYue2JointParams, yue2JointExpectedStep, yue2JointLivePace } from './yue2JointTrainRunner.js';
+import { createJob } from './labelingQueue.js';
+import { restoreYue2JointSchedule, nextYue2JointSegment, yue2JointSegment, isYue2JointContinuation, seedTrainClock, yue2JointRunIsLive } from './yue2JointTrainRunner.js';
+import { renderYue2JointPreview, YUE2_JOINT_PREVIEW_DEFAULTS } from './yue2JointPreview.js';
+import { runOnGpuLane } from '../generation/gpuLane.js';
+
+test('joint preview waits for generation and holds the GPU lane through cleanup', async () => {
+  const calls: string[] = [];
+  let releaseGeneration!: () => void;
+  const generation = runOnGpuLane(async () => {
+    calls.push('generation');
+    await new Promise<void>(resolve => { releaseGeneration = resolve; });
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  let releaseCleanup!: () => void;
+  let cleanupStarted!: () => void;
+  const cleaning = new Promise<void>(resolve => { cleanupStarted = resolve; });
+  const preview = renderYue2JointPreview({ output: 'unused', step: 80,
+    options: { ...YUE2_JOINT_PREVIEW_DEFAULTS, baselineOnly: true }, arAdapter: 'ar', narAdapter: 'nar',
+    deps: {
+      persisted: () => ({ lm: 'base', vae_variant: 'standard', adapters: {
+        ar: { path: '', scales: {} }, nar: { path: '', scales: {} },
+      } }) as any,
+      select: async () => { calls.push('select'); throw new Error('mock select failure'); },
+      unload: async () => {
+        calls.push('unload'); cleanupStarted();
+        await new Promise<void>(resolve => { releaseCleanup = resolve; });
+        return { unloaded: false };
+      },
+    } as any,
+  });
+  const rejected = assert.rejects(preview, /preview cleanup failed/);
+  const next = runOnGpuLane(async () => { calls.push('next generation'); });
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ['generation']);
+  } finally { releaseGeneration(); }
+  await cleaning;
+  try { assert.deepEqual(calls, ['generation', 'select', 'unload']); }
+  finally { releaseCleanup(); }
+  await Promise.all([generation, rejected, next]);
+  assert.equal(calls.at(-1), 'next generation');
+});
+
+test('resume retains calibrated budget, crop and cadence on the absolute step axis', () => {
+  const root = fs.mkdtempSync(path.join(process.cwd(), '.test-yue2-resume-'));
+  try {
+    const saved = { checkpoint: 'base', dataset: 'dataset', outDir: root, steps: 600,
+      saveEvery: 20, seed: 42, device: 'MTL0', arCropFrames: 250,
+      preview: { enabled: true, everySteps: 10 }, calibration: { steps: 600, requestedSteps: 300 } };
+    const restored = { ...saved, ...restoreYue2JointSchedule(saved, { steps: 480,
+      preview: { enabled: true, everySteps: 20 } }, root) } as any;
+    const args = buildYue2JointTrainArgs(yue2JointSegment(restored, 80, 9, restored.preview.everySteps, true));
+    const value = (flag: string) => args[args.indexOf(flag) + 1];
+    assert.equal(value('--steps'), '600');
+    assert.equal(value('--pause-at'), '90');
+    assert.equal(value('--ar-crop-frames'), '250');
+    assert.deepEqual(restored.calibration, saved.calibration);
+    assert.equal(restoreYue2JointSchedule(saved, { steps: 700 }, root).steps, 700, 'explicit extension remains possible');
+    fs.writeFileSync(path.join(root, '.params.json'), JSON.stringify({ rev: 3, save_every: 15, pause_at: 80, preview_every: 5 }));
+    const live = restoreYue2JointSchedule(saved, { steps: 480 }, root) as any;
+    assert.equal(live.saveEvery, 15);
+    assert.equal(live.preview.everySteps, 5);
+    assert.equal(yue2JointSegment({ ...restored, ...live }, 80, 9, live.preview.everySteps, true).pauseAt, 85);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a resumed joint job remains live under its original run ID and its new job ID', () => {
+  const job = { id: 'new-job', kind: 'yue2-joint-train', opts: { continuation: { jobId: 'original' } } } as any;
+  assert.equal(yue2JointRunIsLive(job, 'original'), true);
+  assert.equal(yue2JointRunIsLive(job, 'new-job'), true);
+  assert.equal(yue2JointRunIsLive(job, 'another'), false);
+  assert.equal(yue2JointRunIsLive(undefined, 'original'), false);
+});
+
+test('same-folder resume adds a fresh segment and preserves earlier checkpoints, previews and history', () => {
+  const root = fs.mkdtempSync(path.join(process.cwd(), '.test-yue2-resume-'));
+  try {
+    const oldSegment = path.join(root, 'segments', 'segment-000008');
+    const checkpoint = path.join(oldSegment, 'checkpoint-step80');
+    fs.mkdirSync(checkpoint, { recursive: true });
+    const resume = path.join(checkpoint, 'optimizer.resume');
+    const log = path.join(oldSegment, 'train.jsonl');
+    fs.writeFileSync(resume, 'original optimizer');
+    fs.writeFileSync(log, '{"stage":"joint","step":80,"step_ms":125}\n');
+    fs.mkdirSync(path.join(root, 'previews'));
+    const preview = path.join(root, 'previews', 'step-80.wav');
+    fs.writeFileSync(preview, 'original preview');
+    const options = { checkpoint: 'base', dataset: 'dataset', outDir: root, steps: 600, saveEvery: 20, seed: 42, device: 'MTL0' };
+    fs.writeFileSync(path.join(root, 'run.json'), JSON.stringify({ jobId: 'original', output: root, createdAt: 1, options }));
+    const opts = { ...options, resume, continuation: { jobId: 'original', createdAt: 1 } };
+    assert.equal(isYue2JointContinuation(opts), true);
+    assert.equal(isYue2JointContinuation({ ...opts, continuation: { jobId: 'other', createdAt: 1 } }), false);
+    const next = yue2JointSegment(opts, 80, nextYue2JointSegment(root), 10, true);
+    assert.equal(next.outDir, path.join(root, 'segments', 'segment-000009'));
+    assert.equal(fs.existsSync(next.outDir), false);
+    fs.mkdirSync(next.outDir);
+    fs.writeFileSync(path.join(next.outDir, 'train.jsonl'), '{"stage":"joint","step":81,"step_ms":130}\n');
+    assert.equal(seedTrainClock(resume, 80).byStep.get(80), 125);
+    assert.equal(fs.readFileSync(resume, 'utf8'), 'original optimizer');
+    assert.equal(fs.readFileSync(preview, 'utf8'), 'original preview');
+    assert.equal(fs.readFileSync(log, 'utf8'), '{"stage":"joint","step":80,"step_ms":125}\n');
+    const outside = path.join(root, 'optimizer.resume');
+    fs.writeFileSync(outside, 'unrelated');
+    assert.equal(isYue2JointContinuation({ ...opts, resume: outside }), false);
+    fs.writeFileSync(path.join(root, '.params.json'), '{broken');
+    assert.equal(isYue2JointContinuation(opts), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('Fixed recipe forces its recipe and retains the companion decoder', () => {
+  const recipe = applyFixedRecipe({ method: 'fixed-recipe', steps: 2000, seed: 123, saveEvery: 100, rank: 16, alpha: 256, adapterType: 'lokr',
+    optimizer: 'prodigy', gradAccum: 8, arCropFrames: 500, narCropFrames: 0,
+    lrSchedule: 'wsd', lyricTiming: true, cursorWeight: 0.08, klWeight: 0,
+    abcDropout: 1, captionDropout: 0, textDropout: 0.1, lyricDropout: 0.1, bothDropout: 0.1 });
+  assert.equal(recipe.rank, 64);
+  assert.equal(recipe.alpha, 64);
+  assert.equal(recipe.adapterType, 'lora');
+  assert.equal(recipe.optimizer, 'adamw-lm');
+  assert.equal(recipe.gradAccum, 1);
+  assert.equal(recipe.arCropFrames, 0);
+  assert.equal(recipe.narCropFrames, 1500);
+  assert.equal(recipe.lrSchedule, 'constant');
+  assert.equal(recipe.lyricTiming, false);
+  assert.equal(recipe.cursorWeight, 0);
+  assert.equal(recipe.klWeight, 0.2);
+  assert.equal(recipe.weightDecay, 0.01);
+  assert.equal(recipe.beta1, 0.9);
+  assert.equal(recipe.beta2, 0.999);
+  assert.equal(recipe.lr, 1e-4);
+  assert.equal(recipe.plannerLrScale, 0.5);
+  assert.equal(recipe.abcDropout, 0.5);
+  assert.equal(recipe.captionDropout, 0.5);
+  assert.deepEqual([recipe.textDropout, recipe.lyricDropout, recipe.bothDropout], [0, 0, 0]);
+  assert.deepEqual([recipe.steps, recipe.seed, recipe.saveEvery], [1500, 42, 200]);
+  assert.equal(recipe.arTargets, 'tuned');
+  assert.equal(recipe.base, 'bf16');
+  assert.equal(applyFixedRecipe({ method: 'fixed-recipe', base: 'Q4_K_M' }).base, 'Q4_K_M');
+  const base = { checkpoint: 'base.gguf', dataset: 'dataset.json', outDir: 'run',
+    steps: 100, saveEvery: 10, seed: 3, device: 'CUDA0', companion: 'nar-v9.safetensors' };
+  const parity = buildYue2JointTrainArgs({ ...base, ...recipe, method: 'fixed-recipe' });
+  assert.deepEqual(parity.slice(parity.indexOf('--abc-dropout'), parity.indexOf('--abc-dropout') + 4),
+    ['--abc-dropout', '0.5', '--caption-dropout', '0.5']);
+  for (const flag of ['--text-dropout', '--lyric-dropout', '--both-dropout', '--trigger']) assert.equal(parity.includes(flag), false);
+  assert.equal(parity.includes('--nar-drift'), false);
+  assert.deepEqual(parity.slice(parity.indexOf('--adam-eps'), parity.indexOf('--adam-eps') + 2), ['--adam-eps', '1e-6']);
+  assert.deepEqual(parity.slice(-2), ['--companion', 'nar-v9.safetensors']);
+  const oldArgs = ['yue2-joint-train', '--checkpoint', 'base.gguf', '--dataset', 'dataset.json',
+    '--output', 'run', '--steps', '100', '--save-every', '10', '--seed', '3', '--device', 'CUDA0',
+    '--nar-drift', '--companion', 'nar-v9.safetensors'];
+  assert.deepEqual(buildYue2JointTrainArgs({ ...base, method: 'base-matched' }), oldArgs);
+  assert.deepEqual(buildYue2JointTrainArgs({ ...base }), oldArgs);
+});
 
 test('joint stop mode accepts the explicit step count sent by the UI', () => {
   assert.equal(parseYue2JointStopMode('steps'), 'steps');
@@ -12,7 +167,7 @@ test('joint stop mode accepts the explicit step count sent by the UI', () => {
 test('AITK native joint JSON event maps to the server metric contract', () => {
   assert.deepEqual(parseYue2JointEvent(
     '{"stage":"joint","step":7,"ar_ce":1.2,"ar_kl":0.3,"nar_mse":0.004,"gradient_norm":2.5}', 100),
-    { stage: 'joint', step: 7, loss: 1.264, arKl: 0.3, narMse: 0.004, gradNorm: 2.5, totalSteps: 100 });
+    { stage: 'joint', step: 7, loss: 1.264, arCe: 1.2, arKl: 0.3, narMse: 0.004, gradNorm: 2.5, totalSteps: 100 });
 });
 
 test('AITK native joint JSON forwards the measured step duration', () => {
@@ -141,3 +296,158 @@ test('wsd overshoot margin rides only with the wsd schedule', () => {
   assert.equal(buildYue2JointTrainArgs({ ...base, lrSchedule: 'constant', klOvershootMargin: 0.15 }).includes('--kl-overshoot-margin'), false);
 });
 
+test('DoRA reaches the joint trainer as --adapter-type dora; legacy endpoints refuse it', () => {
+  const base = { checkpoint: 'base.gguf', dataset: 'dataset.json', outDir: 'run',
+    steps: 100, saveEvery: 10, seed: 3, device: 'CUDA0', companion: 'nar-v9.safetensors' };
+  const args = buildYue2JointTrainArgs({ ...base, adapterType: 'dora' });
+  assert.equal(args[args.indexOf('--adapter-type') + 1], 'dora');
+  assert.equal(args.includes('--lokr-dim'), false);
+  assert.equal(buildYue2JointTrainArgs({ ...base, adapterType: 'lora' }).includes('--adapter-type'), false);
+  assert.match(legacyYue2DoraError({ adapterType: 'dora' }) ?? '', /only available in joint/);
+  assert.match(legacyYue2DoraError({ dora: true }) ?? '', /only available in joint/);
+  assert.equal(legacyYue2DoraError({ adapterType: 'lora', dora: false }), null);
+});
+
+test('live interval edit: validates, re-paces the preview pause and writes .params.json for the trainer', () => {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hs-params-'));
+  try {
+    const opts = { checkpoint: 'b', dataset: 'd', outDir, steps: 1000, saveEvery: 100, seed: 1, device: 'CUDA0' };
+    const job = { id: 'live-1', kind: 'yue2-joint-train', status: 'running', opts, events: [], listeners: new Set() } as any;
+    assert.equal((updateYue2JointParams(job, { saveEvery: 50 }) as any).status, 409, 'no live pace yet');
+    const preview = { enabled: true, everySteps: 200 } as any;
+    yue2JointLivePace.set(job.id, { preview, start: 400, pauseAt: 600, previewPaced: true, rev: 0 });
+    assert.equal((updateYue2JointParams(job, { saveEvery: 0 }) as any).status, 400);
+    assert.equal((updateYue2JointParams(job, { saveEvery: 1001 }) as any).status, 400);
+    assert.equal((updateYue2JointParams(job, { previewEvery: 2.5 }) as any).status, 400);
+    assert.equal((updateYue2JointParams(job, {}) as any).status, 400);
+    assert.deepEqual(updateYue2JointParams(job, { saveEvery: 25, previewEvery: 50 }), { saveEvery: 25, previewEvery: 50 });
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(outDir, '.params.json'), 'utf8')), { rev: 1, save_every: 25, pause_at: 450, preview_every: 50 });
+    assert.equal(opts.saveEvery, 25);
+    assert.equal(preview.everySteps, 50);
+    // A pause past the end clamps to the last step; a run not paced by previews refuses previewEvery.
+    updateYue2JointParams(job, { previewEvery: 900 });
+    assert.equal(JSON.parse(fs.readFileSync(path.join(outDir, '.params.json'), 'utf8')).pause_at, 1000);
+    yue2JointLivePace.set(job.id, { start: 0, pauseAt: 0, previewPaced: false, rev: 7 });
+    assert.equal((updateYue2JointParams(job, { previewEvery: 10 }) as any).status, 400);
+    updateYue2JointParams(job, { saveEvery: 75 });
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(outDir, '.params.json'), 'utf8')), { rev: 8, save_every: 75 });
+    assert.deepEqual(buildYue2JointTrainArgs({ ...opts, paramsFile: 'p.json', paramsRev: 8 }).slice(-4), ['--params-file', 'p.json', '--params-rev', '8']);
+  } finally {
+    yue2JointLivePace.delete('live-1');
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('expected checkpoint follows the engine, never a pause a late edit moved', () => {
+  // A shorter preview edit landing during the final save: no paused event, so the cap.
+  assert.equal(yue2JointExpectedStep({ lastStep: 1500, targetStopped: false }, 1200, 1500), 1500);
+  assert.equal(yue2JointExpectedStep({ pausedAt: 1212, lastStep: 1212, targetStopped: false }, 1200, 1500), 1212);
+  assert.equal(yue2JointExpectedStep({ lastStep: 1340, targetStopped: true }, 1200, 1500), 1340);
+});
+
+test('planner gate flags ride on every segment, with the decoder budget on any stop mode', () => {
+  const gate = { every: 10, minEpochs: 5, patience: 3, epsilon: 0.001, evalSeed: 42, holdoutIds: ['a', 'c'], holdoutItems: [0, 2] };
+  const base = { checkpoint: 'b', dataset: 'd', outDir: 'o', steps: 750, saveEvery: 25, seed: 42, device: 'CUDA0', narExtraSteps: 100, stopMode: 'steps' as const };
+  const args = buildYue2JointTrainArgs({ ...base, plannerGate: gate });
+  const at = (flag: string) => args[args.indexOf(flag) + 1];
+  assert.equal(at('--nar-extra-steps'), '100');
+  assert.equal(at('--planner-gate-every'), '10');
+  assert.equal(at('--planner-gate-min-epochs'), '5');
+  assert.equal(at('--planner-gate-patience'), '3');
+  assert.equal(at('--planner-gate-epsilon'), '0.001');
+  assert.equal(at('--holdout-items'), '0,2');
+  assert.equal(at('--eval-seed'), '42');
+  // A resumed or paused segment carries the same flags.
+  const resumed = buildYue2JointTrainArgs({ ...base, plannerGate: gate, resume: 'r', pauseAt: 100 });
+  assert.deepEqual(resumed.slice(resumed.indexOf('--planner-gate-every'), resumed.indexOf('--planner-gate-every') + 8), args.slice(args.indexOf('--planner-gate-every'), args.indexOf('--planner-gate-every') + 8));
+  // Off: no gate flags, and steps mode still passes no budget.
+  const off = buildYue2JointTrainArgs(base);
+  assert.equal(off.some(a => a.startsWith('--planner-gate') || a === '--holdout-items' || a === '--eval-seed'), false);
+  assert.equal(off.includes('--nar-extra-steps'), false);
+  // An unresolved split must never be dropped silently.
+  assert.throws(() => buildYue2JointTrainArgs({ ...base, plannerGate: { ...gate, holdoutItems: undefined } }), /not resolved/);
+});
+
+test('planner gate hold-out: 20% rounded up, at least 3, deterministic, leaves training songs', () => {
+  const ids = (n: number) => Array.from({ length: n }, (_, i) => `song-${String(i).padStart(2, '0')}`);
+  const pick = (n: number, seed = 42) => planPlannerGateHoldout(ids(n), seed) as { holdoutIds: string[] };
+  assert.equal(pick(10).holdoutIds.length, 3);
+  assert.equal(pick(16).holdoutIds.length, 4);
+  assert.equal(pick(21).holdoutIds.length, 5);
+  assert.deepEqual(pick(16).holdoutIds, pick(16).holdoutIds);
+  assert.notDeepEqual(pick(16, 1).holdoutIds, pick(16, 2).holdoutIds);
+  assert.ok(pick(16).holdoutIds.every(id => ids(16).includes(id)));
+  assert.match((planPlannerGateHoldout(ids(3), 42) as { error: string }).error, /at least one more/);
+  assert.ok('holdoutIds' in planPlannerGateHoldout(ids(4), 42));
+});
+
+test('planner gate items resolve by id and a resume refuses a moved split', () => {
+  const gate = { every: 10, minEpochs: 5, patience: 3, epsilon: 0.001, evalSeed: 42, holdoutIds: ['c', 'a'] };
+  assert.deepEqual(resolvePlannerGateItems(['a', 'b', 'c', 'd'], gate), [2, 0]);
+  assert.match((resolvePlannerGateItems(['a', 'b'], gate) as { error: string }).error, /not in the prepared dataset: c/);
+  assert.deepEqual(resolvePlannerGateItems(['a', 'b', 'c', 'd'], { ...gate, holdoutItems: [2, 0] }), [2, 0]);
+  assert.match((resolvePlannerGateItems(['x', 'a', 'b', 'c'], { ...gate, holdoutItems: [2, 0] }) as { error: string }).error, /no longer matches/);
+  assert.match((resolvePlannerGateItems(['a', 'c'], gate) as { error: string }).error, /no song to train on/);
+});
+
+test('planner gate reading is a metric and leaves the phase alone; the freeze reason picks the log text', () => {
+  const job = createJob('yue2-joint-train', 'fixture', [], {});
+  job.phase = 'training';
+  const state = { fatalMessage: '', doneSeen: false, lastStep: 0, totalSteps: 100 };
+  relayJsonLine(job, JSON.stringify({ stage: 'planner_gate', step: 30, epoch: 6.5, ce: 2.31, best: 2.25, best_step: 20, stale: 2, patience: 3, armed: true, items: 4, tokens: 900, ms: 4300 }), state);
+  assert.equal(job.phase, 'training');
+  const metric = job.events.find(e => e.type === 'metric' && e.metric === 'eval') as any;
+  assert.deepEqual(metric.plannerGate, { ce: 2.31, best: 2.25, bestStep: 20, stale: 2, patience: 3, armed: true, epoch: 6.5, items: 4 });
+  const messages = () => job.events.filter(e => e.type === 'log').map((e: any) => e.message);
+  relayJsonLine(job, JSON.stringify({ stage: 'planner_frozen', step: 40, reason: 'planner_ce' }), state);
+  assert.equal((state as any).frozenAt, 40);
+  assert.ok(messages().some(m => /held-out loss stopped improving at step 40/.test(m)));
+  assert.ok(!messages().some(m => /KL target/.test(m)));
+  relayJsonLine(job, JSON.stringify({ stage: 'planner_frozen', step: 45, reason: 'planner_ce', restored_from: 20 }), state);
+  assert.ok(messages().some(m => /step 45; planner restored to its best reading \(step 20\)/.test(m)));
+  relayJsonLine(job, JSON.stringify({ stage: 'planner_frozen', step: 50, reason: 'kl' }), state);
+  assert.ok(messages().some(m => /reached its KL target at step 50/.test(m)));
+});
+
+test('planner gate preview works before any stage ran, from the current audio files alone', () => {
+  const sample = (relPath: string, extra: Record<string, unknown> = {}) => ({ audioPath: `/data/set/${relPath}`, relPath, excluded: false, fileMissing: false, ...extra });
+  const samples = [
+    ...Array.from({ length: 8 }, (_, i) => sample(`song-${i}.wav`)),
+    sample('a/same.flac'), sample('b/same.flac'),            // colliding basenames get flattened names
+    sample('skipped.wav', { excluded: true }), sample('gone.wav', { fileMissing: true }), sample('notes.txt'),
+    sample('song-0.engine.wav'),                              // the old conversion cache the engine skips
+  ];
+  const ids = yue2GateSongIds(samples);
+  assert.deepEqual(ids.slice(0, 8), Array.from({ length: 8 }, (_, i) => `song-${i}.wav`));
+  assert.deepEqual(ids.slice(8), ['a__same.flac', 'b__same.flac']);
+  const preview = yue2PlannerGatePreview(samples, 42);
+  assert.equal(preview.error, undefined);
+  assert.equal(preview.songs, 10);
+  assert.equal(preview.holdoutIds.length, 3);
+  assert.equal(preview.training, 7);
+  assert.ok(preview.holdoutIds.every(id => ids.includes(id)));
+  // A changed inventory changes the answer: nothing is cached.
+  assert.equal(yue2PlannerGatePreview([...samples, sample('new.wav')], 42).songs, 11);
+  assert.match(yue2PlannerGatePreview([], 42).error ?? '', /no included audio/);
+  assert.match(yue2PlannerGatePreview(samples.slice(0, 3), 42).error ?? '', /at least one more/);
+});
+
+test('the companion decoder trains on the base model only, never on a fine-tune', async () => {
+  const { config } = await import('../../config.js');
+  const { yue2TrainCompanion } = await import('./yue2Train.js');
+  const prev = config.aceServer.models;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yue2-companion-'));
+  try {
+    config.aceServer.models = root;
+    fs.mkdirSync(path.join(root, 'yue2'));
+    const v9 = path.join(root, 'yue2', 'nar_lora_joint_v9.safetensors');
+    fs.writeFileSync(v9, '');
+    assert.equal(yue2TrainCompanion(path.join(root, 'yue2', 'yue2-lm-bf16.gguf')), v9);
+    assert.equal(yue2TrainCompanion(path.join(root, 'yue2', 'yue2-lm-Q6_K-imat.gguf')), v9);
+    assert.equal(yue2TrainCompanion('C:\ckpt\convrot.safetensors'), v9);
+    assert.equal(yue2TrainCompanion(path.join(root, 'yue2', 'yue2-lm-rs-tw-2.0x0.75-bf16.gguf')), undefined);
+  } finally {
+    config.aceServer.models = prev;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -11,8 +11,8 @@
 # CUDA devel image: has nvcc, CUDA headers, cuDNN for building
 FROM nvidia/cuda:12.8.1-cudnn-devel-ubuntu22.04 AS engine-builder
 
-# Local Compose overrides this to Blackwell. The RunPod build uses a wider
-# architecture list so one published image can run on different GPU types.
+# Default to Blackwell (sm_120a) for fast dev builds.
+# Override with --build-arg for multi-arch distribution.
 ARG CUDA_ARCHS="120a"
 ARG ENABLE_TRT=1
 ARG BUILD_JOBS
@@ -36,8 +36,10 @@ RUN curl -L "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_V
 
 WORKDIR /build/engine
 COPY engine/ .
+# The CPU numeric test includes this oracle relative to engine/tools/.
+COPY tools/yue2-aitk-reference/convrot_cpu.h /build/tools/yue2-aitk-reference/convrot_cpu.h
 RUN test -f ggml/CMakeLists.txt && test -f vendor/vst3sdk/CMakeLists.txt || \
-    (echo 'Initialize submodules first: git submodule update --init --recursive' >&2; exit 1)
+    (echo "Initialize submodules first: git submodule update --init --recursive" >&2; exit 1)
 
 # Build the C++ engine with CUDA + ONNX Runtime
 RUN cmake -B build -G Ninja \
@@ -62,34 +64,43 @@ RUN mkdir -p /staging/engine \
     && cp /opt/onnxruntime/lib/libonnxruntime*.so* /staging/engine/
 
 
-# ── Stage 2: UI Builder ─────────────────────────────────────────────
-FROM node:22-slim AS ui-builder
-
-WORKDIR /build/ui
-COPY ui/package*.json ./
-RUN npm install
-COPY ui/ .
-RUN npx vite build
-
-
-# ── Stage 3: Server Dependencies ────────────────────────────────────
-# Build native Node modules against the same Ubuntu/glibc as the runtime.
+# ── Stage 2: Server Dependencies ────────────────────────────────────
+# Official Node binaries; native modules build on the runtime's Ubuntu/glibc.
+FROM node:22 AS node-runtime
 FROM ubuntu:22.04 AS server-deps
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl ca-certificates python3 make g++ \
-    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
+COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-runtime /usr/local/lib/node_modules/ /usr/local/lib/node_modules/
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates python3 make g++ \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build/server
 COPY server/package*.json ./
-# Install production deps. tsx is in both devDependencies and optionalDependencies,
-# but npm --omit=dev deduplicates and skips it. Install explicitly.
-RUN npm install --omit=dev && npm install tsx
+# Include dev dependencies so the locked tsx runtime is retained despite npm
+# deduplicating its optional/dev entries. No unlocked follow-up install.
+RUN npm ci --include=dev
+
+
+# ── Stage 3: UI Builder ─────────────────────────────────────────────
+FROM node:22-slim AS ui-builder
+
+WORKDIR /build/ui
+COPY ui/package*.json ./
+RUN npm ci
+COPY ui/ .
+# Browser runtime imports need these sibling sources. Copy contracts/ whole so a
+# new contract can't break the image; they import zod/v4, so retain the server's
+# locked package and its normal resolution path (their service imports are type-only).
+COPY server/src/contracts/ /build/server/src/contracts/
+COPY server/src/services/streamSessions/analysis.ts /build/server/src/services/streamSessions/analysis.ts
+COPY --from=server-deps /build/server/node_modules/zod/ /build/server/node_modules/zod/
+RUN npx vite build
 
 
 # ── Stage 4: Runtime ────────────────────────────────────────────────
-FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu22.04 AS runtime
+FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu22.04 AS runtime-base
 ARG ENABLE_TRT=1
 
 # Install Node.js 22 (LTS) + runtime libraries the engine needs
@@ -105,16 +116,15 @@ RUN if [ "$ENABLE_TRT" = 1 ]; then \
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl ca-certificates libgomp1 \
-    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
 
 WORKDIR /app
 
 # Engine binaries + shared libraries (GGML backends, ORT, cuDNN)
 COPY --from=engine-builder /staging/engine/ /app/engine/
-COPY engine/plugins/ /app/engine/plugins/
-COPY plugins/ /app/plugins/
+# NOTE: Lua plugins are bind-mounted at runtime via docker-compose.yml
 
 # Server source code + production dependencies
 COPY server/ /app/server/
@@ -128,30 +138,33 @@ COPY noise_samples/ /app/noise_samples/
 
 # Entrypoint script
 COPY docker/entrypoint.sh /app/entrypoint.sh
-RUN chmod +x /app/entrypoint.sh
+RUN sed -i 's/\r$//' /app/entrypoint.sh && chmod +x /app/entrypoint.sh
 
 # GGML backends + ORT need to find their .so files
 ENV LD_LIBRARY_PATH=/usr/local/cuda/lib64:/app/engine:${LD_LIBRARY_PATH}
 ENV NODE_ENV=production
-ENV ACESTEPCPP_EXE=/app/engine/ace-server \
-    ACESTEPCPP_MODELS=/app/models \
-    ACESTEPCPP_ADAPTERS=/app/adapters \
+
+EXPOSE 3001 8085
+
+ENTRYPOINT ["/app/entrypoint.sh"]
+
+# RunPod persists its models, adapters, library and logs on the mounted volume.
+FROM runtime-base AS runpod
+COPY engine/plugins/ /app/engine/plugins/
+COPY plugins/ /app/plugins/
+ENV HOT_STEP_DATA_ROOT=/workspace \
+    ACESTEPCPP_EXE=/app/engine/ace-server \
+    ACESTEPCPP_MODELS=/workspace/models \
+    ACESTEPCPP_ADAPTERS=/workspace/adapters \
     ACESTEPCPP_HOST=127.0.0.1 \
     ACESTEPCPP_PORT=8085 \
     SERVER_HOST=0.0.0.0 \
     SERVER_PORT=3001 \
-    DATA_DIR=/app/server/data
-
-EXPOSE 3001
-
+    DATA_DIR=/workspace/data \
+    GGML_CUDA_GRAPH_OPT=1
 HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:3001/api/health >/dev/null || exit 1
+    CMD curl -fsS http://127.0.0.1:${SERVER_PORT}/api/health >/dev/null || exit 1
 
-ENTRYPOINT ["/app/entrypoint.sh"]
-
-# Build with --target runpod. RunPod mounts persistent storage at /workspace.
-FROM runtime AS runpod
-ENV HOT_STEP_DATA_ROOT=/workspace \
-    ACESTEPCPP_MODELS=/workspace/models \
-    ACESTEPCPP_ADAPTERS=/workspace/adapters \
-    DATA_DIR=/workspace/data
+# Keep the default build and Compose environment unchanged.
+FROM runtime-base AS runtime
+COPY .env.docker /app/.env

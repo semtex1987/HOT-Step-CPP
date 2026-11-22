@@ -1,6 +1,6 @@
 // JobProgress.tsx — live job progress bar, log tail and cancel
 //
-// Progress arrives over SSE (see useTrainingStream). Understand work sits
+// Progress arrives over the studio's job projection (SSE). Understand work sits
 // behind the engine's single FIFO GPU worker, so queue depth is surfaced
 // rather than pretending labeling is instant.
 
@@ -8,6 +8,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Clock, Loader2, RotateCcw, XCircle } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useTrainingStore } from '../../stores/trainingStore';
+import { useActiveTrainingJob } from '../../queries/training-runs/hooks';
 
 const CARD ='rounded-xl border border-zinc-200 dark:border-white/5 bg-white dark:bg-suno-card p-4';
 
@@ -16,7 +17,12 @@ const PHASE_KEYS: Record<string, string> = {
   understand: 'trainingStudio.job.phaseUnderstand',
   'waiting-for-engine': 'trainingStudio.job.phaseUnderstand',
   genius: 'trainingStudio.job.phaseGenius',
+  lyrics: 'trainingStudio.job.phaseLyrics',
+  normalise: 'trainingStudio.job.phaseNormalise',
   llm: 'trainingStudio.job.phaseLlm',
+  'caption-loading': 'trainingStudio.job.phaseCaptionLoading',
+  'caption-encoding': 'trainingStudio.job.phaseCaptionEncoding',
+  'caption-writing': 'trainingStudio.job.phaseCaptionWriting',
   build: 'trainingStudio.job.phaseBuild',
   // yue2-stems. Without this the raw phase enum is interpolated into the
   // translated sentence and non-English users read "separating" mid-sentence.
@@ -27,6 +33,7 @@ const PHASE_KEYS: Record<string, string> = {
   'engine-stop': 'trainingStudio.job.phaseEngineStop',
   'loading-models': 'trainingStudio.job.phaseLoadingModels',
   preprocess: 'trainingStudio.job.phasePreprocess',
+  encoding: 'trainingStudio.job.phaseEncoding',
   stats: 'trainingStudio.job.phaseStats',
   'engine-restart': 'trainingStudio.job.phaseEngineRestart',
   // train-lm phases (§2.7). 'engine-stop', 'loading-models' and
@@ -63,9 +70,9 @@ function isTrainingKind(kind: string): boolean {
   return kind === 'train-lm' || kind === 'train-dit';
 }
 
-export const JobProgress: React.FC = () => {
+export const JobProgress: React.FC<{ hideEta?: boolean }> = ({ hideEta }) => {
   const { t } = useTranslation();
-  const job = useTrainingStore(s => s.activeJob);
+  const job = useActiveTrainingJob();
   const jobLog = useTrainingStore(s => s.jobLog);
   const cancelJob = useTrainingStore(s => s.cancelJob);
   const startLabel = useTrainingStore(s => s.startLabel);
@@ -113,6 +120,8 @@ export const JobProgress: React.FC = () => {
 
   const pct = job.total > 0 ? Math.round((job.done / job.total) * 100) : 0;
   const active = job.status === 'queued' || job.status === 'running';
+  const indeterminate = active && job.total === 1
+    && (job.kind === 'label' || job.kind === 'enhance-caption');
   const failedJob = job.status === 'failed';
   const current = job.currentSampleId ? samplesById[job.currentSampleId] : undefined;
   // Not every job walks dataset ROWS. The YuE2 cache stages walk audio files
@@ -131,7 +140,7 @@ export const JobProgress: React.FC = () => {
   // answers "when does the loss reach the target", the tile row's old one
   // answered "when does the epoch cap arrive") and both were labelled "ETA".
   const etaLabel = eta ? t('trainingStudio.job.eta', { eta }) : t('trainingStudio.job.etaEstimating');
-  const showEta = active && !isTrainingKind(job.kind);
+  const showEta = active && !indeterminate && !hideEta && !isTrainingKind(job.kind);
 
   // Retry has to re-run the job the card is actually showing. The enhance kinds
   // carry provider/model options this card does not have, so they use the
@@ -186,10 +195,18 @@ export const JobProgress: React.FC = () => {
       </div>
 
       {/* Bar */}
-      <div className="h-1.5 rounded-full bg-zinc-200 dark:bg-white/10 overflow-hidden">
+      <div
+        role="progressbar"
+        aria-label={phaseLabel}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={indeterminate ? undefined : pct}
+        aria-valuetext={phaseLabel}
+        className="h-1.5 rounded-full bg-zinc-200 dark:bg-white/10 overflow-hidden"
+      >
         <div
-          className={`h-full transition-all duration-300 ${failedJob ? 'bg-red-500' : 'bg-amber-500'}`}
-          style={{ width: `${pct}%` }}
+          className={`h-full transition-all duration-300 ${indeterminate ? 'animate-pulse' : ''} ${failedJob ? 'bg-red-500' : 'bg-amber-500'}`}
+          style={{ width: indeterminate ? '100%' : `${pct}%` }}
         />
       </div>
 

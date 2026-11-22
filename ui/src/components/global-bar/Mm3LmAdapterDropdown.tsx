@@ -1,3 +1,8 @@
+import { useQuery } from '@tanstack/react-query';
+import {
+  mm3AdaptersOptions,
+  type Mm3LmAdapterScales,
+} from '../../queries/global-models/options';
 // Mm3LmAdapterDropdown.tsx — Adapters cluster for a backend whose adapters are
 // RUNTIME LM LoRAs rather than ACE's DiT adapter stack.
 //
@@ -23,7 +28,7 @@
 // persists (hs-backendParams@<backendId> — the bag is per backend), which is
 // why a pick survives a reload.
 
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, ChevronDown, ChevronRight, RotateCcw } from 'lucide-react';
 import { useGlobalParamsStore } from '../../stores/globalParamsStore';
@@ -46,65 +51,20 @@ const PARAM = {
   early:   'mm3LmAdapterScaleEarly',
   mid:     'mm3LmAdapterScaleMid',
   late:    'mm3LmAdapterScaleLate',
+  plan:    'mm3LmAdapterScalePlan',
   trigger: 'mm3LmAdapterTrigger',
 } as const;
-
-interface Mm3LmAdapterScales {
-  scale: number;
-  scaleAttn: number;
-  scaleMlp: number;
-  scaleEarly: number;
-  scaleMid: number;
-  scaleLate: number;
-}
-
-interface Mm3LmAdapterEntry {
-  /** Path relative to the mm3-lm-adapters root — what the request carries. */
-  file: string;
-  name?: string;
-  trigger?: string;
-  /** false when the run recorded a trigger it never trained. Absent on every
-   *  sidecar written before the field existed, and absent means trained. */
-  triggerPrepend?: boolean;
-  rank?: number;
-  dataset?: string;
-  encoder?: string;
-  trainedSteps?: number;
-  recommendedScales?: Partial<Mm3LmAdapterScales>;
-  notes?: string;
-}
-
-interface Mm3LmAdapterCatalogue {
-  adapters: Mm3LmAdapterEntry[];
-  defaultScales: Mm3LmAdapterScales;
-  dir: string;
-}
 
 /** Matches MM3_LM_ADAPTER_DEFAULT_SCALES server-side; used only until the
  *  catalogue lands (or if it fails to), so the sliders are never NaN. */
 const FALLBACK_SCALES: Mm3LmAdapterScales = {
-  scale: 1.0, scaleAttn: 1.0, scaleMlp: 1.0, scaleEarly: 1.0, scaleMid: 1.0, scaleLate: 1.0,
+  scale: 1.0, scaleAttn: 1.0, scaleMlp: 1.0, scaleEarly: 1.0, scaleMid: 1.0, scaleLate: 1.0, scalePlan: 1.0,
 };
 
 /** Fetched once per mount; the list only changes when files are installed. */
 function useMm3LmAdapters() {
-  const [data, setData] = useState<Mm3LmAdapterCatalogue | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    fetch('/api/mm3/lm-adapters')
-      .then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
-      .then((d: Mm3LmAdapterCatalogue) => { if (!cancelled) setData(d); })
-      .catch(err => {
-        // Advisory: an unreachable catalogue means "no picker", not a broken
-        // generation — the adapter is optional by construction.
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
-      });
-    return () => { cancelled = true; };
-  }, []);
-
-  return { data, error };
+  const query = useQuery(mm3AdaptersOptions());
+  return { data: query.data ?? null, error: query.error?.message ?? null };
 }
 
 export const Mm3LmAdapterDropdown: React.FC = () => {
@@ -124,7 +84,7 @@ export const Mm3LmAdapterDropdown: React.FC = () => {
     return Number.isFinite(v) ? v : fallback;
   };
 
-  /** Write all six dials at once — used on pick and on reset, so the sliders
+  /** Write all seven dials at once — used on pick and on reset, so the sliders
    *  can never sit at a mix of one adapter's recommendation and another's. */
   const applyScales = useCallback((s: Mm3LmAdapterScales) => {
     setBackendParam(PARAM.scale, s.scale);
@@ -133,6 +93,7 @@ export const Mm3LmAdapterDropdown: React.FC = () => {
     setBackendParam(PARAM.early, s.scaleEarly);
     setBackendParam(PARAM.mid,   s.scaleMid);
     setBackendParam(PARAM.late,  s.scaleLate);
+    setBackendParam(PARAM.plan,  s.scalePlan ?? 1.0);
   }, [setBackendParam]);
 
   const recommendedFor = useCallback((file: string): Mm3LmAdapterScales => ({
@@ -318,6 +279,16 @@ export const Mm3LmAdapterDropdown: React.FC = () => {
             min={0} max={2} step={0.05} showInput
             defaultValue={rec.scaleMlp}
           />
+          <Slider
+            label={t('globalBar.mm3LmPlan', 'Plan')}
+            info={t('globalBar.mm3LmPlanInfo',
+              '1 = the adapter plans the song, 0 = the base model plans it and the adapter sings it, between = a mix. Below 1 the planner runs the base model beside the adapter on every step, so it renders in Runtime mode and planning is slower. Compact Planner Cache is on by default for every Plan render below 1 to reduce memory use. Turn it off for the f16 cache and a maximum of 2 variations. Changing the cache changes what a seed renders.')}
+            infoMeta={t('globalBar.mm3LmPlanMeta', 'default 1.0 · range 0-1 · Runtime mode')}
+            value={num(PARAM.plan, defaults.scalePlan ?? 1.0)}
+            onChange={v => setBackendParam(PARAM.plan, v)}
+            min={0} max={1} step={0.05} showInput
+            defaultValue={rec.scalePlan ?? 1.0}
+          />
 
           <div className="flex items-center justify-between gap-2 pt-1">
             <button
@@ -406,7 +377,7 @@ export const Mm3LmAdapterBadge: React.FC = () => {
       <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 flex-shrink-0" />
       <span className="text-[10px] text-emerald-400 font-mono truncate max-w-[120px]" title={selected}>{short}</span>
       <span className="text-[10px] text-zinc-600 flex-shrink-0">
-        a{dial(PARAM.attn, 1.0)}/m{dial(PARAM.mlp, 0.5)}
+        a{dial(PARAM.attn, 1.0)}/m{dial(PARAM.mlp, 0.5)}{Number(params[PARAM.plan] ?? 1) < 1 ? `/p${dial(PARAM.plan, 1.0)}` : ''}
       </span>
     </div>
   );

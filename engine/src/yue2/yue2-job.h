@@ -287,9 +287,19 @@ static bool yue2_overlap_ok(Yue2Model & m, const Yue2Request & req, bool evict_s
 // Fill the Job's terminal fields from a finished (or failed) run.
 static void yue2_job_finish(const std::shared_ptr<Job> & job, const Yue2Request & req, Yue2PipelineResult & result,
                             bool ok, const std::string & err) {
+    std::string failure = err;
+    if (ok && !req.plan_only && !req.semantic_only) {
+        for (const auto & track : result.tracks) {
+            if (!synth_finite(track.audio_planar.data(), track.audio_planar.size(), "YuE2 final PCM", &failure)) {
+                ok = false;
+                break;
+            }
+        }
+    }
     if (!ok) {
         const bool cancelled = job->cancel.load();
-        job->result_body = err.empty() ? "YuE2 generation failed" : err;
+        job->result_body = failure.empty() ? "YuE2 generation failed" : failure;
+        job->result_error = job->result_body;
         job->result_mime  = "text/plain";
         fprintf(stderr, "[YuE2-Job] %s: %s: %s\n", job->id.c_str(), cancelled ? "cancelled" : "FAILED",
                 job->result_body.c_str());
@@ -369,10 +379,12 @@ static void yue2_job_finish(const std::shared_ptr<Job> & job, const Yue2Request 
             yyjson_mut_val * o = yyjson_mut_obj(doc);
             yyjson_mut_obj_add_int(doc, o, "song", tr.song);
             yyjson_mut_obj_add_int(doc, o, "variation", tr.variation);
-            yyjson_mut_obj_add_uint(doc, o, "seed", tr.seed);
-            yyjson_mut_obj_add_uint(doc, o, "noise_seed", tr.noise_seed);
+            // Decimal strings: a uint64 past 2^53 does not survive the Node side's JSON.parse.
+            yyjson_mut_obj_add_strcpy(doc, o, "seed", std::to_string(tr.seed).c_str());
+            yyjson_mut_obj_add_strcpy(doc, o, "noise_seed", std::to_string(tr.noise_seed).c_str());
             yyjson_mut_obj_add_strcpy(doc, o, "end_reason", tr.end_reason.c_str());
             yyjson_mut_obj_add_int(doc, o, "frames", (int) tr.total_frames);
+            yyjson_mut_obj_add_int(doc, o, "audio_from", (int) tr.audio_from);
             const std::string sr = stage_reasons_json(tr);
             yyjson_doc * srd = yyjson_read(sr.data(), sr.size(), 0);
             if (srd) {
@@ -380,6 +392,12 @@ static void yue2_job_finish(const std::shared_ptr<Job> & job, const Yue2Request 
                 yyjson_doc_free(srd);
             }
             if (!tr.score_abc.empty()) yyjson_mut_obj_add_strn(doc, o, "abc", tr.score_abc.c_str(), tr.score_abc.size());
+            // The composer's codec stream, so a later request can resume it
+            // with codec_ids + continue_codec_ids (section-by-section takes).
+            if (!tr.semantic_ids.empty()) {
+                yyjson_mut_obj_add_val(doc, o, "semantic_ids",
+                                       yyjson_mut_arr_with_sint32(doc, tr.semantic_ids.data(), tr.semantic_ids.size()));
+            }
             yyjson_mut_arr_add_val(arr, o);
         }
         char * json = yyjson_mut_write(doc, 0, NULL);
@@ -483,6 +501,47 @@ static void yue2_synth_worker(std::shared_ptr<Job> job, Yue2Request req_in) {
         job_set_phase(*job, JobPhase::FAILED);
         job->status.store(2);
         return;
+    }
+
+    // #242: a GPU backend poisoned by an earlier failed compute (Metal reports
+    // a command buffer error once, then refuses all work) would fail the AR
+    // prefill. Probe before it. Recovery must be a full teardown, not an
+    // in-place swap, since every resident buffer lives on the old backend:
+    // unload all of YuE2 (refs to 0 frees the backend), then reload fresh. If
+    // another model still holds a ref, the backend cannot be recreated here.
+    // Lock order: g_yue2_mutex (held), then g_yue2_nar_mutex, then backend.
+    if (!backend_healthy()) {
+        fprintf(stderr, "[YuE2-Job] %s: GPU backend unhealthy before prefill, unloading YuE2 to recover\n",
+                job->id.c_str());
+        bool recovered = false;
+        if (yue2_nar_lane_drain("backend recovery")) {
+            std::lock_guard<std::mutex> nar_lock(g_yue2_nar_mutex);
+            const BackendRecover rc = backend_teardown_recover(
+                [&] { yue2_unload(&g_yue2); },
+                [&] {
+                    return evict_strict ||
+                           yue2_load_parts(&g_yue2, /*want_lm=*/true, /*want_vae=*/!req->plan_only && !req->semantic_only,
+                                           req->vae_variant, /*want_encoder=*/false, &err);
+                });
+            recovered = rc == BackendRecover::OK;
+            if (rc == BackendRecover::OTHER_HOLDER) {
+                fprintf(stderr, "[YuE2-Job] %s: %d backend ref(s) held outside YuE2, cannot recreate it\n",
+                        job->id.c_str(), g_backend_refs);
+                err = "GPU backend in error state, unload models to recover";
+            }
+        } else {
+            // The drain fails only when the NAR lane is stopping: the server is
+            // shutting down, the backend is not the problem.
+            err = "server shutting down, job cancelled";
+        }
+        if (!recovered) {
+            job->result_body = err.empty() ? "GPU backend in error state, unload models to recover" : err;
+            job->result_mime = "text/plain";
+            job_set_phase(*job, JobPhase::FAILED);
+            job->status.store(2);
+            return;
+        }
+        fprintf(stderr, "[YuE2-Job] %s: backend recreated, continuing\n", job->id.c_str());
     }
 
     Yue2ProgressFn progress = [job](const Yue2Progress & p) {

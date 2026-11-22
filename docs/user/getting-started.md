@@ -8,7 +8,7 @@ download to your first finished song.
 
 Every release on the [releases page](https://github.com/scragnog/HOT-Step-CPP/releases/latest)
 has one archive per platform and GPU. The file name says which: for example
-`HOT-Step-CPP-v1.3.4-win-x64-cuda13.1.zip`.
+`HOT-Step-CPP-v1.4.2-win-x64-cuda13.1.zip`.
 
 | Your hardware | Windows | Linux | macOS |
 |---|---|---|---|
@@ -61,19 +61,24 @@ Each archive has a matching `.sha256` file if you want to check the download.
 3. A console window shows the server's output. Leave it open; closing it stops the app.
 4. Your browser opens at `http://localhost:3001`. If it does not, open that address yourself.
 
+Unless an earlier version already set one up, the first start also creates the data folder,
+`HOT-Step-Data`, beside the app folder. Your models, songs, settings and logs go there; see
+[Where things live on disk](#where-things-live-on-disk).
+
 On Windows CUDA builds, the first launch downloads the CUDA runtime libraries (about 510 MB
-for CUDA 13, about 810 MB for CUDA 12) from Hugging Face into `engine/` before the engine
-starts. Progress prints in the console. Generation is unavailable until it finishes. If the
-download fails, the engine starts on CPU only; see
+for CUDA 13, about 810 MB for CUDA 12) from Hugging Face into the data folder's
+`tools/runtime/` before the engine starts. Progress prints in the console. Generation is
+unavailable until it finishes. If the download fails, the engine starts on CPU only; see
 [Troubleshooting](troubleshooting.md#the-gpu-is-not-used).
 
 ## Download your first models
 
 The archive contains no model weights. On a fresh install the engine finds nothing to load,
-logs `no models found`, and stops after three attempts. That is expected at this point.
-About eight seconds after the page loads, the [Model Manager](studios/model-manager.md) opens
-on its own. You can also open it any time with **Get More Models** at the bottom of the Models
-section in the top bar.
+logs `no models found` and waits. That is expected at this point. A banner under the top bar
+says no models are installed, and about eight seconds after the page loads the
+[Model Manager](studios/model-manager.md) opens on its own. You can also open it with
+**Open Model Manager** on that banner, or any time with **Get More Models** at the bottom of
+the Models section in the top bar.
 
 1. Stay on the **ACE-Step 1.5** tab. It is the default backend and the only one every studio
    supports.
@@ -81,17 +86,19 @@ section in the top bar.
    Q8_0, the 4B language model at Q8_0, the text encoder, and the standard, ScragVAE and
    PP-VAE decoders, about 9 GB in all.
 3. Wait for the progress bars to finish. A stalled download can be resumed.
-4. Click **Restart** in the sidebar and confirm. The engine only scans the models folder when
-   it starts, so this is what makes the new files usable.
+4. When the last download finishes, the engine starts by itself and the models appear in the
+   top bar. Files you download later, while the engine is running, need **Restart** in the
+   sidebar: the engine only scans the models folder when it starts.
 
-The other two music models, MiniMax-Music3 and YuE2, have their own tabs and packs. See
-[Backends](backends.md) for what each one does and [Model files](models.md) for every file
-in the catalogue.
+MiniMax-Music3 and YuE2 have their own tabs and packs. Stable Audio 3 has no tab of its own;
+its files, and the **Stable Audio 3 Training** pack, are on the **Shared** tab. See
+[Backends](backends.md) for what each backend does and [Model files](models.md) for every
+file in the catalogue.
 
 ### Which pack fits your GPU
 
-The registry states VRAM figures for only a few packs. Where it gives none, the table says so
-rather than guessing.
+Only a few packs have a stated VRAM figure. Where there is none, the table says so rather
+than guessing.
 
 | Pack | Backend | Download | VRAM |
 |---|---|---|---|
@@ -100,7 +107,7 @@ rather than guessing.
 | XL Quality | ACE-Step 1.5 | ~11.9 GB | About 12 GB |
 | Blackwell Optimized | ACE-Step 1.5 | ~9.3 GB | RTX 50-series, CUDA builds only. <!-- TODO(verify): VRAM figure. --> |
 | MiniMax-Music3 Q4_K_M | MiniMax-Music3 | ~7.6 GB | Described as the option for limited VRAM. |
-| MiniMax-Music3 Q8_0 | MiniMax-Music3 | ~13.4 GB | Not stated. |
+| MiniMax-Music3 Q8_0 | MiniMax-Music3 | ~13.8 GB | Not stated. |
 | MiniMax-Music3 F16 | MiniMax-Music3 | ~23.6 GB | About 22.5 GB of weights plus about 3 GB of working memory. |
 | YuE2 Compact (imatrix) | YuE2 | ~3.1 GB | Described as the usual choice for limited VRAM. |
 | YuE2 Recommended | YuE2 | ~4.6 GB | Not stated. |
@@ -124,7 +131,7 @@ For which quant sounds best, see [Getting higher quality output](quality.md).
 2. Type a **Style Description**: genre, instruments, vocal style, tempo. "Warm 90s trip-hop,
    dusty breakbeat, upright bass, breathy female vocals, 88 BPM" works better than "chill song".
 3. Write **Lyrics** with section tags such as `[Verse]` and `[Chorus]`, each on its own line,
-   or turn on **Instrumental**.
+   or turn on **Instrumental (no vocals)**.
 4. Click **Generate**. Progress shows in the queue, and the Terminal in the right-hand column
    shows the engine's live output.
 5. The finished song appears in the [Library](studios/library.md).
@@ -136,29 +143,52 @@ models, solver, steps and guidance.
 
 ## Where things live on disk
 
-Everything stays inside the folder you extracted.
+The app folder holds only what the archive shipped. Everything you add goes in the data
+folder, `HOT-Step-Data` beside the app folder by default.
 
 | Path | Contents |
 |---|---|
-| `models/` | Model weights. ACE-Step 1.5 files sit directly in this folder; MiniMax-Music3 and YuE2 files go in `models/mm3/` and `models/yue2/`. |
-| `adapters/` | LoRA and LoKr adapters. |
-| `engine/` | The engine binaries, plus the CUDA runtime DLLs the first launch downloads. |
-| `server/data/` | The song library database (`hotstep.db`), the Lyric Studio database (`lireek.db`) and generated audio (`audio/`). |
-| `logs/` | One folder per app session. See [Troubleshooting](troubleshooting.md#where-the-logs-are). |
-| `.env` | Settings, created from `.env.example` on first launch. The Environment tab of Settings edits it. |
+| `HOT-Step-Data/models/` | Downloaded models, beside the app by default. |
+| `HOT-Step-Data/adapters/` | LoRA and LoKr adapters. |
+| `HOT-Step-Data/library/` | Databases, audio, references, training and MuScriptor data. |
+| `HOT-Step-Data/logs/` | One folder per app session. |
+| `HOT-Step-Data/settings/.env` | Saved settings and service credentials. |
+| App `engine/`, `server/data/` | Shipped binaries and immutable catalogues. Downloaded runtimes go in the data folder's `tools/runtime/`. |
 
-The models and adapters folders can be moved elsewhere with **Models directory** and
-**Adapters directory** on the Environment tab of Settings. Both need a restart.
+The saved location survives a fresh unzip. Change it on the **Storage & Data** tab of
+Settings with a move or repoint action. See [Data folder and upgrades](data-folder.md) for
+imports and recovery.
+Development checkouts keep their own paths until you change them in Settings; see
+[Configuration](../dev/config.md).
 
-<!-- TODO(verify): the supported way to move to a new release while keeping the library: copy server/data/ and .env into the new folder, or keep one folder and overwrite? Database migrations run on startup, but no upgrade procedure is documented anywhere. -->
+
+## Install on your phone
+
+The production UI (`LAUNCH.bat` or a release launcher, not `dev.bat`) is an installable web app.
+Phone PWA installation needs a secure origin. Open the production UI through an
+HTTPS address reachable from your phone, with a certificate the browser trusts,
+then:
+
+- **Android (Chrome):** menu, then **Install app** or **Add to Home screen**.
+- **iPhone / iPad (Safari):** Share, then **Add to Home Screen**.
+
+It opens full screen with its own icon. Only the app shell (page, scripts, icons) is cached;
+songs, audio and every `/api` call always come from your server, so the server must be running.
+The `localhost` secure-origin exception refers to the device running the browser,
+so it does not cover your computer's LAN or Tailscale address when viewed on a
+phone. A plain `http://` address does not enable the service worker or offline
+shell; the browser may still offer a home-screen shortcut. A Tailscale connection
+alone does not turn an HTTP URL into HTTPS.
 
 ## Running from source
 
 `HOT-Step.bat` and `HOT-Step.sh` are the release launchers; a git checkout uses `LAUNCH.bat`,
-`launch.sh` or the hot-reload `dev.bat` instead, all covered in [Building from source](../dev/building.md).
+`launch.sh` or the hot-reload `dev.bat` (`dev.sh` on Linux and macOS) instead, all covered in
+[Building from source](../dev/building.md).
 
 ## Related
 
+- [Running on Google Colab](colab.md), if you have no suitable GPU
 - [Model Manager](studios/model-manager.md)
 - [Backends](backends.md)
 - [Generation](generation.md)

@@ -21,16 +21,18 @@ import readline from 'readline';
 import { spawn } from 'child_process';
 
 import { pushLog } from '../../routes/logs.js';
-import { restartAceServer, stopAceServer } from '../aceEngineProcess.js';
+import { resumeEngines, suspendEngines } from '../aceEngineProcess.js';
 import { restoreMm3Selection } from '../backends/minimax/index.js';
+import { writeMm3PlankFromCodes, mm3SourceIdentity, mm3PlankDir, mm3PlankSiblings, MM3_LAUNDER_FALLBACK_CAPTION } from '../backends/minimax/plank.js';
 import { aceTrainExe } from './aceTrain.js';
 import { getDataset } from './datasetsRepo.js';
 import {
-  buildMm3CodesArgs, buildMm3TrainLmArgs, missingMm3TrainModels,
+  buildMm3CodesArgs, buildMm3TrainLmArgs, missingMm3TrainModels, prepareMm3CodesInput, resolveMm3TrainModels,
   type Mm3CodesArgs, type ResolvedMm3TrainLmOptions,
 } from './mm3Train.js';
 import { mm3AdapterRoot, writeMm3RunManifest } from './mm3Runs.js';
-import { refreshMm3PresetsForNewRun } from './lyricStudioExport.js';
+import { pointMm3PresetsAt } from './lyricStudioExport.js';
+import type { TrainingPreview } from './types.js';
 import {
   emitJob, emitProgress, finishJob, isCancelled, killJobChild, pushEvent, type TrainingJob,
   trainerLine,
@@ -310,9 +312,9 @@ async function runMm3AceTrain(
   emitProgress(job);
   log(job, 'info', 'Stopping the engine to free VRAM…');
   // Not gated on a live child: a crashed engine leaves a respawn scheduled, and
-  // stopAceServer is what cancels it. An engine spawning into the middle of an
+  // suspendEngines is what cancels it. An engine spawning into the middle of an
   // MM3 training run would compete for a card that is already at 97 %.
-  const engineExited = await stopAceServer(`Paused for ${kind}`);
+  const engineExited = await suspendEngines(`Paused for ${kind}`);
 
   try {
     if (!engineExited) {
@@ -403,7 +405,7 @@ async function runMm3AceTrain(
     emitProgress(job);
     log(job, 'info', 'Restarting the engine…');
     pushLog(`[Training] ${kind} job ${job.id}: restarting the engine…`);
-    const back = await restartAceServer();
+    const back = await resumeEngines();
     if (!back) {
       log(job, 'warn', 'Engine did not answer /health within 90 s — restart the app if generation fails');
     }
@@ -425,7 +427,6 @@ export async function runMm3CodesJob(job: TrainingJob): Promise<void> {
     return;
   }
 
-  const args = buildMm3CodesArgs(opts);
   // Plain codes: DAV + a 169M encoder per track — minutes. Laundered codes
   // render every track through the flow DiT (~0.7x realtime), so budget by
   // song at the cover rate instead. Both floors cover a cold model cache.
@@ -436,6 +437,7 @@ export async function runMm3CodesJob(job: TrainingJob): Promise<void> {
     : Math.max(30 * 60 * 1000, songs * 60 * 1000);
 
   try {
+    const args = buildMm3CodesArgs({ ...opts, datasetJson: prepareMm3CodesInput(opts) });
     await runMm3AceTrain(job, opts.launder ? 'mm3-launder' : 'mm3-codes', args, timeoutMs, () => {
       const dir = path.join(opts.outDir, 'codes');
       const n = fs.existsSync(dir) ? fs.readdirSync(dir).filter(f => f.endsWith('.codes')).length : 0;
@@ -444,6 +446,69 @@ export async function runMm3CodesJob(job: TrainingJob): Promise<void> {
     if (!isCancelled(job)) finishJob(job, 'done');
   } catch (err: any) {
     if (!isCancelled(job)) finishJob(job, 'failed', err?.message || String(err));
+  }
+}
+
+// ── Cover Studio reference encode ───────────────────────────────────────────
+//
+// One source file through mm3-codes, converted into a plank so the existing
+// replay path (and its picker) carry it into a render. The plank is named
+// after the job id, so the caller knows its name before the job finishes.
+
+export { MM3_LAUNDER_FALLBACK_CAPTION } from '../backends/minimax/plank.js';
+
+export async function runMm3CoverEncodeJob(job: TrainingJob): Promise<void> {
+  const opts = job.opts as { sourcePath: string; sourceName: string; workDir: string; launder?: boolean; caption?: string; launderCaption?: string; launderSteps?: number; launderSeed?: number } | undefined;
+  if (!opts?.sourcePath || !opts.workDir) {
+    finishJob(job, 'failed', 'Cover encode is missing its source');
+    return;
+  }
+  const launder = opts.launder === true;
+  // The launder re-renders the source through the flow DiT, which needs a
+  // prompt of at least 3 tokens; its own empty-caption fallback is shorter.
+  const caption = launder ? (opts.launderCaption ?? opts.caption)?.trim() || MM3_LAUNDER_FALLBACK_CAPTION : '';
+  const launderSteps = opts.launderSteps ?? 30;
+  // Resolve randomness here so the sidecar records the seed actually used.
+  const launderSeed = opts.launderSeed === -1 ? Math.floor(Math.random() * 0x100000000) : opts.launderSeed ?? 42;
+  const missing = missingMm3TrainModels(launder ? 'launder' : 'codes');
+  if (missing.length) {
+    finishJob(job, 'failed', `MiniMax-Music3 ${launder ? 'launder' : 'encoder'} files are missing: ${missing.join(', ')}`);
+    return;
+  }
+  try {
+    fs.mkdirSync(opts.workDir, { recursive: true });
+    const sourceIdentity = await mm3SourceIdentity(opts.sourcePath);
+    const datasetJson = path.join(opts.workDir, 'dataset.json');
+    fs.writeFileSync(datasetJson, JSON.stringify({
+      samples: [{ id: 'source', audio_path: opts.sourcePath, filename: opts.sourceName, ...(caption ? { caption } : {}) }],
+    }));
+    // mm3-launder writes the same <out>/codes/<id>.codes layout as mm3-codes.
+    const codesPath = path.join(opts.workDir, 'codes', 'source.codes');
+    const kind = launder ? 'mm3-launder' : 'mm3-codes';
+    // 359 s: the engine's 9000-frame ceiling, so the plank can always replay.
+    // The launder runs at roughly real time, so 30 min covers it with room.
+    // The guide and the launder's condition serve Cover Studio's guided modes.
+    const hidDir = path.join(opts.workDir, 'hid');
+    await runMm3AceTrain(job, kind, buildMm3CodesArgs({ datasetJson, outDir: opts.workDir, maxDuration: 359, launder, launderSteps, launderSeed,
+      guideK: 32, keepHiddens: hidDir }),
+      30 * 60 * 1000, () => (fs.existsSync(codesPath) ? null : `${kind} finished but wrote no codes`));
+    if (isCancelled(job) || job.status === 'failed') return;
+    const m = resolveMm3TrainModels();
+    const file = writeMm3PlankFromCodes(codesPath, job.id, {
+      jobId: job.id, caption, lyrics: '', source: opts.sourceName, laundered: launder, ...sourceIdentity,
+      ...(launder ? { launderRequestedSeed: opts.launderSeed ?? 42 } : {}),
+      ...(launder ? { launderSteps, launderSeed, launderCaption: caption, rec7: path.basename(m.rec7), encoder: path.basename(m.enc) } : {}),
+    });
+    const sib = mm3PlankSiblings(file);
+    for (const [from, to] of [[path.join(opts.workDir, 'codes', 'source.guide'), sib.guide], [path.join(hidDir, 'source.mm3hiddens'), sib.state]]) {
+      if (fs.existsSync(from)) fs.renameSync(from, path.join(mm3PlankDir(), to));
+    }
+    log(job, 'info', `Saved ${file}${launder ? ' (laundered)' : ''}`);
+    finishJob(job, 'done');
+  } catch (err: any) {
+    if (!isCancelled(job)) finishJob(job, 'failed', err?.message || String(err));
+  } finally {
+    fs.rmSync(opts.workDir, { recursive: true, force: true });
   }
 }
 
@@ -492,9 +557,10 @@ async function renderPreviewSet(
   step: number,
   totalSteps: number,
   loss?: number,
-): Promise<void> {
+): Promise<TrainingPreview | undefined> {
+  let last: TrainingPreview | undefined;
   for (const spec of plan.specs) {
-    if (isCancelled(job)) return;
+    if (isCancelled(job)) return last;
     const label = adapterPath ? `step ${step}` : 'base model';
     try {
       job.phase = 'preview';
@@ -505,6 +571,7 @@ async function renderPreviewSet(
         scaleMlp: plan.scaleMlp, scaleAttn: plan.scaleAttn,
       });
       pushEvent(job, { type: 'preview', run: runName, preview });
+      last = preview;
       log(job, 'info',
         `Preview (${spec.kind}, ${label}): ${plan.seconds}s rendered in `
         + `${(preview.ms / 1000).toFixed(1)}s — ${preview.file}`);
@@ -512,6 +579,30 @@ async function renderPreviewSet(
       log(job, 'warn',
         `Preview (${spec.kind}, ${label}) failed: ${err?.message || String(err)} — training continues.`);
     }
+  }
+  return last;
+}
+
+/** Point the dataset's album presets at the run's final checkpoint, unless the
+ *  job opted out (`updateLinkedPresets: false`, for test runs). Deps are
+ *  injectable so the on/off cases can be tested without a database. */
+export function refreshLinkedMm3Presets(
+  job: TrainingJob, opts: { updateLinkedPresets?: boolean }, finalCkpt: string | undefined,
+  deps = { refresh: pointMm3PresetsAt, lookup: getDataset },
+): void {
+  if (!finalCkpt) return;
+  if (opts.updateLinkedPresets === false) {
+    log(job, 'info', 'Update linked album presets is off: album presets left as they were.');
+    return;
+  }
+  const weights = path.join(finalCkpt, 'adapter_model.safetensors');
+  const rel = path.relative(mm3AdapterRoot(), weights);
+  if (!fs.existsSync(weights) || !rel || rel.startsWith('..') || path.isAbsolute(rel)) return;
+  const dsRow = deps.lookup(job.datasetId);
+  const touched = deps.refresh({ slug: dsRow?.slug || '', lyricsSetId: dsRow?.lyricsSetId }, rel);
+  if (touched) {
+    log(job, 'info', `${touched} Lyric Studio album preset(s) now use this run's final checkpoint.`);
+    pushLog(`[Training] mm3-train-lm job ${job.id}: ${touched} album preset(s) updated to ${rel}`);
   }
 }
 
@@ -521,7 +612,7 @@ export async function runMm3TrainLmJob(job: TrainingJob): Promise<void> {
     finishJob(job, 'failed', 'mm3-lm-train job is missing its manifest, codes or output path');
     return;
   }
-  const missing = missingMm3TrainModels('train', opts.basePrecision);
+  const missing = missingMm3TrainModels('train', opts.basePrecision, opts);
   if (missing.length) {
     finishJob(job, 'failed', `MiniMax-Music3 training models are missing: ${missing.join(', ')}`);
     return;
@@ -563,6 +654,7 @@ export async function runMm3TrainLmJob(job: TrainingJob): Promise<void> {
     datasetSlug: ds?.slug || '',
     datasetName: opts.datasetName || ds?.name || ds?.slug || '',
     previewSong: plan?.previewSong,
+    previewPlan: plan ? { specs: plan.specs, seconds: plan.seconds, seed: plan.seed, scaleMlp: plan.scaleMlp, scaleAttn: plan.scaleAttn } : undefined,
   });
   clearPause(opts.outDir);
 
@@ -586,7 +678,8 @@ export async function runMm3TrainLmJob(job: TrainingJob): Promise<void> {
       const cadence = [
         plan.everySteps > 0 ? `every ${plan.everySteps} steps` : '',
         plan.everyMinutes > 0 ? `every ${plan.everyMinutes} min` : '',
-      ].filter(Boolean).join(' or ');
+      ].filter(Boolean).join(' or ')
+        + (plan.rungs ? ` (checkpoint renders only at step ${plan.rungs.join(', ') || 'none'})` : '');
       log(job, 'info',
         `Audio previews ${cadence}: ${plan.specs.map(s => s.kind).join(' + ')}, `
         + `${plan.seconds}s at seed ${plan.seed}. Each one pauses training for roughly a minute `
@@ -621,6 +714,11 @@ export async function runMm3TrainLmJob(job: TrainingJob): Promise<void> {
         `Continuing this run from step ${lastStep} to ${opts.steps} — weights, optimizer momentum, `
         + 'the shuffled pass and the crop RNG all come back from the saved state.');
     }
+    // The pause being timed: from the trainer's stop request to the first step of
+    // the next segment. That is what a checkpoint preview really costs, so the
+    // UI's ETA can use it (its last take then gets a second frame with pauseMs).
+    let pauseT0 = 0;
+    let pausedTake: TrainingPreview | undefined;
     for (;;) {
       if (isCancelled(job)) return;
 
@@ -634,6 +732,7 @@ export async function runMm3TrainLmJob(job: TrainingJob): Promise<void> {
       const askPause = () => {
         if (pauseAsked) return;
         pauseAsked = true;
+        pauseT0 = Date.now();
         requestPause(opts.outDir);
       };
       if (plan && plan.everyMinutes > 0) {
@@ -642,14 +741,19 @@ export async function runMm3TrainLmJob(job: TrainingJob): Promise<void> {
 
       const onStep = (step: number, _loss: number | undefined) => {
         lastStep = Math.max(lastStep, step);
+        if (pausedTake) {
+          pushEvent(job, { type: 'preview', run: runName, preview: { ...pausedTake, pauseMs: Date.now() - pauseT0 } });
+          pausedTake = undefined;
+        }
         if (!plan) return;
         // Never pause on the last step: the run is about to end and export a
         // checkpoint anyway, and the final preview is rendered after `done`
         // with the engine already back up.
         if (step >= opts.steps) return;
         if (step >= nextStepTrigger) {
+          const rung = nextStepTrigger;
           nextStepTrigger += plan.everySteps;
-          askPause();
+          if (!plan.rungs || plan.rungs.includes(rung)) askPause();
         }
       };
 
@@ -673,8 +777,8 @@ export async function runMm3TrainLmJob(job: TrainingJob): Promise<void> {
         // would otherwise show a stalled bar while the render happens.
         log(job, 'info', `Paused at step ${st.pausedAt}/${opts.steps} to render a preview…`);
         clearPause(opts.outDir);
-        await renderPreviewSet(job, plan, runName, st.pauseCkpt || '', st.pausedAt, opts.steps,
-                               st.lastLoss);
+        pausedTake = await renderPreviewSet(job, plan, runName, st.pauseCkpt || '', st.pausedAt, opts.steps,
+                                            st.lastLoss);
         if (isCancelled(job)) return;
         resumeFrom = st.pauseState;
         lastStep = st.pausedAt;
@@ -692,7 +796,7 @@ export async function runMm3TrainLmJob(job: TrainingJob): Promise<void> {
       // Not paused = the run is over. Render the final checkpoint now, while
       // the engine is up, so the last thing in the strip is the finished
       // adapter rather than the last preview point before it.
-      if (plan && st.lastCkpt && !isCancelled(job)) {
+      if (plan && st.lastCkpt && !isCancelled(job) && (!plan.rungs || plan.rungs.includes(opts.steps))) {
         await renderPreviewSet(job, plan, runName, st.lastCkpt, lastStep || opts.steps, opts.steps,
                                st.lastLoss);
       }
@@ -705,18 +809,7 @@ export async function runMm3TrainLmJob(job: TrainingJob): Promise<void> {
       // Album presets follow the newest run (2026-09-11), as the ACE trainers'
       // presets do: the dataset's exported lyrics set, and any preset already
       // on an older run of this dataset, now point at the final checkpoint.
-      if (finalCkpt) {
-        const weights = path.join(finalCkpt, 'adapter_model.safetensors');
-        const rel = path.relative(mm3AdapterRoot(), weights);
-        if (fs.existsSync(weights) && rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
-          const dsRow = getDataset(job.datasetId);
-          const touched = refreshMm3PresetsForNewRun({ slug: dsRow?.slug || '', lyricsSetId: dsRow?.lyricsSetId }, rel);
-          if (touched) {
-            log(job, 'info', `${touched} Lyric Studio album preset(s) now use this run's final checkpoint.`);
-            pushLog(`[Training] mm3-train-lm job ${job.id}: ${touched} album preset(s) updated to ${rel}`);
-          }
-        }
-      }
+      refreshLinkedMm3Presets(job, opts, finalCkpt);
       // Reaching here means the run ENDED (step cap or target loss); a cancel,
       // a pause or a crash never gets this far, so their state survives for a
       // continuation. A finished run's optimizer state (~4.2 GB at r128) is

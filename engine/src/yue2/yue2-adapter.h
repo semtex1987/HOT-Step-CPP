@@ -14,7 +14,8 @@
 // WeightCtx::PendingCopy sources there costs no extra VRAM and needs no
 // second pass: wctx_alloc then uploads already-adapted weights.
 //
-// Deliberately NOT in scope: LoKr, DoRA, basin re-base, runtime (unmerged)
+// Basin re-base, for an adapter trained on another YuE2 variant, is at the end
+// of this file (yue2_rebase_nudge). Deliberately NOT in scope: runtime (unmerged)
 // deltas, and an importer for the upstream ComfyUI-YuE2-Trainer's fused-qkv
 // layout (plan §4 calls that "a nice-to-have, not v1" — see "Fused qkv" below
 // for what this file does when it meets one).
@@ -163,13 +164,18 @@
 // merge is not quant-neutral.
 
 #include "adapter-merge.h"
+#include "dora-common.h"
 #include "hot-step-fsutf8.h"  // hs_stat / HS_STAT_T
 #include "safetensors.h"
 #include "timer.h"
 #include "weight-ctx.h"
 #include "weight-source.h"
+#include "yue2-lm-name.h"
 
 #include <cctype>
+#include <cfloat>
+#include <cmath>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <string>
@@ -197,10 +203,13 @@ struct Yue2LmAdapterScales {
     float early  = 1.0f;
     float mid    = 1.0f;
     float late   = 1.0f;
+    // Basin re-base beta, 0 to 1: read only when the adapter was trained on
+    // another YuE2 variant (yue2_rebase_nudge below).
+    float rebase = 0.75f;
 
     bool operator==(const Yue2LmAdapterScales & o) const {
         return global == o.global && attn == o.attn && mlp == o.mlp && early == o.early && mid == o.mid &&
-               late == o.late;
+               late == o.late && rebase == o.rebase;
     }
     bool operator!=(const Yue2LmAdapterScales & o) const { return !(*this == o); }
 };
@@ -235,6 +244,12 @@ static std::string yue2_adapter_key(const std::vector<Yue2AdapterSpec> & specs) 
                  (double) s.scales.attn, (double) s.scales.mlp, (double) s.scales.early, (double) s.scales.mid,
                  (double) s.scales.late);
         out += s.path + "@" + buf;
+        // Only off its default, so every key written before re-base existed is
+        // unchanged and a persisted pick does not read as drift.
+        if (s.scales.rebase != 0.75f) {
+            snprintf(buf, sizeof(buf), ",r%.4f", (double) s.scales.rebase);
+            out += buf;
+        }
     }
     return out;
 }
@@ -299,6 +314,24 @@ static int yue2_lokr_suffix(const std::string & key, std::string & module_out) {
     }
     return 0;
 }
+
+// DoRA magnitude (the joint trainer's yue2-{ar,nar}-dora-v1 export, PEFT's
+// spelling): one F32 per output row of the module. Same module-path
+// convention as the LoRA suffixes.
+static bool yue2_magnitude_suffix(const std::string & key, std::string & module_out) {
+    for (const char * sfx : { ".lora_magnitude_vector.weight", ".lora_magnitude_vector" }) {
+        const size_t n = strlen(sfx);
+        if (key.size() > n && key.compare(key.size() - n, n, sfx) == 0) {
+            module_out = key.substr(0, key.size() - n);
+            return true;
+        }
+    }
+    return false;
+}
+
+// The DoRA norm floor, the trainer's (train/yue2-aitk-lora.h): an all-zero
+// row stays finite and merges to zero instead of 0/0.
+static const float kYue2DoraNormFloor = 1e-12f;
 
 // Which trainable half a site belongs to. YUE2_FAM_NONE is "not a site we
 // merge"; YUE2_FAM_ANY is only ever a REQUEST (an adapter that declares no
@@ -505,10 +538,15 @@ struct Yue2AdapterMeta {
     std::string targets;
     std::string trigger;
     std::string base_sha;
+    std::string use_dora;       // "" => absent; DoRA files write "true"
+    std::string dora_scaling;   // "" => absent; the only meaning is "alpha/rank"
     float       alpha = 0.0f;   // 0 => absent
     int64_t     rank  = 0;      // 0 => absent (informational only; rank always
                                 //      comes from the tensor shapes)
     int         steps = 0;
+    // "off" = trained on codes from a tokenizer that does not pair with the
+    // v9 companion decoder adapter (WannabeTokenizer): render without it.
+    std::string decoder_companion;
 };
 
 static bool yue2a_meta_str(yyjson_val * meta, const char * key, std::string * out) {
@@ -558,6 +596,9 @@ static Yue2AdapterMeta yue2_adapter_read_meta(const STFile & st) {
         yue2a_meta_str(meta, "targets", &md.targets);
         yue2a_meta_str(meta, "trigger", &md.trigger);
         yue2a_meta_str(meta, "base_sha", &md.base_sha);
+        yue2a_meta_str(meta, "use_dora", &md.use_dora);
+        yue2a_meta_str(meta, "dora_scaling", &md.dora_scaling);
+        yue2a_meta_str(meta, "decoder_companion", &md.decoder_companion);
         double d = 0.0;
         if (yue2a_meta_num(meta, "alpha", &d)) {
             md.alpha = (float) d;
@@ -638,6 +679,9 @@ static size_t yue2a_elem_size(const std::string & dtype) {
 // One (A, B, alpha) triple bound for one GGUF tensor. No slot field: YuE2 has
 // no fused projection, so a target never collects more than one triple.
 struct Yue2LoraFactor {
+    const STEntry * direct = nullptr;  // NAR flow-head delta or replacement
+    bool replacement = false;
+    bool bias = false;
     const STEntry * a     = nullptr;
     const STEntry * b     = nullptr;
     // LoKr (w1 set, a/b null): delta = scale * kron(w1, w2) with w2 either the
@@ -647,6 +691,8 @@ struct Yue2LoraFactor {
     const STEntry * w2a   = nullptr;
     const STEntry * w2b   = nullptr;
     bool            lokr() const { return w1 != nullptr; }
+    // DoRA: the module's magnitude, F32 [out]; set only in a dora-v1 file.
+    const STEntry * mag   = nullptr;
     float           alpha = 0.0f;  // 0 => scaling 1.0
     // Carried from the target so the merge loop can price each tensor without
     // re-parsing its name: the loop iterates the gguf-name map, and the module
@@ -697,15 +743,17 @@ static int yue2_adapter_merge_st(WeightCtx *                 wctx,
     if (md.format.empty()) {
         fprintf(stderr, "[YuE2-Adapter] NOTE: no `format` in __metadata__ — merging on the strength of the "
                         "key names alone, and refusing the file if it names both halves\n");
-    } else if (yue2a_starts(md.format, "yue2-nar-lora") || yue2a_starts(md.format, "yue2-nar-lokr")) {
+    } else if (yue2a_starts(md.format, "yue2-nar-lora") || yue2a_starts(md.format, "yue2-nar-lokr") ||
+               yue2a_starts(md.format, "yue2-nar-dora")) {
         want_fam = YUE2_FAM_NAR;
-    } else if (yue2a_starts(md.format, "yue2-ar-lora") || yue2a_starts(md.format, "yue2-ar-lokr")) {
+    } else if (yue2a_starts(md.format, "yue2-ar-lora") || yue2a_starts(md.format, "yue2-ar-lokr") ||
+               yue2a_starts(md.format, "yue2-ar-dora")) {
         want_fam = YUE2_FAM_AR;
     } else if (!yue2a_starts(md.format, "yue2-")) {
         // Not ours at all. Refuse by name rather than by an empty merge.
         if (err_out) {
             *err_out = "adapter __metadata__ says format=\"" + md.format +
-                       "\"; this loader merges yue2-{nar,ar}-{lora,lokr}-v1 files only";
+                       "\"; this loader merges yue2-{nar,ar}-{lora,lokr,dora}-v1 files only";
         }
         return -1;
     } else {
@@ -715,6 +763,41 @@ static int yue2_adapter_merge_st(WeightCtx *                 wctx,
                 "[YuE2-Adapter] NOTE: unrecognised format=\"%s\" — merging on the key names alone, and "
                 "refusing the file if it names both halves\n",
                 md.format.c_str());
+    }
+    // DoRA is only ever the versioned yue2-{ar,nar}-dora-v1 format, and its
+    // metadata must not contradict it: magnitudes in any other file, or a
+    // DoRA file that says otherwise, are refused before anything is patched.
+    // Only the two v1 tags: a later DoRA revision may change what the
+    // magnitudes or the scaling mean, so it is refused, never merged as v1.
+    const bool dora_fmt = md.format == "yue2-nar-dora-v1" || md.format == "yue2-ar-dora-v1";
+    if (!dora_fmt && (yue2a_starts(md.format, "yue2-nar-dora") || yue2a_starts(md.format, "yue2-ar-dora"))) {
+        if (err_out) {
+            *err_out = "adapter __metadata__ says format=\"" + md.format +
+                       "\"; this loader merges DoRA as yue2-ar-dora-v1 / yue2-nar-dora-v1 only";
+        }
+        return -1;
+    }
+    if (dora_fmt ? (!md.use_dora.empty() && md.use_dora != "true") : md.use_dora == "true") {
+        if (err_out) {
+            *err_out = "adapter __metadata__ says format=\"" + md.format + "\" but use_dora=\"" + md.use_dora +
+                       "\" — contradictory DoRA metadata, refusing";
+        }
+        return -1;
+    }
+    // dora_scaling is "alpha/rank" or the trainer's number for it. A number
+    // is checked per module in the preflight, against the alpha and tensor
+    // rank the merge will actually use; anything else is refused here.
+    double dora_scaling = NAN;  // NaN: declared symbolically, or absent
+    if (dora_fmt && !md.dora_scaling.empty() && md.dora_scaling != "alpha/rank") {
+        char * end   = nullptr;
+        dora_scaling = strtod(md.dora_scaling.c_str(), &end);
+        if (end == md.dora_scaling.c_str() || *end || !std::isfinite(dora_scaling) || !(dora_scaling > 0.0)) {
+            if (err_out) {
+                *err_out = "DoRA adapter declares dora_scaling=\"" + md.dora_scaling +
+                           "\"; this loader merges alpha/rank scaling only";
+            }
+            return -1;
+        }
     }
     if (!md.base_sha.empty()) {
         // Nothing here knows the resident LM's sha, so this is a breadcrumb for
@@ -748,8 +831,35 @@ static int yue2_adapter_merge_st(WeightCtx *                 wctx,
     std::map<std::string, const STEntry *> a_by_module, b_by_module;
     struct LokrEntry { const STEntry * w1 = nullptr, * w2 = nullptr, * w2a = nullptr, * w2b = nullptr; };
     std::map<std::string, LokrEntry>       lokr_by_module;
+    std::map<std::string, const STEntry *> mag_by_module;
+    std::vector<std::pair<std::string, Yue2LoraFactor>> flow;
     for (const auto & e : st.entries) {
+        std::string key = e.name;
+        if (yue2a_starts(key, "yue2.")) key = key.substr(5);
+        bool is_flow = false;
+        for (const char * head : { "vae2llm", "llm2vae" }) {
+            for (const char * suffix : { ".diff", ".diff_b", ".weight", ".bias" }) {
+                if (key != std::string(head) + suffix) continue;
+                Yue2LoraFactor f;
+                f.direct = &e;
+                f.replacement = std::string(suffix) == ".weight" || std::string(suffix) == ".bias";
+                f.bias = std::string(suffix) == ".diff_b" || std::string(suffix) == ".bias";
+                flow.emplace_back(head, f);
+                is_flow = true;
+            }
+        }
+        if (is_flow) continue;
         std::string mod;
+        if (yue2_magnitude_suffix(e.name, mod)) {
+            if (mag_by_module.count(mod)) {
+                if (err_out) {
+                    *err_out = "adapter module \"" + mod + "\" carries two magnitude vectors";
+                }
+                return -1;
+            }
+            mag_by_module[mod] = &e;
+            continue;
+        }
         const char  which = yue2_lora_suffix(e.name, mod);
         if (which == 'A') {
             a_by_module[mod] = &e;
@@ -779,7 +889,8 @@ static int yue2_adapter_merge_st(WeightCtx *                 wctx,
     // LoKr set filled). false = refusal with err_out set; a module that is not
     // a merge site is counted and skipped without failing.
     auto bind = [&](const std::string & mod, Yue2LoraFactor f) -> bool {
-        const Yue2LoraTarget t = yue2_lora_target(mod);
+        Yue2LoraTarget t = yue2_lora_target(mod);
+        if (f.direct && f.bias) t.gguf_name = mod + ".bias";
         if (t.gguf_name.empty()) {
             switch (t.why) {
                 case YUE2_LR_FUSED_QKV: n_fused++;   break;
@@ -828,6 +939,9 @@ static int yue2_adapter_merge_st(WeightCtx *                 wctx,
         targets[t.gguf_name] = f;
         return true;
     };
+    for (const auto & entry : flow) {
+        if (!bind(entry.first, entry.second)) return -1;
+    }
 
     for (const auto & kv : a_by_module) {
         const std::string & mod = kv.first;
@@ -844,9 +958,44 @@ static int yue2_adapter_merge_st(WeightCtx *                 wctx,
         Yue2LoraFactor f;
         f.a = kv.second;
         f.b = bit->second;
+        if (dora_fmt) {
+            // Every DoRA module carries its magnitude. A pair without one is a
+            // truncated or mixed export, not "LoRA for this module".
+            auto mit = mag_by_module.find(mod);
+            if (mit == mag_by_module.end()) {
+                if (err_out) {
+                    *err_out = "DoRA adapter module \"" + mod + "\" has A/B factors but no lora_magnitude_vector — "
+                               "a truncated or half-written export";
+                }
+                return -1;
+            }
+            f.mag = mit->second;
+        }
         if (!bind(mod, f)) {
             return -1;
         }
+    }
+    if (!mag_by_module.empty() && !dora_fmt) {
+        if (err_out) {
+            *err_out = "adapter carries lora_magnitude_vector tensors (\"" + mag_by_module.begin()->first +
+                       "\") but its __metadata__ format is \"" + md.format +
+                       "\", not yue2-{ar,nar}-dora-v1 — merging it as LoRA would drop the magnitudes";
+        }
+        return -1;
+    }
+    for (const auto & kv : mag_by_module) {
+        if (!a_by_module.count(kv.first) || !b_by_module.count(kv.first)) {
+            if (err_out) {
+                *err_out = "DoRA magnitude for \"" + kv.first + "\" has no A/B pair — a truncated or half-written export";
+            }
+            return -1;
+        }
+    }
+    if (dora_fmt && !lokr_by_module.empty()) {
+        if (err_out) {
+            *err_out = "DoRA adapter carries LoKr factors (\"" + lokr_by_module.begin()->first + "\")";
+        }
+        return -1;
     }
     for (const auto & kv : lokr_by_module) {
         const std::string & mod = kv.first;
@@ -971,7 +1120,28 @@ static int yue2_adapter_merge_st(WeightCtx *                 wctx,
             ws.data(name.c_str(), ttype);
             ws.shape(name.c_str(), n_dims, ne);
 
-            if (f.lokr()) {
+            if (f.direct) {
+                const int64_t count = ne[0] * ne[1];
+                bool ok = (f.direct->dtype == "F32" || f.direct->dtype == "F16" || f.direct->dtype == "BF16") &&
+                    f.direct->n_dims == (f.bias ? 1 : 2) && f.direct->shape[0] == (f.bias ? ne[0] : ne[1]) &&
+                    (f.bias || f.direct->shape[1] == ne[0]) &&
+                    yue2a_extent_ok(st, *f.direct, count, yue2a_elem_size(f.direct->dtype)) &&
+                    (ttype == GGML_TYPE_F32 || ttype == GGML_TYPE_F16 || ttype == GGML_TYPE_BF16);
+                const WeightCtx::PendingCopy * pc = nullptr;
+                for (const auto & p : wctx->pending) {
+                    if (p.tensor && std::string(ggml_get_name(p.tensor)) == name) pc = &p;
+                }
+                ok = ok && pc && pc->src && ggml_nelements(pc->tensor) == count;
+                if (ok) {
+                    std::vector<float> values((size_t) count);
+                    ok = adapter_to_f32(st_data(st, *f.direct), values.data(), count, f.direct->dtype);
+                    for (float v : values) ok = ok && std::isfinite(v);
+                }
+                if (!ok) {
+                    if (err_out) *err_out = name + ": invalid flow-head shape, dtype, extent or non-finite value";
+                    return -1;
+                }
+            } else if (f.lokr()) {
                 // torch shapes: w1 [a, b]; w2 [c, d] or w2_a [c, r] + w2_b [r, d].
                 // kron(w1, W2) is [a*c, b*d] and must equal [out, in] exactly.
                 const STEntry * w2c = f.w2 ? f.w2 : f.w2a;
@@ -1061,6 +1231,43 @@ static int yue2_adapter_merge_st(WeightCtx *                 wctx,
                     *err_out = buf;
                 }
                 return -1;
+            }
+            if (f.mag) {
+                // F32 [out], present in the file and finite: everything the
+                // merge reads, checked before anything is patched.
+                bool mag_ok = f.mag->dtype == "F32" && f.mag->n_dims == 1 && f.mag->shape[0] == ne[1] &&
+                              yue2a_extent_ok(st, *f.mag, ne[1], sizeof(float));
+                if (mag_ok) {
+                    const float * mp = (const float *) st_data(st, *f.mag);
+                    for (int64_t i = 0; i < ne[1] && mag_ok; i++) {
+                        float v;
+                        memcpy(&v, mp + i, sizeof(v));
+                        mag_ok = std::isfinite(v);
+                    }
+                }
+                if (!mag_ok) {
+                    if (err_out) {
+                        *err_out = name + ": DoRA magnitude must be F32 [" + std::to_string((long long) ne[1]) +
+                                   "] (one per output row), inside the file and finite (" + f.mag->name + ", " +
+                                   f.mag->dtype + ")";
+                    }
+                    return -1;
+                }
+                // The scaling the merge loop below applies: this module's
+                // resolved alpha over its tensor rank. A declared number that
+                // disagrees means the norm the trainer took is not this one.
+                const double s_eff = f.alpha > 0.0f ? (double) f.alpha / (double) f.a->shape[0] : 1.0;
+                if (std::isfinite(dora_scaling) && !(std::fabs(dora_scaling - s_eff) <= 1e-6 + 1e-5 * s_eff)) {
+                    char buf[256];
+                    snprintf(buf, sizeof(buf),
+                             "%s: DoRA adapter declares dora_scaling=%s, but this module merges at alpha/rank = "
+                             "%g/%lld = %g",
+                             name.c_str(), md.dora_scaling.c_str(), (double) f.alpha, (long long) f.a->shape[0], s_eff);
+                    if (err_out) {
+                        *err_out = buf;
+                    }
+                    return -1;
+                }
             }
             }  // LoRA-shaped checks
 
@@ -1156,13 +1363,39 @@ static int yue2_adapter_merge_st(WeightCtx *                 wctx,
         const int64_t in_feat  = ne[0];
         const int64_t out_feat = ne[1];
 
+        if (f.direct) {
+            // Full replacements are companion weights, independent of strength.
+            // Deltas follow the flat-site global strength and stack on staged data.
+            const int64_t count = in_feat * out_feat;
+            std::vector<float> values((size_t) count), base((size_t) count);
+            adapter_to_f32(st_data(st, *f.direct), values.data(), count, f.direct->dtype);
+            WeightCtx::PendingCopy * pc = nullptr;
+            for (auto & p : wctx->pending) {
+                if (p.tensor && std::string(ggml_get_name(p.tensor)) == gguf_name) pc = &p;
+            }
+            const char * dtype = ttype == GGML_TYPE_F32 ? "F32" : ttype == GGML_TYPE_F16 ? "F16" : "BF16";
+            adapter_to_f32(pc->src, base.data(), count, dtype);
+            wctx->staging.emplace_back(new float[(pc->nbytes + 3) / 4]);
+            void * dst = wctx->staging.back().get();
+            for (int64_t i = 0; i < count; i++) {
+                const float v = f.replacement ? values[(size_t) i] : base[(size_t) i] + eff * values[(size_t) i];
+                if (ttype == GGML_TYPE_F32) ((float *) dst)[i] = v;
+                else if (ttype == GGML_TYPE_F16) ((ggml_fp16_t *) dst)[i] = ggml_fp32_to_fp16(v);
+                else ((ggml_bf16_t *) dst)[i] = ggml_fp32_to_bf16(v);
+            }
+            if (verify && memcmp(dst, pc->src, pc->nbytes) != 0) verify_changed++;
+            pc->src = dst;
+            merged++;
+            continue;
+        }
+
         // Shapes, dtypes and byte extents were all validated in the preflight
         // above, which is why nothing in this loop can bail out half way and
         // leave a partly adapted LM — and why the reads below are in-bounds.
         std::function<adapter_delta_build(struct ggml_context *)> build;
         // Host copies the build lambda uploads; declared out here so they
         // outlive the merge call whichever branch fills them.
-        std::vector<float> av, bv, w1v, w2v, w2av, w2bv;
+        std::vector<float> av, bv, w1v, w2v, w2av, w2bv, mv, w0v;
 
         if (f.lokr()) {
             // torch w1 [a, b], W2 [c, d] (= w2_a [c, r] @ w2_b [r, d] when
@@ -1251,6 +1484,59 @@ static int yue2_adapter_merge_st(WeightCtx *                 wctx,
                             "alpha, no adapter_config.json) — using scaling 1.0, i.e. alpha == rank\n");
         }
 
+        if (f.mag) {
+            // DoRA (yue2-*-dora-v1): W' = m (W0 + s BA) / max(||W0 + s BA||_row,
+            // floor), the trainer's forward weight. The delta handed to the
+            // merge is W' - W0, so strength u merges W0 + u (W' - W0): u = 0 is
+            // the base and u = 1 is W'. W0 is the running base, a prior adapter
+            // in this load included (the companion always is). It is decoded on
+            // the backend when it can be, on the host otherwise (NVFP4/MXFP4,
+            // whose split path computes this delta on the backend from F32).
+            mv.resize((size_t) out_feat);
+            memcpy(mv.data(), st_data(st, *f.mag), mv.size() * sizeof(float));
+            const bool host_w0 = !yue2_adapter_can_decode(backend, ttype);
+            if (host_w0) {
+                const struct ggml_type_traits * traits = ggml_get_type_traits(ttype);
+                if (!traits->to_float) {
+                    if (err_out) {
+                        *err_out = gguf_name + ": DoRA needs the base decoded, and " + ggml_type_name(ttype) +
+                                   " has no host dequant";
+                    }
+                    return -1;
+                }
+                w0v.resize((size_t) (in_feat * out_feat));
+                traits->to_float(base_ptr, w0v.data(), in_feat * out_feat);
+            }
+            const size_t w0_nb = ggml_row_size(ttype, in_feat) * (size_t) out_feat;
+            build = [=, &av, &bv, &mv, &w0v](struct ggml_context * ctx) {
+                struct ggml_tensor * ta    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, in_feat, rank);
+                struct ggml_tensor * tb    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rank, out_feat);
+                struct ggml_tensor * tm    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, out_feat);
+                struct ggml_tensor * tw0n  = ggml_new_tensor_2d(ctx, host_w0 ? GGML_TYPE_F32 : ttype, in_feat, out_feat);
+                struct ggml_tensor * tw0   = host_w0 ? tw0n : ggml_cast(ctx, tw0n, GGML_TYPE_F32);
+                // Same BF16 rounding of A and B as the LoRA build below.
+                struct ggml_tensor * ta_br = ggml_cast(ctx, ggml_cast(ctx, ta, GGML_TYPE_BF16), GGML_TYPE_F32);
+                struct ggml_tensor * tb_br = ggml_cast(ctx, ggml_cast(ctx, tb, GGML_TYPE_BF16), GGML_TYPE_F32);
+                struct ggml_tensor * td    = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, ta_br)), tb_br);
+                ggml_mul_mat_set_prec(td, GGML_PREC_F32);
+                struct ggml_tensor * twd   = ggml_add(ctx, tw0, ggml_scale(ctx, td, scaling));
+                struct ggml_tensor * tn    = ggml_clamp(ctx, dora_col_norm(ctx, tw0, ta_br, tb_br, scaling),
+                                                        kYue2DoraNormFloor, FLT_MAX);
+                adapter_delta_build db;
+                db.tdelta = ggml_sub(ctx, ggml_mul(ctx, twd, ggml_div(ctx, tm, tn)), tw0);
+                db.upload = [=, &av, &bv, &mv, &w0v]() {
+                    ggml_backend_tensor_set(ta, av.data(), 0, av.size() * sizeof(float));
+                    ggml_backend_tensor_set(tb, bv.data(), 0, bv.size() * sizeof(float));
+                    ggml_backend_tensor_set(tm, mv.data(), 0, mv.size() * sizeof(float));
+                    if (host_w0) {
+                        ggml_backend_tensor_set(tw0n, w0v.data(), 0, w0v.size() * sizeof(float));
+                    } else {
+                        ggml_backend_tensor_set(tw0n, base_ptr, 0, w0_nb);
+                    }
+                };
+                return db;
+            };
+        } else
         build = [=, &av, &bv](struct ggml_context * ctx) {
             // The (tensor, data) pairs are captured EXPLICITLY rather than
             // re-derived at upload time. A is [rank, in] and B is [out, rank],
@@ -1350,9 +1636,9 @@ static int yue2_adapter_merge_st(WeightCtx *                 wctx,
 // actually being loaded (doc 30 #5) — a merge against a half that is not
 // staged is fatal by design. Accepts the same path shapes yue2_adapter_merge
 // does (a file, or a directory holding one of the exporters' default names).
-static std::string yue2_adapter_probe_family(const std::string & path) {
+static bool yue2_adapter_probe_open(const std::string & path, STFile * st) {
     HS_STAT_T sb;
-    if (hs_stat(path, &sb) != 0) return "";
+    if (hs_stat(path, &sb) != 0) return false;
     std::string sf_path = path;
     if (S_ISDIR(sb.st_mode)) {
         const char * cands[] = { "/adapter_model.safetensors", "/yue2-nar-lora.safetensors",
@@ -1364,14 +1650,20 @@ static std::string yue2_adapter_probe_family(const std::string & path) {
                 break;
             }
         }
-        if (sf_path.empty()) return "";
+        if (sf_path.empty()) return false;
     }
+    return st_open(st, sf_path.c_str());
+}
+
+static std::string yue2_adapter_probe_family(const std::string & path) {
     STFile st = {};
-    if (!st_open(&st, sf_path.c_str())) return "";
+    if (!yue2_adapter_probe_open(path, &st)) return "";
     std::string fam;
     const Yue2AdapterMeta md = yue2_adapter_read_meta(st);
-    if (yue2a_starts(md.format, "yue2-nar-lora") || yue2a_starts(md.format, "yue2-nar-lokr")) fam = "nar";
-    else if (yue2a_starts(md.format, "yue2-ar-lora") || yue2a_starts(md.format, "yue2-ar-lokr")) fam = "ar";
+    if (yue2a_starts(md.format, "yue2-nar-lora") || yue2a_starts(md.format, "yue2-nar-lokr") ||
+        yue2a_starts(md.format, "yue2-nar-dora")) fam = "nar";
+    else if (yue2a_starts(md.format, "yue2-ar-lora") || yue2a_starts(md.format, "yue2-ar-lokr") ||
+             yue2a_starts(md.format, "yue2-ar-dora")) fam = "ar";
     else {
         bool has_nar = false, has_ar = false;
         for (const STEntry & e : st.entries) {
@@ -1382,6 +1674,16 @@ static std::string yue2_adapter_probe_family(const std::string & path) {
     }
     st_close(&st);
     return fam;
+}
+
+// False when the adapter says it was trained on codes that render without the
+// companion decoder adapter (__metadata__.decoder_companion = "off").
+static bool yue2_adapter_wants_companion(const std::string & path) {
+    STFile st = {};
+    if (!yue2_adapter_probe_open(path, &st)) return true;
+    const bool want = yue2_adapter_read_meta(st).decoder_companion != "off";
+    st_close(&st);
+    return want;
 }
 
 static int yue2_adapter_merge(WeightCtx *                 wctx,
@@ -1469,4 +1771,128 @@ static int yue2_adapter_merge(WeightCtx *                 wctx,
             (double) scales.attn, (double) scales.mlp, (double) scales.early, (double) scales.mid,
             (double) scales.late, t.ms());
     return merged;
+}
+
+// ── Basin re-base ───────────────────────────────────────────────────────────
+//
+// ACE's basin re-base (adapter-merge.h) for an adapter trained on another YuE2
+// variant. Before anything merges, each tensor the adapter targets moves toward
+// the same tensor S of the LM it was trained on, W <- W + beta (S - W), so the
+// adapter lands in the weights it learned against. beta is the spec's `rebase`
+// dial. It runs ahead of the companion as well, so the companion and every
+// adapter stack on the nudged base exactly as ACE's merge does.
+//
+// A variant is an LM file's type minus its quant (yue2_lm_variant and
+// yue2_lm_type_of in yue2-lm-name.h). An adapter names its training LM in
+// __metadata__.base_sha, a path written by the NAR, AR and joint trainers. One
+// without it predates the variants (joint exports before 2026-11-15 among them),
+// so its home is the base model.
+
+// The adapter's home LM type (from base_sha, "" when it records none) and the
+// GGUF tensors it patches at a non-zero strength. The merge's own preflight
+// still decides whether the file is legal; this only reads names.
+static bool yue2_adapter_rebase_targets(const std::string & path, const Yue2LmAdapterScales & sc, int n_blocks,
+                                        std::string * home_type, std::vector<std::string> * names) {
+    std::string sf = path;
+    HS_STAT_T   sb;
+    if (hs_stat(path, &sb) != 0) {
+        return false;
+    }
+    if (S_ISDIR(sb.st_mode)) {
+        sf.clear();
+        for (const char * c : { "/adapter_model.safetensors", "/yue2-nar-lora.safetensors", "/yue2-ar-lora.safetensors" }) {
+            if (sf.empty() && hs_stat(path + c, &sb) == 0) {
+                sf = path + c;
+            }
+        }
+    }
+    STFile st = {};
+    if (sf.empty() || !st_open(&st, sf.c_str())) {
+        return false;
+    }
+    *home_type = yue2_lm_type_of(yue2_adapter_read_meta(st).base_sha);
+    std::set<std::string> seen;
+    for (const STEntry & e : st.entries) {
+        std::string mod;
+        if (!yue2_lora_suffix(e.name, mod) && !yue2_lokr_suffix(e.name, mod) && !yue2_magnitude_suffix(e.name, mod)) {
+            continue;
+        }
+        const Yue2LoraTarget t = yue2_lora_target(mod);
+        if (t.gguf_name.empty() || yue2_adapter_effective(sc, t.group, t.block, n_blocks) == 0.0f) {
+            continue;
+        }
+        if (seen.insert(t.gguf_name).second) {
+            names->push_back(t.gguf_name);
+        }
+    }
+    st_close(&st);
+    return true;
+}
+
+// W <- W + beta (S - W) for each named tensor staged in `wctx`, S read from the
+// GGUF at `home`. Call it before any merge into `wctx`, while the staged source
+// of every name is still gf's own bytes. Names `wctx` does not stage (the other
+// half) are skipped. Returns the number nudged, or -1 with `err` set.
+static int yue2_rebase_nudge(WeightCtx * wctx, const GGUFModel & gf, const std::string & home,
+                             const std::vector<std::string> & names, float beta, ggml_backend_t backend,
+                             std::string * err) {
+    GGUFModel hg = {};
+    if (!gf_load(&hg, home.c_str())) {
+        *err = "cannot open the home model " + home;
+        return -1;
+    }
+    std::unordered_map<const void *, size_t> pending_idx;
+    for (size_t i = 0; i < wctx->pending.size(); i++) {
+        pending_idx[wctx->pending[i].src] = i;
+    }
+    int n = 0;
+    for (const std::string & name : names) {
+        ggml_tensor * mw = ggml_get_tensor(gf.meta, name.c_str());
+        const void *  w  = mw ? gf_get_data(gf, name.c_str()) : nullptr;
+        if (!w || !pending_idx.count(w)) {
+            continue;
+        }
+        ggml_tensor * ms = ggml_get_tensor(hg.meta, name.c_str());
+        if (!ms || !ggml_are_same_shape(ms, mw) || ggml_n_dims(mw) != 2) {
+            *err = home + " has no '" + name + "' shaped like the loaded LM's";
+            gf_close(&hg);
+            return -1;
+        }
+        const void *       s  = gf_get_data(hg, name.c_str());
+        const ggml_type    wt = mw->type, st = ms->type;
+        const int64_t      ne0 = mw->ne[0], ne1 = mw->ne[1];
+        // Types the backend cannot cast to F32 (NVFP4, MXFP4) decode on the host.
+        const bool         wh = !yue2_adapter_can_decode(backend, wt), sh = !yue2_adapter_can_decode(backend, st);
+        std::vector<float> wv, sv;
+        if (wh) {
+            wv.resize((size_t) (ne0 * ne1));
+            ggml_get_type_traits(wt)->to_float(w, wv.data(), ne0 * ne1);
+        }
+        if (sh) {
+            sv.resize((size_t) (ne0 * ne1));
+            ggml_get_type_traits(st)->to_float(s, sv.data(), ne0 * ne1);
+        }
+        // The "delta" is S - W at strength beta: the merge adds beta (S - W) to
+        // W and puts the result back in W's own type.
+        std::function<adapter_delta_build(struct ggml_context *)> build = [&](struct ggml_context * ctx) {
+            ggml_tensor * tw = ggml_new_tensor_2d(ctx, wh ? GGML_TYPE_F32 : wt, ne0, ne1);
+            ggml_tensor * ts = ggml_new_tensor_2d(ctx, sh ? GGML_TYPE_F32 : st, ne0, ne1);
+            adapter_delta_build db;
+            db.tdelta = ggml_sub(ctx, sh ? ts : ggml_cast(ctx, ts, GGML_TYPE_F32), wh ? tw : ggml_cast(ctx, tw, GGML_TYPE_F32));
+            db.upload = [&, tw, ts]() {
+                ggml_backend_tensor_set(tw, wh ? (const void *) wv.data() : w, 0, ggml_nbytes(tw));
+                ggml_backend_tensor_set(ts, sh ? (const void *) sv.data() : s, 0, ggml_nbytes(ts));
+            };
+            return db;
+        };
+        if (!adapter_merge_on_backend(wctx, pending_idx, w, wt, ne0, ne1, /*ds=*/nullptr, beta, backend,
+                                      name.c_str(), build, /*promote_f32=*/false)) {
+            *err = name + ": re-base failed after " + std::to_string(n) + " tensor(s)";
+            gf_close(&hg);
+            return -1;
+        }
+        n++;
+    }
+    gf_close(&hg);
+    return n;
 }

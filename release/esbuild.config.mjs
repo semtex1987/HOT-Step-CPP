@@ -2,8 +2,13 @@
 //
 // Usage: node release/esbuild.config.mjs
 //
-// Produces: release/staging/server/server.mjs
-// - All TypeScript/JS source bundled into a single ESM file
+// Produces: release/staging/server/server.mjs, server/updater-tool.mjs (the
+// snapshot/restore tool the Windows launcher runs; services/updates/tool.ts)
+// plus server/chunks/*.mjs
+// - All TypeScript/JS source bundled as ESM. Code splitting keeps dynamic
+//   import() targets as real ESM chunks. Without it esbuild wraps them in lazy
+//   init functions; dataroot/bootstrap.ts's top-level await makes those async,
+//   and the server's import cycles then deadlock at startup (exit 13, 1.4.1).
 // - better-sqlite3 marked external (native addon, can't be bundled)
 // - ffmpeg-static excluded (replaced by config-based path resolution)
 // - model-registry.json loaded via fs.readFileSync (not bundled inline)
@@ -23,12 +28,19 @@ const nodeExternals = [
 ];
 
 const result = await esbuild.build({
-  entryPoints: [path.join(projectRoot, 'server/src/index.ts')],
+  entryPoints: {
+    server: path.join(projectRoot, 'server/src/index.ts'),
+    'updater-tool': path.join(projectRoot, 'server/src/services/updates/tool.ts'),
+  },
   bundle: true,
   platform: 'node',
   target: 'node22',
   format: 'esm',
-  outfile: path.join(projectRoot, 'release/staging/server/server.mjs'),
+  outdir: path.join(projectRoot, 'release/staging/server'),
+  splitting: true,
+  entryNames: '[name]',
+  chunkNames: 'chunks/[name]-[hash]',
+  outExtension: { '.js': '.mjs' },
 
   // External: native addon + all Node.js built-in modules
   // Node builtins must be external because esbuild's ESM CJS-compat shim

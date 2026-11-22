@@ -1,5 +1,19 @@
 @echo off
 setlocal enabledelayedexpansion
+REM Stock Windows ships PowerShell 5.1 only; use pwsh (7+) when it is installed.
+REM Resolved before any step that can replace this script, and on every re-entry.
+set "HOTSTEP_PS=powershell.exe -NoProfile -ExecutionPolicy Bypass"
+where pwsh >nul 2>&1 && set "HOTSTEP_PS=pwsh -NoProfile"
+REM Serialize engine snapshots with rebuilds and updates in this checkout.
+if "%HOTSTEP_UPDATE_FROM_TEMP%"=="1" goto :engine_lock_held
+if /i not "%HOTSTEP_ENGINE_LOCK_ROOT%\"=="%~dp0" (
+    %HOTSTEP_PS% -File "%~dp0tools\prod\engine-lock.ps1" -Script "%~f0" %*
+    goto :engine_lock_result
+)
+goto :engine_lock_held
+:engine_lock_result
+exit /b %errorlevel%
+:engine_lock_held
 
 REM --- Self-copy workaround for CMD execution pointer corruption ---
 REM Windows CMD reads .bat files line-by-line from disk. If git pull modifies
@@ -98,12 +112,15 @@ REM Save current HEAD (and the ggml submodule pointer) for later
 for /f "tokens=*" %%h in ('git rev-parse HEAD 2^>nul') do set "OLD_HEAD=%%h"
 for /f "tokens=*" %%h in ('git rev-parse HEAD:engine/ggml 2^>nul') do set "OLD_GGML=%%h"
 
+REM npm install can rewrite these generated lockfiles across npm versions.
+git checkout -- server/package-lock.json ui/package-lock.json
+
 REM Check for uncommitted changes to TRACKED files only.
 REM
-REM   --ignore-submodules=dirty: engine/ggml is a submodule that every build
-REM   modifies on purpose — CMake applies engine/patches/*.patch into it at
-REM   configure time. Without this flag git reports " m engine/ggml" on every
-REM   source builder's machine and the update refuses to run.
+REM   --ignore-submodules=dirty: engine/ggml is checked on its own just below.
+REM   An install from before the HOT-ggml fork carries the old patch overlay as
+REM   uncommitted edits there, and without this flag git reports
+REM   " m engine/ggml" and the update refuses to run before that check.
 REM
 REM   Untracked files never count. adapters/, models/, data/ and anything else
 REM   the app writes are not "changes" and this script never deletes them.
@@ -116,7 +133,7 @@ if "%DIFF_ERR%%STAGED_ERR%" neq "00" (
     if "%FORCE%"=="1" (
         echo.
         echo   WARNING: You have uncommitted changes to tracked files.
-        echo   --force will DISCARD them. Untracked files (adapters, models, data) are kept.
+        echo   --force will DISCARD them. Untracked files ^(adapters, models, data^) are kept.
         echo.
         echo   Modified files:
         git status --short --ignore-submodules=dirty --untracked-files=no
@@ -129,7 +146,8 @@ if "%DIFF_ERR%%STAGED_ERR%" neq "00" (
         echo   Resetting tracked files...
         REM reset --hard restores tracked files only. Never add "git clean" here:
         REM it deletes untracked files, and that once wiped a user's adapters/.
-        git reset --hard
+        REM submodule.recurse=false: engine/ggml is checked on its own below.
+        git -c submodule.recurse=false reset --hard
     ) else (
         echo.
         echo   ERROR: You have uncommitted changes to tracked files:
@@ -138,7 +156,7 @@ if "%DIFF_ERR%%STAGED_ERR%" neq "00" (
         echo.
         echo   Options:
         echo     1. Commit or stash your changes first
-        echo     2. Run: update.bat --force  (discards changes to tracked files only)
+        echo     2. Run: update.bat --force  ^(discards changes to tracked files only^)
         echo.
         goto :fail
     )
@@ -146,97 +164,80 @@ if "%DIFF_ERR%%STAGED_ERR%" neq "00" (
     echo   Working tree is clean.
 )
 
-REM Shut down running server (if any) to avoid file locks
-echo   Checking for running server...
-curl -s -o nul -w "%%{http_code}" http://localhost:3001/api/status >"%TEMP%\hotstep_status.txt" 2>nul
-set /p STATUS_CODE=<"%TEMP%\hotstep_status.txt"
-del "%TEMP%\hotstep_status.txt" 2>nul
-
-if "%STATUS_CODE%"=="200" (
-    echo   Server is running — requesting graceful shutdown...
-    curl -s -X POST http://localhost:3001/api/shutdown >nul 2>&1
-
-    REM Wait for ace-server to exit
-    set /A retries=0
-    :shutdown_wait
-    tasklist /FI "IMAGENAME eq ace-server.exe" 2>nul | find /I "ace-server.exe" >nul
-    if %errorlevel% neq 0 goto :shutdown_done
-    timeout /t 1 /nobreak >nul
-    set /A retries+=1
-    if !retries! GEQ 10 (
-        echo   Force-killing ace-server after 10s timeout...
-        taskkill /F /IM ace-server.exe /T >nul 2>&1
-        timeout /t 2 /nobreak >nul
+REM engine/ggml must be clean, or exactly the pre-fork patch overlay (base
+REM c044c6f0, all 34 files at their known content). engine\ggml-pre-fork-overlay.ps1
+REM decides: exit 0 clean, 2 exact overlay (restored after the pull), 1 anything
+REM else, which stops here with every file left in place.
+set "GGML_RESTORE_OVERLAY=0"
+if exist "engine\ggml-pre-fork-overlay.ps1" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "engine\ggml-pre-fork-overlay.ps1" -Mode Check
+    set "GGML_STATE=!errorlevel!"
+    if "!GGML_STATE!"=="2" (
+        echo   engine/ggml carries the exact pre-fork patch overlay; it will be restored after the pull.
+        set "GGML_RESTORE_OVERLAY=1"
+    ) else if "!GGML_STATE!" neq "0" (
+        goto :fail
     )
-    if !retries! GEQ 15 (
-        echo   WARNING: Could not stop ace-server. Build may fail with file locks.
-        goto :shutdown_done
-    )
-    goto :shutdown_wait
-
-    :shutdown_done
-    echo   Server stopped.
-) else (
-    echo   No running server detected.
 )
+
+REM Shut down only this checkout's server and engine.
+echo   Checking for running server...
+REM Read the same active .env as the server, including a moved data folder.
+set "HOTSTEP_SHUTDOWN_PORT="
+pushd "%HOTSTEP_REPO_DIR%server" || goto :fail
+for /f "delims=" %%p in ('node --import tsx --input-type=module -e "import fs from 'node:fs'; import {parse} from 'dotenv'; import {locateData} from './src/dataroot/locate.ts'; const r=locateData(); if(r.pendingMove || r.pointerError || r.children === null) process.exit(1); const f=r.children.envFile; const e=fs.existsSync(f)?parse(fs.readFileSync(f)):{}; const p=Number(process.env.SERVER_PORT ?? e.SERVER_PORT ?? 3001); if(Number.isInteger(p)===false||p<1||p>65535) process.exit(1); console.log(p);" 2^>nul') do set "HOTSTEP_SHUTDOWN_PORT=%%p"
+popd
+if not defined HOTSTEP_SHUTDOWN_PORT (
+    set "HOTSTEP_SHUTDOWN_PORT=3001"
+    if defined SERVER_PORT set "HOTSTEP_SHUTDOWN_PORT=!SERVER_PORT!"
+    echo WARNING: could not resolve this checkout's server port; using !HOTSTEP_SHUTDOWN_PORT!.
+)
+REM A trailing directory separator excludes sibling checkouts with a shared prefix.
+%HOTSTEP_PS% -File "%HOTSTEP_REPO_DIR%tools\prod\stop-checkout.ps1" -Root "%HOTSTEP_REPO_DIR%." -Port "%HOTSTEP_SHUTDOWN_PORT%"
+if errorlevel 1 goto :fail
 
 REM ── Phase 2: Code sync ─────────────────────────────────────────────
 echo.
 echo [3/5] Pulling latest code...
 
-git pull --ff-only origin master
+REM submodule.recurse=false: with recursion on, the pull would check out the
+REM new engine/ggml pin itself, before the overlay restore and URL sync below,
+REM and fail on the pre-fork overlay or the stale ggml-org URL.
+git -c submodule.recurse=false pull --ff-only origin master
 if errorlevel 1 (
     echo.
     echo   ERROR: git pull --ff-only failed.
     echo   This usually means your local branch has diverged from origin/master.
     echo   Options:
     echo     1. Run: git rebase origin/master
-    echo     2. Run: update.bat --force  (discards local changes)
+    echo     2. Run: update.bat --force  ^(discards local changes^)
     echo.
     goto :fail
 )
 
-REM engine/ggml carries HOT-Step's patches as uncommitted edits (plus two new
-REM files from flash-attn-train.patch). If the pull moved the submodule
-REM pointer, git checkout would refuse to switch over those edits, so restore
-REM the pristine tree first. This runs INSIDE engine\ggml only — it cannot
-REM touch anything else in the repo. The patches are reapplied just below.
-for /f "tokens=*" %%h in ('git rev-parse HEAD:engine/ggml 2^>nul') do set "NEW_GGML=%%h"
-if "%OLD_GGML%" neq "%NEW_GGML%" (
-    if exist "engine\ggml\.git" (
-        echo   ggml submodule moved — restoring its pristine tree before checkout...
-        git -C engine\ggml checkout -- .
-        git -C engine\ggml clean -fd
-    )
+REM engine/ggml now follows HOT-ggml (docs/dev/ggml-fork.md), which carries
+REM HOT-Step's ggml changes as commits. Restore exactly the pre-fork overlay
+REM files when pre-flight recognised them; nothing else in engine/ggml is touched.
+if "%GGML_RESTORE_OVERLAY%"=="1" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "engine\ggml-pre-fork-overlay.ps1" -Mode Restore
+    if errorlevel 1 goto :fail
 )
 
+REM The submodule URL is cached in .git/config at first init, so an install from
+REM before the fork would keep fetching stock ggml-org and never find the pinned
+REM commit. sync copies the URL from .gitmodules first. Both must succeed;
+REM verify-hooks.ps1 (Hook 17) then requires engine/ggml clean at the pin
+REM before anything is built.
+git submodule sync --recursive
+if errorlevel 1 (
+    echo   ERROR: git submodule sync failed. Nothing was built.
+    goto :fail
+)
 git submodule update --init --recursive
 if errorlevel 1 (
-    echo   WARNING: Submodule update had issues. Build may fail.
-)
-
-REM Reapply the ggml patches (same idempotent loop CMake runs at configure
-REM time, but configure does not always rerun after a pull). A patch that
-REM reverses cleanly is already in and is skipped.
-set "PATCHES_APPLIED=0"
-set "PATCHES_FAILED=0"
-for %%p in ("engine\patches\*.patch") do (
-    git apply --reverse --check --ignore-whitespace "%%~p" >nul 2>&1
-    if errorlevel 1 (
-        git apply --ignore-whitespace "%%~p" >nul 2>&1
-        if errorlevel 1 (
-            echo   WARNING: engine\patches\%%~nxp neither applies nor is already present.
-            set /A PATCHES_FAILED+=1
-        ) else (
-            echo   Applied engine\patches\%%~nxp
-            set /A PATCHES_APPLIED+=1
-        )
-    )
-)
-if "!PATCHES_FAILED!" neq "0" (
-    echo   See engine\patches\README.md — the engine build may fail without them.
-) else if "!PATCHES_APPLIED!"=="0" (
-    echo   ggml patches already in place.
+    echo   ERROR: git submodule update failed. Nothing was built.
+    echo   Check your connection, then rerun update.bat
+    goto :fail
 )
 
 REM Show what changed
@@ -266,7 +267,8 @@ if exist "engine\verify-hooks.ps1" (
         goto :fail
     )
 ) else (
-    echo   verify-hooks.ps1 not found — skipping hook check.
+    echo   ERROR: engine\verify-hooks.ps1 not found. Nothing was built.
+    goto :fail
 )
 
 REM ── Phase 4: Build ──────────────────────────────────────────────────
@@ -295,7 +297,7 @@ popd
 
 REM --- Engine build ---
 if "%SKIP_ENGINE%"=="1" (
-    echo   Skipping engine build (--skip-engine flag).
+    echo   Skipping engine build ^(--skip-engine flag^).
     goto :build_ui
 )
 
@@ -348,15 +350,19 @@ if not defined DETECTED (
 
 REM Delegate to build.cmd — handles vcvars, ORT, cuDNN, and cmake build.
 REM HOT_STEP_CMAKE_FLAGS env var overrides the default CUDA-only cmake flags.
+REM build.cmd changes directory and does not restore it, so keep our cwd.
+pushd "%HOTSTEP_REPO_DIR%"
 call engine\build.cmd
-if errorlevel 1 (
+set "ENGINE_RC=!errorlevel!"
+popd
+if not "!ENGINE_RC!"=="0" (
     echo.
     echo   ERROR: Engine build failed!
     echo   Check the output above for errors.
     echo   Common fixes:
     echo     - Install "Desktop development with C++" workload
-    echo     - Ensure CUDA Toolkit is in PATH (if using CUDA)
-    echo     - Try: update.bat --clean  (forces fresh cmake config)
+    echo     - Ensure CUDA Toolkit is in PATH ^(if using CUDA^)
+    echo     - Try: update.bat --clean  ^(forces fresh cmake config^)
     goto :fail
 )
 echo   Engine build complete.
@@ -364,14 +370,43 @@ echo   Engine build complete.
 REM --- UI build ---
 :build_ui
 echo   Building UI...
-pushd ui
-REM Use npx vite build directly — bypasses tsc strict type-checking which
-REM may fail on transient TypeScript errors on master during development.
-call npx vite build
-if errorlevel 1 (
-    echo   WARNING: UI build had issues. The app may still work with old UI.
+if not exist "%HOTSTEP_REPO_DIR%ui\package.json" (
+    echo   ERROR: ui\package.json not found in %HOTSTEP_REPO_DIR%
+    goto :fail
 )
+pushd "%HOTSTEP_REPO_DIR%ui" || goto :fail
+if not exist "node_modules\.bin\vite.cmd" (
+    echo   UI dependencies missing, running npm ci...
+    call npm ci --no-audit --no-fund
+    if errorlevel 1 (
+        echo   npm ci failed, retrying with npm install...
+        call npm install --no-audit --no-fund
+        if errorlevel 1 (
+            echo   ERROR: UI npm install failed. See errors above.
+            popd
+            goto :fail
+        )
+    )
+)
+REM Marker file: dist\index.html must end up newer than this.
+set "UI_MARKER=%TEMP%\hotstep_ui_build_marker.txt"
+echo marker> "%UI_MARKER%"
+REM vite build from the local install only. Skips the tsc step of
+REM "npm run build", which may fail on transient TypeScript errors on master.
+call "node_modules\.bin\vite.cmd" build
+if errorlevel 1 (
+    echo   ERROR: UI build failed. See errors above.
+    popd
+    goto :fail
+)
+powershell.exe -NoProfile -Command "if ((Test-Path 'dist\index.html') -and (Get-Item 'dist\index.html').LastWriteTime -gt (Get-Item $env:UI_MARKER).LastWriteTime) { exit 0 } else { exit 1 }"
+set "UI_FRESH_RC=!errorlevel!"
+del "%UI_MARKER%" 2>nul
 popd
+if not "!UI_FRESH_RC!"=="0" (
+    echo   ERROR: ui\dist\index.html was not rebuilt by the UI build.
+    goto :fail
+)
 echo   UI build complete.
 
 REM ── Phase 5: Validation & Report ────────────────────────────────────
@@ -406,7 +441,7 @@ echo.
 if "%OLD_HEAD%" neq "%NEW_HEAD%" (
     echo   Updated: %OLD_HEAD:~0,8% -> %NEW_HEAD:~0,8%
 ) else (
-    echo   No new commits (rebuild only).
+    echo   No new commits ^(rebuild only^).
 )
 echo.
 echo   Run LAUNCH.bat to start the application.

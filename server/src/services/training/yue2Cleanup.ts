@@ -7,9 +7,10 @@
 import fs from 'fs';
 import path from 'path';
 import { listPreparedCaches, clearPreparedCaches } from './preparedDataReset.js';
-import { listYue2AitkRuns, deleteYue2AitkRun, yue2RunFinished, setYue2RunFinished } from './yue2AitkRuns.js';
+import { listYue2AitkRuns, yue2RunFinished, setYue2RunFinished, withYue2RunLock } from './yue2AitkRuns.js';
 import { listYue2JointPreviews, pruneYue2JointPreviews } from './yue2JointPreview.js';
 import { archiveYue2TrainLogs, noteYue2TrainLog } from './datasetProfile.js';
+import { deleteYue2Run } from './yue2Mirror.js';
 
 export interface Yue2CleanupItem { count: number; bytes: number; detail?: string[] }
 export interface Yue2CleanupPlan {
@@ -22,7 +23,7 @@ export interface Yue2CleanupPlan {
 }
 export interface Yue2CleanupChoice { caches?: boolean; otherCheckpoints?: boolean; otherRuns?: boolean; resume?: boolean; otherPreviews?: boolean }
 
-function dirBytes(p: string): number {
+export function dirBytes(p: string): number {
   let total = 0;
   try {
     for (const e of fs.readdirSync(p, { withFileTypes: true })) {
@@ -62,8 +63,15 @@ export function planYue2Cleanup(ds: { id: string; slug: string; sourceDir: strin
   };
 }
 
+/** Holds the run's lock throughout, so a mirror pass never copies files back
+ *  into a run while cleanup is deleting them. */
 export function runYue2Cleanup(ds: { id: string; slug: string; sourceDir: string; lyricsSetId?: number }, runId: string, step: number, choice: Yue2CleanupChoice,
-  pick: { blind?: boolean; blindLabel?: string } = {}): { freedBytes: number; done: string[]; finishError?: string } {
+  pick: { blind?: boolean; blindLabel?: string } = {}): Promise<{ freedBytes: number; done: string[]; finishError?: string }> {
+  return withYue2RunLock(runId, () => cleanupLocked(ds, runId, step, choice, pick));
+}
+
+async function cleanupLocked(ds: { id: string; slug: string; sourceDir: string; lyricsSetId?: number }, runId: string, step: number, choice: Yue2CleanupChoice,
+  pick: { blind?: boolean; blindLabel?: string }): Promise<{ freedBytes: number; done: string[]; finishError?: string }> {
   const plan = planYue2Cleanup(ds, runId, step);
   const { runs, run, keep } = locate(ds, runId, step);
   if (pick.blind && (!pick.blindLabel || pick.blindLabel !== run.blindLabels?.[step])) throw new Error('Blind label does not match the chosen checkpoint');
@@ -76,7 +84,7 @@ export function runYue2Cleanup(ds: { id: string; slug: string; sourceDir: string
   try { noteYue2TrainLog(ds.slug, run.jobId, { output: run.output, keptStep: step, status: 'finished', segments: archivedSegs }); }
   catch (err: any) { console.warn(`[Training] YuE2 cleanup: could not note the loss log of ${runId}: ${err?.message || err}`); }
   if (choice.otherRuns) {
-    for (const r of runs.filter(r => r.jobId !== runId && r.status !== 'running' && !yue2RunFinished(r.output))) { deleteYue2AitkRun(r.jobId); }
+    for (const r of runs.filter(r => r.jobId !== runId && r.status !== 'running' && !yue2RunFinished(r.output))) await deleteYue2Run(r.jobId);
     freed += plan.otherRuns.bytes; done.push(`${plan.otherRuns.count} other run(s)`);
   }
   if (choice.otherCheckpoints) {

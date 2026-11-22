@@ -1,21 +1,26 @@
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { aceModelsOptions, lmAdaptersOptions } from '../../queries/global-models/options';
+import { QueryError } from '../shared/QueryError';
+import { queryManager } from '../../queries/invalidation';
 // AdaptersDropdown.tsx — Adapter configuration UI for the global param bar
 //
 // Adapted from create/AdaptersAccordion.tsx to read from GlobalParamsContext.
 // Self-contained with Simple and Advanced modes, file browser, group scales.
 
-import React, { useState, useCallback, useEffect } from 'react';
+import React, { useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { FolderOpen, X, Tag, Search, Circle, ChevronDown, RotateCcw } from 'lucide-react';
 import { useGlobalParams } from '../../context/GlobalParamsContext';
 import { usePersistedState } from '../../hooks/usePersistedState';
-import { adapterApi, modelApi } from '../../services/api';
+import { adapterApi } from '../../services/api';
 import { FileBrowserModal } from '../shared/FileBrowserModal';
 import { Slider } from '../shared/Slider';
 import { ParamLabel } from '../shared/ParamLabel';
+import { Toggle } from '../shared/Toggle';
 import { ModelSelect, getModelFormat } from './ModelSelect';
 import { formatDitModel } from './modelLabels';
 import { DEFAULT_SETTINGS, type AppSettings } from '../settings/SettingsPanel';
-import { GLOBAL_PARAM_DEFAULTS } from '../../stores/globalParamsStore';
+import { GLOBAL_PARAM_DEFAULTS, useGlobalParamsStore } from '../../stores/globalParamsStore';
 import type { AdapterFile } from '../../types';
 
 // Select styling applied inline where needed
@@ -43,31 +48,35 @@ function formatSize(bytes: number): string {
 
 export const AdaptersDropdown: React.FC = () => {
   const gp = useGlobalParams();
+  const adapterRuntimeDora = useGlobalParamsStore(s => s.adapterRuntimeDora);
+  const setAdapterRuntimeDora = useGlobalParamsStore(s => s.setAdapterRuntimeDora);
   const { t } = useTranslation();
   const [settings] = usePersistedState<AppSettings>('ace-settings', DEFAULT_SETTINGS);
 
   // Internal state
-  const [adapterFiles, setAdapterFiles] = useState<AdapterFile[]>([]);
+  const client = useQueryClient();
   const [showGroupScales, setShowGroupScales] = usePersistedState('hs-adapterAccordion-groupScales', false);
   const [fileBrowserOpen, setFileBrowserOpen] = useState(false);
-  const [scanning, setScanning] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
-  const [ditModels, setDitModels] = useState<string[]>([]);
-
-  // DiT model list for the basin re-base "home base" selector.
-  useEffect(() => {
-    modelApi.list().then(m => setDitModels(m?.models?.dit || [])).catch(() => {});
-  }, []);
-
-  // Planner-LM adapters (runtime LoRA on the 5Hz LM). Filesystem-scanned via
-  // the Node route so freshly trained adapters appear WITHOUT an engine
-  // restart — selection sends the absolute path, which the engine's
-  // path-fallback resolver loads directly.
-  const [lmAdapters, setLmAdapters] = useState<{ name: string; path: string; kind: string; size: number; lmSize?: string; run?: string; evalScore?: number | null; evalVerdict?: string }[]>([]);
-  const refreshLmAdapters = useCallback(() => {
-    adapterApi.lmList(gp.lmAdapterFolder || undefined).then(r => setLmAdapters(r?.adapters || [])).catch(() => {});
-  }, [gp.lmAdapterFolder]);
-  useEffect(() => { refreshLmAdapters(); }, [refreshLmAdapters]);
+  // The folder scan is a one-shot command, not an observed feed: it writes no
+  // server state and its answer only seeds this panel, so it is a mutation.
+  const scanMut = useMutation({
+    mutationFn: (dir: string) => adapterApi.scan(dir),
+    onMutate: () => setScanError(null),
+    onSuccess: (result) => {
+      if (result.files.length === 0) setScanError('No .safetensors files found in this folder');
+    },
+    onError: (err: Error) => setScanError(err.message || 'Failed to scan folder'),
+  });
+  const adapterFiles: AdapterFile[] = scanMut.data?.files ?? [];
+  const scanning = scanMut.isPending;
+  const { data: models } = useQuery(aceModelsOptions());
+  const ditModels = models?.models?.dit ?? [];
+  const folder = gp.lmAdapterFolder || '';
+  const lmOptions = lmAdaptersOptions(folder);
+  const lmQuery = useQuery(lmOptions);
+  const lmAdapters = lmQuery.data?.adapters ?? [];
+  const refreshLmAdapters = useCallback(() => { void queryManager.invalidate(client, lmOptions.queryKey); }, [client, folder]);
 
   const fileBrowserMode = gp.advancedAdapters ? 'folder' as const : 'file' as const;
   // In advanced mode the stack drives everything; in simple mode the single adapter does.
@@ -116,23 +125,11 @@ export const AdaptersDropdown: React.FC = () => {
     gp.setAdapterGroupScales({ ...gp.adapterGroupScales, [key]: value });
   };
 
-  const handleScan = useCallback(async (folder?: string) => {
+  const handleScan = useCallback((folder?: string) => {
     const dir = folder || gp.adapterFolder;
     if (!dir) return;
-    setScanning(true);
-    setScanError(null);
-    try {
-      const result = await adapterApi.scan(dir);
-      setAdapterFiles(result.files);
-      if (result.files.length === 0) {
-        setScanError('No .safetensors files found in this folder');
-      }
-    } catch (err: any) {
-      setScanError(err?.message || 'Failed to scan folder');
-    } finally {
-      setScanning(false);
-    }
-  }, [gp.adapterFolder]);
+    scanMut.mutate(dir);
+  }, [gp.adapterFolder, scanMut]);
 
   const handleBrowseSelect = (path: string) => {
     setFileBrowserOpen(false);
@@ -146,6 +143,15 @@ export const AdaptersDropdown: React.FC = () => {
 
   return (
     <div className="space-y-3">
+      {lmQuery.isError && <QueryError error={lmQuery.error} onRetry={() => void lmQuery.refetch()} compact />}
+      <Toggle
+        size="sm"
+        checked={adapterRuntimeDora === true}
+        onChange={setAdapterRuntimeDora}
+        defaultValue={GLOBAL_PARAM_DEFAULTS.adapterRuntimeDora}
+        label={t('adapter.runtimeDora')}
+        info={t('adapter.runtimeDoraInfo')}
+      />
       {/* Simple / Advanced toggle. The mode decides whether the stack or the
           single adapter is sent (globalParamsStore isStack), so it resets like
           any other parameter; the paths and stack it hides stay stored. */}
@@ -256,7 +262,7 @@ export const AdaptersDropdown: React.FC = () => {
             <div className="text-xs text-amber-400/70 px-1">{scanError}</div>
           )}
 
-          {adapterFiles.length > 0 && (
+          {adapterFiles.length > 0 && !scanError && (
             <div className="rounded-xl bg-zinc-50/80 dark:bg-zinc-900/50 border border-zinc-200 dark:border-white/5 overflow-hidden" style={{ maxHeight: '200px', overflowY: 'auto' }}>
               {adapterFiles.map((file) => {
                 const isActive = stack.some(a => a.path === file.path);
@@ -583,7 +589,7 @@ export const AdaptersDropdown: React.FC = () => {
             <ParamLabel label={t('adapter.loadingMode')} rootClassName="flex mb-1.5"
               className="text-xs font-medium text-zinc-500 uppercase tracking-wider"
               info={gp.adapterMode === 'runtime_lowrank'
-                ? "Applies raw adapter factors per step, never materializing full deltas — the lowest VRAM option (LoRA and LoKr; DoRA needs Merge). Basin re-base still works."
+                ? "Applies raw adapter factors per step instead of full deltas, the lowest VRAM option for LoRA and LoKr. DoRA magnitudes are skipped here unless Runtime DoRA magnitudes is on, which builds full-size deltas. Basin re-base still works."
                 : gp.adapterMode === 'runtime'
                 ? 'Keeps base weights intact and applies the adapter per step. Same quality, slower inference, saves VRAM.'
                 : 'Merges the adapter at F32 precision. Best quality and fast inference, but uses more VRAM during synthesis.'}

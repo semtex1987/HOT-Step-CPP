@@ -1,3 +1,6 @@
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { profilesOptions } from '../../queries/shell-queue/settings';
+import { queryManager } from '../../queries/invalidation';
 // ProfilesModal.tsx — named parameter-profile manager
 //
 // Lists server-stored profiles (every generation parameter as a raw
@@ -5,14 +8,17 @@
 // current config under a name, apply, overwrite, or delete. Applying is
 // live: no page reload, CreatePanel content included.
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Bookmark, Check, ChevronDown, ChevronRight, Download, Pencil, RefreshCw, Save, Trash2, Upload, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { profileApi, type ParamProfile } from '../../services/api';
+import { validateProfileImport } from '../../services/exportImportApi';
+import { useAuth } from '../../context/AuthContext';
 import { applyProfileData, collectProfileData, describeProfileGroups, summarizeProfile } from '../../utils/paramProfiles';
 import { ConfirmDialog } from '../shared/ConfirmDialog';
 import { Toggle } from '../shared/Toggle';
+import { useBackendStore } from '../../stores/backendStore';
 
 interface ProfilesModalProps {
   onClose: () => void;
@@ -20,9 +26,16 @@ interface ProfilesModalProps {
 
 export const ProfilesModal: React.FC<ProfilesModalProps> = ({ onClose }) => {
   const { t } = useTranslation();
-  const [profiles, setProfiles] = useState<ParamProfile[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const { token } = useAuth();
+  const client = useQueryClient();
+  // Profiles belong to the engine they were saved on; this lists, saves and
+  // edits the active engine's only.
+  const backend = useBackendStore(s => s.activeBackendId) || 'ace';
+  const engineName = useBackendStore(s => s.backends.find(b => b.id === backend)?.displayName) || backend;
+  const options = profilesOptions(backend);
+  const query = useQuery(options);
+  const profiles = query.data?.profiles ?? [];
+  const loading = query.isPending;
   const [newName, setNewName] = useState('');
   const [includeContent, setIncludeContent] = useState(true);
   const [appliedName, setAppliedName] = useState('');
@@ -30,22 +43,35 @@ export const ProfilesModal: React.FC<ProfilesModalProps> = ({ onClose }) => {
   const [expandedName, setExpandedName] = useState('');
   const [renamingName, setRenamingName] = useState('');
   const [renameValue, setRenameValue] = useState('');
+  const [importError, setImportError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const refresh = useCallback(() => {
-    profileApi.list()
-      .then(r => { setProfiles(r.profiles); setError(''); })
-      .catch(e => setError(e.message))
-      .finally(() => setLoading(false));
-  }, []);
+  const invalidateProfiles = useCallback(() => void queryManager.invalidate(client, options.queryKey), [client, backend]);
 
-  useEffect(() => { refresh(); }, [refresh]);
+  // ── Mutations ───────────────────────────────────────────────────────────────
 
-  const saveAs = useCallback((name: string) => {
-    profileApi.save(name, collectProfileData(includeContent))
-      .then(() => { setNewName(''); refresh(); })
-      .catch(e => setError(e.message));
-  }, [refresh, includeContent]);
+  const saveMut = useMutation({
+    mutationFn: ({ name, data }: { name: string; data?: Record<string, unknown> }) =>
+      profileApi.save(backend, name, data ?? collectProfileData(includeContent, backend === 'ace')),
+    onSuccess: () => { setNewName(''); invalidateProfiles(); },
+  });
+
+  const deleteMut = useMutation({
+    mutationFn: (name: string) => profileApi.remove(backend, name),
+    onSuccess: invalidateProfiles,
+  });
+
+  const renameMut = useMutation({
+    mutationFn: ({ from, to }: { from: string; to: string }) => profileApi.rename(backend, from, to),
+    onSuccess: (_, { from, to }) => {
+      if (appliedName === from) setAppliedName(to);
+      if (expandedName === from) setExpandedName(to);
+      setRenamingName('');
+      invalidateProfiles();
+    },
+  });
+
+  // ── Handlers ────────────────────────────────────────────────────────────────
 
   const handleSaveNew = useCallback(() => {
     const name = newName.trim();
@@ -53,25 +79,18 @@ export const ProfilesModal: React.FC<ProfilesModalProps> = ({ onClose }) => {
     if (profiles.some(p => p.name.toLowerCase() === name.toLowerCase())) {
       setConfirmAction({ kind: 'overwrite', name });
     } else {
-      saveAs(name);
+      saveMut.mutate({ name });
     }
-  }, [newName, profiles, saveAs]);
+  }, [newName, profiles, saveMut]);
 
   const handleApply = useCallback((p: ParamProfile) => {
     applyProfileData(p.data);
     setAppliedName(p.name);
   }, []);
 
-  const handleDelete = useCallback((name: string) => {
-    profileApi.remove(name)
-      .then(() => refresh())
-      .catch(e => setError(e.message));
-  }, [refresh]);
-
   const startRename = useCallback((p: ParamProfile) => {
     setRenamingName(p.name);
     setRenameValue(p.name);
-    setError('');
   }, []);
 
   const commitRename = useCallback(() => {
@@ -79,18 +98,11 @@ export const ProfilesModal: React.FC<ProfilesModalProps> = ({ onClose }) => {
     const to = renameValue.trim();
     if (!to || to === from) { setRenamingName(''); return; }
     if (profiles.some(p => p.name.toLowerCase() === to.toLowerCase() && p.name !== from)) {
-      setError(t('profiles.renameCollision', { name: to }));
+      renameMut.mutate({ from, to }); // collision handled by server error
       return;
     }
-    profileApi.rename(from, to)
-      .then(() => {
-        if (appliedName === from) setAppliedName(to);
-        if (expandedName === from) setExpandedName(to);
-        setRenamingName('');
-        refresh();
-      })
-      .catch(e => setError(e.message));
-  }, [renamingName, renameValue, profiles, appliedName, expandedName, refresh, t]);
+    renameMut.mutate({ from, to });
+  }, [renamingName, renameValue, profiles, renameMut]);
 
   // ── JSON export/import (same preset format as saved profiles) ──
 
@@ -104,40 +116,38 @@ export const ProfilesModal: React.FC<ProfilesModalProps> = ({ onClose }) => {
     URL.revokeObjectURL(url);
   }, []);
 
-  const importAs = useCallback((name: string, data: Record<string, unknown>) => {
-    profileApi.save(name, data)
-      .then(() => refresh())
-      .catch(e => setError(e.message));
-  }, [refresh]);
-
   const handleImportFile = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+    if (!file || !token) return;
+    setImportError('');
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
       try {
-        let parsed = JSON.parse(reader.result as string);
-        // Tolerate a full profile wrapper ({ name, saved_at, data }) as well as bare preset JSON
-        if (parsed && typeof parsed === 'object' && parsed._format === undefined && parsed.data?._format === 'hot-step-preset') {
-          parsed = parsed.data;
-        }
+        const parsed = JSON.parse(reader.result as string);
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          setError(t('profiles.importInvalid'));
+          setImportError(t('profiles.importInvalid'));
           return;
         }
-        const name = file.name.replace(/\.json$/i, '').trim() || 'imported';
+        const { name, data } = await validateProfileImport(file.name, parsed);
         if (profiles.some(p => p.name.toLowerCase() === name.toLowerCase())) {
-          setConfirmAction({ kind: 'import', name, data: parsed });
+          setConfirmAction({ kind: 'import', name, data });
         } else {
-          importAs(name, parsed);
+          saveMut.mutate({ name, data });
         }
       } catch {
-        setError(t('profiles.importInvalid'));
+        setImportError(t('profiles.importInvalid'));
       }
     };
     reader.readAsText(file);
     e.target.value = '';
-  }, [profiles, importAs, t]);
+  }, [profiles, saveMut, t, token]);
+
+  // Combined error for the list: query errors + mutation errors
+  const error = query.error?.message
+    ?? saveMut.error?.message
+    ?? deleteMut.error?.message
+    ?? renameMut.error?.message
+    ?? importError;
 
   // Portal to body: the global bar's backdrop-filter makes it the containing
   // block for fixed descendants, which would pin this overlay to the bar.
@@ -151,7 +161,7 @@ export const ProfilesModal: React.FC<ProfilesModalProps> = ({ onClose }) => {
         <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-white/5">
           <div className="flex items-center gap-2">
             <Bookmark size={16} className="text-pink-500" />
-            <h2 className="text-sm font-semibold text-zinc-800 dark:text-zinc-200">{t('profiles.title')}</h2>
+            <h2 className="text-sm font-semibold text-zinc-800 dark:text-zinc-200">{t('profiles.title')} · {engineName}</h2>
           </div>
           <div className="flex items-center gap-1">
             <button onClick={() => fileInputRef.current?.click()} title={t('profiles.import')}
@@ -302,9 +312,9 @@ export const ProfilesModal: React.FC<ProfilesModalProps> = ({ onClose }) => {
         danger={confirmAction?.kind === 'delete'}
         onConfirm={() => {
           if (!confirmAction) return;
-          if (confirmAction.kind === 'delete') handleDelete(confirmAction.name);
-          else if (confirmAction.kind === 'import' && confirmAction.data) importAs(confirmAction.name, confirmAction.data);
-          else saveAs(confirmAction.name);
+          if (confirmAction.kind === 'delete') deleteMut.mutate(confirmAction.name);
+          else if (confirmAction.kind === 'import' && confirmAction.data) saveMut.mutate({ name: confirmAction.name, data: confirmAction.data });
+          else saveMut.mutate({ name: confirmAction.name });
           setConfirmAction(null);
         }}
         onCancel={() => setConfirmAction(null)}

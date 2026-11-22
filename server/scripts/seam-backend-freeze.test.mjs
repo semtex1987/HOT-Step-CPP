@@ -30,7 +30,9 @@ function extractFunction(file, name, context = {}) {
   const declaration = ast.statements.find(statement =>
     ts.isFunctionDeclaration(statement) && statement.name?.text === name);
   assert.ok(declaration, `${name} was not found in ${file}`);
-  const code = transpile(`(${source.slice(declaration.getStart(ast), declaration.end)})`, file);
+  // `export` would make the transpiled slice an assignment statement, which is
+  // not a valid expression for the `(fn)` wrapper.
+  const code = transpile(`(${source.slice(declaration.getStart(ast), declaration.end).replace(/^export\s+/, '')})`, file);
   return vm.runInNewContext(code, { ...cloneContext, ...context }, { filename: file });
 }
 
@@ -59,7 +61,10 @@ function makeEnvelopeFixture() {
   };
   backends.ace = { operations: ['text2music'], resolveRequest: resolver };
   backends['minimax-m3'] = { operations: ['text2music'], resolveRequest: resolver };
-  return { ...envelope, backends, calls, setActive: id => { active = id; }, shared, modelSelection };
+  return {
+    ...envelope, backends, calls, setActive: id => { active = id; },
+    getActiveBackendId: registry.getActiveBackendId, shared, modelSelection,
+  };
 }
 
 test('envelope captures a deep immutable snapshot and routes by active backend', () => {
@@ -87,24 +92,41 @@ test('envelope captures a deep immutable snapshot and routes by active backend',
   }
 });
 
-test('POST keeps mutable working parameters separate from the immutable submission', () => {
+test('POST keeps mutable working parameters separate from the immutable submission', async () => {
   const fixture = makeEnvelopeFixture();
   const source = read('server/src/routes/generate.ts');
   const ast = ts.createSourceFile('generate.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const post = ast.statements.find(s => ts.isExpressionStatement(s) && ts.isCallExpression(s.expression)
     && s.expression.expression.getText(ast) === 'router.post' && s.expression.arguments[0]?.text === '/');
   assert(post);
-  const callback = post.expression.arguments[1];
+  // The handler is the last argument; any before it are middleware (the
+  // request capture). It calls submitGeneration, where the checks and the
+  // job construction live, so that is extracted as production code too.
+  const callback = post.expression.arguments.at(-1);
   let queued;
-  const handler = vm.runInNewContext(transpile(`(${callback.getText(ast)})`, 'generate.ts'), {
+  const context = {
     ...cloneContext, isEngineSuspended: () => false, engineReady: true, getUserId: () => 'u',
     uuidv4: () => 'post-job', buildEnvelope: fixture.buildEnvelope,
     GenerationEnvelopeError: fixture.GenerationEnvelopeError, jobs: new Map(),
+    // The job ledger (services/generation/jobLedger.ts) is best-effort
+    // persistence outside what this test checks.
+    withLedger() {},
+    // The guards are production code too — the real expectedBackendMismatch
+    // and isGenerationIntent are extracted; the timbre check is mocked because
+    // it walks the data directory.
+    getActiveBackendId: fixture.getActiveBackendId,
+    expectedBackendMismatch: extractFunction('server/src/routes/generate.ts', 'expectedBackendMismatch'),
+    isGenerationIntent: extractFunction('server/src/contracts/generation.ts', 'isGenerationIntent'),
+    timbreReferenceMissing: () => false,
     enqueueGeneration: job => { queued = job; },
-  });
+  };
+  context.submitGeneration = extractFunction('server/src/routes/generate.ts', 'submitGeneration', context);
+  const handler = vm.runInNewContext(transpile(`(${callback.getText(ast)})`, 'generate.ts'), context);
   const raw = { caption: 'input', seed: 12, nested: { value: 3 } };
   const original = JSON.stringify(raw);
-  handler({ body: raw }, { json() {}, status() { throw Error('Unexpected rejection'); } });
+  let answered;
+  await handler({ body: raw }, { json(v) { answered = v; }, status() { throw Error('Unexpected rejection'); } });
+  assert.equal(JSON.stringify(answered), JSON.stringify({ jobId: 'post-job', status: 'pending' }));  // vm realm: compare by value
   assert.equal(JSON.stringify(queued.params), original);
   assert.notEqual(queued.params, raw);
   assert.notEqual(queued.params.nested, raw.nested);
@@ -158,11 +180,15 @@ test('queued jobs retain captured ACE/MM3 backends across selector changes', asy
   const routeContext = {
     getBackend: id => backends[id], finalizeAttempt, runGeneration: extractFunction('server/src/routes/generate.ts', 'runGeneration', {
       getBackend: id => backends[id], emptyOutcome, pollUntilDone: () => 'poller',
+      awaitBackendRelease: loadCommonJs('server/src/services/generation/backendRelease.ts').awaitBackendRelease,
+      jobs: new Map(), releaseGpuLane: lane.releaseGpuLane,
+      gpuLaneNextFamily: lane.gpuLaneNextFamily, runOnGpuLane: lane.runOnGpuLane,
     }), runOnGpuLane: lane.runOnGpuLane, gpuLaneBusy: lane.gpuLaneBusy, gpuLaneDepth: lane.gpuLaneDepth,
     noteEnqueued: family => enqueued.push(family), noteFinished: family => {
       finished.push(family); if (finished.length === 2) finishResolve();
     }, MAX_RETRIES: 1, logGeneration: () => {}, failGenerationLog: () => {},
     AbortController, setTimeout, console,
+    withLedger() {},   // best-effort job ledger, outside this test
   };
   const enqueue = extractFunction('server/src/routes/generate.ts', 'enqueueGeneration', routeContext);
   let release;

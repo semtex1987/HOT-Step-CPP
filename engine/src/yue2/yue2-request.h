@@ -20,6 +20,8 @@
 // caller (Node), per yue2-tokenizer.h's own file-header convention — this
 // file does not re-normalize anything.
 
+#include "lm-cfg-extras.h"  // LmCfgExtras (cfg_min_p / cfg_logprob / cfg_rescale)
+#include "yue2-guide.h"     // Yue2GuideParams (guide_*)
 #include "yue2-model.h"     // Yue2VaeVariant, Yue2LmConfig
 #include "yue2-tokenizer.h" // Yue2Cot, yue2_cot_from_name
 
@@ -28,12 +30,19 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <cmath>
+#include <cstdio>
 #include <random>
 #include <string>
 #include <unordered_map>
 
 enum Yue2NoiseSource { YUE2_NOISE_NATIVE = 0, YUE2_NOISE_FIXTURE = 1 };
+
+// Longest song a request may ask for: 15 min at 25 frames/s. The checkpoint's
+// own default stays 9000 (6 min); the model context (24576) is the real limit
+// and the semantic stage clamps to it per prompt.
+static constexpr int YUE2_MAX_SONG_FRAMES = 22500;
 
 // Batch ceilings. Songs decode in lockstep, so B multiplies every AR step's
 // KV traffic; variations solve in one NAR graph, so M multiplies the latent
@@ -57,6 +66,7 @@ struct Yue2StageOverride {
     int   penalty_window     = -1;
     int   min_tokens         = -1;
     int   max_tokens         = -1;
+    float min_p              = -1.0f;
 };
 
 // One song of a coalesced batch ("songs": [...]): its own prompt, score and
@@ -72,6 +82,34 @@ struct Yue2SongSpec {
     bool        seed_present       = false;
     uint64_t    noise_seed         = 0;
     bool        noise_seed_present = false;
+};
+
+// C6 lyric schedule (yue2-lyric-schedule.h): one entry per timed score
+// section. Off unless the request carries "lyric_schedule".
+struct Yue2LyricSection {
+    double  start_sec = 0.0;             // first Vocal note on the score clock
+    int64_t lyric_c0 = 0, lyric_c1 = 0;  // codepoints into the request lyrics
+    std::vector<std::pair<int64_t, int64_t>> abc;  // codepoint spans into the request abc (section lines, no fields)
+};
+
+// An improvised stretch of a section-by-section take: while the composer
+// writes frames in [from_sec, to_sec) these lyric and score spans are hidden
+// whatever the sections say, so it plays from the style and what it already
+// played instead of the lead sheet.
+struct Yue2BlindWindow {
+    double from_sec = 0.0, to_sec = 0.0;
+    std::vector<std::pair<int64_t, int64_t>> lyric;  // codepoint spans into the request lyrics
+    std::vector<std::pair<int64_t, int64_t>> abc;    // codepoint spans into the request abc
+};
+
+struct Yue2LyricSchedule {
+    bool   on       = false;
+    float  bias     = -INFINITY;  // additive attention bias on hidden rows; -inf = hard mask
+    bool   abc      = false;      // also hide the section's ABC lines
+    double lead_sec = 0.0;        // reveal a section this long before its first note
+    int    behind   = -1;         // hide sections this many before the current one; -1 = never
+    std::vector<Yue2LyricSection> sections;
+    std::vector<Yue2BlindWindow>  blind;
 };
 
 struct Yue2Request {
@@ -91,6 +129,11 @@ struct Yue2Request {
     // NAR/VAE work, no audio). The score-preview flow: plan once, let the
     // user look at it, then re-submit the same request with `abc` set.
     bool        plan_only = false;
+    // plan_only + abc: the abc is a kept score prefix ending in the label line
+    // ("% chorus\n") of the section to write. The planner prefills it, writes
+    // that one section and stops at the next line starting with '%'. The
+    // result is the prefix byte-for-byte plus the new section.
+    bool        plan_continue = false;
     // Stop after the semantic stage: the result is the raw codec id stream as
     // a JSON array, no NAR, no VAE, no audio. A training-time probe of the
     // planner (the AR half) alone.
@@ -134,6 +177,11 @@ struct Yue2Request {
     // Training previews only: 0 retains the model's normal semantic limit.
     // This bounds work rather than trimming a full-song render afterward.
     int preview_max_frames = 0;
+    // Section-by-section takes: the NAR and VAE start at this codec frame
+    // (clamped to the stream), so a take renders only its lead-in and new part
+    // instead of the whole song. The composer still reads every frame. Each
+    // track reports the frame its audio starts at. 0 renders everything.
+    int render_from_frame = 0;
 
     float cfg_scale         = 0.0f;  // resolved by yue2_request_resolve_defaults if not present
     bool  cfg_scale_present = false;
@@ -164,6 +212,13 @@ struct Yue2Request {
     // (decoder A/B, e.g. with or without the tokenizer's companion adapter).
     // Single song, single variation. Empty = normal generation.
     std::vector<int32_t> codec_ids;
+    // With codec_ids: keep composing after them instead of stopping. The
+    // supplied codes are a prefix (a saved render cut at a section boundary),
+    // prefilled under the unchanged prompt and score; sampling picks up at
+    // frame codec_ids.size(). No semantic_retries. A batch (lm_batch_size or
+    // "songs", up to YUE2_MAX_LM_BATCH) gives every song the same prefix;
+    // each song composes on with its own seed.
+    bool continue_codec_ids = false;
 
     // ── Ending controls, semantic stage only (2026-09-15) ────────────────
     // Measured on the adapter ladders (_LISTENING/2026-09-14/RESULTS.md, 77/83):
@@ -177,10 +232,19 @@ struct Yue2Request {
     //                  end_bias_from_sec of generated audio and ramping
     //                  linearly to full strength over end_bias_ramp_sec. 0 = off.
     // Both respect min_tokens (END stays blocked before it).
+    Yue2LyricSchedule lyric_schedule;
+
     float end_threshold    = 0.0f;
     float end_bias         = 0.0f;
     float end_bias_from_sec = 0.0f;
     float end_bias_ramp_sec = 0.0f;
+
+    // Opt-in CFG refinements (lm-cfg-extras.h). All off = the reference blend.
+    LmCfgExtras cfg_x;
+
+    // Source-audio guidance for the semantic stage (yue2-guide.h). Off unless
+    // guide_path is set; the file comes from `ace-train yue2-guide`.
+    Yue2GuideParams guide;
 
     Yue2VaeVariant vae_variant = YUE2_VAE_STANDARD;
 
@@ -191,6 +255,17 @@ struct Yue2Request {
     // fallback on a mismatch (fails the request outright).
     Yue2NoiseSource noise_source = YUE2_NOISE_NATIVE;
     std::string     noise_fixture_path;
+
+    // ---- HOT-Step: Lua postprocess hook (fork addition) ----
+    // Name of a registered Lua postprocess plugin to route the VAE tiled
+    // decode through, instead of the built-in yue2_vae_decode_tiled path.
+    // "" (default) = built-in decode, byte-identical to before this field
+    // existed. Mirrors ACE's request.h postprocess_plugin field and SA3's
+    // Sa3PluginParams::postprocess_plugin (sa3-refine.h). See
+    // yue2_run_vae_stage (yue2-pipeline.h) for the attach point.
+    std::string postprocess_plugin;
+    // The plugin reads the request's existing plugin_params map above.
+    // ---- end HOT-Step: Lua postprocess hook ----
 };
 
 static bool yue2_req_num(yyjson_val * root, const char * key, double * out, bool * present, std::string * err) {
@@ -210,6 +285,44 @@ static bool yue2_req_num(yyjson_val * root, const char * key, double * out, bool
     return true;
 }
 
+// A uint64 seed, exact: a JSON non-negative integer, or a decimal string (the
+// Node side sends strings past 2^53, which a double cannot hold).
+static bool yue2_req_seed(yyjson_val * root, const char * key, uint64_t * out, bool * present, std::string * err) {
+    *present       = false;
+    yyjson_val * v = root ? yyjson_obj_get(root, key) : nullptr;
+    if (!v || yyjson_is_null(v)) {
+        return true;
+    }
+    if (yyjson_is_uint(v)) {
+        *out = yyjson_get_uint(v);
+    } else if (yyjson_is_str(v) && yyjson_get_len(v) > 0 && yyjson_get_len(v) <= 20) {
+        const char * s = yyjson_get_str(v);
+        uint64_t     n = 0;
+        for (size_t i = 0; i < yyjson_get_len(v); i++) {
+            const unsigned d = (unsigned char) s[i] - '0';
+            if (d > 9 || n > (UINT64_MAX - d) / 10) {
+                if (err) {
+                    *err = std::string("\"") + key + "\" must be a non-negative integer or decimal string";
+                }
+                return false;
+            }
+            n = n * 10 + d;
+        }
+        *out = n;
+    } else {
+        double d = 0.0;
+        if (!yyjson_is_num(v) || (d = yyjson_get_num(v)) < 0.0 || d >= 18446744073709551616.0 || d != std::floor(d)) {
+            if (err) {
+                *err = std::string("\"") + key + "\" must be a non-negative integer or decimal string";
+            }
+            return false;
+        }
+        *out = (uint64_t) d;
+    }
+    *present = true;
+    return true;
+}
+
 static bool yue2_req_str(yyjson_val * root, const char * key, std::string * out, bool * present, std::string * err) {
     *present       = false;
     yyjson_val * v = root ? yyjson_obj_get(root, key) : nullptr;
@@ -225,6 +338,28 @@ static bool yue2_req_str(yyjson_val * root, const char * key, std::string * out,
     out->assign(yyjson_get_str(v), yyjson_get_len(v));
     *present = true;
     return true;
+}
+
+// plan_continue: a prefix ends with its label line and that line's newline,
+// so the planner starts on a fresh line and its first '%' line ends the section.
+static bool yue2_continue_prefix_ok(const std::string & abc) {
+    if (abc.size() < 2 || abc.back() != '\n') return false;
+    size_t end = abc.find_last_not_of("\r\n");
+    if (end == std::string::npos) return false;
+    const size_t nl    = abc.rfind('\n', end);
+    const size_t start = nl == std::string::npos ? 0 : nl + 1;
+    return abc[start] == '%';
+}
+
+// plan_continue's stop rule, on decoded bytes: the offset of the first '%'
+// that opens a line at or after `from`, or npos. `from` is the prefix length,
+// so the prefix's own last newline counts and an immediate '%' stops at once.
+// The cut keeps the section's last newline. '\n' and '%' are ASCII, so a
+// byte search is safe in UTF-8.
+static size_t yue2_plan_section_cut(const std::string & text, size_t from) {
+    if (from == 0 || from > text.size()) return std::string::npos;
+    const size_t at = text.find("\n%", from - 1);
+    return at == std::string::npos ? std::string::npos : at + 1;
 }
 
 // Parses `body` (a JSON object) into `out`. Does NOT resolve mode-dependent
@@ -260,13 +395,7 @@ static bool yue2_parse_request(const std::string & body, Yue2Request * out, std:
         yyjson_doc_free(doc);
         return false;
     }
-    if ((!present || out->style.empty()) && !yyjson_obj_get(root, "songs")) {
-        if (err) {
-            *err = "\"style\" is required and must be non-empty";
-        }
-        yyjson_doc_free(doc);
-        return false;
-    }
+    // Empty or absent style is valid, including an unconditional instrumental.
 
     if (!yue2_req_str(root, "lyrics", &out->lyrics, &present, err)) {
         yyjson_doc_free(doc);
@@ -304,6 +433,23 @@ static bool yue2_parse_request(const std::string & body, Yue2Request * out, std:
             return false;
         }
         out->plan_only = yyjson_is_bool(v) && yyjson_get_bool(v);
+    }
+    if (yyjson_val * v = yyjson_obj_get(root, "plan_continue")) {
+        if (!yyjson_is_bool(v) && !yyjson_is_null(v)) {
+            if (err) {
+                *err = "\"plan_continue\" must be a boolean";
+            }
+            yyjson_doc_free(doc);
+            return false;
+        }
+        out->plan_continue = yyjson_is_bool(v) && yyjson_get_bool(v);
+    }
+    if (out->plan_continue && !out->plan_only) {
+        if (err) {
+            *err = "\"plan_continue\" needs \"plan_only\"";
+        }
+        yyjson_doc_free(doc);
+        return false;
     }
     if (yyjson_val * v = yyjson_obj_get(root, "semantic_retries")) {
         if (!yyjson_is_int(v) && !yyjson_is_null(v)) {
@@ -349,7 +495,7 @@ static bool yue2_parse_request(const std::string & body, Yue2Request * out, std:
         yyjson_doc_free(doc);
         return false;
     }
-    if (out->plan_only && out->abc_provided) {
+    if (out->plan_only && out->abc_provided && !out->plan_continue) {
         if (err) {
             *err = "\"plan_only\" and \"abc\" are exclusive -- the score is already known";
         }
@@ -358,12 +504,11 @@ static bool yue2_parse_request(const std::string & body, Yue2Request * out, std:
     }
 
     double num = 0.0;
-    if (!yue2_req_num(root, "seed", &num, &present, err)) {
+    if (!yue2_req_seed(root, "seed", &out->seed, &present, err)) {
         yyjson_doc_free(doc);
         return false;
     }
     if (present) {
-        out->seed         = (uint64_t) num;
         out->seed_present = true;
     }
 
@@ -377,7 +522,7 @@ static bool yue2_parse_request(const std::string & body, Yue2Request * out, std:
         { "temperature", 0.0, 5.0, false },   { "top_p", 0.0, 1.0, false },
         { "top_k", 0.0, 200000.0, true },     { "repetition_penalty", 0.5, 3.0, false },
         { "penalty_window", 0.0, 16384.0, true }, { "min_tokens", 0.0, 16384.0, true },
-        { "max_tokens", 1.0, 16384.0, true },
+        { "max_tokens", 1.0, (double) YUE2_MAX_SONG_FRAMES, true }, { "min_p", 0.0, 1.0, false },
     };
     struct StageSlot {
         const char *        prefix;
@@ -406,15 +551,15 @@ static bool yue2_parse_request(const std::string & body, Yue2Request * out, std:
             else if (!strcmp(f.suffix, "penalty_window")) o.penalty_window = (int) num;
             else if (!strcmp(f.suffix, "min_tokens")) o.min_tokens = (int) num;
             else if (!strcmp(f.suffix, "max_tokens")) o.max_tokens = (int) num;
+            else if (!strcmp(f.suffix, "min_p")) o.min_p = (float) num;
         }
     }
 
-    if (!yue2_req_num(root, "noise_seed", &num, &present, err)) {
+    if (!yue2_req_seed(root, "noise_seed", &out->noise_seed, &present, err)) {
         yyjson_doc_free(doc);
         return false;
     }
     if (present) {
-        out->noise_seed         = (uint64_t) num;
         out->noise_seed_present = true;
     }
     struct BatchField {
@@ -479,25 +624,18 @@ static bool yue2_parse_request(const std::string & body, Yue2Request * out, std:
                 return false;
             }
             spec.abc_provided = !spec.abc.empty();
-            if (spec.style.empty()) {
-                if (err) *err = "\"songs\" entry " + std::to_string(idx) + " needs a non-empty \"style\"";
-                yyjson_doc_free(doc);
-                return false;
-            }
-            if (!yue2_req_num(sv, "seed", &num, &sp, err)) {
+            if (!yue2_req_seed(sv, "seed", &spec.seed, &sp, err)) {
                 yyjson_doc_free(doc);
                 return false;
             }
             if (sp) {
-                spec.seed         = (uint64_t) num;
                 spec.seed_present = true;
             }
-            if (!yue2_req_num(sv, "noise_seed", &num, &sp, err)) {
+            if (!yue2_req_seed(sv, "noise_seed", &spec.noise_seed, &sp, err)) {
                 yyjson_doc_free(doc);
                 return false;
             }
             if (sp) {
-                spec.noise_seed         = (uint64_t) num;
                 spec.noise_seed_present = true;
             }
             out->songs.push_back(std::move(spec));
@@ -507,6 +645,21 @@ static bool yue2_parse_request(const std::string & body, Yue2Request * out, std:
         // log lines read; the first song stands in for it when absent.
         if (out->style.empty()) out->style = out->songs[0].style;
         if (out->lyrics.empty()) out->lyrics = out->songs[0].lyrics;
+    }
+    if (out->plan_continue) {
+        // Every song plans on from its own prefix; with "songs" the top-level
+        // abc is not used, so each entry must bring one.
+        std::vector<const std::string *> prefixes;
+        if (out->songs.empty()) prefixes.push_back(&out->abc);
+        for (const Yue2SongSpec & song : out->songs) prefixes.push_back(&song.abc);
+        for (const std::string * a : prefixes) {
+            if (!yue2_continue_prefix_ok(*a)) {
+                if (err) *err = "\"plan_continue\" needs an \"abc\" on the request or on every \"songs\" entry, "
+                                "ending in a label line that starts with '%' and its newline";
+                yyjson_doc_free(doc);
+                return false;
+            }
+        }
     }
 
     if (!yue2_req_num(root, "cfg_scale", &num, &present, err)) {
@@ -564,6 +717,14 @@ static bool yue2_parse_request(const std::string & body, Yue2Request * out, std:
             out->codec_ids.push_back((int32_t) yyjson_get_sint(x));
         }
     }
+    if (yyjson_val * v = yyjson_obj_get(root, "continue_codec_ids"); v && !yyjson_is_null(v)) {
+        if (!yyjson_is_bool(v) || (yyjson_get_bool(v) && out->codec_ids.empty())) {
+            if (err) *err = "continue_codec_ids must be a boolean, and true needs a non-empty codec_ids prefix";
+            yyjson_doc_free(doc);
+            return false;
+        }
+        out->continue_codec_ids = yyjson_get_bool(v);
+    }
 
     if (!yue2_req_num(root, "preview_max_frames", &num, &present, err)) {
         yyjson_doc_free(doc); return false;
@@ -574,6 +735,129 @@ static bool yue2_parse_request(const std::string & body, Yue2Request * out, std:
             yyjson_doc_free(doc); return false;
         }
         out->preview_max_frames = static_cast<int>(num);
+    }
+
+    if (!yue2_req_num(root, "render_from_frame", &num, &present, err)) {
+        yyjson_doc_free(doc); return false;
+    }
+    if (present) {
+        if (!std::isfinite(num) || num < 0 || num > YUE2_MAX_SONG_FRAMES || std::floor(num) != num) {
+            if (err) *err = "render_from_frame must be an integer in [0," + std::to_string(YUE2_MAX_SONG_FRAMES) + "]";
+            yyjson_doc_free(doc); return false;
+        }
+        out->render_from_frame = static_cast<int>(num);
+    }
+
+    // "lyric_schedule": {"mode": "bias"|"mask", "bias"?: <0, "abc"?: bool,
+    //   "lead_sec"?: s, "behind"?: n, "sections": [{"start_sec", "lyric": [c0,c1], "abc"?: [c0,c1]}],
+    //   "blind"?: [{"from_sec", "to_sec", "lyric"?: [[c0,c1],...], "abc"?: [[c0,c1],...]}]}
+    // At least one section or blind window.
+    if (yyjson_val * ls = yyjson_obj_get(root, "lyric_schedule"); ls && !yyjson_is_null(ls)) {
+        std::string why;
+        Yue2LyricSchedule & sc = out->lyric_schedule;
+        std::string mode;
+        bool        p = false;
+        double      x = 0.0;
+        auto span = [](yyjson_val * a, int64_t * c0, int64_t * c1) {
+            if (!yyjson_is_arr(a) || yyjson_arr_size(a) != 2) return false;
+            yyjson_val * x0 = yyjson_arr_get(a, 0), * x1 = yyjson_arr_get(a, 1);
+            if (!yyjson_is_int(x0) || !yyjson_is_int(x1)) return false;
+            *c0 = yyjson_get_sint(x0);
+            *c1 = yyjson_get_sint(x1);
+            return *c0 >= 0 && *c1 > *c0;
+        };
+        yyjson_val * secs = yyjson_is_obj(ls) ? yyjson_obj_get(ls, "sections") : nullptr;
+        if (!yyjson_is_obj(ls)) why = "must be an object";
+        else if (!yue2_req_str(ls, "mode", &mode, &p, err)) why = "mode must be a string";
+        else if (mode != "bias" && mode != "mask") why = "mode must be \"bias\" or \"mask\"";
+        else if (!yyjson_is_arr(secs) || yyjson_arr_size(secs) > 256) why = "sections must hold 0..256 entries";
+        if (why.empty() && mode == "bias") {
+            if (!yue2_req_num(ls, "bias", &x, &p, err) || !p || !(x < 0.0 && x >= -60.0)) why = "bias must be in [-60, 0) for mode \"bias\"";
+            else sc.bias = (float) x;
+        }
+        if (why.empty()) {
+            if (yyjson_val * a = yyjson_obj_get(ls, "abc"); a && !yyjson_is_null(a)) {
+                if (!yyjson_is_bool(a)) why = "abc must be a boolean";
+                else sc.abc = yyjson_get_bool(a);
+            }
+        }
+        if (why.empty()) {
+            if (!yue2_req_num(ls, "lead_sec", &x, &p, err) || (p && !(x >= 0.0 && x <= 30.0))) why = "lead_sec must be in [0, 30]";
+            else if (p) sc.lead_sec = x;
+        }
+        if (why.empty()) {
+            if (!yue2_req_num(ls, "behind", &x, &p, err) || (p && !(x >= -1 && x <= 256 && std::floor(x) == x))) why = "behind must be an integer in [-1, 256]";
+            else if (p) sc.behind = (int) x;
+        }
+        if (why.empty()) {
+            size_t idx = 0, max = 0;
+            yyjson_val * e = nullptr;
+            yyjson_arr_foreach(secs, idx, max, e) {
+                Yue2LyricSection sec;
+                yyjson_val * st = yyjson_is_obj(e) ? yyjson_obj_get(e, "start_sec") : nullptr;
+                yyjson_val * ab = yyjson_is_obj(e) ? yyjson_obj_get(e, "abc") : nullptr;
+                bool abc_ok = !ab || yyjson_is_null(ab) || (yyjson_is_arr(ab) && yyjson_arr_size(ab) <= 4096);
+                if (abc_ok && yyjson_is_arr(ab)) {
+                    size_t ai = 0, amax = 0;
+                    yyjson_val * a = nullptr;
+                    yyjson_arr_foreach(ab, ai, amax, a) {
+                        int64_t c0 = 0, c1 = 0;
+                        if (!span(a, &c0, &c1)) { abc_ok = false; break; }
+                        sec.abc.emplace_back(c0, c1);
+                    }
+                }
+                if (!yyjson_is_num(st) || !std::isfinite(yyjson_get_num(st)) || yyjson_get_num(st) < 0 ||
+                    !span(yyjson_obj_get(e, "lyric"), &sec.lyric_c0, &sec.lyric_c1) || !abc_ok) {
+                    why = "sections[" + std::to_string(idx) + "] needs start_sec >= 0, lyric [c0,c1] and optional abc [[c0,c1],...] with c1 > c0";
+                    break;
+                }
+                sec.start_sec = yyjson_get_num(st);
+                if (!sc.sections.empty() && sec.start_sec < sc.sections.back().start_sec) {
+                    why = "sections must be in score order (start_sec non-decreasing)";
+                    break;
+                }
+                sc.sections.push_back(sec);
+            }
+        }
+        yyjson_val * bl = yyjson_obj_get(ls, "blind");
+        if (why.empty() && bl && !yyjson_is_null(bl)) {
+            if (!yyjson_is_arr(bl) || yyjson_arr_size(bl) > 16) why = "blind must hold 0..16 windows";
+            size_t idx = 0, max = 0;
+            yyjson_val * e = nullptr;
+            if (why.empty()) yyjson_arr_foreach(bl, idx, max, e) {
+                Yue2BlindWindow w;
+                yyjson_val * f = yyjson_is_obj(e) ? yyjson_obj_get(e, "from_sec") : nullptr;
+                yyjson_val * t = yyjson_is_obj(e) ? yyjson_obj_get(e, "to_sec") : nullptr;
+                bool ok = yyjson_is_num(f) && yyjson_is_num(t) && std::isfinite(yyjson_get_num(f)) &&
+                          std::isfinite(yyjson_get_num(t)) && yyjson_get_num(f) >= 0 && yyjson_get_num(t) > yyjson_get_num(f);
+                for (const char * key : { "lyric", "abc" }) {
+                    yyjson_val * a = ok ? yyjson_obj_get(e, key) : nullptr;
+                    if (!a || yyjson_is_null(a)) continue;
+                    if (!yyjson_is_arr(a) || yyjson_arr_size(a) > 4096) { ok = false; break; }
+                    size_t ai = 0, amax = 0;
+                    yyjson_val * x1 = nullptr;
+                    yyjson_arr_foreach(a, ai, amax, x1) {
+                        int64_t c0 = 0, c1 = 0;
+                        if (!span(x1, &c0, &c1)) { ok = false; break; }
+                        (key[0] == 'l' ? w.lyric : w.abc).emplace_back(c0, c1);
+                    }
+                }
+                if (!ok) {
+                    why = "blind[" + std::to_string(idx) + "] needs 0 <= from_sec < to_sec and optional lyric/abc [[c0,c1],...] with c1 > c0";
+                    break;
+                }
+                w.from_sec = yyjson_get_num(f);
+                w.to_sec   = yyjson_get_num(t);
+                sc.blind.push_back(std::move(w));
+            }
+        }
+        if (why.empty() && sc.sections.empty() && sc.blind.empty()) why = "needs at least one section or blind window";
+        if (!why.empty()) {
+            if (err) *err = "lyric_schedule: " + why;
+            yyjson_doc_free(doc);
+            return false;
+        }
+        sc.on = true;
     }
 
     // Ending controls (see the struct). Range-checked here so a typo is a
@@ -607,6 +891,86 @@ static bool yue2_parse_request(const std::string & body, Yue2Request * out, std:
         }
     }
 
+    // CFG extras and the source guide (see the struct). Range-checked like
+    // the ending controls.
+    struct XField {
+        const char * key;
+        float *      dst;
+        double       lo, hi;
+    };
+    const XField x_fields[] = {
+        { "cfg_min_p", &out->cfg_x.min_p, 0.0, 1.0 },
+        { "cfg_rescale", &out->cfg_x.rescale, 0.0, 1.0 },
+        { "guide_scale", &out->guide.scale, 0.0, 1.0 },
+        { "guide_outside", &out->guide.outside, -1000.0, 0.0 },
+        { "guide_offset_sec", &out->guide.offset_sec, -3600.0, 3600.0 },
+        { "guide_schedule_power", &out->guide.schedule_power, 0.1, 10.0 },
+        { "guide_lfo_period_sec", &out->guide.lfo_period_sec, 0.04, 600.0 },
+        { "guide_lfo_depth", &out->guide.lfo_depth, 0.0, 1.0 },
+        { "guide_lfo_phase", &out->guide.lfo_phase, 0.0, 1.0 },
+    };
+    for (const XField & f : x_fields) {
+        if (!yue2_req_num(root, f.key, &num, &present, err)) {
+            yyjson_doc_free(doc);
+            return false;
+        }
+        if (present) {
+            if (!(num >= f.lo && num <= f.hi)) {
+                if (err) {
+                    *err = std::string(f.key) + " must be within [" + std::to_string(f.lo) + ", " +
+                           std::to_string(f.hi) + "]";
+                }
+                yyjson_doc_free(doc);
+                return false;
+            }
+            *f.dst = (float) num;
+        }
+    }
+    if (!yue2_req_num(root, "guide_k", &num, &present, err)) {
+        yyjson_doc_free(doc);
+        return false;
+    }
+    if (present) {
+        if (!(num >= 0 && num <= 32768) || std::floor(num) != num) {
+            if (err) *err = "guide_k must be an integer in [0, 32768]";
+            yyjson_doc_free(doc);
+            return false;
+        }
+        out->guide.k = (int) num;
+    }
+    for (const char * key : { "cfg_logprob", "guide_allow_end" }) {
+        yyjson_val * v = yyjson_obj_get(root, key);
+        if (!v || yyjson_is_null(v)) continue;
+        if (!yyjson_is_bool(v)) {
+            if (err) *err = std::string(key) + " must be a boolean";
+            yyjson_doc_free(doc);
+            return false;
+        }
+        (!strcmp(key, "cfg_logprob") ? out->cfg_x.logprob : out->guide.allow_end) = yyjson_get_bool(v);
+    }
+    if (!yue2_req_str(root, "guide_path", &out->guide.path, &present, err) ||
+        !yue2_req_str(root, "guide_schedule", &out->guide.schedule, &present, err) ||
+        !yue2_req_str(root, "guide_lfo", &out->guide.lfo, &present, err)) {
+        yyjson_doc_free(doc);
+        return false;
+    }
+    {
+        const std::string & sc = out->guide.schedule;
+        const std::string & lf = out->guide.lfo;
+        if (!(sc.empty() || sc == "flat" || sc == "up" || sc == "down" || sc == "sin" || sc == "inv_sin")) {
+            if (err) *err = "guide_schedule must be one of flat, up, down, sin, inv_sin";
+            yyjson_doc_free(doc);
+            return false;
+        }
+        if (sc == "flat") out->guide.schedule.clear();
+        if (!(lf.empty() || lf == "off" || lf == "sine" || lf == "triangle" || lf == "saw" || lf == "square")) {
+            if (err) *err = "guide_lfo must be one of off, sine, triangle, saw, square";
+            yyjson_doc_free(doc);
+            return false;
+        }
+        if (lf == "off") out->guide.lfo.clear();
+    }
+
     if (!yue2_req_str(root, "ode_method", &out->ode_method, &present, err)) {
         yyjson_doc_free(doc);
         return false;
@@ -625,8 +989,13 @@ static bool yue2_parse_request(const std::string & body, Yue2Request * out, std:
     }
     // Keep the initial YuE2 bridge deliberately narrow. Other Lua plugins may
     // need model callbacks, channel conventions, or their own loop contract.
-    if ((!out->nar_solver.empty() && out->nar_solver != "md_wasserstein_yue2") ||
-        (!out->nar_scheduler.empty() && out->nar_scheduler != "md_ht_scheduler V3")) {
+    if ((!out->nar_solver.empty() && out->nar_solver != "md_wasserstein_yue2" &&
+         out->nar_solver != "md_ancestral_yue2" && out->nar_solver != "md_latent_eq_yue2" &&
+         out->nar_solver != "md_tlie_yue2") ||
+        (!out->nar_scheduler.empty() && out->nar_scheduler != "md_ht_scheduler V3" &&
+         out->nar_scheduler != "md_plan_aware_yue2" &&
+         out->nar_scheduler != "md_plan_loose_yue2" &&
+         out->nar_scheduler != "md_plan_overdrive_yue2")) {
         if (err) *err = "unsupported YuE2 NAR solver or scheduler plugin";
         yyjson_doc_free(doc);
         return false;
@@ -661,18 +1030,12 @@ static bool yue2_parse_request(const std::string & body, Yue2Request * out, std:
         yyjson_doc_free(doc);
         return false;
     }
-    if (present) {
-        if (s == "standard") {
-            out->vae_variant = YUE2_VAE_STANDARD;
-        } else if (s == "legacy") {
-            out->vae_variant = YUE2_VAE_LEGACY;
-        } else {
-            if (err) {
-                *err = "\"vae_variant\" must be \"standard\"|\"legacy\"";
-            }
-            yyjson_doc_free(doc);
-            return false;
+    if (present && !yue2_vae_variant_from_name(s, &out->vae_variant)) {
+        if (err) {
+            *err = YUE2_VAE_VARIANT_ERROR;
         }
+        yyjson_doc_free(doc);
+        return false;
     }
 
     if (!yue2_req_str(root, "noise_source", &s, &present, err)) {
@@ -713,6 +1076,13 @@ static bool yue2_parse_request(const std::string & body, Yue2Request * out, std:
     if ((out->plan_only || out->semantic_only) && out->synth_batch_size != 1) {
         out->synth_batch_size = 1;  // no NAR runs, so variations mean nothing
     }
+
+    // ---- HOT-Step: Lua postprocess hook (fork addition) ----
+    if (!yue2_req_str(root, "postprocess_plugin", &out->postprocess_plugin, &present, err)) {
+        yyjson_doc_free(doc);
+        return false;
+    }
+    // ---- end HOT-Step: Lua postprocess hook ----
 
     yyjson_doc_free(doc);
     return true;

@@ -4,10 +4,11 @@
 // Supports both file-selection and folder-selection modes.
 // Remembers last-visited directory per filter type in localStorage.
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { createPortal } from 'react-dom';
 import { Folder, FileText, ChevronUp, X, Loader2 } from 'lucide-react';
-import { adapterApi } from '../../services/api';
+import { browseOptions } from '../../queries/shell-queue/settings';
 import type { BrowseEntry } from '../../types';
 
 interface FileBrowserModalProps {
@@ -51,62 +52,69 @@ function saveLastDir(dir: string, filter?: string): void {
 export const FileBrowserModal: React.FC<FileBrowserModalProps> = ({
   open, onClose, onSelect, mode, startPath, filter, title,
 }) => {
-  const [currentDir, setCurrentDir] = useState('');
-  const [entries, setEntries] = useState<BrowseEntry[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // The directory being browsed; changing it drives the query. Query handles
+  // cancellation of stale navigations and loading/error state automatically.
+  // null until the open effect picks the start dir; '' then means the server's
+  // default folder.
+  const [currentDir, setCurrentDir] = useState<string | null>(null);
   const [pathInput, setPathInput] = useState('');
 
-  const loadDir = useCallback(async (dir: string) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const result = await adapterApi.browse(dir, filter);
-      setCurrentDir(result.current);
-      setPathInput(result.current);
-      setEntries(result.entries);
-      saveLastDir(result.current, filter);
-    } catch (err: any) {
-      setError(err?.message || 'Failed to list directory');
-    } finally {
-      setLoading(false);
+  const browseQuery = useQuery({
+    ...browseOptions(currentDir ?? '', filter),
+    enabled: open && currentDir !== null,
+  });
+
+  // Sync the displayed path and persist it when a listing lands.
+  useEffect(() => {
+    if (browseQuery.data) {
+      setPathInput(browseQuery.data.current);
+      saveLastDir(browseQuery.data.current, filter);
     }
-  }, [filter]);
+  }, [browseQuery.data, filter]);
 
   // Load initial directory when modal opens
   useEffect(() => {
     if (open) {
-      loadDir(startPath || getLastDir(filter) || '');
+      const dir = startPath || getLastDir(filter) || '';
+      setCurrentDir(dir);
+      setPathInput(dir);
     }
-  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open, startPath, filter]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!open) return null;
 
+  const entries = browseQuery.data?.entries ?? [];
+  const loading = browseQuery.isPending;
+  const error = browseQuery.error?.message ?? null;
+  const displayDir = browseQuery.data?.current ?? currentDir ?? '';
+
+  const navigateTo = (dir: string) => { setCurrentDir(dir); setPathInput(dir); };
+
   const handleEntryClick = (entry: BrowseEntry) => {
     if (entry.type === 'dir') {
-      loadDir(entry.path);
+      navigateTo(entry.path);
     } else if (mode === 'file') {
       onSelect(entry.path);
     }
   };
 
   const handleSelectFolder = () => {
-    if (mode === 'folder' && currentDir) {
-      onSelect(currentDir);
+    if (mode === 'folder' && displayDir) {
+      onSelect(displayDir);
     }
   };
 
   const handlePathSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (pathInput.trim()) {
-      loadDir(pathInput.trim());
+      navigateTo(pathInput.trim());
     }
   };
 
   return createPortal(
     <div
       data-portal-layer
-      className="fixed inset-0 z-50 flex items-center justify-center"
+      className="fixed inset-0 z-[70] flex items-center justify-center"
       style={{ background: 'rgba(0, 0, 0, 0.5)', backdropFilter: 'blur(4px)' }}
       onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
     >
@@ -234,9 +242,9 @@ export const FileBrowserModal: React.FC<FileBrowserModalProps> = ({
           <span
             className="text-zinc-500 truncate font-mono"
             style={{ fontSize: '10px', maxWidth: '60%' }}
-            title={currentDir}
+            title={displayDir}
           >
-            {currentDir}
+            {displayDir}
           </span>
           <div className="flex gap-2">
             {mode === 'folder' && (

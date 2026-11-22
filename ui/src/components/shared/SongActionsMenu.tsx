@@ -8,7 +8,7 @@
 //
 // Two kinds of action live here:
 //   - self-contained ones the component implements itself (Export Params,
-//     Retranscribe, Cover Art, A/B pinning, Post-Processing) — always present,
+//     Retranscribe, Cover Art, A/B pinning, Post-Processing, Rename) — always present,
 //     because they need nothing from the host
 //   - host-supplied ones passed as callbacks (Edit, Download, Send to Cover,
 //     Edit Metadata, Add to Playlist, Delete) — each hidden when its callback
@@ -22,16 +22,25 @@ import React, { useRef, useState, useLayoutEffect } from 'react';
 import ReactDOM from 'react-dom';
 import {
   MoreHorizontal, RotateCcw, Download, Disc3, Tags, Trash2, Upload,
-  Mic2, Image, ArrowLeftRight, ListPlus, Sparkles, Loader2, AlertCircle, Undo2,
+  Mic2, Image, ArrowLeftRight, ListPlus, Sparkles, Loader2, AlertCircle, Undo2, FileMusic, FileText, Pencil,
 } from 'lucide-react';
+import { toast } from 'react-toastify';
+import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import type { Song, UnifiedRecentSong } from '../../types';
 import { songToTrack } from '../../stores/playbackStore';
+import { songApi } from '../../services/api';
 import { useABCompareSelector, setTrackA, setTrackB } from '../../stores/abCompareStore';
 import {
   startPostProcessing, canPostProcess, revertPostProcessing, dismissRun, usePostProcessRun,
 } from '../../stores/postProcessStore';
 import { openCoverArtPrompt } from '../library/CoverArtPromptModal';
+import { scoreAbcOptions, lrcOptions, lyricsJsonOptions } from '../../queries/shell-queue/lyrics';
+import { downloadLyricsLrc } from '../../utils/downloadTrack';
+import { useRetranscribe } from '../../stores/retranscribeStore';
+import { BottomSheet, useIsMobile } from './BottomSheet';
+import { YUE2_BACKEND_ID } from '../../utils/yue2CaptionSource';
+import { MeasureMetadataDialog } from '../library/MeasureMetadataDialog';
 
 // ── Portal ───────────────────────────────────────────────────────────────────
 
@@ -44,7 +53,14 @@ interface PortalMenuProps {
 const MENU_WIDTH = 220;
 const MENU_MAX_HEIGHT = 420;
 
-const PortalMenu: React.FC<PortalMenuProps> = ({ anchorRef, onClose, children }) => {
+const PortalMenu: React.FC<PortalMenuProps & { sheet?: boolean; title?: React.ReactNode }> = ({ anchorRef, onClose, children, sheet, title }) => {
+  if (sheet) {
+    return <BottomSheet open onClose={onClose} title={title} ariaLabel="Song actions">{children}</BottomSheet>;
+  }
+  return <DropdownMenu anchorRef={anchorRef} onClose={onClose}>{children}</DropdownMenu>;
+};
+
+const DropdownMenu: React.FC<PortalMenuProps> = ({ anchorRef, onClose, children }) => {
   const [pos, setPos] = useState({ top: 0, left: 0, flipped: false });
 
   useLayoutEffect(() => {
@@ -86,7 +102,7 @@ const PortalMenu: React.FC<PortalMenuProps> = ({ anchorRef, onClose, children })
 
 // ── Menu items ───────────────────────────────────────────────────────────────
 
-const ITEM_BASE = 'w-full flex items-center gap-2 px-3 py-2 text-sm text-left transition-colors';
+const ITEM_BASE = 'w-full flex items-center gap-2 px-3 py-2 max-[1023px]:py-3 text-sm text-left transition-colors';
 
 interface ItemProps {
   icon: React.ReactNode;
@@ -250,13 +266,27 @@ function exportParams(song: Song): void {
   URL.revokeObjectURL(url);
 }
 
-async function retranscribe(song: Song): Promise<void> {
+/** Download YuE2's ABC lead sheet for this song. */
+function downloadScoreAbc(song: Song, abc: string): void {
+  const url = URL.createObjectURL(new Blob([abc], { type: 'text/vnd.abc' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${(song.title || 'song').slice(0, 40).replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}_lead_sheet.abc`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+/**
+ * Save a new title, then announce it. Every list that caches the title (the
+ * library and recent-songs queries, the playlist, the audio queue, the open
+ * Song Details) listens for `song-renamed`, so the menu needs no host wiring.
+ */
+async function renameSong(song: Song, title: string): Promise<void> {
   try {
-    const { retranscribeLyrics } = await import('../../services/api');
-    const result = await retranscribeLyrics(song.id);
-    console.log(`[Retranscribe] ${result.wordCount} words, ${result.lineCount} lines`);
-  } catch (err: any) {
-    console.error('[Retranscribe] Failed:', err.message);
+    await songApi.update(song.id, { title });
+    window.dispatchEvent(new CustomEvent('song-renamed', { detail: { songId: song.id, title } }));
+  } catch (err) {
+    toast.error(`Rename failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -304,20 +334,48 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
 }) => {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
+  const [measureSongId, setMeasureSongId] = useState<string | null>(null);
+  const isMobile = useIsMobile();
   const btnRef = useRef<HTMLButtonElement>(null);
   const abTrackAId = useABCompareSelector(s => s.trackA?.id);
   const abTrackBId = useABCompareSelector(s => s.trackB?.id);
   const run = usePostProcessRun(song.id);
+  // Whisper runs for a while; the store keeps the spinner alive after this menu
+  // closes, and the outcome arrives as a toast (retranscribeStore).
+  const { data: { transcribing }, start: startTranscribe } = useRetranscribe(song);
 
   const pp = canPostProcess(song);
   const ppBusy = !!run && (run.status === 'starting' || run.status === 'pending' || run.status === 'running');
   const ppFailed = run?.status === 'failed';
   const ppDone = run?.status === 'succeeded';
 
-  const close = () => setOpen(false);
+  // Rename edits in place inside the open menu, so no modal is needed.
+  const [renaming, setRenaming] = useState(false);
+  const [draft, setDraft] = useState('');
+  // Enter closes the menu, and the input can then also blur: commit once.
+  const editing = useRef(false);
+  const close = () => { setOpen(false); setRenaming(false); };
+  const commitRename = () => {
+    if (!editing.current) return;
+    editing.current = false;
+    const title = draft.trim();
+    close();
+    if (title && title !== song.title) void renameSong(song, title);
+  };
   const act = (fn: () => void) => { fn(); close(); };
 
+  const gp = song.generationParams as any;
+  const hasStoredScore = (song.backend ?? gp?.backend) === YUE2_BACKEND_ID && !!(gp?.yue2Abc ?? gp?.yue2Request?.abc);
+
   const hasMastered = !!(song.masteredAudioUrl || (song as any).mastered_audio_url);
+  // Only YuE2 renders have a lead sheet; probe for it once the menu opens.
+  const audioUrl = song.audioUrl || song.audio_url || '';
+  const { data: scoreAbc } = useQuery({ ...scoreAbcOptions(audioUrl), enabled: open && !!audioUrl });
+  // Only offer the .lrc export when the track actually has synced lyrics —
+  // either the engine's LRC or the word-level JSON a retranscription writes.
+  const { data: lrc } = useQuery({ ...lrcOptions(audioUrl), enabled: open && !!audioUrl });
+  const { data: lyricsJson } = useQuery({ ...lyricsJsonOptions(audioUrl), enabled: open && !!audioUrl });
+  const hasSyncedLyrics = !!lrc || !!lyricsJson;
 
   const handleRevert = async () => {
     close();
@@ -368,7 +426,7 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
       </button>
 
       {open && (
-        <PortalMenu anchorRef={btnRef} onClose={close}>
+        <PortalMenu anchorRef={btnRef} onClose={close} sheet={isMobile} title={song.title}>
           {/* Post-processing — the reason this menu exists. Deliberately first
               and deliberately shown (disabled) rather than hidden when it can't
               run, so "why can't I master this?" has an answer on hover. */}
@@ -395,6 +453,14 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
               tone="text-amber-400 hover:bg-amber-500/10"
             />
           )}
+          {scoreAbc && (
+            <Item
+              icon={<FileMusic size={14} />}
+              label={t('songActions.downloadLeadSheet', 'Download ABC Lead Sheet')}
+              onClick={() => act(() => downloadScoreAbc(song, scoreAbc))}
+              title={t('songActions.downloadLeadSheetHint', 'The ABC score YuE2 planned this track from')}
+            />
+          )}
           {ppFailed && (
             <Item
               icon={<AlertCircle size={14} />}
@@ -409,6 +475,14 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
 
           {onReuse && (
             <Item icon={<RotateCcw size={14} />} label={t('library.edit')} onClick={() => act(onReuse)} />
+          )}
+          {onReuse && hasStoredScore && (
+            <Item
+              icon={<FileMusic size={14} />}
+              label={t('songActions.reuseScore', 'Reuse score')}
+              onClick={() => act(() => window.dispatchEvent(new CustomEvent('song-reuse-score', { detail: { song } })))}
+              title={t('songActions.reuseScoreHint', 'Open Create with the ABC score of this track, so a new prompt, genre or singer keeps the same score')}
+            />
           )}
           {onAddToPlaylist && (
             <Item
@@ -429,6 +503,34 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
               tone="text-cyan-400 hover:bg-cyan-500/10"
             />
           )}
+          {renaming ? (
+            <div className={`${ITEM_BASE} text-zinc-700 dark:text-zinc-300`}>
+              <Pencil size={14} className="flex-shrink-0" />
+              <input
+                autoFocus
+                value={draft}
+                aria-label={t('library.rename', 'Rename')}
+                onChange={(e) => setDraft(e.target.value)}
+                onFocus={(e) => e.target.select()}
+                // The menu portals out of the row, but React still bubbles
+                // portal events to the row, which would start playback.
+                onClick={(e) => e.stopPropagation()}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === 'Enter') commitRename();
+                  if (e.key === 'Escape') { editing.current = false; setRenaming(false); }
+                }}
+                onBlur={commitRename}
+                className="flex-1 min-w-0 bg-zinc-100 dark:bg-zinc-800 border border-zinc-300 dark:border-white/10 rounded px-1.5 py-0.5 text-sm outline-none focus:border-violet-400"
+              />
+            </div>
+          ) : (
+            <Item
+              icon={<Pencil size={14} />}
+              label={t('library.rename', 'Rename')}
+              onClick={() => { setDraft(song.title || ''); editing.current = true; setRenaming(true); }}
+            />
+          )}
           {onEditMetadata && (
             <Item
               icon={<Tags size={14} />}
@@ -437,6 +539,13 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
               tone="text-amber-400 hover:bg-amber-500/10"
             />
           )}
+
+          <Item
+            icon={<Tags size={14} />}
+            label={t('metadata.measure', 'Measure BPM and key')}
+            onClick={() => act(() => setMeasureSongId(song.id))}
+            disabled={!audioUrl}
+          />
 
           {extraItems}
 
@@ -449,11 +558,27 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
                 onClick={() => act(() => exportParams(song))}
               />
               <Item
-                icon={<Mic2 size={14} />}
-                label={t('songActions.retranscribe', 'Retranscribe Lyrics')}
-                onClick={() => act(() => { void retranscribe(song); })}
+                icon={transcribing ? <Loader2 size={14} className="animate-spin" /> : <Mic2 size={14} />}
+                label={transcribing
+                  ? t('songActions.retranscribing', 'Transcribing lyrics...')
+                  : t('songActions.retranscribe', 'Retranscribe Lyrics')}
+                onClick={() => act(() => { void startTranscribe(); })}
+                disabled={transcribing}
+                title={transcribing
+                  ? 'Whisper is running on this track. The toast reports when it finishes.'
+                  : 'Creates the word-level timings the lyric editor needs. Enable Whisper Lyrics before a render to get them automatically, or run this on a track that already exists. Once the timings are written, Edit appears in the Lyrics strip so they can be placed by hand.'}
                 tone="text-sky-400 hover:bg-sky-500/10"
               />
+              {hasSyncedLyrics && (
+                <Item
+                  icon={<FileText size={14} />}
+                  label={t('songActions.downloadLrc', 'Download .LRC')}
+                  onClick={() => act(() => { void downloadLyricsLrc(song); })}
+                  title={t('songActions.downloadLrcHint',
+                    'Synced lyrics with timestamps — for external players, DAWs and datasets')}
+                  tone="text-emerald-400 hover:bg-emerald-500/10"
+                />
+              )}
               <Item
                 icon={<Image size={14} />}
                 label={song.coverUrl
@@ -496,6 +621,7 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
           )}
         </PortalMenu>
       )}
+      {measureSongId && <MeasureMetadataDialog key={measureSongId} songId={measureSongId} onClose={() => setMeasureSongId(null)} />}
     </>
   );
 };

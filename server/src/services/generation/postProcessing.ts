@@ -21,6 +21,7 @@ import { evaluateAudioQuality, formatQualityLog, type QualityResult } from './au
 import { tokenizeForSa3, buildStableStepPrompt } from '../sa3Tokenizer.js';
 import { wavDurationSec } from '../audioCrop.js';
 import { stemCacheKey, readStemCache, writeStemCache } from './stemCache.js';
+import { runMm3Refiner, normalizeMm3RefinerParams, type Mm3RefinerParams } from './mm3Refiner.js';
 
 type LogFn = (level: 'INFO' | 'DEBUG' | 'WARNING' | 'ERROR', msg: string) => void;
 type StageFn = (stage: string) => void;
@@ -97,7 +98,7 @@ function clampCeilingDb(v: number | undefined): number {
 // was supposed to own the ceiling failed. Only engages on a broken chain.
 const FINAL_CEILING_DB = -0.3;
 
-export interface PostProcessParams {
+export interface PostProcessParams extends Mm3RefinerParams {
   postProcessingEnabled?: boolean;
   ppVaeReencode?: boolean;
   ppVaeBlend?: number;
@@ -163,6 +164,10 @@ export interface PostProcessParams {
   slShimmerReduction?: number;
   masteringEnabled?: boolean;
   masteringReference?: string;
+  /** Lyric Studio "Master to album track": the album's lyrics set id. The
+   *  chain masters to a random track of that album's training dataset and
+   *  skips the VST chain. */
+  masterToAlbumLyricsSet?: number;
   // Vocal Naturalizer
   vocalNaturalizerEnabled?: boolean;
   naturalizeAmount?: number;
@@ -201,6 +206,9 @@ export interface PostProcessResult {
   masteredUrls: string[];
   qualityScores: TrackQualityScores[];
   timing: Array<{ name: string; ms: number }>;
+  /** Declined optional stages. Re-processing can keep the raw track and
+   *  report a warning rather than fail when no stage produced a master. */
+  warnings?: string[];
 }
 
 // ── Shared vocal separation ─────────────────────────────────────────────────
@@ -306,6 +314,7 @@ async function separateVocalsCached(
 export function normalizePpParams(raw: any, captions: string[]): PostProcessParams {
   return {
     ...raw,
+    ...normalizeMm3RefinerParams(raw),
     parallelQualityEval: !!raw.parallelQualityEval,
     // StableStep (SA3 refine): normalize the flag (preset files may use the
     // "stableStep" alias) and default the strength.
@@ -365,7 +374,18 @@ export async function runPostProcessingChain(
   const stableStepOn = ppMasterOn && !!(params.stableStepOn ?? params.stableStep);
   const ppVaeOn = ppMasterOn && !!params.ppVaeReencode;
   const spectralLifterOn = ppMasterOn && !!params.spectralLifterEnabled;
-  const masteringRef = params.masteringReference;
+  let masteringRef = params.masteringReference;
+  const albumMaster = ppMasterOn && params.masterToAlbumLyricsSet !== undefined && params.masterToAlbumLyricsSet !== null;
+  if (albumMaster) {
+    const { albumDatasetAudio } = await import('../training/yue2DatasetCaptions.js');
+    const tracks = await albumDatasetAudio(Number(params.masterToAlbumLyricsSet)).catch(() => [] as string[]);
+    if (tracks.length) {
+      masteringRef = tracks[Math.floor(Math.random() * tracks.length)];
+      log('INFO', `[Mastering] Master to album track: ${path.basename(masteringRef)} (one of ${tracks.length}); VST chain skipped`);
+    } else {
+      log('WARNING', '[Mastering] Master to album track: this album has no training dataset with audio, so the mastering reference stays as set; VST chain skipped');
+    }
+  }
   const masteringOn = ppMasterOn && !!masteringRef && !!params.masteringEnabled;
   // Hoisted: earlier stages need to know whether anything runs after them
   // before they decide what to do with peaks that exceed full scale.
@@ -376,6 +396,7 @@ export async function runPostProcessingChain(
   const masteredUrls: string[] = [];
   const qualityScores: TrackQualityScores[] = [];
   const timing: Array<{ name: string; ms: number }> = [];
+  const warnings: string[] = [];
   const qeOn = !!params.qualityEvalEnabled;
   const qeTarget = params.qualityEvalTarget || 'unmastered';
 
@@ -421,6 +442,19 @@ export async function runPostProcessingChain(
       qePrePromise = runQePre();
     } else {
       await runQePre();
+    }
+
+    if (ppMasterOn && params.mm3RefinerEnabled && params.mm3RefinerMix !== 0) {
+      const started = performance.now();
+      const refined = await runMm3Refiner(fs.readFileSync(processedPath), params, (level, message) => {
+        if (level === 'WARNING') warnings.push(message);
+        log(level, message);
+      }, setStage);
+      if (refined) {
+        fs.writeFileSync(processedPath, refined);
+        anyStageRan = true;
+      }
+      timing.push({ name: 'MM3 refiner', ms: Math.round(performance.now() - started) });
     }
 
     // ── Shared vocal separation (StableStep stem workflow + Whisper isolation) ──
@@ -843,7 +877,7 @@ export async function runPostProcessingChain(
       try {
         // Everything downstream of this point that touches audio.
         const downstream: string[] = [];
-        if (vstChainActive()) downstream.push('VST chain');
+        if (!albumMaster && vstChainActive()) downstream.push('VST chain');
         if (masteringOn && masteringRef) downstream.push('mastering');
         if (lufsWillRun) downstream.push('LUFS');
 
@@ -885,7 +919,7 @@ export async function runPostProcessingChain(
       if (gainMs > 10) timing.push({ name: 'Gain Offset', ms: gainMs });
     }
 
-    if (ppMasterOn) {
+    if (ppMasterOn && !albumMaster) {
       const vstStart = performance.now();
       setStage(`Applying VST chain${totalTracks > 1 ? ` (${i+1}/${totalTracks})` : ''}...`);
       try {
@@ -991,7 +1025,7 @@ export async function runPostProcessingChain(
     }
   }
 
-  return { masteredUrls, qualityScores, timing };
+  return { masteredUrls, qualityScores, timing, ...(warnings.length ? { warnings } : {}) };
 }
 
 // ── WAV mix helpers (StableStep recombine) ─────────────────────────

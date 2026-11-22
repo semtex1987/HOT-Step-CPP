@@ -142,7 +142,7 @@ struct LmTrainArgs {
     std::string weights = "f32-window";  // f32-window|bf16  (Lever A)
     std::string batch   = "1";           // 1..8|auto        (Lever B)
 
-    // MUL_MAT activation-gradient formulation (engine/patches/mm-backward.patch):
+    // MUL_MAT activation-gradient formulation (HOT-ggml mm-backward):
     //   "outprod" = ggml upstream, out_prod(src0, transpose(grad)) — F32-only on CUDA
     //   "mm"      = mul_mat(cont(transpose(src0)), grad) — dtype-agnostic, BF16
     //               tensor cores. ~1.7-1.8x per layer per step on an RTX 5090.
@@ -393,7 +393,7 @@ static int lm_train_stage(const LmTrainArgs & a, LmExportMeta * meta, LmTrainOut
         std::string fallback_reason;
         if (strncmp(ggml_backend_name(lm.backend), "CUDA", 4) != 0) {
             // Gate BEFORE the graph is ever built: only ggml-cuda's out_prod
-            // carries the BF16 patch (engine/patches/bf16-out-prod.patch);
+            // carries the BF16 change (HOT-ggml bf16-out-prod);
             // CPU/Vulkan would GGML_ABORT mid-backward-pass instead of
             // failing cleanly.
             char b[192];
@@ -1444,13 +1444,10 @@ static int lm_train_stage(const LmTrainArgs & a, LmExportMeta * meta, LmTrainOut
         if (S == last_mask_S) {
             return;
         }
-        std::vector<float> m;
-        if (pfx.active()) {
-            lm_causal_mask_prefix(pfx.n, /*pfx_lo=*/0, S, /*n_prompt=*/0, &m);  // every row sees the prefix
-        } else {
-            lm_causal_mask(S, &m);
-        }
-        lm_mask_set(t_msk, m);  // converts to F16 when t_msk is F16 (D4)
+        // Written straight in t_msk's type (F16 under --attn flash, D4): the
+        // bytes lm_causal_mask{,_prefix} + lm_mask_set give, without the F32
+        // staging. Every row sees the prefix when there is one.
+        lm_mask_set_causal(t_msk, pfx.active() ? pfx.n : 0, /*pfx_lo=*/0, S, /*n_prompt=*/0);
         last_mask_S = S;
     };
 
@@ -1514,6 +1511,16 @@ static int lm_train_stage(const LmTrainArgs & a, LmExportMeta * meta, LmTrainOut
     ggml_backend_sched_t sched = backend_sched_new(bp, sched_nodes);
     if (low) {
         run.sched = sched;
+    }
+    // Resume replaced A/B/m after init, but nrm still describes the fresh
+    // zero-delta weights. Refresh before the high-water probes or the first
+    // micro-batch; the existing post-step refresh only fixes later windows.
+    if (!a.init_adapter.empty() && lora.dora) {
+        std::string err;
+        if (!lm_lora_dora_refresh(&lora, sched, &err)) {
+            lm_fatal("resume", err);
+            return 1;
+        }
     }
 
     // ── one micro-step ───────────────────────────────────────────────────

@@ -6,13 +6,18 @@
  *   2. Album Grid for selected artist
  *   3. Album Detail with tabbed content (Source Lyrics, Profiles, Written Songs)
  *
- * State management: All data is loaded via lireekApi, with URL-based routing
- * and popstate support for browser back/forward.
+ * State management: Query owns server snapshots; URL restore consumes the
+ * artists observer once, with popstate support for browser back/forward.
  *
  * Ported from hot-step-9000 with import path + API adaptations for the C++ engine.
  */
 
+import { useMutation, useQuery } from '@tanstack/react-query';
+import { snapshotOptions } from '../../queries/cover-lyrics/reads';
+import type { AlbumPreset } from '../../services/lireekApi';
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { ChevronLeft } from 'lucide-react';
+import { notify } from '../shared/Toast';
 import { useTranslation } from 'react-i18next';
 import { lireekApi } from '../../services/lireekApi';
 import type { Artist, LyricsSet, Profile, Generation, SongLyric } from '../../services/lireekApi';
@@ -32,23 +37,56 @@ import type { TabId } from './ContentTabs';
 import { SourceLyricsTab } from './SourceLyricsTab';
 import { ProfilesTab } from './ProfilesTab';
 import { WrittenSongsTab } from './WrittenSongsTab';
+import { WriteLyricsTab } from './WriteLyricsTab';
 import { RecordingsTab } from './RecordingsTab';
+import { RenderAcrossModal } from './RenderAcrossModal';
+import type { RenderTarget } from './RenderAcrossModal';
 import { useAudioGeneration } from './useAudioGeneration';
-import { enqueueAudioGen, useResumeQueue, useAudioGenQueueSelector } from '../../stores/audioGenQueueStore';
+import {
+  captureWrittenSongIntent, ensureQueueOwnerDecided, getAudioQueueOwner, refreshFailedRenders, useResumeQueue,
+  useAudioGenQueueSelector,
+} from '../../stores/audioGenQueueStore';
+import { lyricWorkflowApi } from '../../services/lyricWorkflowApi';
 import { usePlaybackSelector } from '../../stores/playbackStore';
 import { useAuth } from '../../context/AuthContext';
 import { useGlobalParamsStore } from '../../context/GlobalParamsContext';
 import { QueuePanel } from './QueuePanel';
 import { PromptEditor } from './PromptEditor';
-// streamingStore used via queue panel
-import { loadSelections } from './ProviderSelector';
+import { restoreLyricQueue } from '../../stores/streamingStore';
+import { loadSelections, saveSelections, type ModelSelections } from './ProviderSelector';
 import { useDisguiseMode } from '../../hooks/useDisguiseMode';
 import { cacheMm3SourceTracks, collectMm3SourceTracks } from '../../utils/mm3CaptionSource';
-
+import { useBackendStore } from '../../stores/backendStore';
+import { MM3_BACKEND_ID } from '../../utils/captionForBackend';
+import { YUE2_BACKEND_ID } from '../../utils/yue2CaptionSource';
 
 // ── URL helpers ──────────────────────────────────────────────────────────────
 
+const attemptedArtwork = new Set<string>();
+async function fillMissingArtwork(items: Array<{ id: number; image_url?: string }>, kind: 'artist' | 'album') {
+  for (const item of items) {
+    const key = `${kind}:${item.id}`;
+    if (item.image_url || attemptedArtwork.has(key)) continue;
+    attemptedArtwork.add(key);
+    try {
+      if (kind === 'artist') await lireekApi.refreshArtistImage(item.id);
+      else await lireekApi.refreshAlbumImage(item.id);
+    } catch { /* Artwork is advisory; explicit refresh remains available. */ }
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
+}
+
 const LS_BASE = '/lyric-studio';
+const ADAPTER_FILTER_KEY = 'ls-artist-sidebar-adapter-filter';
+
+/** The adapter an album preset assigns to this engine, if any. MM3 and YuE2
+ *  keep their own columns; every other engine renders with `adapter_path`, the
+ *  field the preset modal shows for it. */
+function presetAdapterFor(p: AlbumPreset, backendId: string): string | undefined {
+  if (backendId === MM3_BACKEND_ID) return p.mm3_adapter_path;
+  if (backendId === YUE2_BACKEND_ID) return p.yue2_ar_adapter_path || p.yue2_nar_adapter_path;
+  return p.adapter_path;
+}
 
 function buildUrl(artistId?: number, albumId?: number, tab?: TabId): string {
   if (artistId && albumId && tab) return `${LS_BASE}/artist/${artistId}/album/${albumId}/${tab}`;
@@ -58,7 +96,7 @@ function buildUrl(artistId?: number, albumId?: number, tab?: TabId): string {
 }
 
 function parseUrl(path: string): { artistId?: number; albumId?: number; tab?: TabId } {
-  const m = path.match(/\/lyric-studio\/artist\/(\d+)(?:\/album\/(\d+)(?:\/(source-lyrics|profiles|written-songs|recordings))?)?/);
+  const m = path.match(/\/lyric-studio\/artist\/(\d+)(?:\/album\/(\d+)(?:\/(source-lyrics|profiles|write-lyrics|written-songs|recordings))?)?/);
   if (!m) return {};
   return {
     artistId: Number(m[1]),
@@ -95,15 +133,21 @@ export const LyricStudioV2: React.FC = () => {
   const [nav, setNav] = useState<NavState>({ level: 'artists', selectedArtist: null, selectedAlbum: null });
 
   // ── Data ──
-  const [artists, setArtists] = useState<Artist[]>([]);
-  const [albums, setAlbums] = useState<LyricsSet[]>([]);
-  const [profiles, setProfiles] = useState<Profile[]>([]);
-  const [generations, setGenerations] = useState<Generation[]>([]);
-  const [artistsLoading, setArtistsLoading] = useState(true);
-  const [albumsLoading, setAlbumsLoading] = useState(false);
-
-  const albumLoadIdRef = useRef(0);
-  const albumDataLoadIdRef = useRef(0);
+  const artistsQuery = useQuery(snapshotOptions<Artist[]>('lireek', '/lireek/artists'));
+  const albumListPath = `/lireek/lyrics-sets?artist_id=${nav.selectedArtist?.id ?? ''}`;
+  const albumsQuery = useQuery({ ...snapshotOptions<LyricsSet[]>('lireek', albumListPath), enabled: !!nav.selectedArtist });
+  const detailPath = `/lireek/lyrics-sets/${nav.selectedAlbum?.id ?? ''}/full-detail`;
+  const detailQuery = useQuery({ ...snapshotOptions<{ lyrics_set: LyricsSet; profiles: Profile[]; generations: Generation[] }>('lireek', detailPath), enabled: !!nav.selectedAlbum });
+  const artists = artistsQuery.data ?? [];
+  const albums = nav.selectedArtist ? albumsQuery.data ?? [] : [];
+  const profiles = nav.selectedAlbum ? detailQuery.data?.profiles ?? [] : [];
+  const generations = nav.selectedAlbum ? detailQuery.data?.generations ?? [] : [];
+  const artistsLoading = artistsQuery.isPending;
+  const albumsLoading = albumsQuery.isPending && !!nav.selectedArtist;
+  useEffect(() => {
+    const album = detailQuery.data?.lyrics_set;
+    if (album) setNav(prev => prev.selectedAlbum?.id === album.id ? { ...prev, selectedAlbum: album } : prev);
+  }, [detailQuery.data]);
 
   // ── Tabs ──
   const [activeTab, setActiveTab] = useState<TabId>('source-lyrics');
@@ -118,6 +162,16 @@ export const LyricStudioV2: React.FC = () => {
   const [fetchModalPrefill, setFetchModalPrefill] = useState<string | undefined>();
   const [presetModalOpen, setPresetModalOpen] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
+  // Single source of truth for the provider/model picker: AlbumHeader and
+  // ArtistPageSidebar used to each keep their own copy loaded from
+  // localStorage, so picking a provider there never re-rendered this
+  // component — the tabs/QueuePanel below kept submitting whatever
+  // loadSelections() had returned on LyricStudioV2's last unrelated render.
+  const [modelSelections, setModelSelections] = useState<ModelSelections>(loadSelections);
+  const handleSelectionsChange = useCallback((sel: ModelSelections) => {
+    setModelSelections(sel);
+    saveSelections(sel);
+  }, []);
   const [promptEditorOpen, setPromptEditorOpen] = useState(false);
   const [addArtistModalOpen, setAddArtistModalOpen] = useState(false);
   const [addAlbumModalOpen, setAddAlbumModalOpen] = useState(false);
@@ -125,14 +179,37 @@ export const LyricStudioV2: React.FC = () => {
   const [curatedModalOpen, setCuratedModalOpen] = useState(false);
 
   // ── Fetch lyrics progress ──
-  const [fetchingLyrics, setFetchingLyrics] = useState(false);
-  const [fetchingLabel, setFetchingLabel] = useState('');
+  // Derived from the mutation: the label comes from the variables that were
+  // actually submitted, so a second request cannot show the first one's name.
 
   // ── Bulk queue data ──
-  const [allLyricsSets, setAllLyricsSets] = useState<LyricsSet[]>([]);
-  const [allProfiles, setAllProfiles] = useState<Profile[]>([]);
+  const allSetsQuery = useQuery({ ...snapshotOptions<LyricsSet[]>('lireek', '/lireek/lyrics-sets'), enabled: queueOpen });
+  const allProfilesQuery = useQuery({ ...snapshotOptions<Profile[]>('lireek', '/lireek/profiles'), enabled: queueOpen });
+  const allLyricsSets = allSetsQuery.data ?? [];
+  const allProfiles = allProfilesQuery.data ?? [];
 
-  const [artistIdsWithAdapters, setArtistIdsWithAdapters] = useState<Set<number>>(new Set());
+  const presetsQuery = useQuery(snapshotOptions<{ presets: Array<AlbumPreset & { artist_id?: number }> }>('lireek', '/lireek/presets'));
+  // Per engine: the field that engine's renders read from the album preset.
+  const activeBackendId = useBackendStore(s => s.activeBackendId);
+  const activeBackendName = useBackendStore(s => s.backends.find(b => b.id === s.activeBackendId)?.displayName ?? s.activeBackendId);
+  const adapterPresets = (presetsQuery.data?.presets ?? []).filter(p => presetAdapterFor(p, activeBackendId));
+  const adapterAlbumIds = new Set(adapterPresets.map(p => p.lyrics_set_id));
+  const adapterAlbumCounts = new Map<number, number>();
+  for (const p of adapterPresets) {
+    if (p.artist_id) adapterAlbumCounts.set(p.artist_id, (adapterAlbumCounts.get(p.artist_id) ?? 0) + 1);
+  }
+
+  // The "Has <engine> adapter" switch. Off by default; lasts for the session.
+  // On, it narrows the artist list, the artists' album counts and the album
+  // grid alike to albums whose preset assigns this engine an adapter.
+  const [adapterOnly, setAdapterOnlyState] = useState(() => {
+    try { return sessionStorage.getItem(ADAPTER_FILTER_KEY) === '1'; } catch { return false; }
+  });
+  const setAdapterOnly = useCallback((on: boolean) => {
+    setAdapterOnlyState(on);
+    try { sessionStorage.setItem(ADAPTER_FILTER_KEY, on ? '1' : '0'); } catch { /* ignore */ }
+  }, []);
+  const shownAlbums = adapterOnly ? albums.filter(a => adapterAlbumIds.has(a.id)) : albums;
 
   // ── Playback (for backdrop effect) ──
   const isPlaying = usePlaybackSelector(s => s.isPlaying);
@@ -140,72 +217,37 @@ export const LyricStudioV2: React.FC = () => {
 
   // ── Audio generation ──
   useResumeQueue(token || undefined);
+  useEffect(() => { if (token) void restoreLyricQueue(token).catch(console.error); }, [token]);
   const completionCounter = useAudioGenQueueSelector(s => s.completionCounter);
 
-  // ── Toast ──
-  const [toast, setToast] = useState<string | null>(null);
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast(null), 3500);
-  }, []);
+  // ── Toast ── (the app-wide stack, top right)
+  const showToast = notify;
 
-  // ── Load artists ──
-  const loadArtists = useCallback(async (retries = 5): Promise<Artist[]> => {
-    setArtistsLoading(true);
-    let artistsList: Artist[] = [];
-    try {
-      const res = await lireekApi.listArtists();
-      artistsList = res.artists;
-      setArtists(res.artists);
-    } catch (err) {
-      console.warn(`[LyricStudioV2] Failed to load artists (retries left: ${retries}):`, err);
-      if (retries > 0) {
-        await new Promise(r => setTimeout(r, 2000));
-        return loadArtists(retries - 1);
-      }
-    } finally {
-      setArtistsLoading(false);
-    }
-
-    // Background: fetch missing artist images
-    const missing = artistsList.filter(a => !a.image_url);
-    if (missing.length > 0) {
-      const fetchNext = (idx: number) => {
-        if (idx >= missing.length) return;
-        lireekApi.refreshArtistImage(missing[idx].id)
-          .then(result => {
-            if (result.image_url) {
-              setArtists(prev => prev.map(a => a.id === missing[idx].id ? { ...a, image_url: result.image_url } : a));
-            }
-          })
-          .catch(() => {})
-          .finally(() => setTimeout(() => fetchNext(idx + 1), 500));
-      };
-      fetchNext(0);
-    }
-    return artistsList;
-  }, []);
-
-  // ── Initial load: artists + URL restore ──
+  // ── Initial artwork + URL restore from the artists observer ──
+  const initialLoad = useRef({ path: window.location.pathname, artworkStarted: false, restored: false });
   useEffect(() => {
+    const artistsList = artistsQuery.data;
+    if (!artistsList || initialLoad.current.restored) return;
+    if (!initialLoad.current.artworkStarted) {
+      initialLoad.current.artworkStarted = true;
+      void fillMissingArtwork(artistsList, 'artist');
+    }
+    let live = true;
+    const initialPath = initialLoad.current.path;
     const init = async () => {
-      const artistsList = await loadArtists();
-      // Background: load adapter mapping
-      lireekApi.listAllPresets().then(({ presets }) => {
-        const ids = new Set<number>();
-        for (const p of presets as any[]) {
-          if (p.adapter_path && p.artist_id) ids.add(p.artist_id);
-        }
-        setArtistIdsWithAdapters(ids);
-      }).catch(() => {});
-      const parsed = parseUrl(window.location.pathname);
+      if (!live || initialPath !== window.location.pathname) return;
+      const parsed = parseUrl(initialPath);
       if (parsed.artistId) {
         isRestoringUrl.current = true;
         try {
           const artist = artistsList.find(a => a.id === parsed.artistId);
-          if (!artist) return;
+          if (!artist) {
+            initialLoad.current.restored = true;
+            return;
+          }
           const albumRes = await lireekApi.listLyricsSets(artist.id);
-          setAlbums(albumRes.lyrics_sets);
+          if (!live || initialPath !== window.location.pathname) return;
+          initialLoad.current.restored = true;
 
           if (parsed.albumId) {
             const album = albumRes.lyrics_sets.find(a => a.id === parsed.albumId);
@@ -221,62 +263,24 @@ export const LyricStudioV2: React.FC = () => {
         } finally {
           isRestoringUrl.current = false;
         }
+      } else {
+        initialLoad.current.restored = true;
       }
     };
-    init();
-  }, [loadArtists]);
+    void init().catch(console.error);
+    return () => { live = false; };
+  }, [artistsQuery.data]);
 
   // ── Load albums ──
   const loadAlbums = useCallback(async (artistId: number) => {
-    const loadId = ++albumLoadIdRef.current;
-    setAlbumsLoading(true);
-    let albumsList: LyricsSet[] = [];
-    try {
-      const res = await lireekApi.listLyricsSets(artistId);
-      if (loadId !== albumLoadIdRef.current) return;
-      albumsList = res.lyrics_sets;
-      setAlbums(res.lyrics_sets);
-    } catch (err) {
-      console.error('[LyricStudioV2] Failed to load albums:', err);
-    } finally {
-      if (loadId === albumLoadIdRef.current) setAlbumsLoading(false);
-    }
-
-    // Background: fetch missing album images
-    const missing = albumsList.filter(a => !a.image_url && a.album);
-    if (missing.length > 0) {
-      const fetchNext = (idx: number) => {
-        if (idx >= missing.length || loadId !== albumLoadIdRef.current) return;
-        lireekApi.refreshAlbumImage(missing[idx].id)
-          .then(result => {
-            if (loadId !== albumLoadIdRef.current) return;
-            if (result.image_url) {
-              setAlbums(prev => prev.map(a => a.id === missing[idx].id ? { ...a, image_url: result.image_url } : a));
-            }
-          })
-          .catch(() => {})
-          .finally(() => setTimeout(() => fetchNext(idx + 1), 500));
-      };
-      fetchNext(0);
-    }
+    const { lyrics_sets } = await lireekApi.listLyricsSets(artistId);
+    void fillMissingArtwork(lyrics_sets.filter(album => !!album.album), 'album');
   }, []);
 
   // ── Load album detail data ──
-  const loadAlbumData = useCallback(async (albumId: number, retries = 2) => {
-    const loadId = ++albumDataLoadIdRef.current;
-    try {
-      const { lyrics_set, profiles: p, generations: g } = await lireekApi.getAlbumFullDetail(albumId);
-      if (loadId !== albumDataLoadIdRef.current) return;
-      setNav(prev => ({ ...prev, selectedAlbum: lyrics_set }));
-      setProfiles(p);
-      setGenerations(g);
-    } catch (err) {
-      if (loadId !== albumDataLoadIdRef.current) return;
-      if (retries > 0) {
-        await new Promise(r => setTimeout(r, 2000));
-        return loadAlbumData(albumId, retries - 1);
-      }
-    }
+  const loadAlbumData = useCallback(async (albumId: number) => {
+    try { await lireekApi.getAlbumFullDetail(albumId); }
+    catch (err) { console.warn('[LyricStudioV2] Failed to load album:', err); }
   }, []);
 
   // ── Navigation handlers ──
@@ -287,9 +291,6 @@ export const LyricStudioV2: React.FC = () => {
   }, []);
 
   const handleSelectArtist = useCallback((artist: Artist) => {
-    setAlbums([]);
-    setProfiles([]);
-    setGenerations([]);
     setSongCount(0);
     setNav({ level: 'albums', selectedArtist: artist, selectedAlbum: null });
     loadAlbums(artist.id);
@@ -309,22 +310,20 @@ export const LyricStudioV2: React.FC = () => {
     if (albumId === albumIdRef.current) return;
     albumIdRef.current = albumId;
     if (albumId == null) return;
-    setProfiles([]);
-    setGenerations([]);
+
     setSongCount(0);
     loadAlbumData(albumId);
   }, [nav.selectedAlbum?.id, loadAlbumData]);
 
   const handleBackToArtists = useCallback(() => {
     setNav({ level: 'artists', selectedArtist: null, selectedAlbum: null });
-    setAlbums([]); setProfiles([]); setGenerations([]); setSongCount(0);
-    loadArtists();
+    setSongCount(0);
     pushUrl();
-  }, [loadArtists, pushUrl]);
+  }, [pushUrl]);
 
   const handleBackToAlbums = useCallback(() => {
     setNav(prev => ({ ...prev, level: 'albums', selectedAlbum: null }));
-    setProfiles([]); setGenerations([]); setSongCount(0);
+    setSongCount(0);
     pushUrl(nav.selectedArtist?.id);
   }, [pushUrl, nav.selectedArtist]);
 
@@ -339,14 +338,14 @@ export const LyricStudioV2: React.FC = () => {
       const parsed = parseUrl(window.location.pathname);
       if (!parsed.artistId) {
         setNav({ level: 'artists', selectedArtist: null, selectedAlbum: null });
-        setAlbums([]); setProfiles([]); setGenerations([]); setSongCount(0);
+         setSongCount(0);
         return;
       }
       const artist = artists.find(a => a.id === parsed.artistId);
       if (!artist) return;
       if (!parsed.albumId) {
         setNav({ level: 'albums', selectedArtist: artist, selectedAlbum: null });
-        setProfiles([]); setGenerations([]); setSongCount(0);
+        setSongCount(0);
         loadAlbums(artist.id);
         return;
       }
@@ -361,92 +360,120 @@ export const LyricStudioV2: React.FC = () => {
   }, [artists, albums, loadAlbums]);
 
   // ── Actions ──
-  const handleDeleteArtist = useCallback(async (artist: Artist) => {
-    if (!confirm(`Delete ${artist.name} and ALL their albums, profiles, and generations?`)) return;
-    try {
-      await lireekApi.deleteArtist(artist.id);
+  // Every command below is a `useMutation`: pending state and double-click
+  // guards come from `isPending`, and failures keep the transport as their one
+  // notifier (lireekApi invalidates the affected reads on write).
+  const deleteArtistMut = useMutation({
+    mutationFn: (artist: Artist) => lireekApi.deleteArtist(artist.id),
+    onSuccess: (_res, artist) => {
       showToast(`Deleted ${artist.name}`);
-      loadArtists();
-    } catch (err: any) { showToast(`Failed to delete: ${err.message}`); }
-  }, [loadArtists, showToast]);
+    },
+  });
 
-  const handleRefreshImage = useCallback(async (artist: Artist) => {
-    try {
-      showToast(`Refreshing image for ${artist.name}...`);
-      const res = await lireekApi.refreshArtistImage(artist.id);
-      setArtists(prev => prev.map(a => a.id === artist.id ? { ...a, image_url: res.image_url } : a));
-      showToast(`Updated image for ${artist.name}`);
-    } catch (err: any) { showToast(`Couldn't find image: ${err.message}`); }
-  }, [showToast]);
+  const refreshArtistImageMut = useMutation({
+    mutationFn: (artist: Artist) => lireekApi.refreshArtistImage(artist.id),
+    onSuccess: (_res, artist) => showToast(`Updated image for ${artist.name}`),
+  });
 
-  const handleSetImage = useCallback(async (artist: Artist, url: string) => {
-    try {
-      const res = await lireekApi.setArtistImage(artist.id, url);
-      setArtists(prev => prev.map(a => a.id === artist.id ? { ...a, image_url: res.image_url } : a));
-      showToast(`Image updated for ${artist.name}`);
-    } catch (err: any) { showToast(`Failed: ${err.message}`); }
-  }, [showToast]);
+  const setArtistImageMut = useMutation({
+    mutationFn: ({ artist, url }: { artist: Artist; url: string }) => lireekApi.setArtistImage(artist.id, url),
+    onSuccess: (_res, { artist }) => showToast(`Image updated for ${artist.name}`),
+  });
 
-  const handleDeleteAlbum = useCallback(async (album: LyricsSet) => {
-    if (!confirm(`Delete album "${album.album || 'Top Songs'}" and all associated data?`)) return;
-    try {
-      await lireekApi.deleteLyricsSet(album.id);
+  const deleteAlbumMut = useMutation({
+    mutationFn: (album: LyricsSet) => lireekApi.deleteLyricsSet(album.id),
+    onSuccess: () => {
       showToast('Album deleted');
-      if (nav.selectedArtist) loadAlbums(nav.selectedArtist.id);
-    } catch (err: any) { showToast(`Failed to delete: ${err.message}`); }
-  }, [nav.selectedArtist, loadAlbums, showToast]);
+      if (nav.selectedArtist) void loadAlbums(nav.selectedArtist.id);
+    },
+  });
 
-  const handleRefreshAlbumImage = useCallback(async (album: LyricsSet) => {
-    try {
-      const res = await lireekApi.refreshAlbumImage(album.id);
-      setAlbums(prev => prev.map(a => a.id === album.id ? { ...a, image_url: res.image_url } : a));
-      showToast('Album image updated');
-    } catch { showToast('Could not find album image on Genius'); }
-  }, [showToast]);
+  const refreshAlbumImageMut = useMutation({
+    mutationFn: (album: LyricsSet) => lireekApi.refreshAlbumImage(album.id),
+    onSuccess: () => showToast('Album image updated'),
+  });
 
-  const handleSetAlbumImage = useCallback(async (album: LyricsSet, url: string) => {
-    try {
-      const res = await lireekApi.setAlbumImage(album.id, url);
-      setAlbums(prev => prev.map(a => a.id === album.id ? { ...a, image_url: res.image_url } : a));
-      showToast('Album image set');
-    } catch (err: any) { showToast(`Failed: ${err.message}`); }
-  }, [showToast]);
+  const setAlbumImageMut = useMutation({
+    mutationFn: ({ album, url }: { album: LyricsSet; url: string }) => lireekApi.setAlbumImage(album.id, url),
+    onSuccess: () => showToast('Album image set'),
+  });
 
-  const handleDeleteSong = useCallback(async (index: number) => {
-    if (!nav.selectedAlbum) return;
-    try {
-      await lireekApi.removeSong(nav.selectedAlbum.id, index);
+  const deleteSongMut = useMutation({
+    mutationFn: ({ albumId, index }: { albumId: number; index: number }) => lireekApi.removeSong(albumId, index),
+    onSuccess: async (_res, { albumId }) => {
       showToast('Song removed');
-      const updated = await lireekApi.getLyricsSet(nav.selectedAlbum.id);
+      const updated = await lireekApi.getLyricsSet(albumId);
       setNav(prev => ({ ...prev, selectedAlbum: updated }));
-    } catch (err: any) { showToast(`Failed: ${err.message}`); }
-  }, [nav.selectedAlbum, showToast]);
+    },
+  });
 
-  const handleEditSong = useCallback(async (index: number, lyrics: string) => {
-    if (!nav.selectedAlbum) return;
-    try {
-      const updated = await lireekApi.editSong(nav.selectedAlbum.id, index, lyrics);
+  const editSongMut = useMutation({
+    mutationFn: ({ albumId, index, lyrics }: { albumId: number; index: number; lyrics: string }) =>
+      lireekApi.editSong(albumId, index, lyrics),
+    onSuccess: (updated) => {
       setNav(prev => ({ ...prev, selectedAlbum: updated }));
       showToast('Lyrics updated');
-    } catch (err: any) { showToast(`Failed: ${err.message}`); }
-  }, [nav.selectedAlbum, showToast]);
+    },
+  });
 
-  const handleFetchLyrics = useCallback(async (artist: string, album: string, maxSongs: number) => {
-    const label = `${artist}${album ? ` — ${album}` : ''}`;
-    setFetchingLyrics(true);
-    setFetchingLabel(label);
-    showToast(`Fetching lyrics for ${label}…`);
-    try {
-      const res = await lireekApi.fetchLyrics({ artist, album: album || undefined, max_songs: maxSongs });
+  const fetchLyricsMut = useMutation({
+    mutationFn: ({ artist, album, maxSongs }: { artist: string; album: string; maxSongs: number }) =>
+      lireekApi.fetchLyrics({ artist, album: album || undefined, max_songs: maxSongs }),
+    onSuccess: async (res) => {
       showToast(`Fetched ${res.songs_fetched} songs`);
-      await loadArtists();
       if (nav.selectedArtist && res.artist.id === nav.selectedArtist.id) {
         await loadAlbums(nav.selectedArtist.id);
       }
       if (nav.level === 'artists') handleSelectArtist(res.artist);
-    } catch (err: any) { showToast(`Fetch failed: ${err.message}`); }
-    finally { setFetchingLyrics(false); setFetchingLabel(''); }
-  }, [loadArtists, loadAlbums, nav.selectedArtist, nav.level, handleSelectArtist, showToast]);
+    },
+  });
+
+  const fetchingLyrics = fetchLyricsMut.isPending;
+  const fetchingLabel = fetchLyricsMut.variables
+    ? `${fetchLyricsMut.variables.artist}${fetchLyricsMut.variables.album ? ` — ${fetchLyricsMut.variables.album}` : ''}`
+    : '';
+
+  const handleDeleteArtist = useCallback((artist: Artist) => {
+    if (!confirm(`Delete ${artist.name} and ALL their albums, profiles, and generations?`)) return;
+    deleteArtistMut.mutate(artist);
+  }, [deleteArtistMut]);
+
+  const handleRefreshImage = useCallback((artist: Artist) => {
+    showToast(`Refreshing image for ${artist.name}...`);
+    refreshArtistImageMut.mutate(artist);
+  }, [refreshArtistImageMut, showToast]);
+
+  const handleSetImage = useCallback((artist: Artist, url: string) => {
+    setArtistImageMut.mutate({ artist, url });
+  }, [setArtistImageMut]);
+
+  const handleDeleteAlbum = useCallback((album: LyricsSet) => {
+    if (!confirm(`Delete album "${album.album || 'Top Songs'}" and all associated data?`)) return;
+    deleteAlbumMut.mutate(album);
+  }, [deleteAlbumMut]);
+
+  const handleRefreshAlbumImage = useCallback((album: LyricsSet) => {
+    refreshAlbumImageMut.mutate(album);
+  }, [refreshAlbumImageMut]);
+
+  const handleSetAlbumImage = useCallback((album: LyricsSet, url: string) => {
+    setAlbumImageMut.mutate({ album, url });
+  }, [setAlbumImageMut]);
+
+  const handleDeleteSong = useCallback((index: number) => {
+    if (!nav.selectedAlbum) return;
+    deleteSongMut.mutate({ albumId: nav.selectedAlbum.id, index });
+  }, [nav.selectedAlbum, deleteSongMut]);
+
+  const handleEditSong = useCallback((index: number, lyrics: string) => {
+    if (!nav.selectedAlbum) return;
+    editSongMut.mutate({ albumId: nav.selectedAlbum.id, index, lyrics });
+  }, [nav.selectedAlbum, editSongMut]);
+
+  const handleFetchLyrics = useCallback(async (artist: string, album: string, maxSongs: number) => {
+    showToast(`Fetching lyrics for ${artist}${album ? ` — ${album}` : ''}…`);
+    try { await fetchLyricsMut.mutateAsync({ artist, album, maxSongs }); } catch { /* interceptor notified */ }
+  }, [fetchLyricsMut, showToast]);
 
   const refreshAlbumData = useCallback(() => {
     if (nav.selectedAlbum) loadAlbumData(nav.selectedAlbum.id);
@@ -456,23 +483,51 @@ export const LyricStudioV2: React.FC = () => {
   const { sendToCreate } = useAudioGeneration({ profiles, showToast });
   const globalParams = useGlobalParamsStore();
 
-  const handleGenerateAudio = useCallback(async (gen: Generation) => {
+  /** `renderAs`: render with another album's preset and caption source, and
+   *  list the recording there ("Render as" / "Render from"). */
+  const handleGenerateAudio = useCallback(async (gen: Generation, renderAs?: RenderTarget) => {
     if (!token) { showToast('Not authenticated'); return; }
     const profile = profiles.find(p => p.id === gen.profile_id);
-    if (!profile) { showToast('Profile not found'); return; }
+    const sourceLyricsSetId = profile?.lyrics_set_id ?? gen.lyrics_set_id;
+    if (!renderAs && !profile) { showToast('Profile not found'); return; }
+    await ensureQueueOwnerDecided(token);
+    if (getAudioQueueOwner() !== 'server') { showToast('Audio queue migration is in progress'); return; }
     // Capture globalParams snapshot NOW — same as Create page's getGlobalParams().
     // This ensures every engine param (solver, guidance, DCW, latent, LM, etc.)
     // flows through identically to the Create page path.
     const paramsSnapshot = globalParams.getGlobalParams();
-    await enqueueAudioGen(gen, {
+    const intent = await captureWrittenSongIntent(gen, renderAs ? {
+      ...renderAs,
+      profileId: gen.profile_id,
+      sourceLyricsSetId,
+    } : {
       artistId: nav.selectedArtist?.id || 0,
       artistName: nav.selectedArtist?.name || 'Unknown',
       artistImageUrl: nav.selectedArtist?.image_url || '',
-      profileId: profile.id,
-      lyricsSetId: profile.lyrics_set_id,
-    }, paramsSnapshot, token);
-    showToast(`Queued: ${gen.title || 'Untitled'}`);
-  }, [token, profiles, nav.selectedArtist, globalParams, showToast]);
+      profileId: profile!.id,
+      lyricsSetId: profile!.lyrics_set_id,
+    }, paramsSnapshot);
+    // A batch of one on the bulk renderer's route: the server resolves and
+    // queues it, and lists the recording under the song when it finishes.
+    const job = await lyricWorkflowApi.submitRenders([intent]);
+    void lyricWorkflowApi.follow(job.id, { onEvent: event => {
+      if (event.type === 'item-error') showToast(`Render failed: ${(event.data as { error?: string })?.error || 'Unknown error'}`);
+    } }).catch(err => showToast(`Render status unavailable: ${err.message}`))
+      // A render that failed before reaching the queue becomes a failed row with Retry.
+      .finally(() => { void refreshFailedRenders(); });
+    showToast(renderAs
+      ? `Queued: ${gen.title || 'Untitled'} as ${disguiseArtist(renderAs.artistName)}`
+      : `Queued: ${gen.title || 'Untitled'}`);
+  }, [token, profiles, nav.selectedArtist, globalParams, showToast, disguiseArtist]);
+
+  // ── Render as / Render from ──
+  const [renderAcross, setRenderAcross] = useState<{ mode: 'as' | 'from'; gen?: Generation } | null>(null);
+  const currentTarget = useMemo<RenderTarget | null>(() => (nav.selectedArtist && nav.selectedAlbum ? {
+    lyricsSetId: nav.selectedAlbum.id,
+    artistId: nav.selectedArtist.id,
+    artistName: nav.selectedArtist.name,
+    artistImageUrl: nav.selectedArtist.image_url || '',
+  } : null), [nav.selectedArtist, nav.selectedAlbum]);
 
   // Refresh album data on audio queue completions
   useEffect(() => {
@@ -482,10 +537,10 @@ export const LyricStudioV2: React.FC = () => {
     }
   }, [completionCounter]);
 
-  const handleSendToCreate = useCallback(async (gen: Generation) => {
+  const handleSendToCreate = useCallback(async (gen: Generation, renderAs?: RenderTarget) => {
     // Inject artist name — gen from getAlbumFullDetail doesn't include it
     const enriched = { ...gen, artist_name: gen.artist_name || nav.selectedArtist?.name || '' };
-    await sendToCreate(enriched);
+    await sendToCreate(enriched, renderAs);
   }, [sendToCreate, nav.selectedArtist]);
 
   const openFetchForArtist = useCallback(() => {
@@ -499,33 +554,49 @@ export const LyricStudioV2: React.FC = () => {
   }, []);
 
   // ── Manual add handlers ──
-  const handleAddArtistManual = useCallback(async (name: string, imageUrl?: string) => {
-    try {
-      const res = await lireekApi.createArtist({ name, image_url: imageUrl });
+  // The modals await these, so each handler returns a Promise; `mutateAsync`
+  // keeps that contract while the mutation owns pending/error state.
+  const addArtistMut = useMutation({
+    mutationFn: ({ name, imageUrl }: { name: string; imageUrl?: string }) =>
+      lireekApi.createArtist({ name, image_url: imageUrl }),
+    onSuccess: (res) => {
       showToast(`Added ${res.artist.name}`);
-      await loadArtists();
       handleSelectArtist(res.artist);
-    } catch (err: any) { showToast(`Failed to add artist: ${err.message}`); }
-  }, [loadArtists, handleSelectArtist, showToast]);
+    },
+  });
+
+  const addAlbumMut = useMutation({
+    mutationFn: ({ albumName, imageUrl }: { albumName?: string; imageUrl?: string }) =>
+      lireekApi.createLyricsSet({ artist_id: nav.selectedArtist!.id, album: albumName, image_url: imageUrl }),
+    onSuccess: async (res, { albumName }) => {
+      showToast(`Created ${albumName || 'lyrics collection'}`);
+      if (nav.selectedArtist) await loadAlbums(nav.selectedArtist.id);
+      handleSelectAlbum(res.lyrics_set);
+    },
+  });
+
+  const addSongMut = useMutation({
+    mutationFn: ({ albumId, title, lyrics }: { albumId: number; title: string; lyrics: string }) =>
+      lireekApi.addSongToSet(albumId, { title, lyrics }),
+    onSuccess: (updated, { title }) => {
+      showToast(`Added "${title}"`);
+      setNav(prev => ({ ...prev, selectedAlbum: updated }));
+    },
+  });
+
+  const handleAddArtistManual = useCallback(async (name: string, imageUrl?: string) => {
+    try { await addArtistMut.mutateAsync({ name, imageUrl }); } catch { /* interceptor notified */ }
+  }, [addArtistMut]);
 
   const handleAddAlbumManual = useCallback(async (albumName: string | undefined, imageUrl?: string) => {
     if (!nav.selectedArtist) return;
-    try {
-      const res = await lireekApi.createLyricsSet({ artist_id: nav.selectedArtist.id, album: albumName, image_url: imageUrl });
-      showToast(`Created ${albumName || 'lyrics collection'}`);
-      await loadAlbums(nav.selectedArtist.id);
-      handleSelectAlbum(res.lyrics_set);
-    } catch (err: any) { showToast(`Failed to create album: ${err.message}`); }
-  }, [nav.selectedArtist, loadAlbums, handleSelectAlbum, showToast]);
+    try { await addAlbumMut.mutateAsync({ albumName, imageUrl }); } catch { /* interceptor notified */ }
+  }, [nav.selectedArtist, addAlbumMut]);
 
   const handleAddSong = useCallback(async (title: string, lyrics: string) => {
     if (!nav.selectedAlbum) return;
-    try {
-      const updated = await lireekApi.addSongToSet(nav.selectedAlbum.id, { title, lyrics });
-      showToast(`Added "${title}"`);
-      setNav(prev => ({ ...prev, selectedAlbum: updated }));
-    } catch (err: any) { showToast(`Failed to add song: ${err.message}`); }
-  }, [nav.selectedAlbum, showToast]);
+    try { await addSongMut.mutateAsync({ albumId: nav.selectedAlbum.id, title, lyrics }); } catch { /* interceptor notified */ }
+  }, [nav.selectedAlbum, addSongMut]);
 
   const handleCuratedComplete = useCallback(async (lyricsSet: any) => {
     if (nav.selectedArtist) await loadAlbums(nav.selectedArtist.id);
@@ -546,6 +617,8 @@ export const LyricStudioV2: React.FC = () => {
   }, [nav.level, fetchModalOpen, handleBackToAlbums, handleBackToArtists]);
 
   const sourceLyricsCount = nav.selectedAlbum ? parseSongs(nav.selectedAlbum.songs).length : 0;
+  const instrumentalOnly = !!nav.selectedAlbum && parseSongs(nav.selectedAlbum.songs).length > 0
+    && parseSongs(nav.selectedAlbum.songs).every(song => song.instrumental || !song.lyrics?.trim());
 
   // ── MM3 caption sources ──
   // The album's own source tracks that carry an MM3 Structured Caption. A
@@ -564,9 +637,7 @@ export const LyricStudioV2: React.FC = () => {
   // Queue open helper
   const openQueuePanel = useCallback(async () => {
     try {
-      const [lsRes, pRes] = await Promise.all([lireekApi.listLyricsSets(), lireekApi.listProfiles()]);
-      setAllLyricsSets(lsRes.lyrics_sets);
-      setAllProfiles(pRes.profiles);
+      await Promise.all([lireekApi.listLyricsSets(), lireekApi.listProfiles()]);
     } catch (err) { console.error('[LyricStudioV2] Failed to load queue data:', err); }
     setQueueOpen(true);
   }, []);
@@ -574,12 +645,6 @@ export const LyricStudioV2: React.FC = () => {
   // ── Render ──
   return (
     <div className="h-full w-full flex flex-col relative bg-white dark:bg-zinc-950">
-      {/* Toast */}
-      {toast && (
-        <div className="absolute top-4 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-xl bg-zinc-100/90 dark:bg-zinc-800/90 backdrop-blur-sm border border-zinc-300 dark:border-white/10 text-sm text-white shadow-2xl ls2-slide-up">
-          {toast}
-        </div>
-      )}
 
       {/* Fetch-lyrics indicator */}
       {fetchingLyrics && (
@@ -596,12 +661,13 @@ export const LyricStudioV2: React.FC = () => {
       <div className="flex-1 overflow-hidden">
         {nav.level === 'artists' && (
           <div className="h-full flex ls2-fade-in">
-            <div className="w-48 flex-shrink-0 border-r border-zinc-200 dark:border-white/5 overflow-hidden">
+            <div className="w-48 flex-shrink-0 border-r border-zinc-200 dark:border-white/5 overflow-hidden max-[1023px]:hidden portrait-wide:hidden">
               <ArtistSidebar artists={artists} selectedArtistId={-1}
                 onSelectArtist={handleSelectArtist} onBack={handleBackToArtists}
-                artistIdsWithAdapters={artistIdsWithAdapters} />
+                adapterAlbumCounts={adapterAlbumCounts} adapterEngineName={activeBackendName}
+                adapterOnly={adapterOnly} onAdapterOnlyChange={setAdapterOnly} />
             </div>
-            <div className="flex-1 flex flex-col overflow-hidden">
+            <div className="flex-1 flex flex-col overflow-hidden min-w-0">
               {/* Header bar — spans above ArtistPageSidebar + Grid, matches ContentTabs height */}
               <div className="flex-shrink-0 flex items-center px-5 py-3 border-b border-zinc-200 dark:border-white/5 bg-zinc-50/30 dark:bg-zinc-950/30">
                 <span className="text-sm font-medium text-zinc-600 dark:text-zinc-400">{t('lyric.allArtists')}</span>
@@ -610,10 +676,20 @@ export const LyricStudioV2: React.FC = () => {
                     {artists.length}
                   </span>
                 )}
+                {/* Narrow/portrait: queue + prompt editor buttons since sidebar is hidden */}
+                <div className="max-[1023px]:flex portrait-wide:flex hidden items-center gap-2 ml-auto">
+                  <button onClick={openQueuePanel} className="text-xs px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-zinc-400 hover:text-white transition-colors">
+                    {t('lyric.queueButton')}
+                  </button>
+                  <button onClick={() => setPromptEditorOpen(true)} className="text-xs px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-zinc-400 hover:text-white transition-colors">
+                    Prompts
+                  </button>
+                </div>
               </div>
               <div className="flex-1 flex min-h-0">
-                <div className="w-64 flex-shrink-0 border-r border-zinc-200 dark:border-white/5 overflow-hidden">
-                  <ArtistPageSidebar onOpenQueue={openQueuePanel} onOpenPromptEditor={() => setPromptEditorOpen(true)} />
+                <div className="w-64 flex-shrink-0 border-r border-zinc-200 dark:border-white/5 overflow-hidden max-[1023px]:hidden portrait-wide:hidden">
+                  <ArtistPageSidebar onOpenQueue={openQueuePanel} onOpenPromptEditor={() => setPromptEditorOpen(true)}
+                    modelSelections={modelSelections} onModelSelectionsChange={handleSelectionsChange} />
                 </div>
                 <div className="flex-1 overflow-y-auto">
                   <ArtistGrid
@@ -630,29 +706,36 @@ export const LyricStudioV2: React.FC = () => {
 
         {nav.level === 'albums' && nav.selectedArtist && (
           <div className="h-full flex ls2-fade-in">
-            <div className="w-48 flex-shrink-0 border-r border-zinc-200 dark:border-white/5 overflow-hidden">
+            <div className="w-48 flex-shrink-0 border-r border-zinc-200 dark:border-white/5 overflow-hidden max-[1023px]:hidden portrait-wide:hidden">
               <ArtistSidebar artists={artists} selectedArtistId={nav.selectedArtist.id}
                 onSelectArtist={handleSelectArtist} onBack={handleBackToArtists}
-                artistIdsWithAdapters={artistIdsWithAdapters} />
+                adapterAlbumCounts={adapterAlbumCounts} adapterEngineName={activeBackendName}
+                adapterOnly={adapterOnly} onAdapterOnlyChange={setAdapterOnly} />
             </div>
-            <div className="flex-1 flex flex-col overflow-hidden">
+            <div className="flex-1 flex flex-col overflow-hidden min-w-0">
               {/* Header bar — spans above ArtistPageSidebar + Grid, matches ContentTabs height */}
               <div className="flex-shrink-0 flex items-center px-5 py-3 border-b border-zinc-200 dark:border-white/5 bg-zinc-50/30 dark:bg-zinc-950/30">
-                <span className="text-sm font-medium text-zinc-600 dark:text-zinc-400">{disguiseArtist(nav.selectedArtist.name)}</span>
-                {albums.length > 0 && (
-                  <span className="ml-2 min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-bold flex items-center justify-center bg-white/10 text-zinc-600 dark:text-zinc-400">
-                    {albums.length}
+                {/* Narrow/portrait: back button to artists */}
+                <button onClick={handleBackToArtists} className="max-[1023px]:flex portrait-wide:flex hidden items-center gap-1 mr-3 text-xs text-zinc-500 hover:text-white transition-colors flex-shrink-0">
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  All Artists
+                </button>
+                <span className="text-sm font-medium text-zinc-600 dark:text-zinc-400 truncate min-w-0">{disguiseArtist(nav.selectedArtist.name)}</span>
+                {shownAlbums.length > 0 && (
+                  <span className="ml-2 min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-bold flex items-center justify-center bg-white/10 text-zinc-600 dark:text-zinc-400 flex-shrink-0">
+                    {shownAlbums.length}
                   </span>
                 )}
               </div>
               <div className="flex-1 flex min-h-0">
-                <div className="w-64 flex-shrink-0 border-r border-zinc-200 dark:border-white/5 overflow-hidden">
-                  <ArtistPageSidebar artist={nav.selectedArtist} albumCount={albums.length}
-                    onOpenQueue={openQueuePanel} onOpenPromptEditor={() => setPromptEditorOpen(true)} />
+                <div className="w-64 flex-shrink-0 border-r border-zinc-200 dark:border-white/5 overflow-hidden max-[1023px]:hidden portrait-wide:hidden">
+                  <ArtistPageSidebar artist={nav.selectedArtist} albumCount={shownAlbums.length}
+                    onOpenQueue={openQueuePanel} onOpenPromptEditor={() => setPromptEditorOpen(true)}
+                    modelSelections={modelSelections} onModelSelectionsChange={handleSelectionsChange} />
                 </div>
                 <div className="flex-1 overflow-y-auto">
                   <AlbumGrid
-                    albums={albums} loading={albumsLoading} artistName={nav.selectedArtist.name}
+                    albums={shownAlbums} loading={albumsLoading} artistName={nav.selectedArtist.name}
                     onSelectAlbum={handleSelectAlbum} onAddAlbum={openFetchForArtist}
                     onAddManual={() => setAddAlbumModalOpen(true)}
                     onDeleteAlbum={handleDeleteAlbum} onRefreshImage={handleRefreshAlbumImage}
@@ -666,25 +749,36 @@ export const LyricStudioV2: React.FC = () => {
 
         {nav.level === 'album-detail' && nav.selectedArtist && nav.selectedAlbum && (
           <div className="h-full flex flex-col ls2-fade-in">
+            {/* Narrow/portrait nav bar: back to albums + album name */}
+            <div className="max-[1023px]:flex portrait-wide:flex hidden flex-shrink-0 items-center gap-2 px-3 py-2 border-b border-zinc-200 dark:border-white/5 bg-zinc-50/30 dark:bg-zinc-950/30">
+              <button onClick={handleBackToAlbums} className="flex items-center gap-1 text-xs text-zinc-500 hover:text-white transition-colors flex-shrink-0">
+                <ChevronLeft className="w-3.5 h-3.5" />
+                Albums
+              </button>
+              <span className="text-zinc-600 dark:text-zinc-600 text-xs flex-shrink-0">/</span>
+              <span className="text-xs text-zinc-600 dark:text-zinc-400 truncate min-w-0">{nav.selectedAlbum.album || 'Top Songs'}</span>
+            </div>
             <div className="flex-1 flex min-h-0">
               {/* Left: artist sidebar + album header */}
-              <div className="w-48 flex-shrink-0 border-r border-zinc-200 dark:border-white/5 overflow-hidden">
+              <div className="w-48 flex-shrink-0 border-r border-zinc-200 dark:border-white/5 overflow-hidden max-[1023px]:hidden portrait-wide:hidden">
                 <ArtistSidebar artists={artists} selectedArtistId={nav.selectedArtist.id}
                   onSelectArtist={handleSelectArtist} onBack={handleBackToArtists}
-                  artistIdsWithAdapters={artistIdsWithAdapters} />
+                  adapterAlbumCounts={adapterAlbumCounts} adapterEngineName={activeBackendName}
+                adapterOnly={adapterOnly} onAdapterOnlyChange={setAdapterOnly} />
               </div>
-              <div className="w-64 flex-shrink-0 border-r border-zinc-200 dark:border-white/5 overflow-hidden relative">
+              <div className="w-64 flex-shrink-0 border-r border-zinc-200 dark:border-white/5 overflow-hidden relative max-[1023px]:hidden portrait-wide:hidden">
                 <div className="relative z-[1] h-full">
                   <AlbumHeader
                     artist={nav.selectedArtist} album={nav.selectedAlbum}
                     onBack={handleBackToAlbums} onOpenPreset={() => setPresetModalOpen(true)}
                     profileCount={profiles.length} generationCount={generations.length} songCount={songCount}
+                    modelSelections={modelSelections} onModelSelectionsChange={handleSelectionsChange}
                   />
                 </div>
               </div>
 
               {/* Middle: tabbed content */}
-              <div className="flex-1 overflow-hidden relative">
+              <div className="flex-1 overflow-hidden relative min-w-0">
                 {/* Cover art backdrop when playing */}
                 {isPlaying && currentPlaybackTrack?.coverUrl && (
                   <>
@@ -708,22 +802,31 @@ export const LyricStudioV2: React.FC = () => {
                     )}
                     {activeTab === 'profiles' && (
                       <ProfilesTab lyricsSetId={nav.selectedAlbum.id} profiles={profiles}
+                        instrumentalOnly={instrumentalOnly}
                         onRefresh={refreshAlbumData} showToast={showToast}
-                        profilingModel={loadSelections().profiling} />
+                        profilingModel={modelSelections.profiling} />
+                    )}
+                    {activeTab === 'write-lyrics' && (
+                      instrumentalOnly ? <p className="p-4 text-sm text-zinc-500">{t('lyric.instrumentalWriteHint', 'Generate instrumental tracks from the sound profile in Written Songs. Freeform lyric writing is unavailable for this album.')}</p>
+                        : <WriteLyricsTab key={nav.selectedAlbum.id} lyricsSetId={nav.selectedAlbum.id}
+                          onRefresh={refreshAlbumData} onViewLyrics={() => handleTabChange('written-songs')} />
                     )}
                     {activeTab === 'written-songs' && (
                       <WrittenSongsTab generations={generations} profiles={profiles}
+                        instrumentalOnly={instrumentalOnly}
                         lyricsSetId={nav.selectedAlbum.id}
                         mm3SourceTracks={mm3SourceTracks}
                         onRefresh={refreshAlbumData} onGenerateAudio={handleGenerateAudio}
                         onSendToCreate={handleSendToCreate}
+                        onRenderAs={(gen) => setRenderAcross({ mode: 'as', gen })}
+                        onRenderFrom={() => setRenderAcross({ mode: 'from' })}
                         onViewRecordings={(genId) => {
                           setRecordingsFilter(genId);
                           setActiveTab('recordings');
                           pushUrl(nav.selectedArtist?.id, nav.selectedAlbum?.id, 'recordings');
                         }}
-                        showToast={showToast} generationModel={loadSelections().generation}
-                        refinementModel={loadSelections().refinement} />
+                        showToast={showToast} generationModel={modelSelections.generation}
+                        refinementModel={modelSelections.refinement} />
                     )}
                     {activeTab === 'recordings' && (
                       <RecordingsTab
@@ -733,6 +836,7 @@ export const LyricStudioV2: React.FC = () => {
                         onClearFilter={() => setRecordingsFilter(null)}
                         onSongCountChange={setSongCount}
                         refreshKey={recordingsRefreshKey}
+                        lyricsSetId={nav.selectedAlbum.id}
                         artistName={nav.selectedArtist?.name}
                         onDeleteComplete={() => setRecordingsRefreshKey(k => k + 1)}
                       />
@@ -757,18 +861,28 @@ export const LyricStudioV2: React.FC = () => {
           showToast={showToast} />
       )}
 
+      {/* Render as / Render from */}
+      {nav.selectedAlbum && (
+        <RenderAcrossModal
+          mode={renderAcross?.mode ?? null}
+          gen={renderAcross?.gen}
+          target={currentTarget}
+          currentLyricsSetId={nav.selectedAlbum.id}
+          onClose={() => setRenderAcross(null)}
+          onRender={(gen, target) => { handleGenerateAudio(gen, target); }}
+          onSendToCreate={(gen, target) => { handleSendToCreate(gen, target); }}
+        />
+      )}
+
       {/* Queue modal */}
       <QueuePanel open={queueOpen} onClose={() => setQueueOpen(false)}
         artists={artists} lyricsSets={allLyricsSets} profiles={allProfiles}
-        profilingModel={loadSelections().profiling} generationModel={loadSelections().generation}
-        refinementModel={loadSelections().refinement} showToast={showToast}
+        profilingModel={modelSelections.profiling} generationModel={modelSelections.generation}
+        refinementModel={modelSelections.refinement} showToast={showToast}
         onFetchComplete={async () => {
-          await loadArtists();
           if (nav.selectedArtist) loadAlbums(nav.selectedArtist.id);
           try {
-            const [lsRes, pRes] = await Promise.all([lireekApi.listLyricsSets(), lireekApi.listProfiles()]);
-            setAllLyricsSets(lsRes.lyrics_sets);
-            setAllProfiles(pRes.profiles);
+            await Promise.all([lireekApi.listLyricsSets(), lireekApi.listProfiles()]);
           } catch {}
         }} />
 

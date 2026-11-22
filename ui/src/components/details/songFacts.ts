@@ -10,8 +10,9 @@
 
 import type { Song } from '../../types';
 import { formatDitModel, formatLmModel } from '../global-bar/modelLabels';
+import { seedText } from '../../utils/seed';
 
-export type Backend = 'ace' | 'minimax-m3' | 'yue2';
+export type Backend = 'ace' | 'minimax-m3' | 'yue2' | 'sa3';
 
 export interface Fact {
   label: string;
@@ -33,6 +34,7 @@ export const BACKEND_LABELS: Record<Backend, string> = {
   'ace': 'ACE-Step 1.5',
   'minimax-m3': 'MiniMax-Music3',
   'yue2': 'YuE2',
+  'sa3': 'Stable Audio 3',
 };
 
 export function songBackend(song: Song): Backend {
@@ -40,6 +42,7 @@ export function songBackend(song: Song): Backend {
   const raw = String(song.backend || gp?.backend || 'ace');
   if (raw === 'minimax-m3' || raw === 'mm3' || raw === 'minimax') return 'minimax-m3';
   if (raw === 'yue2') return 'yue2';
+  if (raw === 'sa3' || raw === 'stable-audio-3') return 'sa3';
   return 'ace';
 }
 
@@ -95,7 +98,9 @@ const STAGE_REASON: Record<string, { text: string; tone?: Fact['tone'] }> = {
 };
 
 function num(value: unknown): string {
-  return value === undefined || value === null || value === '' ? '' : String(value);
+  if (value === undefined || value === null || value === '') return '';
+  // Seeds past 2^53: print the exact integer, not "...570000".
+  return typeof value === 'number' ? seedText(value) : String(value);
 }
 
 /** Push a fact only when it has a value — keeps every builder below flat. */
@@ -203,8 +208,53 @@ function mm3Facts(gp: any): FactGroup[] {
   }
   if (adapter.length) groups.push({ title: 'Adapter', facts: adapter });
 
+  // Cover Studio (code forcing): which plank, and how hard it was held.
+  const cover: Fact[] = [];
+  const plank = gp.mm3PlankPath || gp.mm3CoverPlank;
+  if (plank) {
+    // Cover modes (Cover Studio): Pin forces the plank; the others follow its guide.
+    const MODES: Record<string, string> = { follow: 'Follow source', 'follow-depth': 'Follow source, depth fix',
+      'follow-stream': 'Follow source, stream fix', product: 'Product rule', blend: 'State blend' };
+    add(cover, 'Mode', MODES[String(gp.mm3CoverMode)] ?? 'Pin');
+    add(cover, 'Plank', String(plank).replace(/\.mm3plank$/, '').slice(0, 8), { mono: true, title: String(plank) });
+    if (gp.mm3PlankLaundered !== undefined) {
+      add(cover, 'Laundered', gp.mm3PlankLaundered ? 'Yes' : 'No',
+        gp.mm3PlankLaunderModels ? { title: String(gp.mm3PlankLaunderModels) } : undefined);
+    }
+    if (gp.mm3PlankLaunderSteps !== undefined) add(cover, 'Launder steps', num(gp.mm3PlankLaunderSteps));
+    if (gp.mm3PlankLaunderSeed !== undefined) add(cover, 'Launder seed', String(gp.mm3PlankLaunderSeed));
+    if (gp.mm3PlankLaunderCaption !== undefined) add(cover, 'Source caption', String(gp.mm3PlankLaunderCaption));
+    if (gp.mm3CoverMode) {
+      if (gp.mm3GuideProduct !== undefined) add(cover, 'Weight', num(gp.mm3GuideProduct));
+      else add(cover, 'Strength', num(gp.mm3GuideScale));
+      add(cover, 'Candidates', num(gp.mm3GuideK));
+      const FIX = ['Off', 'Depth', 'Stream 0', 'Both'];
+      if (gp.mm3GuideStateFix !== undefined) add(cover, 'State fix', FIX[Number(gp.mm3GuideStateFix)] ?? String(gp.mm3GuideStateFix));
+      if (gp.mm3BlendAmount !== undefined) add(cover, 'Blend', `${Math.round(Number(gp.mm3BlendAmount) * 100)}%`);
+      if (Number(gp.mm3GuideSeconds) > 0) add(cover, 'Trim', `${num(gp.mm3GuideSeconds)} s`);
+    } else add(cover, 'Forcing', gp.mm3PlankSemanticOnly ? 'Semantic only' : 'Full replay');
+    if (gp.mm3PlankSemanticOnly && !gp.mm3CoverMode) {
+      add(cover, 'Bias', gp.mm3ForceBias === '' || gp.mm3ForceBias === undefined ? 'Hard pin' : num(gp.mm3ForceBias));
+      const p = gp.mm3ForcePattern;
+      if (p) {
+        const rules = [p.prefixSeconds && `prefix ${p.prefixSeconds} s`, p.anchorEvery && `every ${p.anchorEvery} frames`,
+          p.pinnedRanges?.length && p.pinnedRanges.map((r: number[]) => `${r[0]}-${r[1]}`).join(', ')].filter(Boolean);
+        add(cover, 'Pattern', `${rules.join(' + ')}${p.invert ? ' (inverted)' : ''}`);
+      }
+    }
+    if (gp.mm3PlankTrimSeconds && !gp.mm3CoverMode) add(cover, 'Trim', `${num(gp.mm3PlankTrimSeconds)} s`);
+  }
+  // Sound: the source's latents blended into the flow (audio to audio).
+  if (Number(gp.mm3A2aStrength) > 0) {
+    add(cover, 'Sound', num(gp.mm3A2aStrength));
+    if (Number(gp.mm3A2aHold) > 0) add(cover, 'Hold', num(gp.mm3A2aHold));
+    if (Number(gp.mm3A2aSourceSeconds) > 0) add(cover, 'Source trim', `${num(gp.mm3A2aSourceSeconds)} s`);
+  }
+  if (cover.length) groups.push({ title: 'Cover', facts: cover });
+
   const seeds: Fact[] = [];
   add(seeds, 'Seed', num(gp.seed), { mono: true });
+  if (gp.mm3ArSeed !== undefined && gp.mm3ArSeed !== '') add(seeds, 'Planner seed', num(gp.mm3ArSeed), { mono: true });
   if (gp.mm3Takes > 1) {
     add(seeds, 'Take', `${Number(gp.mm3Take) + 1} of ${gp.mm3Takes}`);
     add(seeds, 'Base seed', num(gp.mm3BaseSeed), { mono: true });
@@ -218,10 +268,11 @@ function mm3Facts(gp: any): FactGroup[] {
 function yue2Facts(gp: any): FactGroup[] {
   const y = gp.yue2 || {};
   const req = gp.yue2Request || {};
+  const cot = req.cot ?? gp.yue2Cot;
   const groups: FactGroup[] = [];
 
   const plan: Fact[] = [];
-  if (gp.yue2Cot || req.cot) add(plan, 'Chain of thought', pretty(String(gp.yue2Cot || req.cot)));
+  if (cot) add(plan, 'Chain of thought', pretty(String(cot)));
   if (y.abc_supplied !== undefined) add(plan, 'Score', y.abc_supplied ? 'Supplied (ABC)' : 'Planned by LM');
   const health = y.score_health;
   if (health?.verdict) {
@@ -267,6 +318,20 @@ function yue2Facts(gp: any): FactGroup[] {
     // "plan: skipped" alongside "Score: Supplied (ABC)" is the same fact twice,
     // and the second phrasing reads like a failure. Drop it.
     if (stage === 'plan' && reason === 'skipped' && y.abc_supplied) continue;
+    // An app-planned score (auto re-plan, instrumental move) also reaches the
+    // engine finished, so the engine says "skipped" though a plan did run.
+    if (stage === 'plan' && reason === 'skipped' && y.abc_planned) {
+      add(outcome, 'Plan stage', 'Planned by the app');
+      continue;
+    }
+    // The orchestrator can plan first, then render with that ABC. The render's
+    // skipped result describes only its own job; abc_supplied records whether
+    // the score came from the caller before that separate planning pass.
+    if (stage === 'plan' && reason === 'skipped' && y.abc_supplied === false
+      && req.abc && cot !== 'off') {
+      add(outcome, 'Plan stage', 'Planned by LM');
+      continue;
+    }
     const mapped = STAGE_REASON[String(reason)];
     add(outcome, `${pretty(stage)} stage`, mapped?.text ?? pretty(String(reason)),
       mapped?.tone ? { tone: mapped.tone } : {});
@@ -295,9 +360,15 @@ function yue2Facts(gp: any): FactGroup[] {
   const seeds: Fact[] = [];
   const seed = gp.seed ?? req.seed;
   const noise = y.noise_seed ?? req.noise_seed;
-  add(seeds, 'Seed', num(seed), { mono: true });
+  // baseSeed is what the user typed; seed is what rendered (base + variation
+  // index, or a re-plan seed). Rows before baseSeed existed show only one.
+  const base = gp.baseSeed;
+  add(seeds, 'Seed', num(base ?? seed), { mono: true });
+  if (base !== undefined && seed !== undefined && num(base) !== num(seed)) {
+    add(seeds, 'Rendered seed', num(seed), { mono: true });
+  }
   // Only worth a line when it is actually a second seed.
-  if (noise !== undefined && String(noise) !== String(seed)) {
+  if (noise !== undefined && num(noise) !== num(seed)) {
     add(seeds, 'Noise seed', num(noise), { mono: true });
   }
   if (y.song !== undefined) add(seeds, 'Variation', `${Number(y.song) + 1}.${Number(y.variation) + 1}`);
@@ -307,36 +378,111 @@ function yue2Facts(gp: any): FactGroup[] {
   return groups;
 }
 
+/** Stable Audio 3. gp is the whole global blob, so ditModel, lmModel,
+ *  inferenceSteps and friends are ACE leftovers. Only sa3Request (the wire as
+ *  sent) and sa3 (render stamp) are truth. The solver/scheduler/guidance
+ *  pickers only reach the wire when plugins were enabled; when absent the
+ *  render ran the native sampler, and on rows that predate sa3Request we say
+ *  "Unknown" rather than guess from the ACE keys. */
+function sa3Facts(gp: any): FactGroup[] {
+  const req = gp.sa3Request;
+  const s = gp.sa3 || {};
+  const groups: FactGroup[] = [];
+
+  const models: Fact[] = [];
+  add(models, 'Model', 'Stable Audio 3');
+  const adapters: any[] = Array.isArray(req?.adapters) ? req.adapters : [];
+  for (const a of adapters) {
+    if (!a?.name) continue;
+    add(models, 'Adapter', `${basename(String(a.name))}${a.scale !== undefined && a.scale !== 1 ? ` @ ${a.scale}` : ''}`,
+      { title: String(a.name) });
+  }
+  groups.push({ title: 'Models', facts: models });
+
+  const sampling: Fact[] = [];
+  if (!req) {
+    add(sampling, 'Parameters', 'Unknown (older render)');
+  } else {
+    add(sampling, 'Steps', num(req.steps ?? s.steps));
+    const native = !req.solver && !req.scheduler && !req.guidanceMode;
+    add(sampling, 'Sampler', native ? pretty(String(req.sampler ?? s.sampler ?? 'pingpong')) : 'Plugins');
+    if (req.solver) add(sampling, 'Solver', pretty(String(req.solver)));
+    if (req.scheduler) add(sampling, 'Schedule', pretty(String(req.scheduler)));
+    if (req.guidanceMode) add(sampling, 'Guidance', pretty(String(req.guidanceMode)));
+    if (req.guidanceScale !== undefined) add(sampling, 'CFG scale', num(req.guidanceScale));
+    if (req.postprocessPlugin) add(sampling, 'Decode', pretty(String(req.postprocessPlugin)));
+    if (req.nTokens ?? s.prompt_tokens) add(sampling, 'Prompt tokens', num(req.nTokens ?? s.prompt_tokens), { mono: true });
+  }
+  if (s.sample_rate) add(sampling, 'Sample rate', `${(Number(s.sample_rate) / 1000).toFixed(1)} kHz`);
+  if (sampling.length) groups.push({ title: 'Sampling', facts: sampling });
+
+  const seeds: Fact[] = [];
+  add(seeds, 'Seed', num(req?.seed ?? gp.seed), { mono: true });
+  if (seeds.length) groups.push({ title: 'Reproduction', facts: seeds });
+  return groups;
+}
+
 /** Everything the panel shows under "How it was made", for this song's backend. */
 export function buildFactGroups(song: Song): FactGroup[] {
   const gp = params(song);
   if (!gp) return [];
-  switch (songBackend(song)) {
-    case 'minimax-m3': return mm3Facts(gp);
-    case 'yue2': return yue2Facts(gp);
-    default: return aceFacts(gp);
+  const backend = songBackend(song);
+  const cover = coverFacts(gp, backend);
+  let groups: FactGroup[];
+  switch (backend) {
+    case 'minimax-m3': groups = mm3Facts(gp); break;
+    case 'yue2': groups = yue2Facts(gp); break;
+    case 'sa3': groups = sa3Facts(gp); break;
+    default: groups = aceFacts(gp);
   }
+  return cover.length ? [{ title: 'Cover Studio', facts: cover }, ...groups] : groups;
 }
 
-/** The handful of musical facts shown as chips above the parameters. Only the
- *  backends that actually measure them store them — MM3 and YuE2 write 0 and
- *  '' into bpm/key/time_signature, so those are dropped rather than shown as
- *  "0" and blank. */
-export function buildTrackChips(song: Song): Fact[] {
-  const gp = params(song) || {};
-  const chips: Fact[] = [];
-  add(chips, 'Length', formatDuration(song.duration));
+function coverFacts(gp: any, backend: Backend): Fact[] {
+  const cover = backend === 'yue2' ? gp.yue2Cover : undefined;
+  if (!cover && gp.source !== 'cover-studio') return [];
+  const facts: Fact[] = [];
+  add(facts, 'Workflow', 'Cover Studio');
+  if (gp.artistName) add(facts, 'Covering band', String(gp.artistName));
+  if (gp.sourceArtist) add(facts, 'Source artist', String(gp.sourceArtist));
+  if (cover) {
+    add(facts, 'Source type', cover.sourceKind === 'musicxml' ? 'MusicXML' : 'Audio');
+    if (cover.sourceLabel) add(facts, 'Source', String(cover.sourceLabel));
+    if (cover.sourceId) add(facts, 'Source ID', String(cover.sourceId), { mono: true });
+    if (cover.voices) add(facts, 'Score voices', cover.voices === 'both' ? 'Vocal and accompaniment' : 'Vocal');
+    if (cover.keepChords !== undefined) add(facts, 'Keep chords', cover.keepChords ? 'On' : 'Off');
+    if (cover.tempo !== undefined) add(facts, 'Tempo', typeof cover.tempo === 'number' ? `${cover.tempo} bpm` : pretty(String(cover.tempo)));
+    if (cover.key) add(facts, 'Key', String(cover.key));
+    if (cover.keyShift !== undefined) add(facts, 'Key shift', `${cover.keyShift} semitones`);
+    add(facts, 'Cover CFG', num(cover.cfgScale));
+  } else {
+    if (gp.sourceAudioUrl) add(facts, 'Source ID', String(gp.sourceAudioUrl), { mono: true });
+    add(facts, 'Structure fidelity', num(gp.audioCoverStrength));
+    add(facts, 'Source preservation', num(gp.coverNoiseStrength));
+  }
+  return facts;
+}
 
-  // The song's own columns are the only per-render truth. gp.bpm/keyScale are
-  // the global panel's values, which ACE-Step consumes as inputs and the other
-  // backends ignore entirely — reading them showed a YuE2 track as "138 bpm,
-  // C major" while its own plan said 70 bpm in 2/4.
+/** Saved musical metadata for list rows, tables and details. Request values
+ *  are a fallback only for ACE-Step; other backends may ignore those inputs. */
+export function trackMetadata(song: Song): { bpm: number; keyScale: string; timeSignature: string } {
+  const gp = params(song) || {};
   const ace = songBackend(song) === 'ace';
   const bpm = Number(song.bpm || (ace ? gp.bpm : 0) || 0);
-  if (bpm > 0) add(chips, 'Tempo', `${bpm} bpm`);
-  const key = String(song.key_scale || (ace ? gp.keyScale : '') || '').trim();
-  if (key) add(chips, 'Key', key);
-  const sig = String(song.time_signature || (ace ? gp.timeSignature : '') || '').trim();
-  if (sig) add(chips, 'Time', sig);
+  return {
+    bpm: bpm > 0 ? bpm : 0,
+    keyScale: String(song.key_scale || (ace ? gp.keyScale : '') || '').trim(),
+    timeSignature: String(song.time_signature || (ace ? gp.timeSignature : '') || '').trim(),
+  };
+}
+
+/** Musical facts above the parameters, omitting empty saved fields. */
+export function buildTrackChips(song: Song): Fact[] {
+  const chips: Fact[] = [];
+  add(chips, 'Length', formatDuration(song.duration));
+  const { bpm, keyScale, timeSignature } = trackMetadata(song);
+  if (bpm) add(chips, 'Tempo', `${bpm} bpm`);
+  if (keyScale) add(chips, 'Key', keyScale);
+  if (timeSignature) add(chips, 'Time', timeSignature);
   return chips;
 }

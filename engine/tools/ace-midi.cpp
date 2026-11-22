@@ -26,8 +26,16 @@
 
 #include "audio-io.h"
 #include "backend.h"
+#include "beat-this.h"
 #include "ggml.h"
+#include "midi-abc.h"
+#include "midi-grid.h"
 #include "safetensors.h"
+#include "chordnet/inference.h"
+#include "train/yue2-aitk-sha256.h"
+#include "chordnet/tempo.h"
+#include "yourmt3/inference.h"
+#include "yyjson.h"
 
 // ---------------------------------------------------------------------------
 // Config
@@ -343,9 +351,11 @@ static std::vector<ProbeSlot> g_probe_slots;
 static bool g_probe_armed = false;
 
 // Forward T tokens at cache position n_past; writes K/V into the cache and
-// reads back the LAST position's logits. n_past=0 with T>1 is the prefill;
-// T=1 with n_past>0 is a decode step. Caller advances n_past by T afterwards.
-static void forward_tokens(MidiModel * m, const float * input, int T, int n_past, float * logits_last) {
+// reads back the logits of the last n_out positions ([n_out][card]). n_past=0
+// with T>1 is the prefill; T=1 with n_past>0 is a decode step; T>1 with
+// n_past>0 is a speculative verify block. Caller advances n_past afterwards.
+static void forward_tokens(MidiModel * m, const float * input, int T, int n_past, float * logits_last,
+                           int n_out = 1) {
     const MidiConfig & c = m->cfg;
     const int H = c.num_heads, D = c.head_dim();
     const int n_kv = n_past + T;
@@ -356,6 +366,16 @@ static void forward_tokens(MidiModel * m, const float * input, int T, int n_past
     ggml_tensor * inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.dim, T);
     ggml_set_name(inp, "inp");
     ggml_set_input(inp);
+
+    // A verify block needs a causal mask over a non-empty cache, which
+    // diag_mask_inf gets wrong on CUDA (below). Pass it explicitly instead,
+    // the soft_max_ext path llama.cpp runs every batch through.
+    ggml_tensor * kq_mask = nullptr;
+    if (T > 1 && n_past > 0) {
+        kq_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv, T);
+        ggml_set_name(kq_mask, "kq_mask");
+        ggml_set_input(kq_mask);
+    }
 
     ggml_cgraph * gf = ggml_new_graph_custom(ctx, 8192, false);
 
@@ -412,8 +432,12 @@ static void forward_tokens(MidiModel * m, const float * input, int T, int n_past
         // attends the whole cache, so the mask is a mathematical no-op —
         // skip it: the legacy diag_mask_inf CUDA kernel miscomputes with
         // n_past > 0, which silently corrupted every decode step on GPU.
-        if (T > 1) kq = ggml_diag_mask_inf(ctx, kq, n_past);
-        kq = ggml_soft_max(ctx, kq);
+        if (kq_mask) {
+            kq = ggml_soft_max_ext(ctx, kq, kq_mask, 1.0f, 0.0f);
+        } else {
+            if (T > 1) kq = ggml_diag_mask_inf(ctx, kq, n_past);
+            kq = ggml_soft_max(ctx, kq);
+        }
 
         ggml_tensor * kqv = ggml_mul_mat(ctx, V, kq);                     // [D, T, H]
         ggml_tensor * att = ggml_cont(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3));  // [D, H, T]
@@ -451,11 +475,19 @@ static void forward_tokens(MidiModel * m, const float * input, int T, int n_past
         exit(1);
     }
     ggml_backend_tensor_set(inp, input, 0, (size_t) c.dim * T * 4);
+    if (kq_mask) {
+        // query row t sees cache rows 0..n_past+t
+        std::vector<float> mask((size_t) n_kv * T, 0.0f);
+        for (int t = 0; t < T; t++) {
+            for (int j = n_past + t + 1; j < n_kv; j++) mask[(size_t) t * n_kv + j] = -INFINITY;
+        }
+        ggml_backend_tensor_set(kq_mask, mask.data(), 0, mask.size() * 4);
+    }
     if (ggml_backend_sched_graph_compute(m->sched, gf) != GGML_STATUS_SUCCESS) {
         fprintf(stderr, "[ace-midi] FATAL: graph compute failed\n");
         exit(1);
     }
-    ggml_backend_tensor_get(logits, logits_last, (size_t) (T - 1) * logits->nb[1], (size_t) c.card * 4);
+    ggml_backend_tensor_get(logits, logits_last, (size_t) (T - n_out) * logits->nb[1], (size_t) n_out * c.card * 4);
 
     if (probe) {
         const char * prefix_env = getenv("ACE_MIDI_PROBE");
@@ -599,14 +631,23 @@ static void greedy_argmax_range(const float * logits, int n_valid, int * out) {
     *out = best;
 }
 
-template <typename TokenCb>
-static void decode_chunk(MidiModel * m, const std::vector<float> & prefix,
-                         const std::vector<int> & prompt, int max_gen, TokenCb cb) {
-    const MidiConfig & c = m->cfg;
-    const int n_valid = c.card < 1393 ? c.card : 1393;  // logits[1393:] masked upstream
-    const int T_prefix = (int) (prefix.size() / c.dim);
+static int n_valid_tokens(const MidiConfig & c) { return c.card < 1393 ? c.card : 1393; }  // logits[1393:] masked upstream
 
-    // prefill input: prefix + BOS + prompt tokens, sinusoidal positions from 0
+// Token embeddings with sinusoidal positions pos0.. into out[n][dim]
+static void embed_tokens(MidiModel * m, const int * toks, int n, int pos0, float * out) {
+    const int dim = m->cfg.dim;
+    for (int i = 0; i < n; i++) {
+        memcpy(out + (size_t) i * dim, m->emb_host.data() + (size_t) toks[i] * dim, (size_t) dim * 4);
+    }
+    add_sin_pos(out, n, dim, pos0);
+}
+
+// Prefill [prefix | BOS | prompt] (sinusoidal positions from 0); returns the
+// first greedy token and sets *n_past to the prefill length.
+static int prefill_chunk(MidiModel * m, const std::vector<float> & prefix, const std::vector<int> & prompt,
+                         int * n_past) {
+    const MidiConfig & c = m->cfg;
+    const int T_prefix = (int) (prefix.size() / c.dim);
     int T0 = T_prefix + 1 + (int) prompt.size();
     std::vector<float> input((size_t) T0 * c.dim);
     memcpy(input.data(), prefix.data(), prefix.size() * 4);
@@ -614,17 +655,27 @@ static void decode_chunk(MidiModel * m, const std::vector<float> & prefix,
     for (size_t i = 0; i < prompt.size(); i++) {
         memcpy(input.data() + prefix.size() + (i + 1) * c.dim,
                m->emb_host.data() + (size_t) prompt[i] * c.dim, (size_t) c.dim * 4);
-        cb(prompt[i]);  // teacher-forced tokens flow through the stream
     }
     add_sin_pos(input.data(), T0, c.dim, 0);
 
     std::vector<float> logits(c.card);
     forward_tokens(m, input.data(), T0, 0, logits.data());
-    int n_past = T0;
-
+    *n_past = T0;
     int tok;
-    greedy_argmax_range(logits.data(), n_valid, &tok);
+    greedy_argmax_range(logits.data(), n_valid_tokens(c), &tok);
+    return tok;
+}
 
+template <typename TokenCb>
+static void decode_chunk(MidiModel * m, const std::vector<float> & prefix,
+                         const std::vector<int> & prompt, int max_gen, TokenCb cb) {
+    const MidiConfig & c = m->cfg;
+    const int n_valid = n_valid_tokens(c);
+    for (int t : prompt) cb(t);  // teacher-forced tokens flow through the stream
+
+    int n_past;
+    int tok = prefill_chunk(m, prefix, prompt, &n_past);
+    std::vector<float> logits(c.card);
     std::vector<float> step(c.dim);
     for (int i = (int) prompt.size(); i < max_gen; i++) {
         if (tok == MIDI_EOS_ID) return;
@@ -638,6 +689,90 @@ static void decode_chunk(MidiModel * m, const std::vector<float> & prefix,
         forward_tokens(m, step.data(), 1, n_past, logits.data());
         n_past++;
         greedy_argmax_range(logits.data(), n_valid, &tok);
+    }
+}
+
+// Greedy speculative decoding (upstream MuScriptor PR #95): the draft model
+// proposes up to k tokens one at a time, the target checks them all in one
+// block and keeps them up to the first disagreement plus its own token there.
+// Every emitted token is the target's argmax, so the stream matches
+// decode_chunk up to block-vs-scalar float rounding. Rejected K/V rows need
+// no undo: n_past moves back and the next write overwrites them.
+#define MIDI_MAX_DRAFT_K 4  // upstream: K=8 flipped a target argmax on MPS fp16
+
+struct SpecStats { long proposed = 0, accepted = 0, blocks = 0; };
+
+template <typename TokenCb>
+static void decode_chunk_spec(MidiModel * m, const std::vector<float> & prefix, MidiModel * d,
+                              const std::vector<float> & d_prefix, int k_max, const std::vector<int> & prompt,
+                              int max_gen, SpecStats * st, TokenCb cb) {
+    const MidiConfig & c = m->cfg;
+    const int n_valid = n_valid_tokens(c);
+    for (int t : prompt) cb(t);
+
+    int n_past = 0, d_past = 0;
+    int cur = prefill_chunk(m, prefix, prompt, &n_past);
+    prefill_chunk(d, d_prefix, prompt, &d_past);
+
+    const int limit = max_gen - (int) prompt.size();  // tokens decode_chunk would emit at most
+    int emitted = 0;
+    std::vector<float> d_logits(d->cfg.card), step(d->cfg.dim);
+    std::vector<int>   block;
+    std::vector<float> blk_in, blk_logits;
+
+    while (true) {
+        if (cur == MIDI_EOS_ID) return;
+        cb(cur);
+        if (++emitted >= limit) return;
+
+        int k = k_max;
+        if (k > limit - emitted) k = limit - emitted;
+        if (k > m->max_seq - n_past - 1) k = m->max_seq - n_past - 1;
+        if (k > d->max_seq - d_past - 1) k = d->max_seq - d_past - 1;
+        if (k < 1) {
+            fprintf(stderr, "[ace-midi] WARNING: KV cache full at %d tokens\n", n_past);
+            return;
+        }
+
+        // draft: feed cur, then each proposal, k steps
+        block.assign(1, cur);
+        for (int i = 0; i < k; i++) {
+            embed_tokens(d, &block[i], 1, d_past + i, step.data());
+            forward_tokens(d, step.data(), 1, d_past + i, d_logits.data());
+            int p;
+            greedy_argmax_range(d_logits.data(), n_valid, &p);
+            block.push_back(p);
+        }
+
+        // target: [cur, p1..pk] in one block -> its tokens t0..tk
+        blk_in.resize((size_t) (k + 1) * c.dim);
+        blk_logits.resize((size_t) (k + 1) * c.card);
+        embed_tokens(m, block.data(), k + 1, n_past, blk_in.data());
+        forward_tokens(m, blk_in.data(), k + 1, n_past, blk_logits.data(), k + 1);
+        int a = 0, t_next = 0;
+        for (int i = 0; i <= k; i++) {
+            greedy_argmax_range(blk_logits.data() + (size_t) i * c.card, n_valid, &t_next);
+            if (i == k || t_next != block[i + 1]) break;
+            a++;
+        }
+        st->blocks++;
+        st->proposed += k;
+        st->accepted += a;
+
+        // keep cur + a accepted proposals in both caches
+        n_past += a + 1;
+        if (a == k) {  // draft never saw pk
+            embed_tokens(d, &block[k], 1, d_past + k, step.data());
+            forward_tokens(d, step.data(), 1, d_past + k, d_logits.data());
+        }
+        d_past += a + 1;
+
+        for (int i = 1; i <= a; i++) {
+            if (block[i] == MIDI_EOS_ID) return;
+            cb(block[i]);
+            if (++emitted >= limit) return;
+        }
+        cur = t_next;
     }
 }
 
@@ -952,18 +1087,34 @@ static void sort_midi_events(std::vector<MidiEvent> & evs) {
     });
 }
 
-// Serialize notes to a type-1 SMF (480 tpb, 120 bpm, velocity 100), matching
+// Grid timing for write_midi (upstream notes_to_midi): note times are beats
+// from tick 0, not seconds.
+struct MidiTiming {
+    std::vector<std::pair<int, int>> tempo;          // (tick, microseconds per beat)
+    int                              beats_per_bar = 0;  // 0: no time signature
+    double                           offset_s      = 0;  // where the recording's 0 s plays
+};
+
+// Serialize notes to a type-1 SMF (480 tpb, velocity 100), matching
 // note_event2midi: per-program named tracks, channels 0-8,10-15 by first
-// appearance (overflow shares 15), drums on 9 with +0.01 s synthetic offs.
-static std::vector<uint8_t> write_midi(std::vector<MidiNote> notes) {
+// appearance (overflow shares 15), drums on 9 with synthetic offs.
+// Without timing: seconds at 120 bpm, drum offs +0.01 s, tempo only in the
+// meta track (the byte-exact v0.2 layout --validate-midi checks). With it:
+// beats, the tempo map in every track (MuseScore ignores a note-less
+// conductor track), a time signature, drum offs +1/32 beat.
+static std::vector<uint8_t> write_midi(std::vector<MidiNote> notes, const MidiTiming * tm = nullptr) {
     const int    TPB = 480;
     const int    TEMPO = 500000;
     const int    VEL = 100;
+    const double drum_len = tm ? 1.0 / 32 : 0.01;
+    const std::vector<std::pair<int, int>> tempo = tm ? tm->tempo : std::vector<std::pair<int, int>>{ { 0, TEMPO } };
 
-    validate_notes_fix(notes);
-    notes = trim_overlapping(notes);
+    if (!tm) {  // the grid path cleans the notes in seconds, before converting them
+        validate_notes_fix(notes);
+        notes = trim_overlapping(notes);
+    }
 
-    // note2note_event + drum offsets (writer adds them at time+0.01)
+    // note2note_event + drum offsets (writer adds them at time + drum_len)
     std::vector<MidiEvent> evs;
     for (auto & n : notes) {
         evs.push_back({ n.onset, n.is_drum, n.is_drum ? DRUM_PROGRAM : n.program, 1, n.pitch });
@@ -973,14 +1124,14 @@ static std::vector<uint8_t> write_midi(std::vector<MidiNote> notes) {
     {
         std::vector<MidiEvent> drum_offs;
         for (auto & e : evs) {
-            if (e.is_drum) drum_offs.push_back({ e.time + 0.01, true, DRUM_PROGRAM, 0, e.pitch });
+            if (e.is_drum) drum_offs.push_back({ e.time + drum_len, true, DRUM_PROGRAM, 0, e.pitch });
         }
         for (auto & d : drum_offs) evs.push_back(d);
         sort_midi_events(evs);
     }
 
     // per-program tracks
-    struct Track { std::vector<uint8_t> bytes; int last_tick = 0; int channel = 0; };
+    struct Track { std::vector<uint8_t> bytes; int last_tick = 0; int channel = 0; size_t tempo_i = 0; };
     std::vector<int>   track_order;               // program keys, first appearance
     std::vector<Track> tracks;
     std::vector<int>   avail_channels;
@@ -1030,16 +1181,28 @@ static std::vector<uint8_t> write_midi(std::vector<MidiNote> notes) {
         return t;
     };
 
+    // set_tempo at an absolute tick; on a shared tick it precedes the notes
+    auto put_tempo = [&](std::vector<uint8_t> & b, int & last_tick, std::pair<int, int> tc) {
+        put_varlen(b, (uint32_t) (tc.first - last_tick));
+        last_tick = tc.first;
+        b.push_back(0xff); b.push_back(0x51); b.push_back(0x03);
+        b.push_back((uint8_t) (tc.second >> 16)); b.push_back((uint8_t) (tc.second >> 8)); b.push_back((uint8_t) tc.second);
+    };
+
     for (auto & e : evs) {
         // mido second2tick + round (banker's) — nearbyint matches
-        int tick = (int) nearbyint(e.time * 1e6 / TEMPO * TPB);
+        int tick = (int) nearbyint(tm ? e.time * TPB : e.time * 1e6 / TEMPO * TPB);
         Track & t = track_for(e);
+        while (tm && t.tempo_i < tempo.size() && tempo[t.tempo_i].first <= tick) put_tempo(t.bytes, t.last_tick, tempo[t.tempo_i++]);
         int delta = tick - t.last_tick;
         t.last_tick = tick;
         put_varlen(t.bytes, (uint32_t) (delta < 0 ? 0 : delta));
         t.bytes.push_back((uint8_t) ((e.velocity > 0 ? 0x90 : 0x80) | t.channel));
         t.bytes.push_back((uint8_t) e.pitch);
         t.bytes.push_back((uint8_t) (e.velocity > 0 ? VEL : 0));
+    }
+    for (auto & t : tracks) {
+        while (tm && t.tempo_i < tempo.size()) put_tempo(t.bytes, t.last_tick, tempo[t.tempo_i++]);
     }
 
     // assemble file: meta track (set_tempo) + program tracks, each + end_of_track
@@ -1059,13 +1222,103 @@ static std::vector<uint8_t> write_midi(std::vector<MidiNote> notes) {
     };
     {
         std::vector<uint8_t> meta;
-        put_varlen(meta, 0);
-        meta.push_back(0xff); meta.push_back(0x51); meta.push_back(0x03);
-        meta.push_back((uint8_t) (TEMPO >> 16)); meta.push_back((uint8_t) (TEMPO >> 8)); meta.push_back((uint8_t) TEMPO);
+        if (tm && tm->beats_per_bar > 0) {  // n/4, mido's defaults for the click fields
+            put_varlen(meta, 0);
+            meta.insert(meta.end(), { 0xff, 0x58, 0x04, (uint8_t) tm->beats_per_bar, 0x02, 0x18, 0x08 });
+        }
+        if (tm && tm->offset_s != 0.0) {  // upstream's marker: how far the bars delayed the music
+            char text[64];
+            int  n = snprintf(text, sizeof(text), "muscriptor:bar_offset=%.4f", tm->offset_s);
+            put_varlen(meta, 0);
+            meta.push_back(0xff); meta.push_back(0x06);
+            put_varlen(meta, (uint32_t) n);
+            meta.insert(meta.end(), text, text + n);
+        }
+        int last = 0;
+        for (auto & tc : tempo) put_tempo(meta, last, tc);
         emit_track(meta);
     }
     for (auto & t : tracks) emit_track(t.bytes);
     return out;
+}
+
+// ---------------------------------------------------------------------------
+// Grid-aware export (upstream utils/midi.py notes_to_midi): onset-delay shift,
+// tempo map / bar alignment, optional quantize, gap fill, leading-bar trim.
+// ---------------------------------------------------------------------------
+
+struct GridOut {
+    BeatGrid grid;
+    Timeline timeline;
+    double   offset_s;   // MIDI seconds before the recording's 0 s
+};
+
+// onto a step-beat grid, `strength` of the way; a note that rounds to nothing
+// keeps one step
+static std::vector<MidiNote> quantized_notes(std::vector<MidiNote> notes, double step, double strength) {
+    auto snap = [&](double t) { return nearbyint(t / step) * step; };
+    for (auto & n : notes) {
+        double on = snap(n.onset), off = std::max(snap(n.offset), on + step);
+        n.onset  += strength * (on - n.onset);
+        n.offset += strength * (off - n.offset);
+    }
+    return trim_overlapping(notes);
+}
+
+// per instrument, hold a note to the next onset when the gap is <= max_gap beats
+static void gaps_filled(std::vector<MidiNote> & notes, double max_gap) {
+    const double eps = 1e-6;
+    std::vector<std::vector<double>> onsets(130);  // sorted onsets per program (vocab 0-129)
+    for (auto & n : notes) if (!n.is_drum) onsets[n.program].push_back(n.onset);
+    for (auto & v : onsets) std::sort(v.begin(), v.end());
+    for (auto & n : notes) {
+        if (n.is_drum) continue;
+        const auto & v  = onsets[n.program];
+        auto         it = std::upper_bound(v.begin(), v.end(), n.onset + eps);
+        if (it != v.end() && *it - n.offset > 0 && *it - n.offset <= max_gap + eps) n.offset = *it;
+    }
+}
+
+static std::vector<uint8_t> write_midi_grid(std::vector<MidiNote> notes, const BeatGrid * detected,
+                                            const GridExport & o, GridOut * out) {
+    validate_notes_fix(notes);
+    notes = trim_overlapping(notes);
+    std::vector<double> onsets;
+    for (auto & n : notes) onsets.push_back(n.onset);
+
+    BeatGrid     g     = grid_resolve(detected, o, onsets);
+    const double delay = g.onset_delay;
+    double       earliest = -delay;
+    for (auto & n : notes) {
+        n.onset -= delay;
+        n.offset -= delay;
+        earliest = std::min(earliest, n.onset);
+    }
+    Timeline tl = grid_timeline(g, earliest);
+    for (auto & n : notes) {
+        n.onset  = tl.beats_at(n.onset);
+        n.offset = tl.beats_at(n.offset);
+    }
+    if (o.quantize) {
+        if (g.subdivision) notes = quantized_notes(notes, 1.0 / g.subdivision, o.strength);
+        else fprintf(stderr, "[ace-midi] not quantizing: no beat subdivision to snap the notes to\n");
+    }
+    if (o.fill_gaps > 0) gaps_filled(notes, o.fill_gaps);
+    if (o.trim_leading && !notes.empty()) {
+        const int bar = g.beats_per_bar ? g.beats_per_bar : 1;
+        double first = INFINITY;
+        for (auto & n : notes) first = std::min(first, n.onset);
+        const double empty = std::max(0.0, floor((first + 1e-6) / bar)) * bar;
+        tl.shift(-empty);
+        for (auto & n : notes) { n.onset -= empty; n.offset -= empty; }
+    }
+
+    MidiTiming tm;
+    tm.tempo         = tl.tempo_changes(480);
+    tm.beats_per_bar = g.beats_per_bar;
+    tm.offset_s      = -tl.seconds_at(0.0);
+    if (out) *out = { g, tl, tm.offset_s };
+    return write_midi(notes, &tm);
 }
 
 // ---------------------------------------------------------------------------
@@ -1166,7 +1419,9 @@ static std::string instrument_name(int program) {
 }
 
 // jsonl: stream events + progress to stdout as they decode (demo-site UX)
-static TranscribeResult transcribe_wav(MidiModel * m, const float * wav, int n_samples, bool jsonl) {
+// draft (optional): speculative decoding with draft_k proposals per block
+static TranscribeResult transcribe_wav(MidiModel * m, const float * wav, int n_samples, bool jsonl,
+                                       MidiModel * draft = nullptr, int draft_k = 0) {
     TranscribeResult res;
     OpenNoteTracker  tracker;
 
@@ -1233,16 +1488,26 @@ static TranscribeResult transcribe_wav(MidiModel * m, const float * wav, int n_s
         std::vector<int> prompt;
         if (ci > 0) prompt = tie_section_tokens(tracker.open_keys());
 
-        std::vector<float> prefix = compute_prefix(m, wav + (size_t) ci * MIDI_CHUNK_SAMPLES, c_samples);
+        const float * cwav = wav + (size_t) ci * MIDI_CHUNK_SAMPLES;
+        std::vector<float> prefix = compute_prefix(m, cwav, c_samples);
 
         int64_t t0 = ggml_time_ms();
         int     n_tok = 0;
-        decode_chunk(m, prefix, prompt, MIDI_MAX_GEN, [&](int tok) {
+        auto    on_tok = [&](int tok) {
             n_tok++;
             handle_actions(tracker.feed(tok));
-        });
-        fprintf(stderr, "[ace-midi] chunk %d/%d: %d tokens, %lld ms\n",
-                ci + 1, n_chunks, n_tok, (long long) (ggml_time_ms() - t0));
+        };
+        if (draft) {
+            SpecStats st;
+            decode_chunk_spec(m, prefix, draft, compute_prefix(draft, cwav, c_samples), draft_k, prompt,
+                              MIDI_MAX_GEN, &st, on_tok);
+            fprintf(stderr, "[ace-midi] chunk %d/%d: %d tokens, %lld ms (draft accepted %ld/%ld in %ld blocks)\n",
+                    ci + 1, n_chunks, n_tok, (long long) (ggml_time_ms() - t0), st.accepted, st.proposed, st.blocks);
+        } else {
+            decode_chunk(m, prefix, prompt, MIDI_MAX_GEN, on_tok);
+            fprintf(stderr, "[ace-midi] chunk %d/%d: %d tokens, %lld ms\n",
+                    ci + 1, n_chunks, n_tok, (long long) (ggml_time_ms() - t0));
+        }
 
         if (jsonl) {
             printf("{\"type\":\"progress\",\"completed\":%d,\"total\":%d}\n", ci + 1, n_chunks);
@@ -1446,11 +1711,11 @@ static int run_dump_logits(MidiModel * m, const std::string & vdir, const std::s
     return 0;
 }
 
-// Load WAV/MP3 (any rate, mono/stereo) as mono float32 @ 16 kHz —
-// matches the Python pipeline (channel mean + resample).
-static std::vector<float> load_audio_16k_mono(const std::string & path) {
-    int T = 0, sr = 0;
-    float * planar = audio_read(path.c_str(), &T, &sr);  // [L: T][R: T]
+// Load WAV/MP3 (any rate, mono/stereo) as mono float32 at its own rate
+// (channel mean, as the Python pipeline).
+static std::vector<float> load_audio_mono(const std::string & path, int * sr) {
+    int T = 0;
+    float * planar = audio_read(path.c_str(), &T, sr);  // [L: T][R: T]
     if (!planar || T <= 0) {
         fprintf(stderr, "[ace-midi] cannot read audio: %s\n", path.c_str());
         exit(1);
@@ -1458,9 +1723,14 @@ static std::vector<float> load_audio_16k_mono(const std::string & path) {
     std::vector<float> mono((size_t) T);
     for (int i = 0; i < T; i++) mono[i] = 0.5f * (planar[i] + planar[(size_t) T + i]);
     free(planar);
+    return mono;
+}
+
+static std::vector<float> resample_16k(std::vector<float> mono, int sr) {
+    const size_t n_in = mono.size();
     if (sr != MIDI_SAMPLE_RATE) {
         int n_out = 0;
-        float * r = audio_resample(mono.data(), T, sr, MIDI_SAMPLE_RATE, 1, &n_out);
+        float * r = audio_resample(mono.data(), (int) n_in, sr, MIDI_SAMPLE_RATE, 1, &n_out);
         if (!r || n_out <= 0) {
             fprintf(stderr, "[ace-midi] resample %d -> %d failed\n", sr, MIDI_SAMPLE_RATE);
             exit(1);
@@ -1469,28 +1739,1034 @@ static std::vector<float> load_audio_16k_mono(const std::string & path) {
         free(r);
     }
     fprintf(stderr, "[ace-midi] audio: %.1f s @ %d Hz -> %zu samples @ 16 kHz\n",
-            (double) T / sr, sr, mono.size());
+            (double) n_in / sr, sr, mono.size());
     return mono;
 }
 
-// Transcribe an audio file (WAV/MP3, or raw f32 mono 16 kHz with is_raw)
-static int run_transcribe(MidiModel * m, const std::string & audio_path,
-                          const std::string & out_path, bool jsonl, bool is_raw) {
-    std::vector<float> wav = is_raw ? read_f32_file(audio_path) : load_audio_16k_mono(audio_path);
-    TranscribeResult   res = transcribe_wav(m, wav.data(), (int) wav.size(), jsonl);
-    std::vector<uint8_t> mid = write_midi(res.notes);
-    FILE * f = fopen(out_path.c_str(), "wb");
+static bool write_file(const std::string & path, const void * data, size_t n) {
+    FILE * f = fopen(path.c_str(), "wb");
     if (!f) {
-        fprintf(stderr, "[ace-midi] cannot write %s\n", out_path.c_str());
-        return 1;
+        fprintf(stderr, "[ace-midi] cannot write %s\n", path.c_str());
+        return false;
     }
-    fwrite(mid.data(), 1, mid.size(), f);
+    fwrite(data, 1, n, f);
     fclose(f);
+    return true;
+}
+
+// beats.json: the tracked beats (re-export reruns the grid from them) and the
+// written grid's beats and bar lines in seconds of the audio, for the piano
+// roll. audio_shift_s maps MIDI seconds (from tick 0) back to the audio.
+static bool write_beats_json(const std::string & path, const BeatTrack & tr, double duration, const GridOut & go) {
+    std::string j = "{\"tracked_beats\":[";
+    char        buf[64];
+    auto num = [&](double v, bool comma) { snprintf(buf, sizeof(buf), comma ? ",%.6f" : "%.6f", v); j += buf; };
+    for (size_t i = 0; i < tr.beats.size(); i++) num(tr.beats[i], i > 0);
+    j += "],\"tracked_downbeats\":[";
+    for (size_t i = 0; i < tr.downbeats.size(); i++) num(tr.downbeats[i], i > 0);
+    const BeatGrid & g = go.grid;
+    const double delay = g.onset_delay;
+    snprintf(buf, sizeof(buf), "],\"duration\":%.6f,\"grid\":{", duration);
+    j += buf;
+    snprintf(buf, sizeof(buf), "\"bpm\":%.4f,", g.bpm); j += buf;
+    snprintf(buf, sizeof(buf), "\"beats_per_bar\":%d,", g.beats_per_bar); j += buf;
+    snprintf(buf, sizeof(buf), "\"steady\":%s,", g.steady ? "true" : "false"); j += buf;
+    snprintf(buf, sizeof(buf), "\"onset_delay\":%.6f,", delay); j += buf;
+    snprintf(buf, sizeof(buf), "\"subdivision\":%d,", g.subdivision); j += buf;
+    snprintf(buf, sizeof(buf), "\"offset_s\":%.6f,", go.offset_s); j += buf;
+    snprintf(buf, sizeof(buf), "\"audio_shift_s\":%.6f,", delay - go.offset_s); j += buf;
+    // notes were moved by -delay before the timeline, so audio = seconds_at(p) + delay
+    std::string beats = "\"beats\":[", bars = "\"bars\":[";
+    const int   p0 = (int) ceil(go.timeline.beats_at(-delay)), p1 = (int) floor(go.timeline.beats_at(duration - delay));
+    for (int p = p0; p <= p1; p++) {
+        snprintf(buf, sizeof(buf), "%.4f", go.timeline.seconds_at(p) + delay);
+        beats += (p > p0 ? "," : "") + std::string(buf);
+        if (g.beats_per_bar && grid_pymod(p, g.beats_per_bar) == 0) bars += (bars.back() == '[' ? "" : ",") + std::string(buf);
+    }
+    j += beats + "]," + bars + "]}}\n";
+    return write_file(path, j.data(), j.size());
+}
+
+static bool run_beats(const std::string & model_dir, const std::vector<float> & mono, int sr, BeatTrack * tr) {
+    BeatThis bt;
+    if (!bt_load(&bt, model_dir + "/model.safetensors")) {
+        fprintf(stderr, "[ace-midi] cannot load the beat model from %s\n", model_dir.c_str());
+        return false;
+    }
+    int64_t t0 = ggml_time_ms();
+    *tr = bt_track(&bt, mono.data(), (int) mono.size(), sr);
+    bt_free(&bt);
+    fprintf(stderr, "[ace-midi] beats: %zu beats, %zu downbeats (%lld ms)\n", tr->beats.size(), tr->downbeats.size(),
+            (long long) (ggml_time_ms() - t0));
+    return true;
+}
+
+struct AbcOpts {
+    std::string out;               // YuE2 ABC lead sheet path; empty = none
+    int         ins_program = -1;  // the Ins voice's instrument; -1 = busiest melodic one
+    bool        melody_only = false;
+    int                           vocal_program = ABC_VOICE_PROGRAM;  // the Vocal voice's program
+    const std::vector<AbcChord> * chords        = nullptr;            // chord segments in place of the estimate
+};
+
+// The transcription as a YuE2 lead sheet on the same grid as the MIDI (midi-abc.h)
+static void write_abc(const std::vector<MidiNote> & notes, const GridOut & go, double duration, const AbcOpts & ao) {
+    std::vector<AbcNote> an;
+    for (auto & n : notes) an.push_back({ n.onset, n.offset, n.pitch, n.program, n.is_drum });
+    AbcResult r = midi_to_yue2_abc(an, go.grid, duration, ao.ins_program, ao.melody_only, ao.vocal_program, ao.chords);
+    if (r.ok) write_file(ao.out, r.abc.data(), r.abc.size());
+    fprintf(stderr, "[ace-midi] abc: %s (vocal %d notes, ins %s %d notes, key %s, %d chords%s%s)\n",
+            r.ok ? "ok" : r.error.c_str(), r.vocal_notes, r.ins_program < 0 ? "none" : instrument_name(r.ins_program).c_str(), r.ins_notes,
+            r.key.c_str(), r.chords, r.repaired.empty() ? "" : ", repaired: ", r.repaired.c_str());
+    std::string err;
+    for (char c : r.error) err += (c == '"' || c == '\\') ? std::string("\\") + c : (c == '\n' ? std::string(" ") : std::string(1, c));
+    printf("{\"type\":\"abc\",\"ok\":%s,\"vocal_notes\":%d,\"ins_notes\":%d,\"ins\":\"%s\",\"key\":\"%s\",\"chords\":%d,\"error\":\"%s\"}\n",
+           r.ok ? "true" : "false", r.vocal_notes, r.ins_notes, r.ins_program < 0 ? "none" : instrument_name(r.ins_program).c_str(), r.key.c_str(),
+           r.chords, err.c_str());
+    fflush(stdout);
+}
+
+// Notes -> MIDI on the detected grid, plus beats.json (and the ABC lead
+// sheet). A failed detection writes the placeholder grid (120 BPM, no
+// meter), as upstream's best-effort.
+static std::vector<uint8_t> grid_midi(const std::vector<MidiNote> & notes, const BeatTrack & tr, double duration,
+                                      const GridExport & opts, const std::string & beats_out,
+                                      const AbcOpts & ao = {}) {
+    BeatGrid g;
+    bool     ok = grid_detect(tr.beats, tr.downbeats, &g);
+    if (!ok) fprintf(stderr, "[ace-midi] only %zu beats detected, need %d; writing 120 BPM\n", tr.beats.size(), GRID_MIN_BEATS);
+    GridOut go;
+    std::vector<uint8_t> mid = write_midi_grid(notes, ok ? &g : nullptr, opts, &go);
+    if (!beats_out.empty()) write_beats_json(beats_out, tr, duration, go);
+    if (!ao.out.empty()) write_abc(notes, go, duration, ao);
+    return mid;
+}
+
+// Transcribe an audio file (WAV/MP3, or raw f32 mono 16 kHz with is_raw).
+// With a beat model the MIDI gets tempo, meter and bar lines.
+static int run_transcribe(MidiModel * m, const std::string & audio_path, const std::string & out_path, bool jsonl,
+                          bool is_raw, const std::string & beat_model, const GridExport & opts,
+                          const std::string & beats_out, const AbcOpts & ao, MidiModel * draft, int draft_k) {
+    std::vector<float> wav;
+    BeatTrack          tr;
+    if (is_raw) {
+        wav = read_f32_file(audio_path);
+        if (!beat_model.empty() && !run_beats(beat_model, wav, MIDI_SAMPLE_RATE, &tr)) return 1;
+    } else {
+        int                sr   = 0;
+        std::vector<float> mono = load_audio_mono(audio_path, &sr);
+        if (!beat_model.empty() && !run_beats(beat_model, mono, sr, &tr)) return 1;
+        wav = resample_16k(std::move(mono), sr);
+    }
+    TranscribeResult     res = transcribe_wav(m, wav.data(), (int) wav.size(), jsonl, draft, draft_k);
+    std::vector<uint8_t> mid = beat_model.empty()
+        ? write_midi(res.notes)
+        : grid_midi(res.notes, tr, (double) wav.size() / MIDI_SAMPLE_RATE, opts, beats_out, ao);
+    if (!write_file(out_path, mid.data(), mid.size())) return 1;
     if (jsonl) {
         printf("{\"type\":\"done\",\"notes\":%zu,\"midi_bytes\":%zu}\n", res.notes.size(), mid.size());
         fflush(stdout);
     }
     fprintf(stderr, "[ace-midi] wrote %s (%zu notes, %zu bytes)\n", out_path.c_str(), res.notes.size(), mid.size());
+    return 0;
+}
+
+// The numbers in a JSON array `"key":[...]` (our own beats.json only)
+static std::vector<double> json_numbers(const std::string & j, const char * key) {
+    std::vector<double> v;
+    size_t p = j.find(std::string("\"") + key + "\":[");
+    if (p == std::string::npos) return v;
+    const char * s = j.c_str() + p + strlen(key) + 4;
+    while (*s && *s != ']') {
+        char * end;
+        double x = strtod(s, &end);
+        if (end == s) { s++; continue; }
+        v.push_back(x);
+        s = end;
+    }
+    return v;
+}
+
+static std::string read_text(const std::string & path) {
+    FILE * f = fopen(path.c_str(), "rb");
+    if (!f) return "";
+    std::string s;
+    char        buf[65536];
+    size_t      n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) s.append(buf, n);
+    fclose(f);
+    return s;
+}
+
+// Re-export: the streamed note events (--jsonl output) + beats.json -> MIDI
+// with new export options. No transcription model needed.
+static int run_export(const std::string & events_path, const std::string & beats_in, const std::string & out_path,
+                      const GridExport & opts, const std::string & beats_out, const AbcOpts & ao) {
+    std::string ev = read_text(events_path), bj = read_text(beats_in);
+    if (ev.empty() || bj.empty()) {
+        fprintf(stderr, "[ace-midi] cannot read %s or %s\n", events_path.c_str(), beats_in.c_str());
+        return 1;
+    }
+    auto field = [](const std::string & line, const char * key, std::string * str) -> double {
+        size_t p = line.find(std::string("\"") + key + "\":");
+        if (p == std::string::npos) return -1;
+        const char * s = line.c_str() + p + strlen(key) + 3;
+        if (str) {
+            const char * q = strchr(s + 1, '"');
+            *str = q ? std::string(s + 1, q) : "";
+            return 0;
+        }
+        return atof(s);
+    };
+    auto program_for = [](const std::string & name, bool * drum) {
+        *drum = name == "drums";
+        if (*drum) return DRUM_PROGRAM;
+        for (int p = 0; p < DRUM_PROGRAM; p++) {
+            const char * n = instrument_for_program(p);
+            if (n && name == n) return p;
+        }
+        return name.rfind("program_", 0) == 0 ? atoi(name.c_str() + 8) : 0;
+    };
+
+    // pair note_start / note_end by index, as transcribe_wav assembles notes
+    std::vector<MidiNote> notes;
+    std::vector<std::pair<int, MidiNote>> open;
+    size_t pos = 0;
+    while (pos < ev.size()) {
+        size_t      nl   = ev.find('\n', pos);
+        std::string line = ev.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos              = nl == std::string::npos ? ev.size() : nl + 1;
+        std::string type, inst;
+        field(line, "type", &type);
+        const int index = (int) field(line, "index", nullptr);
+        if (type == "note_start") {
+            field(line, "instrument", &inst);
+            MidiNote n;
+            n.program = program_for(inst, &n.is_drum);
+            n.pitch   = (int) field(line, "pitch", nullptr);
+            n.onset = n.offset = field(line, "time", nullptr);
+            open.push_back({ index, n });
+        } else if (type == "note_end") {
+            for (size_t i = 0; i < open.size(); i++) {
+                if (open[i].first != index) continue;
+                open[i].second.offset = field(line, "time", nullptr);
+                notes.push_back(open[i].second);
+                open.erase(open.begin() + (long) i);
+                break;
+            }
+        }
+    }
+    BeatTrack tr;
+    tr.beats     = json_numbers(bj, "tracked_beats");
+    tr.downbeats = json_numbers(bj, "tracked_downbeats");
+    const size_t dp       = bj.find("\"duration\":");
+    const double duration = dp == std::string::npos ? 0.0 : atof(bj.c_str() + dp + 11);
+
+    std::vector<uint8_t> mid = grid_midi(notes, tr, duration, opts, beats_out, ao);
+    if (!write_file(out_path, mid.data(), mid.size())) return 1;
+    fprintf(stderr, "[ace-midi] exported %s (%zu notes, %zu bytes)\n", out_path.c_str(), notes.size(), mid.size());
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// ChordNet chords (lead-sheet source): --chords and --validate-chords.
+// CPU only; needs no MuScriptor model. Engine code: src/chordnet/.
+// ---------------------------------------------------------------------------
+
+static int chord_threads() { return backend_cpu_n_threads(); }  // GGML_N_THREADS overrides
+
+static bool chord_load(const std::string & model, const std::string & vocab, chordnet::Weights & w,
+                       std::vector<chordnet::Template> & tpl) {
+    if (model.empty() || vocab.empty()) {
+        fprintf(stderr, "[ace-midi] chord modes need --chord-model <gguf> and --chord-vocab <tsv>\n");
+        return false;
+    }
+    return chordnet::load_weights(w, model) && chordnet::load_templates(vocab, tpl);
+}
+
+// Segments in seconds, no beat rounding: [[label, onset, offset], ...]
+static int run_chords(const std::string & model, const std::string & vocab, const std::string & audio,
+                      const std::string & out_path) {
+    chordnet::Weights               w;
+    std::vector<chordnet::Template> tpl;
+    if (!chord_load(model, vocab, w, tpl)) return 1;
+    int                sr   = 0;
+    std::vector<float> mono = load_audio_mono(audio, &sr);
+    chordnet::Result   r;
+    const int threads = chord_threads();
+    chordnet::transcribe(w, tpl, mono, sr, threads, r);
+    chordnet::free_weights(w);
+    char buf[512];
+    snprintf(buf, sizeof buf, "{\"tuning\": %.17g, \"frames\": %d, \"segments\": [", r.tuning, r.T);
+    std::string j = buf;
+    for (size_t i = 0; i < r.segs.size(); i++) {
+        snprintf(buf, sizeof buf, "%s[\"%s\", %.17g, %.17g]", i ? ", " : "", r.segs[i].label.c_str(), r.segs[i].onset,
+                 r.segs[i].offset);
+        j += buf;
+    }
+    j += "]}\n";
+    if (!write_file(out_path, j.data(), j.size())) return 1;
+    fprintf(stderr, "[ace-midi] chords: %zu segments, %.1f s audio, %d threads: features %.0f ms, model %.0f ms, decode %.0f ms\n",
+            r.segs.size(), (double) mono.size() / sr, threads, r.ms_features, r.ms_model, r.ms_decode);
+    return 0;
+}
+
+// max |a - b|; a size mismatch or any non-finite value fails (INFINITY)
+static double parity_err(const std::vector<float> & a, const std::vector<float> & b) {
+    if (a.size() != b.size()) return INFINITY;
+    double m = 0.0;
+    for (size_t i = 0; i < a.size(); i++) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return INFINITY;
+        m = std::max(m, std::fabs((double) a[i] - (double) b[i]));
+    }
+    return m;
+}
+
+static int g_parity_fail = 0;
+
+// One PARITY row: chained from the source audio, fed from the stage's captured input.
+static void parity_row(const std::string & cap, const std::string & point, double chained, double fed, double gate,
+                       const char * unit = "") {
+    const bool ok = chained < gate && (std::isnan(fed) || fed < gate);
+    if (!ok) g_parity_fail++;
+    char f[32];
+    if (std::isnan(fed)) snprintf(f, sizeof f, "-");
+    else snprintf(f, sizeof f, "%.3g%s", fed, unit);
+    printf("PARITY %-16s %-20s chained=%.3g%s fed=%s gate<%g%s %s\n", cap.c_str(), point.c_str(), chained, unit, f, gate,
+           unit, ok ? "PASS" : "FAIL");
+}
+
+static std::vector<std::string> json_strings(yyjson_val * arr) {
+    std::vector<std::string> out;
+    size_t       i, n;
+    yyjson_val * v;
+    yyjson_arr_foreach(arr, i, n, v) out.push_back(yyjson_get_str(v) ? yyjson_get_str(v) : "");
+    return out;
+}
+
+// Frames whose label differs; the first one's Viterbi score margin (this
+// port's label minus the reference label, in this port's scores) to *detail.
+static double label_miss(const std::vector<std::string> & mine, const std::vector<std::string> & ref,
+                         const chordnet::Decoded & d, std::string * detail) {
+    if (mine.size() != ref.size()) return INFINITY;
+    int miss = 0;
+    for (size_t t = 0; t < mine.size(); t++) {
+        if (mine[t] == ref[t]) continue;
+        if (!miss++) {
+            const size_t C = d.names.size();
+            size_t       a = 0, b = 0;
+            for (size_t k = 0; k < C; k++) {
+                if (d.names[k] == mine[t]) a = k;
+                if (d.names[k] == ref[t]) b = k;
+            }
+            char buf[256];
+            snprintf(buf, sizeof buf, "first miss frame %zu: %s over %s, score margin %.6g", t, mine[t].c_str(),
+                     ref[t].c_str(), (double) d.score[t * C + a] - d.score[t * C + b]);
+            *detail = buf;
+        }
+    }
+    return miss;
+}
+
+// Labels must match one for one (else INFINITY); then the max onset/offset error in seconds.
+static double segment_err(const std::vector<chordnet::Segment> & a, yyjson_val * ref) {
+    if (yyjson_arr_size(ref) != a.size()) return INFINITY;
+    double m = 0.0;
+    for (size_t i = 0; i < a.size(); i++) {
+        yyjson_val * s   = yyjson_arr_get(ref, i);
+        const char * lab = yyjson_get_str(yyjson_arr_get(s, 0));
+        if (!lab || a[i].label != lab) return INFINITY;
+        m = std::max({ m, std::fabs(a[i].onset - yyjson_get_num(yyjson_arr_get(s, 1))),
+                       std::fabs(a[i].offset - yyjson_get_num(yyjson_arr_get(s, 2))) });
+    }
+    return m;
+}
+
+static int run_validate_chords(const std::string & model, const std::string & vocab, std::string dir) {
+    using namespace chordnet;
+    while (!dir.empty() && (dir.back() == '/' || dir.back() == '\\')) dir.pop_back();
+    const std::string     cap = dir.substr(dir.find_last_of("/\\") + 1);
+    Weights               w;
+    std::vector<Template> tpl;
+    if (!chord_load(model, vocab, w, tpl)) return 1;
+    const int threads = chord_threads();
+
+    yyjson_doc * man = yyjson_read_file((dir + "/manifest.json").c_str(), 0, nullptr, nullptr);
+    yyjson_doc * run = yyjson_read_file((dir + "/run.json").c_str(), 0, nullptr, nullptr);
+    yyjson_doc * lab = yyjson_read_file((dir + "/chord-frame-labels.json").c_str(), 0, nullptr, nullptr);
+    yyjson_doc * seg = yyjson_read_file((dir + "/chords-seconds.json").c_str(), 0, nullptr, nullptr);
+    yyjson_val * tun = man ? yyjson_obj_get(yyjson_doc_get_root(man), "tuning_bins") : nullptr;
+    std::string  audio;
+    if (run) {
+        yyjson_val * cmd = yyjson_obj_get(yyjson_doc_get_root(run), "command");
+        for (size_t i = 0; i + 1 < yyjson_arr_size(cmd); i++) {
+            const char * a = yyjson_get_str(yyjson_arr_get(cmd, i));
+            const char * b = yyjson_get_str(yyjson_arr_get(cmd, i + 1));
+            if (a && b && !strcmp(a, "--audio")) audio = b;
+        }
+    }
+    auto done = [&]() {
+        yyjson_doc_free(man);
+        yyjson_doc_free(run);
+        yyjson_doc_free(lab);
+        yyjson_doc_free(seg);
+        free_weights(w);
+    };
+    // A capture without chord tensors is skipped only when its manifest records
+    // the upstream rejection that stopped it; anything else missing fails.
+    yyjson_doc * tns = yyjson_read_file((dir + "/tensors.json").c_str(), 0, nullptr, nullptr);
+    bool has_chord = false;
+    if (tns) {
+        size_t       i, n;
+        yyjson_val * k, * v;
+        yyjson_obj_foreach(yyjson_doc_get_root(tns), i, n, k, v) has_chord |= !strncmp(yyjson_get_str(k), "chord.", 6);
+        yyjson_doc_free(tns);
+    }
+    yyjson_val * mroot  = man ? yyjson_doc_get_root(man) : nullptr;
+    const char * status = yyjson_get_str(yyjson_obj_get(mroot, "status"));
+    yyjson_val * skips  = yyjson_obj_get(mroot, "skips");
+    if (man && tns && !has_chord && status && !strcmp(status, "captured-with-upstream-rejection") && yyjson_arr_size(skips) > 0) {
+        printf("PARITY %-16s upstream rejected it before ChordNet (%s): skipped\n", cap.c_str(),
+               yyjson_get_str(yyjson_arr_get(skips, 0)) ? yyjson_get_str(yyjson_arr_get(skips, 0)) : "?");
+        done();
+        return 0;
+    }
+    std::string missing;
+    if (!man) missing += " manifest.json";
+    if (!tns) missing += " tensors.json";
+    if (!has_chord) missing += " chord.* tensors";
+    if (!tun || !yyjson_is_num(tun)) missing += " tuning_bins";
+    if (!lab) missing += " chord-frame-labels.json";
+    if (!seg) missing += " chords-seconds.json";
+    if (audio.empty()) missing += " run.json --audio";
+    if (!missing.empty()) {
+        printf("PARITY %-16s FAIL: capture incomplete or unreadable:%s\n", cap.c_str(), missing.c_str());
+        done();
+        return 1;
+    }
+    const double ref_tuning = yyjson_get_num(tun);
+    auto         rd = [&](const std::string & name) { return read_f32_file(dir + "/chord." + name + ".f32"); };
+    const double NaN = std::nan("");
+    const double G   = 1e-3;
+
+    // chained: the source audio through every stage
+    int                sr   = 0;
+    std::vector<float> mono = load_audio_mono(audio, &sr);
+    Result             c;
+    transcribe(w, tpl, mono, sr, threads, c);
+
+    const std::vector<float> wav = rd("waveform-22050"), hyb = rd("hybrid-cqt"), mag = rd("cqt-magnitude");
+    const std::vector<float> x0  = rd("fold0.crop-18-270");
+    parity_row(cap, "waveform-22050", parity_err(c.wav, wav), NaN, G);
+    parity_row(cap, "tuning", std::fabs(c.tuning - ref_tuning), std::fabs(estimate_tuning(wav) - ref_tuning), G);
+    int                      Tf      = 0;
+    const std::vector<float> hyb_fed = hybrid_cqt(wav, ref_tuning, &Tf);
+    parity_row(cap, "hybrid-cqt", parity_err(c.mag, hyb), parity_err(hyb_fed, hyb), G);
+    std::vector<float> mag_fed(hyb.size());
+    for (size_t i = 0; i < hyb.size(); i++) mag_fed[i] = std::fabs(hyb[i]);
+    parity_row(cap, "cqt-magnitude", parity_err(c.mag, mag), parity_err(mag_fed, mag), G);
+    const int T = (int) (mag.size() / NBINS);
+    parity_row(cap, "crop-18-270", parity_err(c.x, x0), parity_err(crop(mag, T), x0), G);
+
+    ggml_backend_t be = cpu_backend(threads);
+    for (int k = 0; k < NFOLD; k++) {
+        const std::string        f = "fold" + std::to_string(k);
+        const std::vector<float> x = rd(f + ".crop-18-270"), cnn = rd(f + ".cnn"), lstm = rd(f + ".lstm");
+        FoldOut                  fed, tmp;
+        std::vector<float>       proj[2];
+        run_graph(be, w.fold[k], x.data(), T, false, fed, proj);
+        parity_row(cap, f + ".cnn", parity_err(c.fold[k].cnn, cnn), parity_err(fed.cnn, cnn), G);
+        run_graph(be, w.fold[k], cnn.data(), T, true, tmp, proj);
+        run_lstm(w.fold[k], proj, T, fed.lstm);
+        parity_row(cap, f + ".lstm", parity_err(c.fold[k].lstm, lstm), parity_err(fed.lstm, lstm), G);
+        run_heads(w.fold[k], lstm, T, fed);
+        for (int h = 0; h < NHEAD; h++) {
+            const std::string p = f + ".head" + std::to_string(h);
+            const std::vector<float> ref = rd(p);
+            parity_row(cap, p, parity_err(c.fold[k].head[h], ref), parity_err(fed.head[h], ref), G);
+        }
+    }
+    ggml_backend_free(be);
+
+    FoldOut ref_heads[NFOLD];
+    for (int k = 0; k < NFOLD; k++)
+        for (int h = 0; h < NHEAD; h++) ref_heads[k].head[h] = rd("fold" + std::to_string(k) + ".head" + std::to_string(h));
+    std::vector<float> mean_fed[NHEAD], mean_ref[NHEAD];
+    fold_mean(ref_heads, T, mean_fed);
+    for (int h = 0; h < NHEAD; h++) {
+        mean_ref[h] = rd("mean.head" + std::to_string(h));
+        parity_row(cap, "mean.head" + std::to_string(h), parity_err(c.mean[h], mean_ref[h]), parity_err(mean_fed[h], mean_ref[h]), G);
+    }
+
+    const std::vector<std::string> ref_labels = json_strings(yyjson_doc_get_root(lab));
+    const Decoded                  dfed       = viterbi(tpl, mean_ref, T);
+    std::string                    dc, df;
+    const double                   mc = label_miss(frame_labels(c.dec), ref_labels, c.dec, &dc);
+    const double                   mf = label_miss(frame_labels(dfed), ref_labels, dfed, &df);
+    parity_row(cap, "viterbi-labels", mc, mf, 0.5, " frames");
+    if (!dc.empty()) printf("       chained %s\n", dc.c_str());
+    if (!df.empty()) printf("       fed %s\n", df.c_str());
+    yyjson_val * sref = yyjson_doc_get_root(seg);
+    parity_row(cap, "segments", segment_err(c.segs, sref), segment_err(segments(ref_labels), sref), 1e-6, " s");
+    printf("TIMING %-16s %.2f s audio, %d threads: features %.0f ms, model %.0f ms, decode %.0f ms\n", cap.c_str(),
+           (double) mono.size() / sr, threads, c.ms_features, c.ms_model, c.ms_decode);
+    done();
+    printf("chord parity %s: %d failing row(s)\n", g_parity_fail ? "FAIL" : "PASS", g_parity_fail);
+    return g_parity_fail ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// YourMT3+ front half (lead-sheet source): --validate-yourmt3 and
+// --yourmt3-encode. Audio to encoder states only; the decoder comes in a
+// later stage. Backend from --device (auto = best). Engine code: src/yourmt3/.
+// ---------------------------------------------------------------------------
+
+static double span_err(const float * a, const float * b, size_t n) {
+    double m = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return INFINITY;
+        m = std::max(m, std::fabs((double) a[i] - (double) b[i]));
+    }
+    return m;
+}
+
+static void yourmt3_timing(const char * label, const yourmt3::FrontHalf & f, double seconds, const char * be) {
+    printf("TIMING %-16s %.2f s audio, %d segments, %s: resample %.0f ms, spectrogram %.0f ms, pre-encoder %.0f ms, "
+           "encoder %.0f ms\n",
+           label, seconds, f.n_seg, be, f.ms_resample, f.ms_spec, f.ms_pre, f.ms_enc);
+}
+
+// Audio through the encoder; prints placement and stage times, writes nothing.
+static int run_yourmt3_encode(const std::string & model, const std::string & audio) {
+    const double t0 = yourmt3::now_ms();
+    yourmt3::Encoder e;
+    if (!yourmt3::encoder_init(e, model)) return 1;
+    const double t_load = yourmt3::now_ms() - t0;
+    int                sr   = 0;
+    std::vector<float> mono = load_audio_mono(audio, &sr);
+    const double       t1   = yourmt3::now_ms();
+    yourmt3::FrontHalf f;
+    yourmt3::front_half(e, mono, sr, f, false);
+    printf("TIMING load %.0f ms (GGUF read, upload, backend init); front half %.0f ms\n", t_load, yourmt3::now_ms() - t1);
+    yourmt3_timing("encode", f, (double) mono.size() / sr, ggml_backend_name(e.bp.backend));
+    yourmt3::encoder_free(e);
+    return 0;
+}
+
+// One capture file, checked against tensors.json (byte count and sha256).
+static std::vector<float> capture_tensor(const std::string & dir, yyjson_val * tensors, const std::string & key,
+                                         std::string * missing) {
+    yyjson_val * t     = yyjson_obj_get(tensors, key.c_str());
+    const char * file  = yyjson_get_str(yyjson_obj_get(t, "file"));
+    const char * sha   = yyjson_get_str(yyjson_obj_get(t, "sha256"));
+    const size_t bytes = (size_t) yyjson_get_uint(yyjson_obj_get(t, "bytes"));
+    std::vector<float> v;
+    if (!file || !sha || !bytes || bytes % 4) {
+        *missing += " " + key + " (tensors.json entry)";
+        return v;
+    }
+    FILE * fp = fopen((dir + "/" + file).c_str(), "rb");
+    if (fp) {
+        v.resize(bytes / 4);
+        const size_t got = fread(v.data(), 1, bytes, fp);
+        const bool   eof = fgetc(fp) == EOF;
+        fclose(fp);
+        if (got != bytes || !eof || yue2_aitk::sha256::bytes(v.data(), bytes).hex() != sha) {
+            *missing += std::string(" ") + file + " (size or sha256 differs)";
+            v.clear();
+        }
+    } else {
+        *missing += std::string(" ") + file;
+    }
+    return v;
+}
+
+// Notes as the capture writes them (asdict(Note)); false if unreadable.
+static bool read_capture_notes(const std::string & path, std::vector<yourmt3::Note> & out) {
+    yyjson_doc * doc = yyjson_read_file(path.c_str(), 0, nullptr, nullptr);
+    yyjson_val * arr = doc ? yyjson_doc_get_root(doc) : nullptr;
+    out.clear();
+    bool ok = yyjson_is_arr(arr);
+    size_t       i, n;
+    yyjson_val * v;
+    if (ok) yyjson_arr_foreach(arr, i, n, v) {
+        yyjson_val * f[6] = { yyjson_obj_get(v, "is_drum"), yyjson_obj_get(v, "program"), yyjson_obj_get(v, "onset"),
+                              yyjson_obj_get(v, "offset"), yyjson_obj_get(v, "pitch"), yyjson_obj_get(v, "velocity") };
+        if (!yyjson_is_bool(f[0]) || !yyjson_is_int(f[1]) || !yyjson_is_num(f[2]) || !yyjson_is_num(f[3]) ||
+            !yyjson_is_int(f[4]) || !yyjson_is_int(f[5])) { ok = false; break; }
+        out.push_back({ yyjson_get_bool(f[0]), (int) yyjson_get_int(f[1]), yyjson_get_num(f[2]), yyjson_get_num(f[3]),
+                        (int) yyjson_get_int(f[4]), (int) yyjson_get_int(f[5]) });
+    }
+    yyjson_doc_free(doc);
+    return ok;
+}
+
+static std::string note_text(const yourmt3::Note & n) {
+    char b[128];
+    snprintf(b, sizeof b, "%s prg %d pitch %d %.6f-%.6f", n.is_drum ? "drum" : "note", n.program, n.pitch, n.onset, n.offset);
+    return b;
+}
+
+// Notes as a multiset: discrete fields exact, times within 1e-6 s. Returns the
+// notes on one side only, plus one if the matched lists come in another order;
+// *max_t is the largest time error over the matched notes.
+static int notes_mismatch(const std::vector<yourmt3::Note> & a, const std::vector<yourmt3::Note> & r, double * max_t,
+                          std::string * detail) {
+    auto same = [](const yourmt3::Note & x, const yourmt3::Note & y) {
+        return x.is_drum == y.is_drum && x.program == y.program && x.pitch == y.pitch && x.velocity == y.velocity &&
+               std::fabs(x.onset - y.onset) < 1e-6 && std::fabs(x.offset - y.offset) < 1e-6;
+    };
+    std::vector<int> match(a.size(), -1);
+    std::vector<bool> used(r.size(), false);
+    int bad = 0;
+    *max_t  = 0;
+    std::string only_a, only_r;
+    for (size_t i = 0; i < a.size(); i++) {
+        size_t j = 0;
+        while (j < r.size() && (used[j] || !same(a[i], r[j]))) j++;
+        if (j < r.size()) {
+            used[j]  = true;
+            match[i] = (int) j;
+            *max_t   = std::max({ *max_t, std::fabs(a[i].onset - r[j].onset), std::fabs(a[i].offset - r[j].offset) });
+        } else {
+            bad++;
+            only_a += "\n      + " + note_text(a[i]);
+        }
+    }
+    for (size_t j = 0; j < r.size(); j++)
+        if (!used[j]) { bad++; only_r += "\n      - " + note_text(r[j]); }
+    int last = -1;
+    bool ordered = true;
+    for (int m : match)
+        if (m >= 0) { ordered &= m > last; last = m; }
+    if (!ordered) { bad++; only_a += "\n      matched notes in another order"; }
+    if (detail) *detail = only_a + only_r;
+    return bad;
+}
+
+// One exact row: mismatches out of the total, chained and fed (-1 = not run).
+static void exact_row(const std::string & cap, const std::string & point, int ch_bad, int ch_n, int fed_bad, int fed_n,
+                      const std::string & note = "") {
+    const bool ok = ch_bad <= 0 && fed_bad <= 0;  // -1: not run
+    if (!ok) g_parity_fail++;
+    char c[48], f[48];
+    if (ch_bad < 0) snprintf(c, sizeof c, "-");
+    else snprintf(c, sizeof c, "%d/%d", ch_bad, ch_n);
+    if (fed_bad < 0) snprintf(f, sizeof f, "-");
+    else snprintf(f, sizeof f, "%d/%d", fed_bad, fed_n);
+    printf("PARITY %-16s %-20s chained=%s fed=%s differ, exact %s%s%s\n", cap.c_str(), point.c_str(), c, f, ok ? "PASS" : "FAIL",
+           note.empty() ? "" : " ", note.c_str());
+}
+
+// A stream up to and including its first EOS after the prefill token: the
+// PAD after it only fills the batch to its longest stream.
+static std::vector<int> stream_body(const std::vector<int> & t) {
+    for (size_t i = 1; i < t.size(); i++)
+        if (t[i] == yourmt3::EOS) return std::vector<int>(t.begin(), t.begin() + i + 1);
+    return t;
+}
+
+static std::string tokens_json(const std::vector<std::vector<int>> & t) {
+    std::string j = "[";
+    for (size_t s = 0; s < t.size(); s++) {
+        j += s ? ",[" : "[";
+        for (size_t i = 0; i < t[s].size(); i++) j += (i ? "," : "") + std::to_string(t[s][i]);
+        j += "]";
+    }
+    return j + "]\n";
+}
+
+// dump (optional): this run's chained and fed outputs per batch, for offline checks.
+static int run_validate_yourmt3(const std::string & model, std::string dir, const std::string & dump) {
+    using namespace yourmt3;
+    while (!dir.empty() && (dir.back() == '/' || dir.back() == '\\')) dir.pop_back();
+    const std::string cap = dir.substr(dir.find_last_of("/\\") + 1);
+    yyjson_doc *      man = yyjson_read_file((dir + "/manifest.json").c_str(), 0, nullptr, nullptr);
+    yyjson_doc *      run = yyjson_read_file((dir + "/run.json").c_str(), 0, nullptr, nullptr);
+    yyjson_doc *      tns = yyjson_read_file((dir + "/tensors.json").c_str(), 0, nullptr, nullptr);
+    yyjson_doc *      tkd = yyjson_read_file((dir + "/tokens-by-batch-channel.json").c_str(), 0, nullptr, nullptr);
+    yyjson_doc *      voc = yyjson_read_file((dir + "/event-vocabulary.json").c_str(), 0, nullptr, nullptr);
+    yyjson_val *      troot = tns ? yyjson_doc_get_root(tns) : nullptr;
+    auto              done  = [&]() {
+        for (yyjson_doc * d : { man, run, tns, tkd, voc }) yyjson_doc_free(d);
+    };
+    std::string audio;
+    if (run) {
+        yyjson_val * cmd = yyjson_obj_get(yyjson_doc_get_root(run), "command");
+        for (size_t i = 0; i + 1 < yyjson_arr_size(cmd); i++) {
+            const char * a = yyjson_get_str(yyjson_arr_get(cmd, i));
+            const char * b = yyjson_get_str(yyjson_arr_get(cmd, i + 1));
+            if (a && b && !strcmp(a, "--audio")) audio = b;
+        }
+    }
+    // Batches are every index any mt3.b<k>.* key names; all of 0..max must be complete.
+    int  n_batch = 0;
+    bool any_mt3 = false;
+    if (troot) {
+        size_t       i, n;
+        yyjson_val * key, * val;
+        yyjson_obj_foreach(troot, i, n, key, val) {
+            const char * ks = yyjson_get_str(key);
+            if (!ks || strncmp(ks, "mt3.", 4)) continue;
+            any_mt3 = true;
+            if (!strncmp(ks, "mt3.b", 5)) n_batch = std::max(n_batch, atoi(ks + 5) + 1);
+        }
+    }
+    // Skipped only when upstream rejected the input before YourMT3 ran: a
+    // recorded rejection, no YourMT3 timing and no mt3.* entry at all. The
+    // reference rejections (no BPM, no melody) come after YourMT3 and fail here.
+    yyjson_val * mroot    = man ? yyjson_doc_get_root(man) : nullptr;
+    const char * status   = yyjson_get_str(yyjson_obj_get(mroot, "status"));
+    yyjson_val * skips    = yyjson_obj_get(mroot, "skips");
+    const bool   rejected = status && !strcmp(status, "captured-with-upstream-rejection") && yyjson_arr_size(skips) > 0;
+    const char * reason   = rejected && yyjson_get_str(yyjson_arr_get(skips, 0)) ? yyjson_get_str(yyjson_arr_get(skips, 0)) : "?";
+    const bool   mt3_ran  = yyjson_obj_get(yyjson_obj_get(mroot, "timings_seconds"), "yourmt3_load_and_inference") != nullptr;
+    if (man && tns && !any_mt3 && !mt3_ran && rejected) {
+        printf("PARITY %-16s upstream rejected it before YourMT3 (%s): skipped\n", cap.c_str(), reason);
+        done();
+        return 0;
+    }
+    std::string missing;
+    if (!man) missing += " manifest.json";
+    if (!tns) missing += " tensors.json";
+    if (!n_batch) missing += " mt3.b0.* tensors";
+    if (audio.empty()) missing += " run.json --audio";
+    if (!tkd || !yyjson_is_arr(yyjson_doc_get_root(tkd))) missing += " tokens-by-batch-channel.json";
+    if (!voc || yyjson_arr_size(yyjson_doc_get_root(voc)) != (size_t) VOCAB) missing += " event-vocabulary.json";
+    constexpr int       NP       = 7;
+    static const char * POINT[NP] = { "waveform-padded", "linear-spectrogram", "pre-encoder", "encoder",
+                                      "pre-decoder",     "prefill.logits",     "cached-step.logits" };
+    std::vector<std::vector<float>> ref((size_t) n_batch * NP);
+    for (int k = 0; k < n_batch; k++)
+        for (int p = 0; p < NP; p++)
+            ref[k * NP + p] = capture_tensor(dir, troot, "mt3.b" + std::to_string(k) + "." + POINT[p], &missing);
+    // Captured token streams, [batch][segment][channel][len] -> [segment * 13 + channel].
+    // Every id an integer inside the vocabulary; BATCH segments in every batch but
+    // the last (1..BATCH); 13 channels per segment; one stream length per batch.
+    std::vector<std::vector<int>> ref_tok;
+    std::vector<int>              batch_len;
+    if (tkd) {
+        yyjson_val * root = yyjson_doc_get_root(tkd);
+        const size_t nb   = yyjson_arr_size(root);
+        std::string  bad;
+        if ((int) nb != n_batch) bad = "batch count";
+        for (size_t b = 0; b < nb && bad.empty(); b++) {
+            yyjson_val * bt = yyjson_arr_get(root, b);
+            const size_t ns = yyjson_arr_size(bt);
+            if (!yyjson_is_arr(bt) || ns < 1 || ns > (size_t) BATCH || (b + 1 < nb && ns != (size_t) BATCH)) {
+                bad = "segment count in batch " + std::to_string(b);
+                break;
+            }
+            size_t len = 0;
+            for (size_t s = 0; s < ns && bad.empty(); s++) {
+                yyjson_val * sg = yyjson_arr_get(bt, s);
+                if (!yyjson_is_arr(sg) || yyjson_arr_size(sg) != (size_t) N_CH) { bad = "channel count"; break; }
+                for (size_t ch = 0; ch < (size_t) N_CH && bad.empty(); ch++) {
+                    yyjson_val * st = yyjson_arr_get(sg, ch);
+                    const size_t n  = yyjson_arr_size(st);
+                    if (!yyjson_is_arr(st) || n < 1 || (len && n != len)) { bad = "stream length in batch " + std::to_string(b); break; }
+                    len = n;
+                    std::vector<int> v;
+                    for (size_t i = 0; i < n; i++) {
+                        yyjson_val * x  = yyjson_arr_get(st, i);
+                        const bool   ok = (yyjson_is_uint(x) && yyjson_get_uint(x) < (uint64_t) VOCAB) ||
+                                        (yyjson_is_sint(x) && yyjson_get_sint(x) >= 0 && yyjson_get_sint(x) < VOCAB);
+                        if (!ok) { bad = "token id"; break; }
+                        v.push_back((int) yyjson_get_int(x));
+                    }
+                    ref_tok.push_back(std::move(v));
+                }
+            }
+            batch_len.push_back((int) len);
+        }
+        if (!bad.empty()) missing += " tokens-by-batch-channel.json (" + bad + ")";
+    }
+    // Notes, selections and the BPM: the capture writes all of them right after
+    // YourMT3 and before either reference rejection (no BPM, no melody), so a
+    // capture that reached YourMT3 must hold every one.
+    struct NotesPoint { const char * file, * row; std::vector<Note> ref; };
+    NotesPoint np[3] = { { "merged-notes-seconds.json", "notes.merged" },
+                         { "vocal-program-100-seconds.json", "notes.vocal-100" },
+                         { "drums-seconds.json", "notes.drums" } };
+    for (auto & p : np)
+        if (!read_capture_notes(dir + "/" + p.file, p.ref)) missing += std::string(" ") + p.file;
+    yyjson_val * bpm_v = yyjson_obj_get(mroot, "librosa_bpm");
+    if (man && !yyjson_is_num(bpm_v)) missing += " manifest.json librosa_bpm";
+    if (!missing.empty()) {
+        printf("PARITY %-16s FAIL: capture incomplete or unreadable:%s\n", cap.c_str(), missing.c_str());
+        done();
+        return 1;
+    }
+
+    Encoder e;
+    if (!encoder_init(e, model)) {
+        done();
+        return 1;
+    }
+    Decoder d;
+    // chained: the source audio through every stage
+    int                sr   = 0;
+    std::vector<float> mono = load_audio_mono(audio, &sr);
+    FrontHalf          c;
+    front_half(e, mono, sr, c);
+    // The capture must hold every batch of this audio, each with its exact segment count.
+    const int want_batches = (c.n_seg + BATCH - 1) / BATCH;
+    if (n_batch != want_batches || ref_tok.size() != (size_t) c.n_seg * N_CH) {
+        printf("PARITY %-16s FAIL: capture has %d batch(es) and %zu streams, the source audio makes %d (%d segments)\n",
+               cap.c_str(), n_batch, ref_tok.size(), want_batches, c.n_seg);
+        encoder_free(e);
+        done();
+        return 1;
+    }
+    const double NaN = std::nan("");
+    const double G   = 1e-3;
+    const size_t per[NP] = { (size_t) SEG, (size_t) NFRAME * NBIN, (size_t) NFRAME * 128 * 128, (size_t) NFRAME * N_LAT * D_ENC,
+                             (size_t) N_CH * NFRAME * D_DEC, (size_t) N_CH * VOCAB, (size_t) N_CH * VOCAB };
+    const std::vector<float> * chained[4] = { &c.wav, &c.spec, &c.pre, &c.enc };
+    std::vector<std::vector<int>> ch_tok, fed_tok;
+    double ms_dec = 0;
+    int    steps  = 0;
+    for (int k = 0; k < n_batch; k++) {
+        const int B = std::min(BATCH, c.n_seg - k * BATCH);
+        bool shape_ok = B > 0;
+        for (int p = 0; p < NP; p++) shape_ok &= ref[k * NP + p].size() == (size_t) std::max(B, 0) * per[p];
+        if (!shape_ok) {
+            printf("PARITY %-16s FAIL: batch %d is not the %d segment(s) this audio gives it\n", cap.c_str(), k,
+                   std::max(B, 0));
+            decoder_free(d);
+            encoder_free(e);
+            done();
+            return 1;
+        }
+        const std::string bk = "b" + std::to_string(k) + ".";
+        auto R = [&](int p) { return ref[k * NP + p].data(); };
+        // fed: each stage from the captured input of that stage
+        const std::vector<float> spec = spectrogram(R(0), B, e.w.window.data());
+        const std::vector<float> pre  = pre_encode(e, R(1), B);
+        const std::vector<float> enc  = encode(e, R(2), B);
+        const std::vector<float> pdf  = decoder_prepare(e, d, R(3), B, false);
+        // chained decoder: from this run's encoder states
+        const std::vector<float> pdc  = decoder_prepare(e, d, c.enc.data() + (size_t) k * BATCH * per[3], B, false);
+        double    t0 = now_ms();
+        DecodeOut oc;
+        decoder_greedy(e, d, oc);
+        ms_dec += now_ms() - t0;
+        steps += oc.steps;
+        // fed decoder: from the captured pre-decoder states
+        decoder_prepare(e, d, R(4), B, true);
+        DecodeOut of;
+        decoder_greedy(e, d, of);
+        const std::vector<float> * fed[5] = { nullptr, &spec, &pre, &enc, &pdf };
+        if (!dump.empty()) {
+            for (int p = 1; p < 5; p++) {
+                const size_t n  = ref[k * NP + p].size();
+                const float * cp = p < 4 ? chained[p]->data() + (size_t) k * BATCH * per[p] : pdc.data();
+                if (!write_file(dump + "/" + bk + "chained." + POINT[p] + ".f32", cp, n * 4) ||
+                    !write_file(dump + "/" + bk + "fed." + POINT[p] + ".f32", fed[p]->data(), n * 4))
+                    g_parity_fail++;
+            }
+            const std::string jc = tokens_json(oc.tok), jf = tokens_json(of.tok);
+            if (!write_file(dump + "/" + bk + "chained.tokens.json", jc.data(), jc.size()) ||
+                !write_file(dump + "/" + bk + "fed.tokens.json", jf.data(), jf.size()))
+                g_parity_fail++;
+        }
+        for (int p = 0; p < 5; p++) {
+            const std::vector<float> & r  = ref[k * NP + p];
+            const float *              cp = p < 4 ? chained[p]->data() + (size_t) k * BATCH * per[p] : pdc.data();
+            parity_row(cap, bk + POINT[p], span_err(cp, r.data(), r.size()), fed[p] ? span_err(fed[p]->data(), r.data(), r.size()) : NaN, G);
+        }
+        // Logits: the reference's cached step was fed the argmax of its own prefill.
+        auto argmax_rows = [&](const float * lg, int S) {
+            std::vector<int> a(S, 0);
+            for (int s = 0; s < S; s++)
+                for (int v = 1; v < VOCAB; v++)
+                    if (lg[(size_t) s * VOCAB + v] > lg[(size_t) s * VOCAB + a[s]]) a[s] = v;
+            return a;
+        };
+        const int        S  = B * N_CH;
+        const auto       ra = argmax_rows(R(5), S);
+        const bool       cs = argmax_rows(oc.lg_prefill.data(), S) == ra, fs = argmax_rows(of.lg_prefill.data(), S) == ra;
+        const double     big = INFINITY;
+        auto lerr = [&](const std::vector<float> & mine, int p, bool valid) {
+            return valid && mine.size() == ref[k * NP + p].size() ? span_err(mine.data(), R(p), mine.size()) : big;
+        };
+        parity_row(cap, bk + POINT[5], lerr(oc.lg_prefill, 5, true), lerr(of.lg_prefill, 5, true), G);
+        parity_row(cap, bk + POINT[6], lerr(oc.lg_step, 6, cs), lerr(of.lg_step, 6, fs), G);
+        if (!cs || !fs) printf("  %s: prefill argmax differs from the reference's (%s), so the cached step saw another token\n",
+                               bk.c_str(), !cs && !fs ? "chained and fed" : !cs ? "chained" : "fed");
+        if (!oc.finite || !of.finite) {  // any step, any logit: the decoded tokens can hide it
+            printf("PARITY %-16s %-20s non-finite logits (%s) FAIL\n", cap.c_str(), (bk + "logits.finite").c_str(),
+                   !oc.finite && !of.finite ? "chained and fed" : !oc.finite ? "chained" : "fed");
+            g_parity_fail++;
+        }
+        // token streams, exact, padding included
+        int cb = 0, fb = 0;
+        std::string which;
+        for (int s = 0; s < S; s++) {
+            const std::vector<int> & r = ref_tok[(size_t) k * BATCH * N_CH + s];
+            if (stream_body(oc.tok[s]) != stream_body(r)) {
+                cb++;
+                which += " seg" + std::to_string(k * BATCH + s / N_CH) + "/ch" + std::to_string(s % N_CH);
+            }
+            fb += stream_body(of.tok[s]) != stream_body(r) || of.steps != batch_len[k];
+            ch_tok.push_back(oc.tok[s]);
+            fed_tok.push_back(of.tok[s]);
+        }
+        char note[96];
+        snprintf(note, sizeof note, "(to EOS; batch length %d/%d chained/fed, ref %d)", oc.steps, of.steps, batch_len[k]);
+        exact_row(cap, bk + "token-streams", cb, S, fb, S, note);
+        if (cb) printf("  %s chained streams that differ:%s\n", bk.c_str(), which.c_str());
+    }
+    // events: the codec table against upstream's vocabulary
+    int voc_bad = 0;
+    {
+        yyjson_val * root = yyjson_doc_get_root(voc);
+        for (int i = 0; i < VOCAB; i++) {
+            const Event  ev = decode_event(i);
+            yyjson_val * x  = yyjson_arr_get(root, i);
+            const char * ty = yyjson_get_str(yyjson_obj_get(x, "type"));
+            voc_bad += !(ev.type >= 0 && ty && !strcmp(ty, EV_NAME[ev.type]) && yyjson_get_int(yyjson_obj_get(x, "value")) == ev.value);
+        }
+    }
+    exact_row(cap, "events.vocabulary", -1, 0, voc_bad, VOCAB, "(token id -> event, every id)");
+    // notes, from the captured tokens (fed) and from this run's chained tokens
+    std::vector<Note> nc, nf;
+    const int         ec = tokens_to_notes(ch_tok, (int) ch_tok.size() / N_CH, N_CH, SEG, SR, nc);
+    const int         ef = tokens_to_notes(ref_tok, (int) ref_tok.size() / N_CH, N_CH, SEG, SR, nf);
+    const std::vector<Note> mc[3] = { nc, select_vocal(nc), select_drums(nc) };
+    const std::vector<Note> mf[3] = { nf, select_vocal(nf), select_drums(nf) };
+    for (int p = 0; p < 3; p++) {
+        double      tc = 0, tf = 0;
+        std::string dc;
+        const int   bc = notes_mismatch(mc[p], np[p].ref, &tc, &dc);
+        const int   bf = notes_mismatch(mf[p], np[p].ref, &tf, nullptr);
+        char        note[96];
+        snprintf(note, sizeof note, "(%zu/%zu notes chained/fed, ref %zu; max time err %.2g/%.2g s)", mc[p].size(), mf[p].size(),
+                 np[p].ref.size(), tc, tf);
+        exact_row(cap, np[p].row, bc, (int) np[p].ref.size(), bf, (int) np[p].ref.size(), note);
+        if (bc) printf("  %s chained, + this run only, - reference only:%s\n", np[p].row, dc.c_str());
+    }
+    printf("  decoding errors counted (upstream drops the event): chained %d, from captured tokens %d\n", ec, ef);
+    // BPM: librosa.beat.beat_track's tempo at the source rate
+    if (bpm_v) {
+        const double t0  = now_ms();
+        const double bpm = chordnet::beat_track_tempo(mono, sr);
+        const double ref_bpm = yyjson_get_num(bpm_v);
+        printf("  bpm: %.6f, reference %.6f (%.0f ms)\n", bpm, ref_bpm, now_ms() - t0);
+        parity_row(cap, "bpm", std::fabs(bpm - ref_bpm), NaN, G);
+    }
+    yourmt3_timing(cap.c_str(), c, (double) mono.size() / sr, ggml_backend_name(e.bp.backend));
+    printf("TIMING %-16s chained decode %.0f ms, %d steps\n", cap.c_str(), ms_dec, steps);
+    decoder_free(d);
+    encoder_free(e);
+    done();
+    printf("yourmt3 parity %s: %d failing row(s)\n", g_parity_fail ? "FAIL" : "PASS", g_parity_fail);
+    return g_parity_fail ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Native lead-sheet source (--lead-sheet): YourMT3+ notes, ChordNet chords and
+// upstream's BPM for one audio file, in raw seconds, as one JSON. Upstream's
+// two rejections (no positive BPM, no program-100 note) are stated with their
+// reasons; nothing is substituted. With --beat-model and --abc-out the same run
+// writes the YuE2 ABC on the Beat This! grid: Vocal from program 100, Ins the
+// busiest melodic instrument, and with --abc-chordnet ChordNet's labels in
+// place of the template chord estimate.
+// ---------------------------------------------------------------------------
+
+static void notes_json(std::string & j, const char * key, const std::vector<yourmt3::Note> & v) {
+    char b[192];
+    j += std::string(",\n\"") + key + "\": [";
+    for (size_t i = 0; i < v.size(); i++) {
+        snprintf(b, sizeof b, "%s{\"onset\": %.17g, \"offset\": %.17g, \"pitch\": %d, \"program\": %d, \"is_drum\": %s, \"velocity\": %d}",
+                 i ? ",\n  " : "\n  ", v[i].onset, v[i].offset, v[i].pitch, v[i].program, v[i].is_drum ? "true" : "false",
+                 v[i].velocity);
+        j += b;
+    }
+    j += "]";
+}
+
+static std::string json_str(const std::string & s) {
+    std::string o = "\"";
+    for (char c : s) o += (c == '"' || c == '\\') ? std::string("\\") + c : std::string(1, c);
+    return o + "\"";
+}
+
+static int run_lead_sheet(const std::string & mt3_model, const std::string & chord_model, const std::string & chord_vocab,
+                          const std::string & audio, const std::string & out_path, const std::string & beat_model,
+                          const std::string & beats_out, const GridExport & opts, AbcOpts ao, bool abc_chordnet) {
+    using yourmt3::now_ms;
+    const double t_start = now_ms();
+    int                sr   = 0;
+    std::vector<float> mono = load_audio_mono(audio, &sr);
+    const double       dur  = (double) mono.size() / sr;
+    // YourMT3+, then its memory is released before ChordNet, as upstream does
+    double              t0 = now_ms();
+    yourmt3::Encoder    e;
+    if (!yourmt3::encoder_init(e, mt3_model)) return 1;
+    const double        ms_load = now_ms() - t0;
+    yourmt3::Decoder    d;
+    yourmt3::Transcript t;
+    yourmt3::transcribe(e, d, mono, sr, t);
+    const std::string be = ggml_backend_name(e.bp.backend);
+    yourmt3::decoder_free(d);
+    yourmt3::encoder_free(e);
+    if (!t.finite) {
+        fprintf(stderr, "[ace-midi] lead sheet: YourMT3 produced non-finite logits\n");
+        return 1;
+    }
+    t0 = now_ms();
+    const double bpm    = chordnet::beat_track_tempo(mono, sr);
+    const double ms_bpm = now_ms() - t0;
+    t0 = now_ms();
+    chordnet::Weights               cw;
+    std::vector<chordnet::Template> tpl;
+    if (!chord_load(chord_model, chord_vocab, cw, tpl)) return 1;
+    chordnet::Result cr;
+    chordnet::transcribe(cw, tpl, mono, sr, chord_threads(), cr);
+    chordnet::free_weights(cw);
+    const double ms_chords = now_ms() - t0;
+
+    // the YuE2 ABC on the Beat This! grid
+    double ms_abc = 0;
+    if (!ao.out.empty()) {
+        t0 = now_ms();
+        std::vector<MidiNote> mn;
+        for (auto & n : t.notes) mn.push_back({ n.is_drum, n.program, n.onset, n.offset, n.pitch });
+        std::vector<AbcChord> ch;
+        for (auto & s : cr.segs) ch.push_back({ s.label, s.onset, s.offset });
+        ao.vocal_program = yourmt3::VOCAL_PROGRAM;
+        ao.chords        = abc_chordnet ? &ch : nullptr;
+        BeatTrack tr;
+        if (!run_beats(beat_model, mono, sr, &tr)) return 1;
+        grid_midi(mn, tr, dur, opts, beats_out, ao);
+        ms_abc = now_ms() - t0;
+    }
+
+    char b[512];
+    snprintf(b, sizeof b, "{\"version\": 1, \"duration\": %.17g, \"sample_rate\": %d,\n\"bpm\": %.17g, \"bpm_rejection\": %s", dur, sr,
+             bpm, bpm > 0 ? "null" : "\"Could not determine a positive BPM; provide bpm explicitly\"");
+    std::string j = b;
+    notes_json(j, "notes", t.notes);
+    notes_json(j, "vocal", t.vocal);
+    j += std::string(",\n\"vocal_rejection\": ") + (t.vocal.empty() ? "\"Melody must contain at least one note.\"" : "null");
+    notes_json(j, "drums", t.drums);
+    j += ",\n\"chords\": [";
+    for (size_t i = 0; i < cr.segs.size(); i++) {
+        snprintf(b, sizeof b, "%s[%s, %.17g, %.17g]", i ? ",\n  " : "\n  ", json_str(cr.segs[i].label).c_str(), cr.segs[i].onset,
+                 cr.segs[i].offset);
+        j += b;
+    }
+    j += "]\n}\n";
+    if (!write_file(out_path, j.data(), j.size())) return 1;
+    const double total = now_ms() - t_start;
+    printf("TIMING lead-sheet %.2f s audio, %d segments, %s: load %.0f ms, features %.0f ms (resample %.0f, spectrogram %.0f), "
+           "pre-encoder %.0f ms, encoder %.0f ms, decode %.0f ms (%d steps), events and merge %.0f ms, BPM %.0f ms, "
+           "ChordNet %.0f ms, ABC %.0f ms, total %.0f ms\n",
+           dur, t.n_seg, be.c_str(), ms_load, t.ms_resample + t.ms_spec, t.ms_resample, t.ms_spec, t.ms_pre, t.ms_enc, t.ms_dec,
+           t.steps, t.ms_events, ms_bpm, ms_chords, ms_abc, total);
+    fprintf(stderr, "[ace-midi] lead sheet: %zu notes (%zu vocal, %zu drums), %zu chord segments, BPM %.4f, %d decoding errors -> %s\n",
+            t.notes.size(), t.vocal.size(), t.drums.size(), cr.segs.size(), bpm, t.errors, out_path.c_str());
     return 0;
 }
 
@@ -1523,11 +2799,40 @@ int main(int argc, char ** argv) {
     std::string audio_path, out_path = "out.mid";
     std::string dump_dir;
     std::string device = "auto";
+    std::string beat_model, beats_out, export_events, beats_in, track_path, draft_dir;
+    int         draft_k = 2;  // upstream default
+    GridExport  opts;
+    AbcOpts     abc;
     bool   jsonl  = false;
     bool   is_raw = false;
     double tol    = 1e-3;
+    std::string chord_model, chord_vocab, chord_audio, chord_validate;
+    std::string mt3_model, mt3_validate, mt3_audio, mt3_dump, lead_audio;
+    bool        abc_chordnet = false;
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--model") && i + 1 < argc) model_dir = argv[++i];
+        if (!strcmp(argv[i], "--self-test-grid")) return grid_self_test();
+        else if (!strcmp(argv[i], "--beat-model") && i + 1 < argc) beat_model = argv[++i];
+        else if (!strcmp(argv[i], "--beats-out") && i + 1 < argc) beats_out = argv[++i];
+        else if (!strcmp(argv[i], "--export") && i + 1 < argc) export_events = argv[++i];
+        else if (!strcmp(argv[i], "--beats-in") && i + 1 < argc) beats_in = argv[++i];
+        else if (!strcmp(argv[i], "--track") && i + 1 < argc) track_path = argv[++i];
+        else if (!strcmp(argv[i], "--abc-out") && i + 1 < argc) abc.out = argv[++i];
+        else if (!strcmp(argv[i], "--abc-ins") && i + 1 < argc) abc.ins_program = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--abc-melody-only")) abc.melody_only = true;
+        else if (!strcmp(argv[i], "--bpm") && i + 1 < argc) opts.bpm = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--beats-per-bar") && i + 1 < argc) opts.beats_per_bar = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--first-downbeat") && i + 1 < argc) { opts.has_downbeat = true; opts.first_downbeat = atof(argv[++i]); }
+        else if (!strcmp(argv[i], "--tempo-map")) opts.tempo_map = 1;
+        else if (!strcmp(argv[i], "--fixed-tempo")) opts.tempo_map = 0;
+        else if (!strcmp(argv[i], "--beat-scale") && i + 1 < argc) opts.beat_scale = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--quantize")) opts.quantize = true;
+        else if (!strcmp(argv[i], "--grid") && i + 1 < argc) opts.subdivision = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--quantize-strength") && i + 1 < argc) opts.strength = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--fill-gaps") && i + 1 < argc) opts.fill_gaps = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--trim-leading-bars")) opts.trim_leading = true;
+        else if (!strcmp(argv[i], "--model") && i + 1 < argc) model_dir = argv[++i];
+        else if (!strcmp(argv[i], "--draft-model") && i + 1 < argc) draft_dir = argv[++i];
+        else if (!strcmp(argv[i], "--speculative-k") && i + 1 < argc) draft_k = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--validate") && i + 1 < argc) validate_dir = argv[++i];
         else if (!strcmp(argv[i], "--validate-decode") && i + 1 < argc) validate_decode_dir = argv[++i];
         else if (!strcmp(argv[i], "--validate-midi") && i + 1 < argc) validate_midi_dir = argv[++i];
@@ -1538,22 +2843,37 @@ int main(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--jsonl")) jsonl = true;
         else if (!strcmp(argv[i], "--tol") && i + 1 < argc) tol = atof(argv[++i]);
         else if (!strcmp(argv[i], "--device") && i + 1 < argc) device = argv[++i];
+        else if (!strcmp(argv[i], "--chords") && i + 1 < argc) chord_audio = argv[++i];
+        else if (!strcmp(argv[i], "--validate-chords") && i + 1 < argc) chord_validate = argv[++i];
+        else if (!strcmp(argv[i], "--chord-model") && i + 1 < argc) chord_model = argv[++i];
+        else if (!strcmp(argv[i], "--chord-vocab") && i + 1 < argc) chord_vocab = argv[++i];
+        else if (!strcmp(argv[i], "--yourmt3-model") && i + 1 < argc) mt3_model = argv[++i];
+        else if (!strcmp(argv[i], "--validate-yourmt3") && i + 1 < argc) mt3_validate = argv[++i];
+        else if (!strcmp(argv[i], "--yourmt3-encode") && i + 1 < argc) mt3_audio = argv[++i];
+        else if (!strcmp(argv[i], "--yourmt3-dump") && i + 1 < argc) mt3_dump = argv[++i];
+        else if (!strcmp(argv[i], "--lead-sheet") && i + 1 < argc) lead_audio = argv[++i];
+        else if (!strcmp(argv[i], "--abc-chordnet")) abc_chordnet = true;
     }
-    if (model_dir.empty()) {
-        fprintf(stderr,
-                "ace-midi (Phase 3) — MuScriptor GGML port\n"
-                "usage: ace-midi --model <dir> <mode>\n"
-                "  modes:\n"
-                "    --transcribe <audio.wav|mp3> [--out out.mid] [--jsonl]  audio -> MIDI\n"
-                "    --transcribe-raw <f32.bin>   same, raw mono 16 kHz f32 input\n"
-                "    --validate <dir>          logit parity vs oracle [--tol <x>]\n"
-                "    --validate-decode <dir>   mel + greedy token parity vs oracle\n"
-                "    --validate-midi <dir>     multi-chunk events + MIDI bytes vs oracle\n"
-                "  --device auto|cpu|<name>  backend (default auto = best available;\n"
-                "                            cpu is the byte-exact oracle-parity path)\n");
-        return 2;
+    {
+        const double l2 = opts.beat_scale > 0 ? log2(opts.beat_scale) : 0.5;
+        if (l2 != floor(l2)) {
+            fprintf(stderr, "[ace-midi] --beat-scale must be a power of two, not %g\n", opts.beat_scale);
+            return 2;
+        }
     }
-
+    if (!track_path.empty()) {  // beats only: no transcription model
+        if (beat_model.empty() || beats_out.empty()) {
+            fprintf(stderr, "[ace-midi] --track needs --beat-model <dir> and --beats-out <beats.json>\n");
+            return 2;
+        }
+        ggml_time_init();
+        int                sr   = 0;
+        std::vector<float> mono = load_audio_mono(track_path, &sr);
+        BeatTrack          tr;
+        if (!run_beats(beat_model, mono, sr, &tr)) return 1;
+        grid_midi({}, tr, (double) mono.size() / sr, opts, beats_out);
+        return 0;
+    }
     // Default to the validated CPU backend unless explicitly overridden.
     // GGML_BACKEND env (read by backend_init) still wins if the user set it.
     if (!getenv("GGML_BACKEND") && device != "auto") {
@@ -1563,10 +2883,109 @@ int main(int argc, char ** argv) {
         setenv("GGML_BACKEND", device == "cpu" ? "CPU" : device.c_str(), 1);
 #endif
     }
+    if (!lead_audio.empty()) {
+        if (mt3_model.empty() || chord_model.empty() || chord_vocab.empty() || (!abc.out.empty() && beat_model.empty())) {
+            fprintf(stderr, "[ace-midi] --lead-sheet needs --yourmt3-model, --chord-model and --chord-vocab; --abc-out needs --beat-model\n");
+            return 2;
+        }
+        ggml_time_init();
+        if (out_path == "out.mid") out_path = "lead-sheet.json";
+        return run_lead_sheet(mt3_model, chord_model, chord_vocab, lead_audio, out_path, beat_model, beats_out, opts, abc, abc_chordnet);
+    }
+    if (!mt3_validate.empty() || !mt3_audio.empty()) {
+        if (mt3_model.empty()) {
+            fprintf(stderr, "[ace-midi] YourMT3 modes need --yourmt3-model <gguf>\n");
+            return 2;
+        }
+        ggml_time_init();
+        return mt3_validate.empty() ? run_yourmt3_encode(mt3_model, mt3_audio) : run_validate_yourmt3(mt3_model, mt3_validate, mt3_dump);
+    }
+    if (!chord_validate.empty()) return run_validate_chords(chord_model, chord_vocab, chord_validate);
+    if (!chord_audio.empty()) {
+        if (out_path == "out.mid") out_path = "chords.json";
+        return run_chords(chord_model, chord_vocab, chord_audio, out_path);
+    }
+    if (!export_events.empty()) {
+        if (beats_in.empty()) {
+            fprintf(stderr, "[ace-midi] --export needs --beats-in <beats.json>\n");
+            return 2;
+        }
+        return run_export(export_events, beats_in, out_path, opts, beats_out, abc);
+    }
+    if (model_dir.empty()) {
+        fprintf(stderr,
+                "ace-midi — MuScriptor GGML port, with Beat This! tempo and bars\n"
+                "usage: ace-midi --model <dir> <mode>\n"
+                "  modes:\n"
+                "    --transcribe <audio.wav|mp3> [--out out.mid] [--jsonl]  audio -> MIDI\n"
+                "    --transcribe-raw <f32.bin>   same, raw mono 16 kHz f32 input\n"
+                "    --draft-model <dir> [--speculative-k <1-4>]   speculative decoding: a\n"
+                "                              smaller checkpoint proposes k tokens (default 2)\n"
+                "                              that the main model checks in one pass\n"
+                "    --validate <dir>          logit parity vs oracle [--tol <x>]\n"
+                "    --validate-decode <dir>   mel + greedy token parity vs oracle\n"
+                "    --validate-midi <dir>     multi-chunk events + MIDI bytes vs oracle\n"
+                "  --device auto|cpu|<name>  backend (default auto = best available;\n"
+                "                            cpu is the byte-exact oracle-parity path)\n"
+                "  tempo and bars (MuScriptor v0.4 export options):\n"
+                "    --beat-model <dir>        Beat This! weights (model.safetensors): detect\n"
+                "                              tempo, meter and downbeats, write them into the MIDI\n"
+                "    --beats-out <beats.json>  tracked beats + the written grid in audio seconds\n"
+                "    --bpm <x> | --beats-per-bar <n> | --first-downbeat <s>   override the grid\n"
+                "    --tempo-map | --fixed-tempo   follow the beats / one tempo (default: follow\n"
+                "                              when the beats don't fit one tempo)\n"
+                "    --beat-scale <2|0.5|...>  beats per detected beat\n"
+                "    --quantize [--grid <steps per beat>] [--quantize-strength <0..1>]\n"
+                "    --fill-gaps <beats>       hold notes over short rests\n"
+                "    --trim-leading-bars       drop empty bars before the first note\n"
+                "    --abc-out <score.abc> [--abc-ins <program>] [--abc-melody-only]\n"
+                "                              YuE2 lead sheet: voice -> Vocal, one instrument -> Ins,\n"
+                "                              estimated key and chords, on the same grid\n"
+                "  ace-midi --track <audio> --beat-model <dir> --beats-out <beats.json>\n"
+                "                              beats and grid only, no transcription model\n"
+                "  ace-midi --export <events.jsonl> --beats-in <beats.json> [options] --out x.mid\n"
+                "                              re-export a transcription, no model needed\n"
+                "  ace-midi --self-test-grid   grid maths on synthetic beats\n"
+                "  ace-midi --chords <audio> --chord-model <gguf> --chord-vocab <tsv> [--out chords.json]\n"
+                "                              ChordNet chord segments in seconds, CPU (GGML_N_THREADS)\n"
+                "  ace-midi --validate-chords <capture dir> --chord-model <gguf> --chord-vocab <tsv>\n"
+                "                              ChordNet parity against a reference capture\n"
+                "  ace-midi --validate-yourmt3 <capture dir> --yourmt3-model <gguf> [--device cpu]\n"
+                "           [--yourmt3-dump <dir>]  YourMT3+ front half (waveform, spectrogram, pre-encoder,\n"
+                "                              encoder) against a reference capture; the dump keeps\n"
+                "                              this run's chained and fed outputs\n"
+                "  ace-midi --yourmt3-encode <audio> --yourmt3-model <gguf> [--device cpu]\n"
+                "                              audio through the YourMT3+ encoder: placement and times only\n"
+                "  ace-midi --lead-sheet <audio> --yourmt3-model <gguf> --chord-model <gguf> --chord-vocab <tsv>\n"
+                "           [--out lead-sheet.json] [--device cpu] [--beat-model <dir> --abc-out <score.abc> [--abc-chordnet]]\n"
+                "                              YourMT3+ notes, program-100 vocal, drums, ChordNet chords and\n"
+                "                              upstream's BPM in raw seconds; the ABC takes program 100 as Vocal,\n"
+                "                              and --abc-chordnet puts ChordNet's labels in place of the estimate\n");
+        return 2;
+    }
+
+    if (!draft_dir.empty() && (draft_k < 1 || draft_k > MIDI_MAX_DRAFT_K)) {
+        fprintf(stderr, "[ace-midi] --speculative-k must be 1-%d, not %d\n", MIDI_MAX_DRAFT_K, draft_k);
+        return 2;
+    }
 
     ggml_time_init();
     MidiModel m;
     if (!load_model(&m, model_dir)) return 1;
+    MidiModel draft;
+    if (!draft_dir.empty()) {
+        if (!load_model(&draft, draft_dir)) { free_model(&m); return 1; }
+        // cards differ (small 1393, large 1395); only the emittable range must match
+        if (n_valid_tokens(draft.cfg) != n_valid_tokens(m.cfg)) {
+            fprintf(stderr, "[ace-midi] draft vocabulary (%d) differs from the model's (%d)\n",
+                    n_valid_tokens(draft.cfg), n_valid_tokens(m.cfg));
+            free_model(&draft);
+            free_model(&m);
+            return 2;
+        }
+        fprintf(stderr, "[ace-midi] speculative decoding: draft %s, k=%d\n", draft_dir.c_str(), draft_k);
+    }
+    MidiModel * draft_p = draft_dir.empty() ? nullptr : &draft;
 
     // Every mode used to `return run_*(...)` straight out of main, leaving the
     // scheduler, backends and buffers alive. On Metal the device lives in a
@@ -1581,9 +3000,11 @@ int main(int argc, char ** argv) {
     else if (!validate_decode_dir.empty()) rc = run_validate_decode(&m, validate_decode_dir);
     else if (!validate_midi_dir.empty())   rc = run_validate_midi(&m, validate_midi_dir);
     else if (!dump_dir.empty())            rc = run_dump_logits(&m, dump_dir, out_path);
-    else if (!audio_path.empty())          rc = run_transcribe(&m, audio_path, out_path, jsonl, is_raw);
+    else if (!audio_path.empty())          rc = run_transcribe(&m, audio_path, out_path, jsonl, is_raw, beat_model, opts, beats_out, abc,
+                                                          draft_p, draft_k);
     else fprintf(stderr, "[ace-midi] no mode given\n");
 
+    if (draft_p) free_model(draft_p);
     free_model(&m);
     return rc;
 }

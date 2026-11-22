@@ -1,10 +1,13 @@
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useStudioSongs } from '../../queries/studios/shared';
+import { removeSongs } from '../../queries/shell-queue/songs';
 // RecentBuilds.tsx — Recent stem builds sidebar section
 //
 // Fetches recent songs generated via Stem Builder (source = 'stem-builder')
 // and displays them in a compact list. Each item can be played or used as
 // a new source for iterative composition.
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useMemo } from 'react';
 import { Play, ArrowUp, Trash2 } from 'lucide-react';
 import { songApi } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
@@ -19,7 +22,6 @@ interface RecentBuild {
 }
 
 interface RecentBuildsProps {
-  refreshTrigger: number;
   onPlay: (build: RecentBuild) => void;
   onUseAsSource: (build: RecentBuild) => void;
 }
@@ -32,20 +34,16 @@ const TRACK_EMOJI: Record<string, string> = {
 };
 
 export const RecentBuilds: React.FC<RecentBuildsProps> = ({
-  refreshTrigger,
   onPlay,
   onUseAsSource,
 }) => {
   const { token } = useAuth();
-  const [builds, setBuilds] = useState<RecentBuild[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const client = useQueryClient();
+  const songsQuery = useStudioSongs();
+  const loading = songsQuery.isPending;
 
-  const loadBuilds = useCallback(async () => {
-    if (!token) return;
-    setLoading(true);
-    try {
-      const { songs } = await songApi.list(token);
+  const builds = useMemo(() => {
+      const songs = songsQuery.data?.songs ?? [];
       // Filter to stem-builder generations by checking generation_params
       const stemBuilds = songs
         .filter((s: any) => {
@@ -75,37 +73,26 @@ export const RecentBuilds: React.FC<RecentBuildsProps> = ({
             createdAt: s.created_at,
           };
         });
-      setBuilds(stemBuilds);
-    } catch (err) {
-      console.error('[RecentBuilds] Failed to load:', err);
-    } finally {
-      setLoading(false);
-    }
-  }, [token]);
-
-  useEffect(() => { loadBuilds(); }, [loadBuilds, refreshTrigger]);
+      return stemBuilds;
+  }, [songsQuery.data]);
 
   /** Delete a build. A stem build is an ordinary song row (source
    *  'stem-builder'), so the normal song delete removes the DB row and the
-   *  audio file together. Without this the only routes out were the Library
-   *  tab or deleting WAVs from data/audio by hand (issue #110). */
-  const handleDelete = useCallback(async (build: RecentBuild) => {
+   *  audio file together — one mutation. On success removeSongs drops the row
+   *  from every cached list, removes its detail query, and refetches via the
+   *  manager (no manual cache surgery here). Without this the only routes out
+   *  were the Library tab or deleting WAVs from data/audio by hand (#110). */
+  const deleteMut = useMutation({
+    mutationFn: (id: string) => songApi.delete(id),
+    onSuccess: (_data, id) => { void removeSongs(client, [id]); },
+  });
+  const requestDelete = (build: RecentBuild) => {
     if (!token) return;
     if (!window.confirm(`Delete "${build.title}"? This removes the audio file too.`)) return;
-    setDeletingId(build.id);
-    // Drop it from the list first so the sidebar feels immediate; a failure
-    // puts it back via the reload below.
-    setBuilds(prev => prev.filter(b => b.id !== build.id));
-    try {
-      await songApi.delete(build.id, token);
-    } catch (err) {
-      console.error('[RecentBuilds] Delete failed:', err);
-      loadBuilds();
-    } finally {
-      setDeletingId(null);
-    }
-  }, [token, loadBuilds]);
+    deleteMut.mutate(build.id);
+  };
 
+  if (songsQuery.error) return <div role="alert">{songsQuery.error.message}</div>;
   if (loading && builds.length === 0) {
     return (
       <div className="text-xs text-zinc-600 p-3 text-center">Loading...</div>
@@ -156,8 +143,8 @@ export const RecentBuilds: React.FC<RecentBuildsProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => handleDelete(build)}
-            disabled={deletingId === build.id}
+            onClick={() => requestDelete(build)}
+            disabled={deleteMut.isPending}
             className="flex-shrink-0 w-6 h-6 rounded-full bg-white/[0.06] flex items-center justify-center hover:bg-red-500/20 transition-colors opacity-0 group-hover:opacity-100 disabled:opacity-30"
             title="Delete build"
           >

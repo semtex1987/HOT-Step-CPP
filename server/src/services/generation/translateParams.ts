@@ -105,6 +105,19 @@ export function translateParams(params: any): AceRequest {
     req.lm_seed = params.lmSeed;
   }
 
+  // Seed breeding: slerp the DiT initial noise toward a second seed.
+  if (params.seedB !== undefined && params.seedB !== null && params.seedB !== '' && Number(params.seedB) >= 0) {
+    req.seed_b = Math.floor(Number(params.seedB));
+    if (params.seedBlend !== undefined) {
+      req.seed_blend = Math.min(1, Math.max(0, Number(params.seedBlend) || 0));
+    }
+    // Seed morph: time-varying blend, seedBlend at the start -> seedBlendEnd at the end.
+    if (params.seedBlendEnd !== undefined && params.seedBlendEnd !== null && params.seedBlendEnd !== ''
+        && Number(params.seedBlendEnd) >= 0) {
+      req.seed_blend_end = Math.min(1, Number(params.seedBlendEnd));
+    }
+  }
+
   // Batch
   if (params.batchSize) req.lm_batch_size = params.batchSize;
 
@@ -115,6 +128,11 @@ export function translateParams(params: any): AceRequest {
   if (params.lmTopK !== undefined) req.lm_top_k = params.lmTopK;
   // Anti-loop repetition penalty on code sampling (local HOT-Step feature)
   if (params.lmRepPenalty !== undefined) req.lm_rep_penalty = params.lmRepPenalty;
+  // Opt-in code sampling extras (engine lm-cfg-extras.h); absent = off.
+  if (params.lmMinP !== undefined) req.lm_min_p = params.lmMinP;
+  if (params.lmCfgMinP !== undefined) req.lm_cfg_min_p = params.lmCfgMinP;
+  if (params.lmCfgLogprob !== undefined) req.lm_cfg_logprob = params.lmCfgLogprob;
+  if (params.lmCfgRescale !== undefined) req.lm_cfg_rescale = params.lmCfgRescale;
   if (params.lmRepWindow !== undefined) req.lm_rep_window = params.lmRepWindow;
   if (params.lmRepMode !== undefined) req.lm_rep_mode = params.lmRepMode;
   if (params.lmDryBase !== undefined) req.lm_dry_base = params.lmDryBase;
@@ -138,6 +156,7 @@ export function translateParams(params: any): AceRequest {
   if (params.audioCoverStrength !== undefined) req.audio_cover_strength = params.audioCoverStrength;
   if (params.coverNoiseStrength !== undefined) req.cover_noise_strength = params.coverNoiseStrength;
   if (params.coverNoiseMethod) req.cover_noise_method = params.coverNoiseMethod;
+  if (params.timbreReferenceStrength !== undefined) req.timbre_reference_strength = params.timbreReferenceStrength;
   if (params.repaintingStart !== undefined) req.repainting_start = params.repaintingStart;
   if (params.repaintingEnd !== undefined) req.repainting_end = params.repaintingEnd;
   if (params.seedStrength !== undefined) req.seed_strength = params.seedStrength;
@@ -209,6 +228,7 @@ export function translateParams(params: any): AceRequest {
   if (params.adapterGroupScales) req.adapter_group_scales = params.adapterGroupScales;
   if (params.adapterMode) req.adapter_mode = params.adapterMode;
   if (params.adapterRuntimeQuant) req.adapter_runtime_quant = params.adapterRuntimeQuant;
+  if (params.adapterRuntimeDora === true) req.adapter_runtime_dora = true;
   if (params.adapterMergeLowVram) req.adapter_merge_lowvram = true;
 
   // Per-section adapter masking (regional LoRA): parse inline [Section]{k=v} directives
@@ -299,6 +319,10 @@ export function translateParams(params: any): AceRequest {
   if (params.latentShift !== undefined) req.latent_shift = params.latentShift;
   if (params.latentRescale !== undefined) req.latent_rescale = params.latentRescale;
   if (params.customTimesteps) req.custom_timesteps = params.customTimesteps;
+  if (params.cfgIntervalStart !== undefined) req.cfg_interval_start = params.cfgIntervalStart;
+  if (params.cfgIntervalEnd !== undefined) req.cfg_interval_end = params.cfgIntervalEnd;
+  if (params.retakeSeed !== undefined) req.retake_seed = params.retakeSeed;
+  if (params.retakeVariance !== undefined) req.retake_variance = params.retakeVariance;
   if (params.cfgCutoffRatio !== undefined) req.cfg_cutoff_ratio = params.cfgCutoffRatio;
   if (params.lmCfgCutoffRatio !== undefined) req.lm_cfg_cutoff_ratio = params.lmCfgCutoffRatio;
   if (params.cacheRatio !== undefined) req.cache_ratio = params.cacheRatio;

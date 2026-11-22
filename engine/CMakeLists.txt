@@ -141,49 +141,16 @@ endif()
 if(NOT DEFINED GGML_CUDA_GRAPHS)
     set(GGML_CUDA_GRAPHS_DEFAULT ON)
 endif()
-# ── HOT-Step's ggml patches ──────────────────────────────────────────────────
-# engine/patches/*.patch carry the ggml modifications the engine needs (the
-# training ops, BF16 out_prod, quant copies ...; see engine/patches/README.md).
-# A submodule checkout is pristine, and until 2026-09-04 the only thing that
-# applied them was the release workflow, so every from-source build stopped at
-# ace-train's link step with ggml_flash_attn_train undefined (#145). They are
-# applied here, from the repo root the way CI does it, before ggml is
-# configured. Idempotent: a patch that reverses cleanly is already in.
-option(HOT_STEP_APPLY_PATCHES "Apply engine/patches/*.patch to the ggml submodule at configure time" ON)
-if(HOT_STEP_APPLY_PATCHES)
-    find_package(Git QUIET)
-    file(GLOB HOT_STEP_PATCHES "${CMAKE_CURRENT_SOURCE_DIR}/patches/*.patch")
-    list(SORT HOT_STEP_PATCHES)
-    get_filename_component(HOT_STEP_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
-    foreach(_hs_patch IN LISTS HOT_STEP_PATCHES)
-        get_filename_component(_hs_name "${_hs_patch}" NAME)
-        if(NOT GIT_EXECUTABLE)
-            message(FATAL_ERROR "[HOT-Step] git is needed to apply engine/patches/${_hs_name}. Install git, or apply the patches by hand (engine/patches/README.md) and configure with -DHOT_STEP_APPLY_PATCHES=OFF.")
-        endif()
-        # --ignore-whitespace: a Windows checkout under core.autocrlf=true hands
-        # git CRLF sources and every hunk would otherwise fail on its context.
-        execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check --ignore-whitespace "${_hs_patch}"
-                        WORKING_DIRECTORY "${HOT_STEP_REPO_ROOT}"
-                        RESULT_VARIABLE _hs_applied OUTPUT_QUIET ERROR_QUIET)
-        if(_hs_applied EQUAL 0)
-            message(STATUS "[HOT-Step] patch already applied: ${_hs_name}")
-            continue()
-        endif()
-        execute_process(COMMAND "${GIT_EXECUTABLE}" apply --check --ignore-whitespace "${_hs_patch}"
-                        WORKING_DIRECTORY "${HOT_STEP_REPO_ROOT}"
-                        RESULT_VARIABLE _hs_can OUTPUT_QUIET ERROR_QUIET)
-        if(NOT _hs_can EQUAL 0)
-            message(WARNING "[HOT-Step] engine/patches/${_hs_name} neither applies nor reverses cleanly against engine/ggml. If the build later fails on ggml_flash_attn_train or an out_prod type, run engine/verify-hooks.ps1 and see engine/patches/README.md.")
-            continue()
-        endif()
-        execute_process(COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace "${_hs_patch}"
-                        WORKING_DIRECTORY "${HOT_STEP_REPO_ROOT}"
-                        RESULT_VARIABLE _hs_res ERROR_VARIABLE _hs_err OUTPUT_QUIET)
-        if(NOT _hs_res EQUAL 0)
-            message(FATAL_ERROR "[HOT-Step] engine/patches/${_hs_name} failed to apply:\n${_hs_err}")
-        endif()
-        message(STATUS "[HOT-Step] applied patch: ${_hs_name}")
-    endforeach()
+# ── HOT-Step's ggml fork ─────────────────────────────────────────────────────
+# engine/ggml is pinned to HOT-ggml's hot-step-0.29 branch, which carries the ggml
+# changes the engine needs (training ops, BF16 out_prod, quant copies ...) as
+# commits; see docs/dev/ggml-fork.md. A plain ggml-org checkout lacks them and
+# fails much later, at ace-train's link step, so refuse it here. The usual
+# cause is a submodule URL cached from before the fork: `git submodule sync
+# -- engine/ggml` then `git submodule update --init engine/ggml` fixes it.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/ggml/include/ggml.h" _hs_fa_train REGEX "GGML_OP_FLASH_ATTN_TRAIN,")
+if(NOT _hs_fa_train)
+    message(FATAL_ERROR "[HOT-Step] engine/ggml is not the HOT-ggml fork (no GGML_OP_FLASH_ATTN_TRAIN in ggml.h). Run: git submodule sync -- engine/ggml && git submodule update --init engine/ggml")
 endif()
 
 add_subdirectory(ggml)
@@ -238,16 +205,55 @@ else()
     target_compile_options(yyjson PRIVATE -w)
 endif()
 
-# Lua 5.4 (MIT, embedded scripting for plugin system)
-# All .c files except lua.c (standalone interpreter) and luac.c (compiler)
-file(GLOB LUA_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/vendor/lua/*.c")
-list(FILTER LUA_SOURCES EXCLUDE REGEX "(lua|luac)\\.c$")
-add_library(lua54 STATIC ${LUA_SOURCES})
-target_include_directories(lua54 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/lua)
+# LuaJIT 2.1 (MIT, embedded scripting for the plugin system). vendor/luajit is
+# an unmodified source snapshot; it is copied into the build tree and built
+# there with its own scripts (msvcbuild.bat / make), so the source stays clean.
+# lua52compat gives views a working #; the plugin host is lua-plugin.h.
+set(LUAJIT_SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vendor/luajit)
+set(LUAJIT_BUILD_DIR ${CMAKE_CURRENT_BINARY_DIR}/luajit)
+file(GLOB_RECURSE LUAJIT_INPUTS CONFIGURE_DEPENDS ${LUAJIT_SRC_DIR}/src/*.c ${LUAJIT_SRC_DIR}/src/*.h ${LUAJIT_SRC_DIR}/src/*.dasc)
 if(MSVC)
-    target_compile_options(lua54 PRIVATE /W0)
+    set(LUAJIT_LIB ${LUAJIT_BUILD_DIR}/src/lua51.lib)
+    # cl reads extra options from %CL%: match the engine's MSVC runtime.
+    if(CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "DLL$" OR NOT CMAKE_MSVC_RUNTIME_LIBRARY)
+        set(LUAJIT_CRT /MD)
+    else()
+        set(LUAJIT_CRT /MT)
+    endif()
+    # msvcbuild.bat runs its helpers from the current directory, which
+    # NoDefaultCurrentDirectoryInExePath (set in some agent shells) forbids.
+    set(LUAJIT_BUILD_CMD ${CMAKE_COMMAND} -E env --unset=NoDefaultCurrentDirectoryInExePath CL=${LUAJIT_CRT}
+        cmd /c "cd /d ${LUAJIT_BUILD_DIR}/src && msvcbuild.bat lua52compat static")
 else()
-    target_compile_options(lua54 PRIVATE -w)
+    set(LUAJIT_LIB ${LUAJIT_BUILD_DIR}/src/libluajit.a)
+    set(LUAJIT_ENV)
+    if(APPLE)
+        set(LUAJIT_MACOS_TARGET ${CMAKE_OSX_DEPLOYMENT_TARGET})
+        if(NOT LUAJIT_MACOS_TARGET)
+            set(LUAJIT_MACOS_TARGET 11.0)
+        endif()
+        set(LUAJIT_ENV MACOSX_DEPLOYMENT_TARGET=${LUAJIT_MACOS_TARGET})
+    endif()
+    set(LUAJIT_BUILD_CMD ${CMAKE_COMMAND} -E env ${LUAJIT_ENV}
+        make -C ${LUAJIT_BUILD_DIR}/src libluajit.a BUILDMODE=static CC=${CMAKE_C_COMPILER}
+        "XCFLAGS=-DLUAJIT_ENABLE_LUA52COMPAT -fPIC")
+endif()
+add_custom_command(
+    OUTPUT ${LUAJIT_LIB}
+    COMMAND ${CMAKE_COMMAND} -E rm -rf ${LUAJIT_BUILD_DIR}
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${LUAJIT_SRC_DIR} ${LUAJIT_BUILD_DIR}
+    COMMAND ${LUAJIT_BUILD_CMD}
+    WORKING_DIRECTORY ${LUAJIT_BUILD_DIR}/..
+    DEPENDS ${LUAJIT_INPUTS}
+    COMMENT "Building LuaJIT"
+    VERBATIM)
+add_custom_target(luajit-build DEPENDS ${LUAJIT_LIB})
+add_library(luajit STATIC IMPORTED GLOBAL)
+set_target_properties(luajit PROPERTIES IMPORTED_LOCATION ${LUAJIT_LIB})
+target_include_directories(luajit INTERFACE ${LUAJIT_SRC_DIR}/src)
+add_dependencies(luajit luajit-build)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(luajit INTERFACE m dl)
 endif()
 
 # CUDAToolkit detection: the find_package at L73 is conditional on
@@ -336,9 +342,9 @@ add_library(acestep-core STATIC
     src/pipeline-understand.cpp
 )
 if(hip_FOUND)
-   target_link_libraries(acestep-core PUBLIC yyjson lua54 supersep hip::host)
+   target_link_libraries(acestep-core PUBLIC yyjson luajit supersep hip::host)
 else()
-   target_link_libraries(acestep-core PUBLIC yyjson lua54 supersep)
+   target_link_libraries(acestep-core PUBLIC yyjson luajit supersep)
 endif()
 link_ggml_backends(acestep-core)
 
@@ -483,6 +489,11 @@ else()
     target_link_libraries(ace-server PRIVATE acestep-core httplib supersep)
 endif()
 link_ggml_backends(ace-server)
+# Every backend's server is one translation unit; it outgrew MSVC's default
+# COFF section limit (C1128), as ace-train did. /bigobj lifts it.
+if(MSVC)
+  target_compile_options(ace-server PRIVATE /bigobj)
+endif()
 # CUDA runtime for GET /vram (cudaMemGetInfo)
 find_package(CUDAToolkit QUIET)
 if(CUDAToolkit_FOUND)
@@ -534,6 +545,196 @@ add_executable(fattn-train-test tools/fattn-train-test.cpp)
 target_link_libraries(fattn-train-test PRIVATE yyjson)
 link_ggml_backends(fattn-train-test)
 
+# convrot-graph-probe: ConvRot8 forward/backward under repeated CUDA graph
+# capture and replay, with a cuBLAS API log check for stream resets. CUDA only.
+if(GGML_CUDA AND CUDAToolkit_FOUND)
+    add_executable(convrot-graph-probe tools/convrot-graph-probe.cpp)
+    link_ggml_backends(convrot-graph-probe)
+    target_link_libraries(convrot-graph-probe PRIVATE CUDA::cublas CUDA::cudart)
+endif()
+
+
+
+# yue2-convrot8-cpu-numeric-test: numeric correctness gate for
+# engine/patches/zzzz-yue2-convrot8-cpu.patch -- runs the real CPU
+# GGML_OP_CONVROT8{,_BACK} kernels and diffs them, bit for bit, against
+# tools/yue2-aitk-reference/convrot_cpu.h's validated scalar oracle.
+add_executable(yue2-convrot8-cpu-numeric-test tools/yue2-convrot8-cpu-numeric-test.cpp)
+link_ggml_backends(yue2-convrot8-cpu-numeric-test)
+
+# yue2-bf16-round-metal-numeric-test: numeric correctness gate for
+# engine/patches/zzzzz-metal-training-kernels.patch -- runs the real
+# GGML_UNARY_OP_BF16_ROUND forward+backward graph on both the CPU and Metal
+# backends and diffs them, bit for bit (docs/plans/yue2-joint-training-metal-port.md
+# Phase 3, kernel #1). Skips cleanly if no Metal device is present.
+add_executable(yue2-bf16-round-metal-numeric-test tools/yue2-bf16-round-metal-numeric-test.cpp)
+link_ggml_backends(yue2-bf16-round-metal-numeric-test)
+
+# yue2-silu-back-metal-numeric-test: numeric correctness gate for
+# engine/patches/zzzzz-metal-training-kernels.patch -- runs the real GGML_OP_SILU_BACK
+# kernel on both the CPU and Metal backends and diffs them with a tolerance
+# (this op involves exp(), so bit-exactness is not the right bar -- see the
+# test's own top comment) (docs/plans/yue2-joint-training-metal-port.md
+# Phase 3, kernel #2). Skips cleanly if no Metal device is present.
+add_executable(yue2-silu-back-metal-numeric-test tools/yue2-silu-back-metal-numeric-test.cpp)
+link_ggml_backends(yue2-silu-back-metal-numeric-test)
+
+# yue2-repeat-back-metal-numeric-test: numeric correctness gate for
+# engine/patches/zzzzz-metal-training-kernels.patch -- runs the real GGML_OP_REPEAT_BACK
+# kernel on both the CPU and Metal backends and diffs them bit for bit (the
+# kernel's summation order matches the CPU oracle exactly, so this is the
+# same bar as BF16_ROUND, not a tolerance)
+# (docs/plans/yue2-joint-training-metal-port.md Phase 3, kernel #3). Skips
+# cleanly if no Metal device is present.
+add_executable(yue2-repeat-back-metal-numeric-test tools/yue2-repeat-back-metal-numeric-test.cpp)
+link_ggml_backends(yue2-repeat-back-metal-numeric-test)
+
+# yue2-rms-norm-back-metal-numeric-test: numeric correctness gate for
+# engine/patches/zzzzz-metal-training-kernels.patch -- runs the real
+# GGML_OP_RMS_NORM_BACK kernel on both the CPU and Metal backends and
+# compares with a tolerance (CPU's ggml_float reduction is double precision;
+# Apple GPUs have no double support, so the Metal kernel reduces in float32
+# instead, the same choice ggml-cuda's own rms_norm_back_f32 already makes --
+# see the test file's header for the full derivation)
+# (docs/plans/yue2-joint-training-metal-port.md Phase 3, kernel #4). Skips
+# cleanly if no Metal device is present.
+add_executable(yue2-rms-norm-back-metal-numeric-test tools/yue2-rms-norm-back-metal-numeric-test.cpp)
+link_ggml_backends(yue2-rms-norm-back-metal-numeric-test)
+
+# yue2-convrot8-metal-numeric-test: numeric correctness gate for
+# engine/patches/zzzzz-metal-training-kernels.patch -- runs the real GGML_OP_CONVROT8 /
+# GGML_OP_CONVROT8_BACK kernels on both the CPU and Metal backends and
+# compares with a tolerance (the forward int8 dot product and the backward
+# gradient's sequential accumulation order are both still exact/matched --
+# see the test file's header -- but the Hadamard rotation's float add/sub
+# butterflies can be reassociated under Metal's runtime library compile,
+# which leaves MTLCompileOptions.fastMathEnabled at its default true;
+# confirmed empirically: every case with use_bf16=false showed ~1 ULP
+# diffs, every case with use_bf16=true passed exactly since bf16's ~1/128
+# rounding step absorbs that noise)
+# (docs/plans/yue2-joint-training-metal-port.md Phase 3, kernel #5). Skips
+# cleanly if no Metal device is present.
+add_executable(yue2-convrot8-metal-numeric-test tools/yue2-convrot8-metal-numeric-test.cpp)
+link_ggml_backends(yue2-convrot8-metal-numeric-test)
+
+# yue2-convrot8-metal-tiled-test: equivalence + timing gate for the tiled
+# Metal CONVROT8/_BACK kernels (GGML_METAL_CONVROT8_TILED): legacy vs tiled
+# on the same Metal backend (forward bit-exact), small shapes also vs CPU,
+# real block/LM-head shapes timed. Skips cleanly without a Metal device.
+add_executable(yue2-convrot8-metal-tiled-test tools/yue2-convrot8-metal-tiled-test.cpp)
+link_ggml_backends(yue2-convrot8-metal-tiled-test)
+
+# yue2-out-prod-metal-numeric-test: numeric correctness gate for
+# engine/patches/zzzzz-metal-training-kernels.patch -- runs the real GGML_OP_OUT_PROD
+# kernel (F32-only; this project's LoRA/adapter matmul gradients never
+# produce the quantized/F16 src0 variants ggml-cpu's reference also
+# implements) on both the CPU and Metal backends and diffs them bit for bit
+# (single sequential per-thread accumulation, no cross-thread reduction --
+# same bar as REPEAT_BACK, attempted first before falling back to a
+# tolerance the way kernel #5 (CONVROT8) had to -- see the test file's
+# header)
+# (docs/plans/yue2-joint-training-metal-port.md Phase 3, kernel #6). Skips
+# cleanly if no Metal device is present.
+add_executable(yue2-out-prod-metal-numeric-test tools/yue2-out-prod-metal-numeric-test.cpp)
+link_ggml_backends(yue2-out-prod-metal-numeric-test)
+
+# yue2-out-prod-metal-tiled-test: equivalence (tolerance, NOT bit-exact --
+# see the test file's own header) + timing gate for the tiled Metal
+# OUT_PROD kernel (GGML_METAL_OUT_PROD_TILED). Skips cleanly without Metal.
+add_executable(yue2-out-prod-metal-tiled-test tools/yue2-out-prod-metal-tiled-test.cpp)
+link_ggml_backends(yue2-out-prod-metal-tiled-test)
+
+# yue2-mul-mat-k32-metal-test: tolerance + timing gate for the f32 K = 32 (LoRA rank)
+# mul_mat kernel (GGML_METAL_MM_K32). Skips cleanly without Metal.
+add_executable(yue2-mul-mat-k32-metal-test tools/yue2-mul-mat-k32-metal-test.cpp)
+link_ggml_backends(yue2-mul-mat-k32-metal-test)
+
+# yue2-nar-op-bench: TFLOPS of the generic ggml Metal mul_mat (q8_0/f16 weights) and
+# flash_attn_ext at the YuE2 NAR generation shapes. No model needed.
+add_executable(yue2-nar-op-bench tools/yue2-nar-op-bench.cpp)
+link_ggml_backends(yue2-nar-op-bench)
+
+# yue2-acc-metal-test: isolates GGML_OP_ACC (autodiff of a view) at real sequence
+# lengths, Metal vs CPU -- the op the NaN bisect blamed. Skips without Metal.
+add_executable(yue2-acc-metal-test tools/yue2-acc-metal-test.cpp)
+link_ggml_backends(yue2-acc-metal-test)
+
+
+
+# yue2-bf16-round-fuse-metal-test: bit-exactness gate for the new BF16_ROUND
+# epilogue fusion in kernel_bin_fuse (ADD/SUB/MUL immediately followed by a
+# single-consumer ggml_bf16_round() now execute as one Metal kernel dispatch
+# instead of two). Pure execution-scheduling change -- compares fused-Metal
+# output against CPU, covering single ops, an ADD chain (n_fuse>1 + round
+# together), the row-broadcast dispatch path, and a multi-consumer case that
+# must correctly fall back to the unfused path. Skips cleanly without Metal.
+add_executable(yue2-bf16-round-fuse-metal-test tools/yue2-bf16-round-fuse-metal-test.cpp)
+link_ggml_backends(yue2-bf16-round-fuse-metal-test)
+
+# yue2-rms-double-round-test: confirms removing the redundant outer
+# ggml_bf16_round() in yue2-aitk-graph.h's rms() (the one wrapping
+# ggml_rms_norm's output, made redundant by mul_bf16's own internal
+# round() of its first argument) is a bit-exact no-op change, since
+# bf16_round_cast is idempotent. See engine/tools/yue2-rms-double-round-test.cpp.
+add_executable(yue2-rms-double-round-test tools/yue2-rms-double-round-test.cpp)
+link_ggml_backends(yue2-rms-double-round-test)
+
+# backend-health-test: logic test for the #242 poisoned-backend probe,
+# fault injection (ACE_FAULT_BACKEND_ERROR) and teardown recovery.
+add_executable(backend-health-test tools/backend-health-test.cpp)
+link_ggml_backends(backend-health-test)
+target_compile_definitions(backend-health-test PRIVATE ACE_ENABLE_FAULT_INJECTION)
+
+# yue2-linear-lora-round-test: checks whether removing the seemingly
+# redundant round(ctx, x) in yue2-aitk-graph.h's linear() (LoRA branch)
+# is actually a bit-exact no-op like the rms() fix was -- unlike that
+# case, x here has two consumers (base + LoRA branch), so this checks
+# forward AND backward (grad_p/grad_a/grad_b), not just forward.
+# See engine/tools/yue2-linear-lora-round-test.cpp.
+add_executable(yue2-linear-lora-round-test tools/yue2-linear-lora-round-test.cpp)
+link_ggml_backends(yue2-linear-lora-round-test)
+
+# yue2-train-gemm-precision-test: S2a gate for the YuE2 trainer's BF16
+# tensor-core GEMMs. Runs yue2_aitk_graph::linear() and the head-loss GEMMs
+# at YuE2 shapes, forward and backward, on the BF16 path and the strict-F32
+# rollback (YUE2_AITK_PRECISION=strict-f32) and checks they agree within the
+# frozen limits. See engine/tools/yue2-train-gemm-precision-test.cpp.
+add_executable(yue2-train-gemm-precision-test tools/yue2-train-gemm-precision-test.cpp)
+link_ggml_backends(yue2-train-gemm-precision-test)
+
+# yue2-clip-non-finite-test: S2d-1 gate 3 (RESEARCH/YUE2_S2D_TOLERANCES.md) --
+# a gradient with one non-finite value must still fail
+# Yue2AitkTrainState::clip_gradients() on both the device sum-of-squares path
+# (default) and the host rollback (YUE2_AITK_CLIP_HOST=1) on the CPU backend,
+# and on a CUDA build also the CUDA clip kernels on the GPU. No checkpoint
+# needed. See engine/tools/yue2-clip-non-finite-test.cpp.
+add_executable(yue2-clip-non-finite-test tools/yue2-clip-non-finite-test.cpp)
+target_include_directories(yue2-clip-non-finite-test PRIVATE src)
+target_link_libraries(yue2-clip-non-finite-test PRIVATE yyjson)
+link_ggml_backends(yue2-clip-non-finite-test)
+
+# yue2-head-loss-device-test: the head CE/KL device mode (rows already on the
+# backend, as the joint step's Yue2AitkArHeadRows feeds it) must match the host
+# mode (YUE2_AITK_HEAD_HOST=1) bit for bit. CPU backend only, no checkpoint
+# needed. See engine/tools/yue2-head-loss-device-test.cpp.
+add_executable(yue2-head-loss-device-test tools/yue2-head-loss-device-test.cpp)
+target_include_directories(yue2-head-loss-device-test PRIVATE src)
+link_ggml_backends(yue2-head-loss-device-test)
+
+# yue2-mul-bf16-dispatch-profile: diagnostic tool (no PASS/FAIL) that
+# measures the real wall-clock cost of mul_bf16()'s 3-dispatch pattern
+# (round(a), round(b), mul+round-epilogue) vs a proxy for a fully fused
+# 1-dispatch version, at the exact call shapes and count one transformer
+# block makes per forward pass -- used to decide whether a BF16_ROUND
+# prologue fusion is worth building before building it.
+# See engine/tools/yue2-mul-bf16-dispatch-profile.cpp.
+add_executable(yue2-mul-bf16-dispatch-profile tools/yue2-mul-bf16-dispatch-profile.cpp)
+link_ggml_backends(yue2-mul-bf16-dispatch-profile)
+
+
+
+
+
 # moss-ggml-test: parity tests for the MOSS-Music captioning port vs fp32
 # fixtures (engine/tools/moss-numpy-ref.py documents the same maths in numpy).
 add_executable(moss-ggml-test tools/moss-ggml-test.cpp)
@@ -555,9 +756,55 @@ link_ggml_backends(ace-caption)
 # docs/plans/yue2/06-engine-port-plan.md milestone M0. Header-only loader
 # (no acestep-core dependency), same posture as moss-ggml-test.
 add_executable(yue2-probe tools/yue2-probe.cpp)
+# HeartMuLa's tokenizer probe reads a tensor-free GGUF and runs entirely on CPU.
+add_executable(heartmula-probe tools/heartmula-probe.cpp)
+target_link_libraries(heartmula-probe PRIVATE yyjson)
+link_ggml_backends(heartmula-probe)
+# HeartCodec decode parity probe (RVQ, flow, scalar decoder) against S1's fixtures.
+add_executable(heartcodec-probe tools/heartcodec-probe.cpp)
+target_link_libraries(heartcodec-probe PRIVATE yyjson)
+link_ggml_backends(heartcodec-probe)
+# MM3 refiner parity entry points; implementations follow the frozen torch fixtures.
+add_executable(mm3-refiner-mert-probe tools/mm3-refiner-mert-probe.cpp)
+target_link_libraries(mm3-refiner-mert-probe PRIVATE yyjson)
+link_ggml_backends(mm3-refiner-mert-probe)
+add_executable(mm3-refiner-clap-probe tools/mm3-refiner-clap-probe.cpp)
+target_link_libraries(mm3-refiner-clap-probe PRIVATE yyjson)
+link_ggml_backends(mm3-refiner-clap-probe)
+add_executable(mm3-refiner-dit-probe tools/mm3-refiner-dit-probe.cpp)
+target_link_libraries(mm3-refiner-dit-probe PRIVATE yyjson)
+link_ggml_backends(mm3-refiner-dit-probe)
+# MM3 refiner end to end (ModelStore, the four modules, windowing, loudness): fixture parity and behaviour checks.
+add_executable(mm3-refiner-probe tools/mm3-refiner-probe.cpp)
+target_link_libraries(mm3-refiner-probe PRIVATE acestep-core)
+link_ggml_backends(mm3-refiner-probe)
+# HeartMuLa text to music through heartmula/pipeline.h; the smoke test's HeartMuLa case.
+add_executable(heartmula-generate tools/heartmula-generate.cpp)
+target_link_libraries(heartmula-generate PRIVATE yyjson)
+link_ggml_backends(heartmula-generate)
+# MuLaCover Stage 3a receipts: Qwen style vector parity, cover-module load and refusals.
+add_executable(mulacover-check tools/mulacover-check.cpp)
+target_link_libraries(mulacover-check PRIVATE yyjson)
+link_ggml_backends(mulacover-check)
+# HeartMuLa imatrix collection and held-out quant scoring (tools/heartmula-quant-ladder.mjs).
+add_executable(heartmula-quant tools/heartmula-quant.cpp)
+target_link_libraries(heartmula-quant PRIVATE yyjson)
+link_ggml_backends(heartmula-quant)
+# HeartCodec encoder (waveform to RVQ codes) parity probe and round trip.
+add_executable(heartcodec-encode-probe tools/heartcodec-encode-probe.cpp)
+target_link_libraries(heartcodec-encode-probe PRIVATE yyjson)
+link_ggml_backends(heartcodec-encode-probe)
+
+add_executable(yue2-vae-lifetime-test tests/test-yue2-vae-lifetime.cpp)
+target_link_libraries(yue2-vae-lifetime-test PRIVATE yyjson)
+link_ggml_backends(yue2-vae-lifetime-test)
+add_executable(yue2-empty-style-test tests/test-yue2-empty-style.cpp)
+target_include_directories(yue2-empty-style-test PRIVATE src/yue2)
+target_link_libraries(yue2-empty-style-test PRIVATE yyjson)
+link_ggml_backends(yue2-empty-style-test)
 # yue2-nar-graph.h also contains the optional Lua sampler dispatch. The probe
 # includes that header for parity fixtures even though it uses native midpoint.
-target_link_libraries(yue2-probe PRIVATE yyjson lua54)
+target_link_libraries(yue2-probe PRIVATE yyjson luajit)
 link_ggml_backends(yue2-probe)
 
 # bs-roformer-test: parity test for the GGML BS-RoFormer (SuperSep StableStep
@@ -573,6 +820,8 @@ link_ggml_backends(mdx23c-test)
 # docs/plans/muscriptor-cpp-port.md). Standalone tool, no acestep-core needed.
 add_executable(ace-midi tools/ace-midi.cpp)
 link_ggml_backends(ace-midi)
+# --abc-out renders through SheetSage2's notation headers, whose event code uses yyjson
+target_link_libraries(ace-midi PRIVATE yyjson)
 
 # ace-train: training toolchain (phase 2: dataset tensor preprocessing —
 # docs/plans/2026-07-27-preprocess-implementation.md). Standalone tool: every
@@ -585,12 +834,12 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/src/train/aitk-runtime.cmake)
 if(MSVC)
   target_compile_options(ace-train PRIVATE /bigobj)
 endif()
-# lua54 is not used by the trainer directly. It is needed because ace-train
+# luajit is not used by the trainer directly. It is needed because ace-train
 # includes minimax/mm3-request.h, which reaches lua-plugin.h transitively via
-# mm3-pipeline.h -> mm3-plugins.h, and lua54 is what carries vendor/lua on its
-# PUBLIC include path. Every other target that pulls this chain gets it by
+# mm3-pipeline.h -> mm3-plugins.h, and luajit is what carries vendor/luajit on
+# its include path. Every other target that pulls this chain gets it by
 # linking acestep-core; ace-train deliberately does not link acestep-core (the
-# comment above), so it has to name lua54 itself. Without this the build fails
+# comment above), so it has to name luajit itself. Without this the build fails
 # with "Cannot open include file: 'lua.h'" from lua-plugin.h.
 #
 # The YuE2 NAR trainer (train/yue2-nar-train-run.h, subcommand yue2-nar-train)
@@ -599,7 +848,7 @@ endif()
 # library dependency it drags in — yyjson, via yue2-tokenizer.h -> bpe.h — is
 # already named here. yue2-probe links exactly yyjson + ggml, so ace-train's
 # dependency set is a strict superset.
-target_link_libraries(ace-train PRIVATE yyjson lua54)
+target_link_libraries(ace-train PRIVATE yyjson luajit)
 link_ggml_backends(ace-train)
 
 # mp3-codec: MP3 encoder/decoder (standalone, no ggml needed)
@@ -768,4 +1017,104 @@ add_dependencies(vst-host version)
 # macOS: vst-host also needs Apple frameworks
 if(APPLE)
     target_link_libraries(vst-host PRIVATE ${COCOA_FRAMEWORK} ${COREFOUNDATION_FRAMEWORK})
+endif()
+
+# Monitor chain unit test (no VST plugins needed). Off by default so it is not
+# part of the ALL build; configure with -DBUILD_TESTING=ON to build and run it.
+option(BUILD_TESTING "Build the engine unit tests" OFF)
+if(BUILD_TESTING)
+    enable_testing()
+    # No models or GPU required: residual identity, delta export and legacy load.
+    add_executable(pissa-residual-test tests/test-pissa-residual.cpp)
+    link_ggml_backends(pissa-residual-test)
+    target_link_libraries(pissa-residual-test PRIVATE yyjson)
+    add_test(NAME pissa-residual COMMAND pissa-residual-test)
+    set_tests_properties(pissa-residual PROPERTIES ENVIRONMENT "GGML_BACKEND=CPU" TIMEOUT 60)
+
+    add_executable(test-monitor-chain tests/test-monitor-chain.cpp)
+    add_test(NAME monitor-chain COMMAND test-monitor-chain)
+
+    add_executable(yue2-lyrics-instrumental-test tests/test-yue2-lyrics-instrumental.cpp)
+    add_test(NAME yue2-lyrics-instrumental COMMAND yue2-lyrics-instrumental-test)
+
+    # MM3 planning-stage VRAM ladder (mm3-vram-fit.h): pure arithmetic.
+    add_executable(mm3-vram-fit-test tests/test-mm3-vram-fit.cpp)
+    add_test(NAME mm3-vram-fit COMMAND mm3-vram-fit-test)
+
+    # DoRA norm-refresh freeze fixture (dora-common.h vs the pre-extraction
+    # graphs). GGML_BACKEND picks the device; see the test's header.
+    add_executable(dora-common-test tests/test-dora-common.cpp)
+    link_ggml_backends(dora-common-test)
+    add_test(NAME dora-common COMMAND dora-common-test)
+
+    add_executable(dora-runtime-test tests/test-dora-runtime.cpp)
+    link_ggml_backends(dora-runtime-test)
+    target_link_libraries(dora-runtime-test PRIVATE yyjson)
+    add_test(NAME dora-runtime COMMAND dora-runtime-test)
+
+    # MM3 flow-DiT DoRA trainer/merge parity and the MM3 LM DoRA dial switch.
+    # luajit only for its include path: mm3-model.h reaches lua-plugin.h, as
+    # ace-train's comment explains.
+    add_executable(mm3-dit-dora-test tests/test-mm3-dit-dora.cpp)
+    link_ggml_backends(mm3-dit-dora-test)
+    target_link_libraries(mm3-dit-dora-test PRIVATE yyjson luajit)
+    add_test(NAME mm3-dit-dora COMMAND mm3-dit-dora-test)
+
+    add_executable(sa3-dora-load-test tests/test-sa3-dora-load.cpp)
+    link_ggml_backends(sa3-dora-load-test)
+    target_link_libraries(sa3-dora-load-test PRIVATE yyjson)
+    add_test(NAME sa3-dora-load COMMAND sa3-dora-load-test)
+    set_tests_properties(sa3-dora-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+    # SA3 training gate: one DiT block's backward (placement, finite
+    # differences, official-trainer replay). Skips (77) without the replay fixture.
+    add_executable(sa3-train-grad-test tests/test-sa3-train-grad.cpp)
+    link_ggml_backends(sa3-train-grad-test)
+    target_link_libraries(sa3-train-grad-test PRIVATE yyjson)
+    add_test(NAME sa3-train-grad COMMAND sa3-train-grad-test)
+    set_tests_properties(sa3-train-grad PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+    # SA3 trainer parity: full official-trainer steps, AdamW, export round trip,
+    # SAME and T5Gemma (ace-train sa3-train-check). Skips (77) without the step
+    # fixtures (tools/sa3-training-step-fixture.py) or the converted base DiT.
+    set(SA3_TRAIN_DATA ${CMAKE_CURRENT_SOURCE_DIR}/../_experiments/sa3-training)
+    add_test(NAME sa3-train-check COMMAND ace-train sa3-train-check --fixtures ${SA3_TRAIN_DATA}/step
+             --base-dit ${SA3_TRAIN_DATA}/base/sa3-dit-base-BF16.gguf --models ${CMAKE_CURRENT_SOURCE_DIR}/models)
+    set_tests_properties(sa3-train-check PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+
+    # YuE2 joint/AITK DoRA graph fixture: LoRA identity at m == nrm, rescale
+    # forward/backward, exact vs expanded row norms.
+    add_executable(yue2-aitk-dora-test tests/test-yue2-aitk-dora.cpp)
+    link_ggml_backends(yue2-aitk-dora-test)
+    target_link_libraries(yue2-aitk-dora-test PRIVATE yyjson)
+    add_test(NAME yue2-aitk-dora COMMAND yue2-aitk-dora-test)
+
+    # A semantic redraw keeps the supplied score (#234). No GPU, no models.
+    add_executable(yue2-recompose-test tools/yue2-recompose-test.cpp)
+    target_include_directories(yue2-recompose-test PRIVATE src)
+    target_link_libraries(yue2-recompose-test PRIVATE yyjson luajit)
+    link_ggml_backends(yue2-recompose-test)
+    add_test(NAME yue2-recompose COMMAND yue2-recompose-test)
+
+    # plan_continue: request parse, section stop rule, tokenizer prefix
+    # property. No GPU, no model; the tokenizer part needs YUE2_TOKENIZER_DIR
+    # (the yue2/tokenizer folder) and skips (77) without it.
+    add_executable(yue2-plan-continue-test tests/test-yue2-plan-continue.cpp)
+    target_include_directories(yue2-plan-continue-test PRIVATE src/yue2)
+    target_link_libraries(yue2-plan-continue-test PRIVATE yyjson)
+    link_ggml_backends(yue2-plan-continue-test)
+    add_test(NAME yue2-plan-continue COMMAND yue2-plan-continue-test)
+    set_tests_properties(yue2-plan-continue PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+endif()
+
+# Keep this after every executable, including optional test targets. Enable
+# long paths and UTF-8 narrow file APIs throughout each engine process.
+if(MSVC)
+    get_property(_hs_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(_hs_target IN LISTS _hs_targets)
+        get_target_property(_hs_type ${_hs_target} TYPE)
+        if(_hs_type STREQUAL "EXECUTABLE")
+            target_sources(${_hs_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/long-paths.manifest)
+        endif()
+    endforeach()
 endif()

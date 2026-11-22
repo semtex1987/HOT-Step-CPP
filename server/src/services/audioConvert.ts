@@ -10,10 +10,12 @@
  *
  * Converted files are cached alongside the original so re-runs skip conversion.
  */
-import { execFileSync } from 'child_process';
+import { removeSync } from './fsRemove.js';
+import { execFile, execFileSync } from 'child_process';
+import { promisify } from 'util';
 import fs from 'fs';
 import path from 'path';
-import { getFFmpegPath } from '../config.js';
+import { config, getFFmpegPath } from '../config.js';
 
 
 /** Extensions the C++ engine can decode natively */
@@ -77,16 +79,22 @@ function isEngineCompatibleWav(filePath: string): boolean {
  * Converted files are cached as `<original>.engine.wav` next to the original.
  */
 export function ensureEngineFormat(filePath: string, cacheDir?: string): Buffer {
+  return fs.readFileSync(engineFormatPath(filePath, cacheDir));
+}
+
+/** ensureEngineFormat for callers that hand the engine a path (ace-midi):
+ *  the original path when it decodes as-is, else the converted WAV's path. */
+export function engineFormatPath(filePath: string, cacheDir?: string): string {
   const ext = path.extname(filePath).toLowerCase();
 
   // MP3: always engine-compatible
   if (ext === '.mp3') {
-    return fs.readFileSync(filePath);
+    return filePath;
   }
 
   // WAV: only compatible if 16-bit PCM
   if (ext === '.wav' && isEngineCompatibleWav(filePath)) {
-    return fs.readFileSync(filePath);
+    return filePath;
   }
 
   // Everything else needs conversion (or WAV with non-16-bit format)
@@ -105,7 +113,7 @@ export function ensureEngineFormat(filePath: string, cacheDir?: string): Buffer 
   if (cacheDir) fs.mkdirSync(cacheDir, { recursive: true });
   if (fs.existsSync(wavPath)) {
     console.log(`[audioConvert] Using cached conversion: ${path.basename(wavPath)}`);
-    return fs.readFileSync(wavPath);
+    return wavPath;
   }
 
   // Convert via ffmpeg
@@ -114,7 +122,7 @@ export function ensureEngineFormat(filePath: string, cacheDir?: string): Buffer 
     // Last resort: if it's a WAV we can't convert, return it anyway and hope for the best
     if (ext === '.wav') {
       console.warn(`[audioConvert] ffmpeg not available — returning non-16-bit WAV as-is (engine may reject it)`);
-      return fs.readFileSync(filePath);
+      return filePath;
     }
     throw new Error('ffmpeg not available — cannot convert non-WAV/MP3 audio');
   }
@@ -147,7 +155,32 @@ export function ensureEngineFormat(filePath: string, cacheDir?: string): Buffer 
   const size = (fs.statSync(wavPath).size / 1024 / 1024).toFixed(1);
   console.log(`[audioConvert] Done in ${elapsed}s → ${path.basename(wavPath)} (${size} MB)`);
 
-  return fs.readFileSync(wavPath);
+  return wavPath;
+}
+
+/**
+ * A 320 kbps MP3 copy of `filePath` in `cacheDir`, for sources too big to use
+ * as they are. Keyed by name, size and mtime so a replaced upload is redone.
+ * The source is only read, never written beside.
+ */
+export async function cachedMp3(filePath: string, cacheDir: string): Promise<string> {
+  const stat = fs.statSync(filePath);
+  const out = path.join(cacheDir, `${path.basename(filePath)}.${stat.size}.${Math.trunc(stat.mtimeMs)}.mp3`);
+  if (fs.existsSync(out)) return out;
+  const ffmpegPath = getFFmpegPath();
+  if (!ffmpegPath) throw new Error('ffmpeg not available — cannot convert large audio to MP3');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const part = `${out}.part`;
+  console.log(`[audioConvert] ${path.basename(filePath)} is ${(stat.size / 1024 / 1024).toFixed(1)} MB → 320 kbps MP3...`);
+  try {
+    await promisify(execFile)(ffmpegPath, ['-y', '-v', 'error', '-i', filePath, '-vn', '-c:a', 'libmp3lame', '-ar', '48000', '-b:a', '320k', '-f', 'mp3', part],
+      { timeout: 300_000, maxBuffer: 16 * 1024 * 1024 });
+    fs.renameSync(part, out);
+  } catch (err: any) {
+    removeSync(part, { force: true });
+    throw new Error(`ffmpeg MP3 conversion failed: ${err.stderr?.toString()?.slice(-500) || err.message}`);
+  }
+  return out;
 }
 
 /**
@@ -173,7 +206,7 @@ export function timeStretchPitchShift(
   }
 
   // Write source to temp file
-  const tmpDir = path.join(process.cwd(), 'data', 'tmp');
+  const tmpDir = path.join(config.data.dir, 'tmp');
   if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, { recursive: true });
   const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   const tmpIn = path.join(tmpDir, `stretch_in_${id}.wav`);

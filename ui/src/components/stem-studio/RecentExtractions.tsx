@@ -1,13 +1,16 @@
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { extractionsOptions } from '../../queries/studios/resources';
+import { resourceKey } from '../../queries/keys';
+import { queryManager } from '../../queries/invalidation';
 // RecentExtractions.tsx — List of past extraction jobs (right sidebar)
-import React, { useState, useEffect, useCallback } from 'react';
+import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { Trash2, ChevronRight, Clock } from 'lucide-react';
-import { listJobs, deleteJob, type ExtractJobSummary } from '../../services/stemStudioApi';
+import { deleteJob, type ExtractJobSummary } from '../../services/stemStudioApi';
 
 interface RecentExtractionsProps {
   onSelectJob: (jobId: string) => void;
   activeJobId?: string;
-  refreshTrigger?: number;  // bump to force refresh
 }
 
 function timeAgo(dateStr: string): string {
@@ -23,38 +26,42 @@ function timeAgo(dateStr: string): string {
   return `${days}d ago`;
 }
 
-export const RecentExtractions: React.FC<RecentExtractionsProps> = ({ onSelectJob, activeJobId, refreshTrigger }) => {
-  const [jobs, setJobs] = useState<ExtractJobSummary[]>([]);
+export const RecentExtractions: React.FC<RecentExtractionsProps> = ({ onSelectJob, activeJobId }) => {
+  const client = useQueryClient();
+  const jobsQuery = useQuery(extractionsOptions());
+  const jobs = jobsQuery.data ?? [];
+  const loading = jobsQuery.isPending;
   const { t } = useTranslation();
-  const [loading, setLoading] = useState(true);
 
-  const refresh = useCallback(async () => {
-    try {
-      setLoading(true);
-      const data = await listJobs();
-      setJobs(data);
-    } catch (err) {
-      console.warn('Failed to load recent extractions:', err);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const deleteMut = useMutation({
+    mutationFn: (jobId: string) => deleteJob(jobId),
+    onMutate: async () => {
+      await client.cancelQueries({ queryKey: extractionsOptions().queryKey });
+    },
+    onSuccess: async (_data, jobId) => {
+      const key = extractionsOptions().queryKey;
+      await client.cancelQueries({ queryKey: key });
+      client.setQueryData<ExtractJobSummary[]>(key, jobs => jobs?.filter(job => job.id !== jobId));
+      client.removeQueries({ queryKey: resourceKey('studios/extract-result', undefined, jobId) });
+      await queryManager.invalidate(client, key);
+    },
+    // A failed delete may still have removed files server-side; refresh the
+    // list so the row is shown as the server now sees it.
+    onError: async () => {
+      await queryManager.invalidate(client, extractionsOptions().queryKey);
+    },
+  });
 
-  useEffect(() => { refresh(); }, [refresh, refreshTrigger]);
-
-  const handleDelete = async (e: React.MouseEvent, jobId: string) => {
+  const handleDelete = (e: React.MouseEvent, jobId: string) => {
     e.stopPropagation();
     if (!confirm('Delete this extraction and all its stems?')) return;
-    try {
-      await deleteJob(jobId);
-      setJobs(prev => prev.filter(j => j.id !== jobId));
-    } catch (err) {
-      console.error('Delete failed:', err);
-    }
+    deleteMut.mutate(jobId);
   };
 
   return (
     <div style={styles.container}>
+      {jobsQuery.error && <div role="alert">{jobsQuery.error.message}</div>}
+      {deleteMut.error && <div role="alert">{deleteMut.error.message}</div>}
 
       {loading && jobs.length === 0 && (
         <div style={styles.emptyMsg}>Loading...</div>
@@ -70,9 +77,12 @@ export const RecentExtractions: React.FC<RecentExtractionsProps> = ({ onSelectJo
 
       <div style={styles.list}>
         {jobs.map(job => (
-          <button
+          <div
             key={job.id}
+            role="button"
+            tabIndex={0}
             onClick={() => onSelectJob(job.id)}
+            onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onSelectJob(job.id); } }}
             style={{
               ...styles.jobItem,
               background: activeJobId === job.id ? 'rgba(167,139,250,0.12)' : 'rgba(255,255,255,0.02)',
@@ -95,13 +105,14 @@ export const RecentExtractions: React.FC<RecentExtractionsProps> = ({ onSelectJo
               </span>
               <button
                 onClick={(e) => handleDelete(e, job.id)}
-                style={styles.deleteBtn}
+                disabled={deleteMut.isPending}
+                style={{ ...styles.deleteBtn, opacity: deleteMut.isPending ? 0.45 : 1 }}
                 title={t('stem.deleteExtraction')}
               >
                 <Trash2 size={12} />
               </button>
             </div>
-          </button>
+          </div>
         ))}
       </div>
     </div>

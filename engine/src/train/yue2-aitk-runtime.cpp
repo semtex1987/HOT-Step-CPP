@@ -11,14 +11,19 @@ static void jl(const char * fmt, ...) { (void) fmt; }
 #include "yue2-aitk-sampler.h"
 #include "yue2-aitk-joint-step.h"
 #include "yue2-aitk-resume.h"
+#include "yue2-aitk-planner-best.h"
 #include "yue2-aitk-embedding-dequant.h"
+#include "yue2-aitk-fixture-replay.h"
+#include "../yue2/yue2-lm-name.h"
 
+#include <cstring>
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -45,9 +50,64 @@ bool fresh_output(const std::filesystem::path & path, std::string * error) {
     return true;
 }
 void event(const char * stage, int step = -1) { std::cout << "{\"stage\":\"" << stage << "\"" << (step >= 0 ? ",\"step\":" + std::to_string(step) : "") << "}\n" << std::flush; }
+// Live interval edits (GH #307). The server rewrites --params-file while the
+// run trains; an unchanged mtime costs one stat, so this runs every step. A
+// file that does not parse is retried next step (it may be mid-write); a bad
+// value is logged and skipped; unknown keys are ignored. Only a revision newer
+// than --params-rev applies: older ones are already in the arguments, and an
+// edit made after the server built them, before startup, still lands.
+struct ParamsWatch { std::filesystem::file_time_type seen{}, bad{}; std::int64_t rev = 0; };
+void poll_params(yue2_aitk_runtime::Config & config, ParamsWatch & watch) {
+    if (config.params_file.empty()) return;
+    std::error_code ec;
+    const auto path = std::filesystem::u8path(config.params_file);
+    const auto mtime = std::filesystem::last_write_time(path, ec);
+    if (ec || mtime == watch.seen) return;
+    std::ifstream in(path, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    yyjson_doc * doc = yyjson_read(text.data(), text.size(), 0);
+    yyjson_val * root = yyjson_doc_get_root(doc);
+    if (!yyjson_is_obj(root)) {
+        if (mtime != watch.bad) std::fprintf(stderr, "[yue2-aitk] %s is not a JSON object; retrying next step\n", config.params_file.c_str());
+        watch.bad = mtime; yyjson_doc_free(doc); return;
+    }
+    watch.seen = mtime;
+    yyjson_val * rev = yyjson_obj_get(root, "rev");
+    if (!yyjson_is_uint(rev) || (std::int64_t) yyjson_get_uint(rev) <= watch.rev) { yyjson_doc_free(doc); return; }
+    watch.rev = (std::int64_t) yyjson_get_uint(rev);
+    const auto apply = [&](const char * key, std::int32_t * field, std::int32_t lo) {
+        yyjson_val * v = yyjson_obj_get(root, key);
+        if (!v) return;
+        if (!yyjson_is_uint(v) || yyjson_get_uint(v) < (std::uint64_t) lo || yyjson_get_uint(v) > (std::uint64_t) config.steps) {
+            std::fprintf(stderr, "[yue2-aitk] params: %s must be an integer from %d to %d; skipped\n", key, lo, config.steps);
+            return;
+        }
+        const auto value = (std::int32_t) yyjson_get_uint(v);
+        if (value != *field) std::fprintf(stderr, "[yue2-aitk] params: %s %d -> %d\n", key, *field, value);
+        *field = value;
+    };
+    apply("save_every", &config.save_every, 1);
+    apply("pause_at", &config.pause_at, 0);
+    yyjson_doc_free(doc);
+}
 std::string lower_hash(std::string value) {
     for (char & c : value) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return value;
+}
+
+// Checkpoint weight file name, <trigger>_yue2_joint_<half>_step<N>.safetensors,
+// so a file copied out of its run folder still says what it is. The trigger is
+// cleaned the way the server names the run folder (yue2AitkRuns.ts).
+std::string joint_weight_name(const std::string & trigger, const char * half, int step) {
+    std::string name;
+    for (char c : trigger) {
+        const bool keep = std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-';
+        if (keep) name += c; else if (name.empty() || name.back() != '_') name += '_';
+    }
+    while (!name.empty() && (name.front() == '.' || name.front() == '_')) name.erase(0, 1);
+    if (name.size() > 48) name.resize(48);
+    while (!name.empty() && (name.back() == '.' || name.back() == '_')) name.pop_back();
+    return (name.empty() ? "" : name + "_") + "yue2_joint_" + half + "_step" + std::to_string(step) + ".safetensors";
 }
 
 struct ResumePlan { yue2_aitk::ResumeRecord record; std::vector<size_t> order; size_t cursor = 0; int completed = 0; std::string sampler; };
@@ -77,6 +137,13 @@ struct ResumeBinding {
     double rung_lr_mult = 1.0;
     // wsd: the step its decay tail started at; -1 = on the plateau.
     int lr_decaying_from = -1;
+    // Held-out planner gate (--planner-gate-every) and why the planner froze:
+    // kl, planner_ce or manual (empty in records written before reasons).
+    yue2_aitk_runtime::PlannerGate gate;
+    std::string frozen_reason;
+    // The gate's best planner was written back at the freeze, from this step:
+    // the held planner is the best one (GH #346). -1 = frozen where it stood.
+    int planner_restored_from = -1;
 };
 // Steps in the KL trend fit. Kept in step with Yue2AitkTrainCard's chart.
 constexpr int kKlTrendWindow = 30;
@@ -144,13 +211,25 @@ bool parse_resume_meta(const std::string & text, const std::string & checkpoint,
       if(yyjson_val * v=yyjson_obj_get(root,"beta1")) { if(!yyjson_is_num(v)) return fail(error,"resume beta1 field is malformed"); b1=float(yyjson_get_num(v)); }
       if(yyjson_val * v=yyjson_obj_get(root,"beta2")) { if(!yyjson_is_num(v)) return fail(error,"resume beta2 field is malformed"); b2=float(yyjson_get_num(v)); }
       if(b1!=config.beta1 || b2!=config.beta2) return fail(error,"resume Adam betas mismatch; start a new run"); }
+    { float eps=0.0f; if(yyjson_val * v=yyjson_obj_get(root,"adam_eps")) { if(!yyjson_is_num(v)) return fail(error,"resume adam_eps field is malformed"); eps=float(yyjson_get_num(v)); }
+      if(eps!=config.adam_eps) return fail(error,"resume --adam-eps mismatch; start a new run"); }
     { std::string was="tuned"; if(yyjson_val * v=yyjson_obj_get(root,"ar_targets")) str_field(v,&was); if(was!=config.ar_targets) return fail(error,"resume ar_targets mismatch; start a new run"); }
     { yyjson_val * v=yyjson_obj_get(root,"ar_loss_weight"); const double was=v&&yyjson_is_num(v)?yyjson_get_num(v):1.0; if(was!=double(config.ar_loss_weight)) std::fprintf(stderr,"[yue2-aitk] resume note: ar-loss-weight changed from %.9g to %.9g; the run continues with the new value\n", was, (double)config.ar_loss_weight); }
     { yyjson_val * v=yyjson_obj_get(root,"grad_accum"); const int was=v&&yyjson_is_int(v)?int(yyjson_get_sint(v)):1; if(was!=config.grad_accum) std::fprintf(stderr,"[yue2-aitk] resume note: grad-accum changed from %d to %d; the run continues with the new value\n", was, config.grad_accum); }
     yyjson_val * vrecipe=yyjson_obj_get(root,"recipe"), *vcp=yyjson_obj_get(root,"checkpoint_sha256"), *vds=yyjson_obj_get(root,"dataset_sha256"), *vsm=yyjson_obj_get(root,"source_manifest_sha256"), *vseed=yyjson_obj_get(root,"seed"), *vdev=yyjson_obj_get(root,"cuda_index"), *vstep=yyjson_obj_get(root,"completed_step"), *vcursor=yyjson_obj_get(root,"order_cursor"), *vorder=yyjson_obj_get(root,"order"), *vsampler=yyjson_obj_get(root,"sampler_state");
-    if (!str_field(vrecipe,&recipe) || recipe!="yue2-aitk-runtime-v1" || !str_field(vcp,&cp) || cp!=checkpoint || !str_field(vds,&ds) || ds!=dataset || !str_field(vsm,&sm) || sm!=source || !yyjson_is_uint(vseed) || yyjson_get_uint(vseed)!=seed || !yyjson_is_int(vdev) || yyjson_get_sint(vdev)!=cuda_index || !yyjson_is_int(vstep) || yyjson_get_sint(vstep)<0 || yyjson_get_sint(vstep)>INT_MAX || !yyjson_is_uint(vcursor) || !yyjson_is_arr(vorder) || yyjson_arr_size(vorder)!=item_count || !str_field(vsampler,&sampler)) return fail(error,"resume metadata binding mismatch");
+    if (!str_field(vrecipe,&recipe) || recipe!="yue2-aitk-runtime-v1" || !str_field(vcp,&cp) || cp!=checkpoint || !str_field(vds,&ds) || ds!=dataset || !str_field(vsm,&sm) || sm!=source || !yyjson_is_uint(vseed) || yyjson_get_uint(vseed)!=seed || !yyjson_is_int(vdev) || yyjson_get_sint(vdev)!=cuda_index || !yyjson_is_int(vstep) || yyjson_get_sint(vstep)<0 || yyjson_get_sint(vstep)>INT_MAX || !yyjson_is_uint(vcursor) || !yyjson_is_arr(vorder) || !str_field(vsampler,&sampler)) return fail(error,"resume metadata binding mismatch");
+    std::vector<size_t> saved_holdout;
+    if (yyjson_val * split = yyjson_obj_get(root, "holdout_items")) {
+        if (!yyjson_is_arr(split)) return fail(error, "resume hold-out split is malformed");
+        size_t i = 0, max = 0; yyjson_val * x = nullptr;
+        yyjson_arr_foreach(split, i, max, x) {
+            if (!yyjson_is_uint(x) || yyjson_get_uint(x) >= item_count) return fail(error, "resume hold-out split is malformed");
+            saved_holdout.push_back(static_cast<size_t>(yyjson_get_uint(x)));
+        }
+    }
     plan->completed=static_cast<int>(yyjson_get_sint(vstep)); plan->cursor=static_cast<size_t>(yyjson_get_uint(vcursor)); plan->sampler=std::move(sampler); plan->order.clear(); std::unordered_set<size_t> seen; size_t i=0,max=0; yyjson_val * x=nullptr; yyjson_arr_foreach(vorder,i,max,x) { if(!yyjson_is_uint(x) || yyjson_get_uint(x)>=item_count || !seen.insert(static_cast<size_t>(yyjson_get_uint(x))).second) return fail(error,"resume order is not a permutation"); plan->order.push_back(static_cast<size_t>(yyjson_get_uint(x))); }
-    if (plan->cursor>item_count || plan->completed<0) return fail(error,"resume cursor is out of range");
+    if (!yue2_aitk_runtime::detail::validate_resume_order(item_count, config.holdout_items, saved_holdout,
+                                                       plan->order, yyjson_get_uint(vcursor), error)) return false;
     if (binding) {
         auto history=[&](const char * key, std::vector<double> * out) {
             yyjson_val * a=yyjson_obj_get(root,key); if(!yyjson_is_arr(a)) return;
@@ -167,6 +246,37 @@ bool parse_resume_meta(const std::string & text, const std::string & checkpoint,
         if(yyjson_val * v=yyjson_obj_get(root,"planner_frozen_at")) {
             if(!yyjson_is_int(v) || yyjson_get_sint(v)<0 || yyjson_get_sint(v)>plan->completed) return fail(error,"resume planner_frozen_at field is malformed");
             binding->planner_frozen_at=int(yyjson_get_sint(v));
+        }
+        if(yyjson_val * v=yyjson_obj_get(root,"planner_frozen_reason")) { if(!str_field(v,&binding->frozen_reason)) return fail(error,"resume planner_frozen_reason field is malformed"); }
+        if(yyjson_val * v=yyjson_obj_get(root,"planner_restored_from")) {
+            if(!yyjson_is_int(v) || yyjson_get_sint(v)<0 || yyjson_get_sint(v)>plan->completed) return fail(error,"resume planner_restored_from field is malformed");
+            binding->planner_restored_from=int(yyjson_get_sint(v));
+        }
+    }
+    // The gate's settings bind the run like the split does: a resumed segment
+    // must reach the verdict a continuous run would, so they cannot change.
+    // Scoring a checkpoint (--eval-adapted, --meter-only) trains nothing.
+    if (!config.eval_adapted && !config.meter_only) {
+        yyjson_val * g=yyjson_obj_get(root,"planner_gate");
+        if((g!=nullptr)!=(config.planner_gate_every>0)) return fail(error,"resume planner gate mismatch: pass the same --planner-gate-* flags as the run started with");
+        if(g) {
+            yyjson_val * every=yyjson_obj_get(g,"every"), * floor=yyjson_obj_get(g,"min_epochs"), * patience=yyjson_obj_get(g,"patience"), * eps=yyjson_obj_get(g,"epsilon"),
+                       * eseed=yyjson_obj_get(g,"eval_seed"), * ewin=yyjson_obj_get(g,"eval_window"), * draws=yyjson_obj_get(g,"draws"),
+                       * best=yyjson_obj_get(g,"best"), * best_step=yyjson_obj_get(g,"best_step"), * stale=yyjson_obj_get(g,"stale");
+            const uint64_t eval_seed=config.eval_seed_set?config.eval_seed:seed;
+            if(!yyjson_is_obj(g) || !yyjson_is_int(every) || !yyjson_is_int(floor) || !yyjson_is_int(patience) || !yyjson_is_num(eps) || !yyjson_is_uint(eseed) ||
+               !yyjson_is_int(ewin) || !yyjson_is_int(draws) || yyjson_get_sint(draws)<0 ||
+               !yyjson_is_int(best_step) || !yyjson_is_int(stale) || yyjson_get_sint(stale)<0 || yyjson_get_sint(best_step)<-1 || yyjson_get_sint(best_step)>plan->completed ||
+               (yyjson_get_sint(best_step)>=0)!=(best!=nullptr) || (best && (!yyjson_is_num(best) || !std::isfinite(yyjson_get_num(best)))))
+                return fail(error,"resume planner gate state is malformed");
+            if(yyjson_get_sint(every)!=config.planner_gate_every || yyjson_get_sint(floor)!=config.planner_gate_min_epochs || yyjson_get_sint(patience)!=config.planner_gate_patience ||
+               float(yyjson_get_num(eps))!=config.planner_gate_epsilon || yyjson_get_uint(eseed)!=eval_seed || yyjson_get_sint(ewin)!=yue2_aitk_runtime::PlannerGate::eval_window(config))
+                return fail(error,"resume planner gate mismatch: pass the same --planner-gate-* flags, --eval-seed and evaluation window (--eval-nar-window, else --nar-crop-frames) as the run started with");
+            if(binding) {
+                if(best) binding->gate.best=yyjson_get_num(best);
+                binding->gate.best_step=int(yyjson_get_sint(best_step)); binding->gate.stale=int(yyjson_get_sint(stale));
+                binding->gate.draws=yyjson_get_sint(draws);
+            }
         }
     }
     if (config.optimizer!="adamw" && binding) {
@@ -186,18 +296,24 @@ std::string make_resume_meta(const std::string & cp, const std::string & ds, con
                              const yue2_aitk_runtime::Config & config, int opt_iter, double prodigy_d, double prodigy_r,
                              const std::vector<double> & kl_history, const std::vector<double> & loss_history, int planner_frozen_at,
                              const std::vector<double> & gnorm_history, const std::vector<double> & spike_steps,
-                             const std::vector<double> & recon_history = {}, double kl_mark_last = 0.0, int unfrozen_at = -1, double rung_lr_mult = 1.0, int lr_decaying_from = -1) {
+                             const std::vector<double> & recon_history = {}, double kl_mark_last = 0.0, int unfrozen_at = -1, double rung_lr_mult = 1.0, int lr_decaying_from = -1,
+                             const yue2_aitk_runtime::PlannerGate & gate = {}, const std::string & frozen_reason = {}, int planner_restored_from = -1) {
     yyjson_mut_doc * doc=yyjson_mut_doc_new(nullptr);
     if (!doc) return {};
     yyjson_mut_val * root=yyjson_mut_obj(doc), * arr=yyjson_mut_arr(doc);
     if (!root || !arr) { yyjson_mut_doc_free(doc); return {}; }
     yyjson_mut_doc_set_root(doc,root);
+    yyjson_mut_val * split = yyjson_mut_arr(doc);
+    if (!split) { yyjson_mut_doc_free(doc); return {}; }
+    for (size_t k : config.holdout_items) yyjson_mut_arr_add_uint(doc, split, k);
+    yyjson_mut_obj_add_val(doc, root, "holdout_items", split);
     if(cursor_weight>0) yyjson_mut_obj_add_real(doc,root,"cursor_weight",cursor_weight);
     yyjson_mut_obj_add_strcpy(doc,root,"recipe","yue2-aitk-runtime-v1"); yyjson_mut_obj_add_strcpy(doc,root,"checkpoint_sha256",cp.c_str()); yyjson_mut_obj_add_strcpy(doc,root,"dataset_sha256",ds.c_str()); yyjson_mut_obj_add_strcpy(doc,root,"source_manifest_sha256",sm.c_str()); yyjson_mut_obj_add_uint(doc,root,"seed",seed); yyjson_mut_obj_add_int(doc,root,"cuda_index",device); yyjson_mut_obj_add_int(doc,root,"completed_step",completed); yyjson_mut_obj_add_uint(doc,root,"order_cursor",cursor); for(size_t x:order) yyjson_mut_arr_add_uint(doc,arr,x); yyjson_mut_obj_add_val(doc,root,"order",arr); yyjson_mut_obj_add_strcpy(doc,root,"sampler_state",sampler.c_str());
     yyjson_mut_obj_add_strcpy(doc,root,"optimizer",config.optimizer.c_str()); yyjson_mut_obj_add_int(doc,root,"rank",config.rank); yyjson_mut_obj_add_real(doc,root,"alpha",config.alpha); yyjson_mut_obj_add_real(doc,root,"lr",config.lr); yyjson_mut_obj_add_int(doc,root,"warmup",config.warmup); yyjson_mut_obj_add_real(doc,root,"weight_decay",config.weight_decay); yyjson_mut_obj_add_real(doc,root,"prodigy_d0",config.prodigy_d0); yyjson_mut_obj_add_real(doc,root,"muon_lr_scale",config.muon_lr_scale); yyjson_mut_obj_add_int(doc,root,"muon_ns_steps",config.muon_ns_steps);
     // Only LoKr records carry these keys, so a LoRA record is byte-identical
     // to one written before LoKr existed (the reader defaults to lora).
     if (config.adapter_type=="lokr") { yyjson_mut_obj_add_strcpy(doc,root,"adapter_type","lokr"); yyjson_mut_obj_add_int(doc,root,"lokr_dim",config.lokr_dim); yyjson_mut_obj_add_int(doc,root,"lokr_factor",config.lokr_factor); }
+    else if (config.adapter_type=="dora") yyjson_mut_obj_add_strcpy(doc,root,"adapter_type","dora");
     if (config.cautious) yyjson_mut_obj_add_bool(doc,root,"cautious",true);
     yyjson_mut_obj_add_real(doc,root,"kl_weight",config.kl_weight); yyjson_mut_obj_add_real(doc,root,"abc_dropout",config.abc_dropout); yyjson_mut_obj_add_real(doc,root,"caption_dropout",config.caption_dropout); yyjson_mut_obj_add_real(doc,root,"planner_lr_scale",config.planner_lr_scale); yyjson_mut_obj_add_real(doc,root,"target_kl",config.target_kl);
     // Only runs with a target stop carry these, so other records are unchanged.
@@ -211,6 +327,7 @@ std::string make_resume_meta(const std::string & cp, const std::string & ds, con
     if (config.ar_loss_weight!=1.0f) yyjson_mut_obj_add_real(doc,root,"ar_loss_weight",config.ar_loss_weight);
     if (config.beta1!=0.9f) yyjson_mut_obj_add_real(doc,root,"beta1",config.beta1);
     if (config.beta2!=0.999f) yyjson_mut_obj_add_real(doc,root,"beta2",config.beta2);
+    if (config.adam_eps>0.0f) yyjson_mut_obj_add_real(doc,root,"adam_eps",config.adam_eps);
     if (config.ar_targets!="tuned") yyjson_mut_obj_add_strcpy(doc,root,"ar_targets",config.ar_targets.c_str());
     if (config.grad_accum!=1) yyjson_mut_obj_add_int(doc,root,"grad_accum",config.grad_accum);
     if (config.text_dropout>0.0f) yyjson_mut_obj_add_real(doc,root,"text_dropout",config.text_dropout);
@@ -218,6 +335,20 @@ std::string make_resume_meta(const std::string & cp, const std::string & ds, con
     if (config.uncond_dropout>0.0f) yyjson_mut_obj_add_real(doc,root,"uncond_dropout",config.uncond_dropout);
     if (config.nar_lr_scale!=1.0f) yyjson_mut_obj_add_real(doc,root,"nar_lr_scale",config.nar_lr_scale);  // absent = 1.0, keeps old records byte-identical
     if (planner_frozen_at>=0) { yyjson_mut_obj_add_int(doc,root,"planner_frozen_at",planner_frozen_at); yyjson_mut_obj_add_int(doc,root,"nar_extra_steps",config.nar_extra_steps); }
+    if (planner_frozen_at>=0 && !frozen_reason.empty()) yyjson_mut_obj_add_strcpy(doc,root,"planner_frozen_reason",frozen_reason.c_str());
+    if (planner_frozen_at>=0 && planner_restored_from>=0) yyjson_mut_obj_add_int(doc,root,"planner_restored_from",planner_restored_from);
+    // Only gated runs carry this, so other records are unchanged. No best
+    // until the first reading (JSON has no infinity).
+    if (config.planner_gate_every>0) {
+        yyjson_mut_val * g=yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_int(doc,g,"every",config.planner_gate_every); yyjson_mut_obj_add_int(doc,g,"min_epochs",config.planner_gate_min_epochs);
+        yyjson_mut_obj_add_int(doc,g,"patience",config.planner_gate_patience); yyjson_mut_obj_add_real(doc,g,"epsilon",config.planner_gate_epsilon);
+        yyjson_mut_obj_add_uint(doc,g,"eval_seed",config.eval_seed_set?config.eval_seed:seed);
+        yyjson_mut_obj_add_int(doc,g,"eval_window",yue2_aitk_runtime::PlannerGate::eval_window(config)); yyjson_mut_obj_add_int(doc,g,"draws",gate.draws);
+        if (gate.best_step>=0) yyjson_mut_obj_add_real(doc,g,"best",gate.best);
+        yyjson_mut_obj_add_int(doc,g,"best_step",gate.best_step); yyjson_mut_obj_add_int(doc,g,"stale",gate.stale);
+        yyjson_mut_obj_add_val(doc,root,"planner_gate",g);
+    }
     // Only guarded runs carry these, so other records are unchanged.
     if (config.spike_factor > 0.0f) for (auto [key, hist] : { std::pair<const char *, const std::vector<double> *>{"gnorm_history",&gnorm_history}, {"spike_steps",&spike_steps} }) {
         yyjson_mut_val * a=yyjson_mut_arr(doc); for(double v:*hist) yyjson_mut_arr_add_real(doc,a,v); yyjson_mut_obj_add_val(doc,root,key,a);
@@ -231,8 +362,8 @@ std::string make_resume_meta(const std::string & cp, const std::string & ds, con
     if (config.optimizer!="adamw") {
         yyjson_mut_obj_add_int(doc,root,"opt_iter",opt_iter);
         if (config.optimizer=="prodigy") {
-            yyjson_mut_obj_add_real(doc,root,"prodigy_d",float(prodigy_d));
-            yyjson_mut_obj_add_real(doc,root,"prodigy_r",float(prodigy_r));
+            yyjson_mut_obj_add_real(doc,root,"prodigy_d",prodigy_d);
+            yyjson_mut_obj_add_real(doc,root,"prodigy_r",prodigy_r);
         }
     }
     size_t n=0; char * raw=yyjson_mut_write(doc,0,&n); std::string out=raw?std::string(raw,n):std::string(); std::free(raw); yyjson_mut_doc_free(doc); return out;
@@ -246,6 +377,8 @@ bool yue2_aitk_cancel_requested() { return g_cancel != 0; }
 void yue2_aitk_clear_cancel() { g_cancel = 0; }
 
 static int run_impl(Config config, std::string * error) {
+    ParamsWatch params_watch;
+    params_watch.rev = config.params_rev;
     if (!fresh_output(std::filesystem::u8path(config.output), error)) return 1;
     if (config.seed > UINT32_MAX) { fail(error, "native-v1 runtime seed must fit uint32_t"); return 1; }
     if (config.steps <= 0 || config.save_every <= 0 || config.cuda_index < 0 || config.cuda_index > 127) { fail(error, "invalid runtime configuration"); return 1; }
@@ -276,9 +409,10 @@ static int run_impl(Config config, std::string * error) {
         !std::isfinite(config.nar_lr_scale) || config.nar_lr_scale <= 0.0f || config.nar_extra_steps < 0) {
         fail(error, "invalid runtime configuration"); return 1;
     }
-    if (config.nar_extra_steps > 0 && !(config.target_kl > 0.0f)) {
-        fail(error, "--nar-extra-steps needs --target-kl: the planner freezes when it reaches that KL"); return 1;
+    if (config.nar_extra_steps > 0 && !(config.target_kl > 0.0f) && config.planner_gate_every <= 0) {
+        fail(error, "--nar-extra-steps needs --target-kl or --planner-gate-every: what freezes the planner"); return 1;
     }
+    if (!validate_planner_gate(config, error)) return 1;
     if (!std::isfinite(config.ar_loss_weight) || config.ar_loss_weight <= 0.0f || config.ar_loss_weight > 10.0f ||
         !std::isfinite(config.beta1) || config.beta1 < 0.0f || config.beta1 >= 1.0f ||
         !std::isfinite(config.beta2) || config.beta2 < 0.0f || config.beta2 >= 1.0f ||
@@ -315,6 +449,11 @@ static int run_impl(Config config, std::string * error) {
         // only — a HALF-honoured split is worse than a refused one.
         fail(error, "--planner-lr-scale / --nar-lr-scale are not supported with --optimizer muon"); return 1;
     }
+    if (config.adam_eps > 0.0f && config.optimizer != "adamw-lm" && config.optimizer != "muon") {
+        // The 8-bit kernel keeps its own eps (1e-6) and Prodigy its own; a
+        // flag they would ignore is refused instead.
+        fail(error, "--adam-eps needs the LmOptim AdamW rule: --optimizer adamw-lm or muon"); return 1;
+    }
     if (config.lr_schedule != "cosine" && config.optimizer == "adamw") {
         // The native AdamW8bit branch has always been flat after warmup; a
         // schedule it would silently ignore is refused instead.
@@ -324,7 +463,8 @@ static int run_impl(Config config, std::string * error) {
         fail(error, "--cautious needs an LmOptim optimizer: --optimizer adamw-lm, prodigy or muon (the native AdamW8bit kernel has no update tensor to mask)"); return 1;
     }
     const bool lokr = config.adapter_type == "lokr";
-    if (!lokr && config.adapter_type != "lora") { fail(error, "invalid runtime configuration"); return 1; }
+    const bool dora = config.adapter_type == "dora";
+    if (!lokr && !dora && config.adapter_type != "lora") { fail(error, "invalid runtime configuration"); return 1; }
     if (lokr) {
         if (config.lokr_dim < 1 || config.lokr_dim > 65536 || config.lokr_factor < 1 || config.lokr_factor > 65536) {
             fail(error, "--lokr-dim and --lokr-factor must be within [1, 65536]"); return 1;
@@ -371,6 +511,31 @@ static int run_impl(Config config, std::string * error) {
     yue2_aitk::sha256::digest source_hash;
     if (!yue2_aitk::sha256::file(source_copy, source_hash, error)) return 1;
     if (source_hash.hex() != lower_hash(dataset.source_manifest_sha256)) { fail(error, "dataset source-manifest.json SHA-256 does not match source_manifest_sha256"); return 1; }
+    // The cache's tokenizer pairing (yue2-tokenize's codec_ids_companion). Codes
+    // from a tokenizer that renders without the companion (WannabeTokenizer)
+    // train without it, and the adapter says so for the renderer.
+    std::string codec_tokenizer;
+    bool        companion_off = false;
+    if (yyjson_doc * sm = yyjson_read_file(source_copy.u8string().c_str(), 0, nullptr, nullptr)) {
+        yyjson_val * r  = yyjson_doc_get_root(sm);
+        yyjson_val * cc = yyjson_obj_get(r, "codec_ids_companion");
+        yyjson_val * tk = yyjson_obj_get(r, "codec_ids_tokenizer");
+        companion_off   = cc && yyjson_is_bool(cc) && !yyjson_get_bool(cc);
+        if (tk && yyjson_is_str(tk)) codec_tokenizer = yyjson_get_str(tk);
+        yyjson_doc_free(sm);
+    }
+    if (companion_off && !config.companion.empty()) {
+        std::fprintf(stderr, "[yue2-aitk] codes from %s render without the companion: --companion ignored\n", codec_tokenizer.c_str());
+        config.companion.clear();
+    }
+    // The companion was trained on the base model's decoder, and the renderer
+    // skips it on every fine-tune (yue2_apply_companion). Training a fine-tune
+    // over it would fit the adapter to a decoder it never renders with.
+    const std::string base_variant = yue2_lm_variant(yue2_lm_type_of(config.checkpoint));
+    if (!base_variant.empty() && !config.companion.empty()) {
+        std::fprintf(stderr, "[yue2-aitk] fine-tune base (variant %s) renders without the companion: --companion ignored\n", base_variant.c_str());
+        config.companion.clear();
+    }
     // What a render needs to know about this adapter travels in its own
     // header: the CoT modes it trained (an item with a lead sheet trains full
     // unless --abc-dropout drops every one; off comes from the dropout or an
@@ -384,9 +549,22 @@ static int run_impl(Config config, std::string * error) {
         if (with_abc && config.abc_dropout < 1.0f) cot += cot.empty() ? "full" : ",full";
         if (!cot.empty()) adapter_meta.push_back({"cot", cot});
         if (!config.style_norms.empty()) adapter_meta.push_back({"style_norms", config.style_norms});
+        if (!dataset.trigger.empty()) adapter_meta.push_back({"style_template", dataset.style_template});
+        // The LM it trained on, as the NAR and AR trainers record it: the
+        // renderer reads its variant from this name (yue2_lm_type_of) and
+        // re-bases an adapter it believes came from another variant.
+        adapter_meta.push_back({"base_sha", config.checkpoint});
+        if (companion_off) {
+            adapter_meta.push_back({"decoder_companion", "off"});  // yue2_adapter_wants_companion
+            adapter_meta.push_back({"codec_tokenizer", codec_tokenizer});
+        } else if (!base_variant.empty()) {
+            // Trained without it, so a re-based render on the base model goes without it too.
+            adapter_meta.push_back({"decoder_companion", "off"});
+        }
     }
     yue2_aitk::Yue2NativeSampler sampler(config.seed);
-    std::vector<size_t> order(dataset.items.size()); std::iota(order.begin(), order.end(), 0);
+    std::vector<size_t> order;
+    if (!detail::training_order(dataset.items.size(), config.holdout_items, &order, error)) return 1;
     size_t cursor = 0; int completed = 0;
     float cursor_weight=config.cursor_weight;
     if(!std::isfinite(cursor_weight)||cursor_weight<0||cursor_weight>10) { fail(error,"invalid lyric timing weight"); return 1; }
@@ -396,14 +574,14 @@ static int run_impl(Config config, std::string * error) {
         if (!yue2_aitk::yue2_aitk_read_resume(config.resume.c_str(), &resume_plan.record)) { fail(error, "cannot read resume record"); return 1; }
         if (!parse_resume_meta(resume_plan.record.runner_metadata, checkpoint_hash.hex(), dataset_hash.hex(), source_hash.hex(), config.seed, config.cuda_index, dataset.items.size(), &resume_plan, error,&cursor_weight,config.cursor_weight_explicit,config,&resume_binding)) return 1;
         if (resume_plan.completed > config.steps || resume_plan.completed > INT_MAX || resume_plan.record.state.step != resume_plan.completed) { fail(error, "resume completed step is invalid"); return 1; }
-        if (resume_plan.cursor >= dataset.items.size()) { fail(error, "resume order cursor is out of range"); return 1; }
         if (!sampler.import_rng_state(resume_plan.sampler)) { fail(error, "resume sampler state is invalid"); return 1; }
         if (resume_binding.planner_frozen_at >= 0 && config.nar_extra_steps <= 0 && !config.unfreeze_planner) { fail(error, "this run's planner is frozen; resume it with --nar-extra-steps (or --unfreeze-planner)"); return 1; }
         if (config.freeze_planner_now && config.nar_extra_steps <= 0) { fail(error, "--freeze-planner-now needs --nar-extra-steps (the decoder's budget after the freeze)"); return 1; }
         order = resume_plan.order; cursor = resume_plan.cursor; completed = resume_plan.completed;
     } else if (config.freeze_planner_now) {
         fail(error, "--freeze-planner-now needs --resume: it freezes the checkpoint's planner"); return 1;
-    } else { sampler.rng().shuffle(order); }
+    }
+    if (config.resume.empty() && !config.freeze_planner_now) { sampler.rng().shuffle(order); }
     if(cursor_weight>0) for(const auto & item:dataset.items) {
         const auto & binding=item.prompt.cursor;
         // present && !enabled && !instrumental = lyrical but untimed: allowed,
@@ -419,11 +597,23 @@ static int run_impl(Config config, std::string * error) {
         (config.pause_at > 0 && config.pause_at <= completed)) {
         fail(error, "pause boundary must be after the resumed step and within total steps"); return 1;
     }
+    // TF32 for the F32 GEMMs that remain in bf16 mode (quantized bases, the
+    // companion decoder): the BF16 products already round harder than TF32.
+    // strict-f32 keeps strict FP32. cuBLAS ignores TF32 below sm_80 and other
+    // backends never read the variable. An inherited NVIDIA_TF32_OVERRIDE=0
+    // still wins, which is how an A/B turns it off.
+    if (yue2_aitk_graph::strict_f32()) {
 #ifdef _WIN32
-    if (_putenv_s("NVIDIA_TF32_OVERRIDE", "0") != 0) { fail(error, "cannot set NVIDIA_TF32_OVERRIDE=0"); return 1; }
+        if (_putenv_s("NVIDIA_TF32_OVERRIDE", "0") != 0) { fail(error, "cannot set NVIDIA_TF32_OVERRIDE=0"); return 1; }
 #else
-    if (setenv("NVIDIA_TF32_OVERRIDE", "0", 1) != 0) { fail(error, "cannot set NVIDIA_TF32_OVERRIDE=0"); return 1; }
+        if (setenv("NVIDIA_TF32_OVERRIDE", "0", 1) != 0) { fail(error, "cannot set NVIDIA_TF32_OVERRIDE=0"); return 1; }
 #endif
+    }
+    {
+        const char * o = std::getenv("NVIDIA_TF32_OVERRIDE");
+        std::fprintf(stderr, "[yue2-aitk] F32 GEMMs: %s\n",
+                     o && std::string(o) == "0" ? "strict FP32 (NVIDIA_TF32_OVERRIDE=0)" : "TF32 tensor cores allowed");
+    }
     yue2_aitk_clear_cancel(); yue2_aitk_install_sigint_handler();
     std::error_code ec;
     if (!std::filesystem::create_directory(std::filesystem::u8path(config.output), ec) || ec) { fail(error, "cannot create new training output directory"); return 1; }
@@ -437,7 +627,7 @@ static int run_impl(Config config, std::string * error) {
     {
         // Fused training attention where the backend has it (CUDA, CPU); the
         // exact math attention elsewhere.
-        ggml_init_params ip = { 8 * ggml_tensor_overhead(), nullptr, true };
+        ggml_init_params ip = { 64 * ggml_tensor_overhead(), nullptr, true };
         ggml_context * probe = ggml_init(ip);
         ggml_tensor * q = ggml_new_tensor_4d(probe, GGML_TYPE_F32, 128, 16, 16, 1);
         ggml_tensor * k = ggml_new_tensor_4d(probe, GGML_TYPE_F32, 128, 16, 8, 1);
@@ -445,10 +635,68 @@ static int run_impl(Config config, std::string * error) {
         ggml_tensor * m = ggml_new_tensor_2d(probe, GGML_TYPE_F16, 16, 16);
         yue2_aitk_graph::math_attention() = !ggml_backend_supports_op(backend.value, ggml_flash_attn_train(probe, q, k, v, m, 1.0f)) ||
                                             std::getenv("YUE2_AITK_MATH_ATTENTION") != nullptr;
+        // S2c: BF16 attention only where the backend takes BOTH directions of
+        // the op as the graph builds them: contiguous BF16 Q/K/V at D = 128
+        // with GGML_PREC_BF16. CUDA says yes on sm_80+ only; CPU and Vulkan
+        // refuse, and the graph keeps today's F32/TF32 dispatch.
+        if (!yue2_aitk_graph::math_attention()) {
+            ggml_tensor * qb = ggml_new_tensor_4d(probe, GGML_TYPE_BF16, 128, 16, 16, 1);
+            ggml_tensor * kb = ggml_new_tensor_4d(probe, GGML_TYPE_BF16, 128, 16, 8, 1);
+            ggml_tensor * vb = ggml_new_tensor_4d(probe, GGML_TYPE_BF16, 128, 16, 8, 1);
+            ggml_tensor * fwd = ggml_flash_attn_train(probe, qb, kb, vb, m, 1.0f);
+            ggml_flash_attn_train_set_prec(fwd, GGML_PREC_BF16);
+            ggml_tensor * bwd = ggml_flash_attn_train_back(probe, qb, kb, vb, m, fwd, fwd, 1.0f);
+            ggml_flash_attn_train_set_prec(bwd, GGML_PREC_BF16);
+            yue2_aitk_graph::bf16_attention_supported() =
+                ggml_backend_supports_op(backend.value, fwd) && ggml_backend_supports_op(backend.value, bwd);
+        }
+        // bf16 mode casts the LoRA factors to BF16, so their activation backward
+        // is OUT_PROD with a BF16 src0. CUDA takes it; Metal and CPU refuse
+        // (#240), so those take mm-backward's mul_mat form, as GGUF bases do.
+        // Latched on the first backward, so it is set before any graph is built.
+        ggml_tensor * w = ggml_new_tensor_2d(probe, GGML_TYPE_BF16, 128, 16);
+        ggml_tensor * g = ggml_new_tensor_2d(probe, GGML_TYPE_F32, 16, 128);
+        if (!yue2_aitk_graph::strict_f32() &&
+            !ggml_backend_supports_op(backend.value, ggml_out_prod(probe, w, ggml_transpose(probe, g)))) {
+#ifdef _WIN32
+            _putenv("GGML_BACKWARD_MM=1");
+#else
+            setenv("GGML_BACKWARD_MM", "1", 1);
+#endif
+        }
+        // ConvRot8's BF16 training kernels need Ampere tensor cores (sm_80+);
+        // on Turing (sm_75) the backward faults "backend does not support" and
+        // LoRA training on an int8 ConvRot base dies. Probe both
+        // directions at a production shape; where the backend refuses BF16 the
+        // ConvRot8 nodes keep the F32 path, which every backend runs.
+        {
+            ggml_tensor * cw = ggml_new_tensor_2d(probe, GGML_TYPE_I8, 2048, 256);
+            ggml_tensor * cx = ggml_new_tensor_2d(probe, GGML_TYPE_F32, 2048, 16);
+            ggml_tensor * cs = ggml_new_tensor_1d(probe, GGML_TYPE_F32, 256);
+            ggml_tensor * cfwd = ggml_convrot8(probe, cw, cx, cs, nullptr, 256, true);
+            ggml_tensor * cdy = ggml_new_tensor_2d(probe, GGML_TYPE_F32, 256, 16);
+            ggml_tensor * cbwd = cfwd ? ggml_convrot8_back(probe, cdy, cfwd) : nullptr;
+            yue2_aitk_graph::bf16_convrot_supported() =
+                cfwd && cbwd && ggml_backend_supports_op(backend.value, cfwd) &&
+                ggml_backend_supports_op(backend.value, cbwd);
+        }
+        if (!yue2_aitk_graph::bf16_convrot_supported()) {
+            std::fprintf(stderr, "[yue2-aitk] ConvRot8 BF16 unsupported on this backend; using the F32 path\n");
+        }
         ggml_free(probe);
     }
     std::fprintf(stderr, "[yue2-aitk] training device %s via %s; attention %s\n", ggml_backend_dev_name(device), reg_name,
                  yue2_aitk_graph::math_attention() ? "exact (no fused training kernel on this backend)" : "fused");
+    if (!yue2_aitk_graph::precision_valid()) {
+        fail(error, (std::string("YUE2_AITK_PRECISION must be bf16 or strict-f32, not ") + yue2_aitk_graph::precision_name()).c_str());
+        return 1;
+    }
+    std::fprintf(stderr, "[yue2-aitk] training precision %s: GEMM %s, attention %s\n",
+                 yue2_aitk_graph::strict_f32() ? "strict-f32" : "bf16",
+                 yue2_aitk_graph::strict_f32() ? "F32 (GGML_PREC_F32, the pre-S2a path)"
+                                               : "BF16 tensor-core, FP32 accumulate (quantized GGUF weights stay F32)",
+                 !yue2_aitk_graph::strict_f32() && yue2_aitk_graph::bf16_attention_supported()
+                     ? "BF16 Q/K/V (unless YUE2_AITK_STRICT_F32/BASELINE)" : "dispatch unchanged");
     using AttentionPrecision = const char * (*)(int);
     const auto attention_precision = reinterpret_cast<AttentionPrecision>(ggml_backend_reg_get_proc_address(
         ggml_backend_dev_backend_reg(device), "ggml_backend_cuda_fattn_train_last_prec"));
@@ -529,7 +777,12 @@ static int run_impl(Config config, std::string * error) {
             return 0;
         }
         if (!state.initialize(backend.value, static_cast<uint32_t>(config.seed), error,cursor_weight>0,config.rank,config.alpha,
-                              lokr ? config.lokr_dim : 0, lokr ? config.lokr_factor : 0)) return 1;
+                              lokr ? config.lokr_dim : 0, lokr ? config.lokr_factor : 0, dora)) return 1;
+        if (dora) {
+            if (!state.init_dora(model, error)) return 1;
+            std::fprintf(stderr, "[yue2-aitk] adapter dora: rank %d alpha %.4g, %zu trainable parameters, norm pass %.0f ms\n",
+                         config.rank, (double) config.alpha, state.parameter_count(), state.dora_refresh_ms());
+        }
         if (gguf_base) std::fprintf(stderr, "[yue2-aitk] base: GGUF %s\n", config.checkpoint.c_str());
         if (model.companion()) std::fprintf(stderr, "[yue2-aitk] companion decoder adapter: %s (frozen)\n", config.companion.c_str());
         if (lokr) std::fprintf(stderr, "[yue2-aitk] adapter lokr: dim %d factor %d alpha %.4g, %zu trainable parameters\n",
@@ -628,6 +881,10 @@ static int run_impl(Config config, std::string * error) {
                 o.weight_decay = config.weight_decay;
                 o.grad_clip = 0.0f;  // state.clip_gradients(1.0) is the only clipper
                 o.adam_beta1 = config.beta1; o.adam_beta2 = config.beta2;
+                if (config.adam_eps > 0.0f) {
+                    o.adam_eps = config.adam_eps;
+                    std::fprintf(stderr, "[yue2-aitk] AdamW eps %.3g\n", (double) o.adam_eps);
+                }
                 o.prodigy_d0 = config.prodigy_d0;
                 o.muon.lr_scale = config.muon_lr_scale;
                 o.muon.ns_steps = config.muon_ns_steps;
@@ -706,7 +963,10 @@ static int run_impl(Config config, std::string * error) {
         }
         if (!config.resume.empty()) {
             if (use_lm) {
-                if (resume_plan.record.version != 2) { fail(error, ("resume record format is not compatible with --optimizer " + config.optimizer).c_str()); return 1; }
+                if (resume_plan.record.version != 2 && resume_plan.record.version != 3) { fail(error, ("resume record format is not compatible with --optimizer " + config.optimizer).c_str()); return 1; }
+                // Older records stored the moments 8-bit; they still load, but
+                // the run drifts from an uninterrupted one from the next step.
+                if (resume_plan.record.version == 2) std::fprintf(stderr, "[yue2-aitk] resume note: this record predates exact optimizer state (8-bit moments); the run continues, but will not match an uninterrupted one\n");
                 const auto & snap = resume_plan.record.state;
                 const auto named = state.named_tensors();
                 if (snap.names.size() != named.size() || snap.step != resume_plan.completed) { fail(error, "resume record does not match the run shape"); return 1; }
@@ -718,7 +978,7 @@ static int run_impl(Config config, std::string * error) {
                     *present_out = f || q;
                     if (!*present_out) return !required;
                     if (f) {
-                        if (n >= 4096 || fp32.size() != n) return false;
+                        if (fp32.size() != n) return false;
                         for (float v : fp32) if (!std::isfinite(v)) return false;
                         return true;
                     }
@@ -775,21 +1035,78 @@ static int run_impl(Config config, std::string * error) {
                 if (adamw->step() != resume_plan.completed) { fail(error, "resume optimizer step does not match completed step"); return 1; }
                 resume_plan.record = {};
             }
+            // The restored A/B are not the ones init_dora normed.
+            if (dora && !state.refresh_dora(model, error)) return 1;
         }
         // A frozen record resumes frozen: its planner weights, just restored,
         // are the held ones.
         int planner_frozen_at = resume_binding.planner_frozen_at;
+        std::string frozen_reason = resume_binding.frozen_reason;
+        PlannerGate gate = resume_binding.gate;
         if (planner_frozen_at >= 0 && config.unfreeze_planner) {
             // Planner refinement: both halves train on from here; the KL
-            // ceiling (--target-kl) is the new stop.
-            planner_frozen_at = -1;
+            // ceiling (--target-kl) is the new stop. The gate keeps its best
+            // and counts patience afresh.
+            planner_frozen_at = -1; frozen_reason.clear(); gate.stale = 0;
             std::fprintf(stderr, "[yue2-aitk] --unfreeze-planner: planner trains on from step %d\n", completed);
         }
         if (planner_frozen_at < 0 && config.freeze_planner_now) {
             // A stop decided outside the trainer: this checkpoint's planner is
             // the one kept. Same bookkeeping as the KL freeze.
-            planner_frozen_at = completed;
+            planner_frozen_at = completed; frozen_reason = "manual";
             std::fprintf(stderr, "[yue2-aitk] --freeze-planner-now: planner frozen at the resumed step %d\n", completed);
+        }
+        // The gate's best planner (GH #346): kept from its best reading and
+        // written back when it freezes, so the frozen planner is the best one,
+        // not the one patience x every updates past it. Empty = none held.
+        // Only a live planner needs it; a held one already is the best one,
+        // or (frozen by KL or by hand) the planner that run chose to keep.
+        Yue2AitkTrainState::PlannerCopy best_planner;
+        // The last copy on disk and its best step: later checkpoints of that
+        // step hard-link it. The resumed record's copy is only ever linked,
+        // never changed or removed, so the checkpoint resumes the same way
+        // every time.
+        std::filesystem::path best_file; int best_file_step = -1;
+        int planner_restored_from = planner_frozen_at >= 0 ? resume_binding.planner_restored_from : -1;
+        if (planner_frozen_at < 0 && gate.best_step >= 0) {
+            const bool at_best = resume_binding.planner_frozen_at < 0 ? gate.best_step == completed : resume_binding.planner_restored_from == gate.best_step;
+            const auto beside = std::filesystem::u8path(config.resume).parent_path() / yue2_aitk_planner_best::kFile;
+            if (at_best) best_planner = state.copy_planner();
+            else if (yue2_aitk_planner_best::read(beside, state, gate.best_step, &best_planner)) { best_file = beside; best_file_step = gate.best_step; }
+            else std::fprintf(stderr, "[yue2-aitk] warning: the gate's best planner (step %d) is not beside this checkpoint; a gate freeze keeps the planner where it stands\n", gate.best_step);
+        }
+        // Before the gate's freeze: the best planner back in place. Its
+        // optimizer moments stay as they are: a frozen planner gets zero
+        // gradients and is held after every update, so they never reach its
+        // weights, and an --unfreeze-planner segment starts from the best
+        // weights with moments that decayed through the frozen steps, as it
+        // does after any freeze.
+        const auto restore_best_planner = [&]() -> bool {
+            if (gate.best_step < 0 || gate.best_step == completed) return true;
+            if (best_planner.empty()) {
+                std::fprintf(stderr, "[yue2-aitk] warning: no copy of the best planner (step %d); frozen where it stands at step %d\n", gate.best_step, completed);
+                return true;
+            }
+            state.set_planner(best_planner);
+            if (dora && !state.refresh_dora(model, error)) return false;
+            ggml_backend_synchronize(backend.value);
+            planner_restored_from = gate.best_step;
+            std::fprintf(stderr, "[yue2-aitk] planner restored to its best held-out reading (step %d) before the freeze at step %d\n", gate.best_step, completed);
+            return true;
+        };
+        const auto frozen_event = [&](const char * reason) {
+            std::cout << "{\"stage\":\"planner_frozen\",\"step\":" << completed << ",\"reason\":\"" << reason << "\"";
+            if (planner_restored_from >= 0) std::cout << ",\"restored_from\":" << planner_restored_from;
+            std::cout << "}\n" << std::flush;
+        };
+        const bool pending_freeze = planner_frozen_at < 0 && gate.pending(config);
+        if (pending_freeze) {
+            // The record's last reading fired on a step a spike stop ended.
+            if (!restore_best_planner()) return 1;
+            best_planner = {};
+            planner_frozen_at = completed; frozen_reason = "planner_ce";
+            frozen_event("planner_ce");
+            std::fprintf(stderr, "[yue2-aitk] the record's held-out reading fired at step %d: planner frozen there\n", completed);
         }
         if (planner_frozen_at >= 0) {
             state.freeze_planner();
@@ -811,6 +1128,82 @@ static int run_impl(Config config, std::string * error) {
             std::cout << meters.str() << std::flush;
             return 0;
         }
+        if (config.eval_adapted) {
+            // --eval-adapted: the restored adapters scored on a held-out set.
+            // Same recipe as --eval-base-loss (per-item seeded crop, t = 250 /
+            // 500 / 750, full prompt, no dropout, no update), once with the base
+            // and once with the adapters, on identical samples. The adapted
+            // decoder is conditioned by the ADAPTED planner prefix, as at
+            // generation and in a training step.
+            if (config.resume.empty()) { fail(error, "--eval-adapted needs --resume (the checkpoint whose adapters are scored)"); return 1; }
+            yue2_aitk::Dataset held_out;
+            if (!config.eval_dataset.empty() && !yue2_aitk::read_dataset(config.eval_dataset, &held_out, error)) return 1;
+            const auto & items = config.eval_dataset.empty() ? dataset.items : held_out.items;
+            if (items.empty()) { fail(error, "the evaluation dataset has no items"); return 1; }
+            // Items to score: all of them, or (no --eval-dataset) the --holdout-items of the training dataset.
+            std::vector<size_t> eval_idx;
+            if (config.eval_dataset.empty() && !config.holdout_items.empty()) eval_idx = config.holdout_items;
+            else { eval_idx.resize(items.size()); std::iota(eval_idx.begin(), eval_idx.end(), size_t(0)); }
+            const std::int64_t eval_window = config.eval_nar_window >= 0 ? config.eval_nar_window : config.nar_crop_frames;
+            const std::uint64_t eval_seed = config.eval_seed_set ? config.eval_seed : config.seed;
+            event("eval");
+            std::ofstream out(std::filesystem::u8path(config.output) / "adapted-loss.jsonl", std::ios::binary);
+            if (!out) { fail(error, "cannot create adapted-loss JSONL"); return 1; }
+            const auto esc = [](const std::string & v) { std::string r; for (char c : v) { if (c == '"' || c == '\\') r += '\\'; if ((unsigned char) c >= 0x20) r += c; } return r; };
+            const float levels[3] = {250.0f, 500.0f, 750.0f};
+            double ar_b = 0.0, ar_a = 0.0, nar_b = 0.0, nar_a = 0.0, arw_b = 0.0, arw_a = 0.0; size_t tokens_total = 0;
+            for (const size_t i : eval_idx) {
+                if (yue2_aitk_cancel_requested()) { fail(error, "cancelled"); return 1; }
+                const auto & item = items[i];
+                size_t window = eval_window > 0 ? (size_t) eval_window : item.song.semantic_tokens.size();
+                {
+                    const auto & p = item.prompt;
+                    const size_t used = std::max({p.retained_prefix_ids.size() + p.abc_ids.size(), p.dropped_prefix_ids.size(),
+                                                  p.retained_nocap_prefix_ids.size() + p.abc_ids.size(), p.dropped_nocap_prefix_ids.size()}) + 5;
+                    const size_t fit = used < yue2_aitk::dataset_detail::kMaxFrames ? (yue2_aitk::dataset_detail::kMaxFrames - used) / 2 : 1;
+                    window = std::max<size_t>(1, std::min(window, fit));
+                }
+                double ce_b = 0.0, ce_a = 0.0, mse_b[3] = {0, 0, 0}, mse_a[3] = {0, 0, 0}; size_t tokens = 0;
+                Yue2AitkPrefixHost prefix_b, prefix_a;
+                for (int k = 0; k < 3; ++k) {
+                    yue2_aitk::Yue2NativeSampler item_sampler(eval_seed * 1000003ull + 104729ull * (i + 1));
+                    auto sampled = item_sampler.sample(item.song, item.prompt, window, std::vector<float>{levels[k]}, 0.0f, 0, 0, 0.0f, base_targets);
+                    if (k == 0) {
+                        if (!yue2_aitk_joint::base_ar_ce(backend.value, model, sampled.batch, &ce_b, &tokens, error) ||
+                            !yue2_aitk_joint::base_ar_ce(backend.value, model, sampled.batch, &ce_a, nullptr, error, &state.ar_adapters()) ||
+                            !yue2_aitk_joint::nar_probe_prefix(backend.value, model, sampled.batch, &prefix_b, error) ||
+                            !yue2_aitk_joint::nar_probe_prefix(backend.value, model, sampled.batch, &prefix_a, error, &state.ar_adapters())) return 1;
+                    }
+                    for (int adapted = 0; adapted < 2; ++adapted) {
+                        std::vector<float> prediction;
+                        if (!yue2_aitk_joint::nar_probe_predict(backend.value, model, adapted ? &state.nar_adapters() : nullptr, adapted ? prefix_a : prefix_b,
+                                                                sampled.noisy_bf16, sampled.timestep_bf16, &prediction, error)) return 1;
+                        double sq = 0.0;
+                        for (size_t j = 0; j < prediction.size(); ++j) { const double d = double(prediction[j]) - sampled.target_f32[j]; sq += d * d; }
+                        (adapted ? mse_a : mse_b)[k] = prediction.empty() ? 0.0 : sq / double(prediction.size());
+                    }
+                }
+                const double m_b = (mse_b[0] + mse_b[1] + mse_b[2]) / 3.0, m_a = (mse_a[0] + mse_a[1] + mse_a[2]) / 3.0;
+                if (!std::isfinite(ce_a) || !std::isfinite(m_a) || !std::isfinite(m_b)) { fail(error, "nonfinite held-out loss"); return 1; }
+                ar_b += ce_b; ar_a += ce_a; nar_b += m_b; nar_a += m_a; arw_b += ce_b * double(tokens); arw_a += ce_a * double(tokens); tokens_total += tokens;
+                std::ostringstream line; line.precision(9);
+                line << "{\"stage\":\"eval_adapted\",\"item\":" << i << ",\"id\":\"" << esc(item.id) << "\",\"window\":" << window << ",\"ar_tokens\":" << tokens
+                     << ",\"ar_ce_base\":" << ce_b << ",\"ar_ce_adapted\":" << ce_a << ",\"nar_mse_base\":" << m_b << ",\"nar_mse_adapted\":" << m_a
+                     << ",\"nar_mse_adapted_t\":[" << mse_a[0] << "," << mse_a[1] << "," << mse_a[2] << "]}\n";
+                out << line.str() << std::flush; std::cout << line.str() << std::flush;
+            }
+            const double n = double(eval_idx.size());
+            std::ostringstream summary; summary.precision(9);
+            summary << "{\"stage\":\"eval_adapted_summary\",\"items\":" << eval_idx.size() << ",\"adapter\":\"" << config.adapter_type << "\",\"step\":" << completed
+                    << ",\"held_out\":" << (config.eval_dataset.empty() && config.holdout_items.empty() ? "false" : "true")
+                    << ",\"ar_ce_token_mean_base\":" << (tokens_total ? arw_b / tokens_total : 0.0) << ",\"ar_ce_token_mean_adapted\":" << (tokens_total ? arw_a / tokens_total : 0.0)
+                    << ",\"ar_ce_mean_base\":" << ar_b / n << ",\"ar_ce_mean_adapted\":" << ar_a / n
+                    << ",\"nar_mse_mean_base\":" << nar_b / n << ",\"nar_mse_mean_adapted\":" << nar_a / n
+                    << ",\"nar_timesteps\":[250,500,750],\"nar_window\":" << eval_window << ",\"ar_targets\":\"" << config.ar_targets << "\"}\n";
+            out << summary.str() << std::flush; std::cout << summary.str() << std::flush;
+            event("done");
+            return 0;
+        }
         std::ofstream jsonl(std::filesystem::u8path(config.output) / "train.jsonl", std::ios::binary);
         if (!jsonl) { fail(error, "cannot create training JSONL"); return 1; }
         // The planner's KL at the moment a checkpoint is written, for meters.json.
@@ -821,7 +1214,9 @@ static int run_impl(Config config, std::string * error) {
         // Only the FIRST unfreeze (the record still says frozen) restarts the
         // window; later segments keep theirs, or the guard is unarmed for 20
         // steps after every rung (a 19.9 spike at step 527 went through).
-        const bool first_unfreeze_guard = config.unfreeze_planner && resume_binding.planner_frozen_at >= 0;
+        // A pending gate freeze, consumed above, starts them over as
+        // freeze_here does: the record's norms and skips are joint ones.
+        const bool first_unfreeze_guard = (config.unfreeze_planner && resume_binding.planner_frozen_at >= 0) || pending_freeze;
         std::vector<double> gnorm_window = first_unfreeze_guard ? std::vector<double>{} : resume_binding.gnorm_history;
         std::vector<double> spike_steps = first_unfreeze_guard ? std::vector<double>{} : resume_binding.spike_steps;
         std::vector<double> recon_history = config.recon_reset ? std::vector<double>{} : resume_binding.recon_history;
@@ -842,6 +1237,15 @@ static int run_impl(Config config, std::string * error) {
         // 0: the stops, the rungs, the checkpoint meters. Otherwise the joint
         // step skips the frozen teacher forward (yue2-aitk-joint-step.h).
         const bool measure_kl = config.target_kl > 0.0f || config.kl_checkpoint_every > 0.0f || config.nar_drift || config.target_loss > 0.0f;
+        if (!config.fixture_replay.empty()) {
+            yue2_aitk_fixture::Args fa;
+            fa.dir = std::filesystem::u8path(config.fixture_replay);
+            fa.kl_weight = config.kl_weight; fa.ar_loss_weight = config.ar_loss_weight;
+            fa.beta1 = config.beta1; fa.beta2 = config.beta2; fa.lr = config.lr; fa.weight_decay = config.weight_decay;
+            if (!yue2_aitk_fixture::run(fa, backend.value, model, state, use_lm ? nullptr : adamw.get(),
+                                        use_lm ? &lm->opt : nullptr, use_lm ? lm->osched : nullptr, error)) return 1;
+            return 0;
+        }
         // wsd: start the tail now (idempotent). The stop that asked for it acts
         // when the tail ends.
         auto start_tail = [&](const char * why) {
@@ -886,10 +1290,16 @@ static int run_impl(Config config, std::string * error) {
             }
             const std::string sampler_state = sampler.export_rng_state();
             if (sampler_state.empty()) return false;
+            // ponytail: one fp32 copy (larger than the AR file) per best step
+            // that a checkpoint lands after; a gate cadence that is a divisor
+            // of --save-every leaves only the stale readings before the freeze.
+            const bool best_copy = planner_frozen_at < 0 && !best_planner.empty() && gate.best_step != step;
+            if (best_copy && !yue2_aitk_planner_best::publish(temp_dir / yue2_aitk_planner_best::kFile, best_file_step == gate.best_step ? best_file : std::filesystem::path{},
+                                                              state, best_planner, gate.best_step)) return false;
             const std::string metadata = make_resume_meta(checkpoint_hash.hex(), dataset_hash.hex(), source_hash.hex(), config.seed, config.cuda_index, step, cursor, order, sampler_state, cursor_weight,
-                config, use_lm ? lm->opt.opt_iter : 0, use_lm ? lm->opt.prodigy_d : 0.0, use_lm ? lm->opt.prodigy_r : 0.0, kl_window, loss_window, planner_frozen_at, gnorm_window, spike_steps, recon_history, kl_mark_last, unfrozen_at, rung_lr_mult, lr_decaying_from);
+                config, use_lm ? lm->opt.opt_iter : 0, use_lm ? lm->opt.prodigy_d : 0.0, use_lm ? lm->opt.prodigy_r : 0.0, kl_window, loss_window, planner_frozen_at, gnorm_window, spike_steps, recon_history, kl_mark_last, unfrozen_at, rung_lr_mult, lr_decaying_from, gate, frozen_reason, planner_restored_from);
             if (metadata.empty()) return false;
-            if (!state.export_snapshot(adapter.u8string().c_str(), step, error, (temp_dir / "native-ar.safetensors").u8string().c_str(), (temp_dir / "native-nar.safetensors").u8string().c_str(), dataset.trigger, config.caption_dropout, adapter_meta)) return false;
+            if (!state.export_snapshot(adapter.u8string().c_str(), step, error, (temp_dir / std::filesystem::u8path(joint_weight_name(dataset.trigger, "ar", step))).u8string().c_str(), (temp_dir / std::filesystem::u8path(joint_weight_name(dataset.trigger, "nar", step))).u8string().c_str(), dataset.trigger, config.caption_dropout, adapter_meta)) return false;
             if (use_lm) {
                 yue2_aitk::HostStateSnapshot snap; snap.step = step;
                 const auto named = state.named_tensors();
@@ -910,22 +1320,12 @@ static int run_impl(Config config, std::string * error) {
                         ggml_backend_tensor_get(t, values.data(), 0, values.size() * sizeof(float));
                         ggml_backend_synchronize(backend.value);
                         for (float v : values) if (!std::isfinite(v)) return false;
-                        if (n >= 4096) {
-                            std::vector<uint8_t> q; std::vector<float> am;
-                            if (!yue2_aitk::resume_detail::quantize_f32(values, &q, &am)) return false;
-                            switch (slot) {
-                                case 1: snap.state1_u8[i] = std::move(q); snap.absmax1[i] = std::move(am); break;
-                                case 2: snap.state2_u8[i] = std::move(q); snap.absmax2[i] = std::move(am); break;
-                                case 3: snap.state3_u8[i] = std::move(q); snap.absmax3[i] = std::move(am); break;
-                                default: snap.state4_u8[i] = std::move(q); snap.absmax4[i] = std::move(am); break;
-                            }
-                        } else {
-                            switch (slot) {
-                                case 1: snap.state1_fp32[i] = std::move(values); break;
-                                case 2: snap.state2_fp32[i] = std::move(values); break;
-                                case 3: snap.state3_fp32[i] = std::move(values); break;
-                                default: snap.state4_fp32[i] = std::move(values); break;
-                            }
+                        // F32 as held: 8-bit storage zeroed small second moments.
+                        switch (slot) {
+                            case 1: snap.state1_fp32[i] = std::move(values); break;
+                            case 2: snap.state2_fp32[i] = std::move(values); break;
+                            case 3: snap.state3_fp32[i] = std::move(values); break;
+                            default: snap.state4_fp32[i] = std::move(values); break;
                         }
                         return true;
                     };
@@ -936,22 +1336,65 @@ static int run_impl(Config config, std::string * error) {
                 if (!yue2_aitk::yue2_aitk_write_resume(resume.u8string().c_str(), adamw->capture(), metadata)) return false;
             }
             std::filesystem::rename(temp_dir, final_dir, save_ec);
-            if (!save_ec) { last_saved=step; event("checkpoint", step); }
+            if (!save_ec) {
+                last_saved=step; event("checkpoint", step);
+                if (best_copy) { best_file = final_dir / yue2_aitk_planner_best::kFile; best_file_step = gate.best_step; }
+            }
             return !save_ec;
         };
-        auto freeze_at_kl = [&](double reading) -> bool {
-            // Freeze first, so the KL checkpoint's resume record already says
+        auto freeze_here = [&](const char * reason) -> bool {
+            // The gate's freeze keeps its best planner; a KL freeze keeps the
+            // planner that reached the target.
+            if (!std::strcmp(reason, "planner_ce") && !restore_best_planner()) return false;
+            best_planner = {};
+            // Freeze first, so the checkpoint's resume record already says
             // frozen and resumes decoder-only.
-            planner_frozen_at = completed;
+            planner_frozen_at = completed; frozen_reason = reason;
             state.freeze_planner();
             // The decoder's gradient norm alone is ~10x below the joint one,
             // so the spike guard's baseline starts over.
             gnorm_window.clear(); spike_steps.clear();
             if (!save_checkpoint(completed)) return false;
-            event("planner_frozen", completed);
+            frozen_event(reason);
+            return true;
+        };
+        auto freeze_at_kl = [&](double reading) -> bool {
+            if (!freeze_here("kl")) return false;
             std::fprintf(stderr, "[yue2-aitk] planner reached KL %.4g at step %d: frozen; decoder-only until step %d\n", reading, completed, end_step());
             return true;
         };
+        // The gate's reading: the live planner's CE on every held-out song,
+        // token-weighted. The --eval-adapted draws (its seed formula, lead
+        // sheet kept, no dropout) on samplers of their own, so the training
+        // RNG and the optimizer are never touched; the forward keeps no tape
+        // and its head gradient lands in scratch.
+        const auto held_out_planner_ce = [&](double * ce, size_t * tokens) -> bool {
+            const std::int64_t eval_window = PlannerGate::eval_window(config);
+            const std::uint64_t eval_seed = config.eval_seed_set ? config.eval_seed : config.seed;
+            std::vector<std::pair<double, size_t>> songs;
+            for (const size_t i : config.holdout_items) {
+                const auto & item = dataset.items[i];
+                size_t window = eval_window > 0 ? (size_t) eval_window : item.song.semantic_tokens.size();
+                {
+                    const auto & p = item.prompt;
+                    const size_t used = std::max({p.retained_prefix_ids.size() + p.abc_ids.size(), p.dropped_prefix_ids.size(),
+                                                  p.retained_nocap_prefix_ids.size() + p.abc_ids.size(), p.dropped_nocap_prefix_ids.size()}) + 5;
+                    const size_t fit = used < yue2_aitk::dataset_detail::kMaxFrames ? (yue2_aitk::dataset_detail::kMaxFrames - used) / 2 : 1;
+                    window = std::max<size_t>(1, std::min(window, fit));
+                }
+                yue2_aitk::Yue2NativeSampler item_sampler(eval_seed * 1000003ull + 104729ull * (i + 1));
+                auto sampled = item_sampler.sample(item.song, item.prompt, window, std::vector<float>{250.0f}, 0.0f, 0, 0, 0.0f, base_targets);
+                double item_ce = 0.0; size_t item_tokens = 0;
+                if (!yue2_aitk_joint::base_ar_ce(backend.value, model, sampled.batch, &item_ce, &item_tokens, error, &state.ar_adapters())) return false;
+                songs.emplace_back(item_ce, item_tokens); *tokens += item_tokens;
+            }
+            *ce = PlannerGate::token_mean(songs);
+            return true;
+        };
+        if (config.planner_gate_every > 0)
+            std::fprintf(stderr, "[yue2-aitk] planner gate: every %d updates on %zu held-out songs; past %d epochs, %d readings not below best - %.3g freeze it, then %d decoder steps\n",
+                         config.planner_gate_every, config.holdout_items.size(), config.planner_gate_min_epochs, config.planner_gate_patience,
+                         (double) config.planner_gate_epsilon, config.nar_extra_steps);
         while (completed < end_step()) {
             if (yue2_aitk_cancel_requested()) {
                 if (completed > 0 && !save_checkpoint(completed)) { fail(error, "cancel checkpoint publication failed"); return 1; }
@@ -964,6 +1407,7 @@ static int run_impl(Config config, std::string * error) {
             auto stage_start = step_start;
             std::string previous_stage;
             std::vector<std::pair<std::string,double>> stage_times;
+            const yue2_aitk_graph::GemmCounts gemm_seen = yue2_aitk_graph::gemm_counts();
             const auto finish_stage = [&]() {
                 const auto now = Clock::now();
                 if (!previous_stage.empty()) {
@@ -1075,6 +1519,7 @@ static int run_impl(Config config, std::string * error) {
             const double step_ms=std::chrono::duration<double,std::milli>(Clock::now()-step_start).count();
             ++completed;
             if (metrics.step != completed) { fail(error, "optimizer update count mismatch"); return 1; }
+            gate.draws += config.grad_accum;
             std::ostringstream line;
             line << std::setprecision(17) << "{\"stage\":\"joint\",\"step\":" << metrics.step;
             // Frozen steps have no planner objective, so no AR numbers: a
@@ -1089,6 +1534,9 @@ static int run_impl(Config config, std::string * error) {
                    << ",\"cursor_frames\":" << metrics.cursor_frames;
             line
                    << ",\"step_ms\":" << step_ms
+                   << ",\"gemm\":\"" << (yue2_aitk_graph::strict_f32() ? "strict-f32" : "bf16")
+                   << "\",\"gemm_bf16\":" << (yue2_aitk_graph::gemm_counts().bf16 - gemm_seen.bf16)
+                   << ",\"gemm_f32\":" << (yue2_aitk_graph::gemm_counts().f32 - gemm_seen.f32)
                    << ",\"attention_forward\":\"" << (attention_precision?attention_precision(0):"unknown")
                    << "\",\"attention_backward\":\"" << (attention_precision?attention_precision(1):"unknown")
                    << "\",\"stage_ms\":{";
@@ -1099,7 +1547,39 @@ static int run_impl(Config config, std::string * error) {
             line << "}}\n";
             jsonl << line.str();
             std::cout << line.str() << std::flush;
+            if (yue2_aitk_prof::on()) {
+                std::ostringstream prof;
+                prof << std::setprecision(6) << "{\"stage\":\"host_profile\",\"step\":" << metrics.step << ",\"ms\":{";
+                bool first = true;
+                for (const auto & kv : yue2_aitk_prof::totals()) { prof << (first ? "" : ",") << '"' << kv.first << "\":" << kv.second; first = false; }
+                prof << "}}\n";
+                std::cerr << prof.str() << std::flush;
+                yue2_aitk_prof::totals().clear();
+            }
             if (!jsonl.flush()) { fail(error, "training JSONL write failed"); return 1; }
+            // Held-out planner gate: the reading comes before every stop that
+            // writes this step's checkpoint, so each record carries it. The
+            // freeze it asks for waits below the spike stop, which keeps
+            // precedence; a record that stop ends on keeps the verdict pending.
+            bool gate_fired = false;
+            if (planner_frozen_at < 0 && PlannerGate::due(config, completed)) {
+                const auto t0 = Clock::now();
+                double ce = 0.0; size_t tokens = 0;
+                if (!held_out_planner_ce(&ce, &tokens)) return 1;
+                const double epoch = PlannerGate::epochs(gate.draws, order.size());
+                const auto verdict = gate.observe(config, completed, epoch, ce);
+                if (verdict == PlannerGate::Verdict::nonfinite) { fail(error, "nonfinite held-out planner CE"); return 1; }
+                if (gate.best_step == completed) best_planner = state.copy_planner();
+                std::ostringstream reading; reading << std::setprecision(9)
+                    << "{\"stage\":\"planner_gate\",\"step\":" << completed << ",\"epoch\":" << epoch << ",\"ce\":" << ce
+                    << ",\"best\":" << gate.best << ",\"best_step\":" << gate.best_step << ",\"stale\":" << gate.stale
+                    << ",\"patience\":" << config.planner_gate_patience << ",\"armed\":" << (epoch >= double(config.planner_gate_min_epochs) ? "true" : "false")
+                    << ",\"items\":" << config.holdout_items.size() << ",\"tokens\":" << tokens
+                    << ",\"ms\":" << std::chrono::duration<double, std::milli>(Clock::now() - t0).count() << "}\n";
+                jsonl << reading.str(); std::cout << reading.str() << std::flush;
+                if (!jsonl.flush()) { fail(error, "training JSONL write failed"); return 1; }
+                gate_fired = verdict == PlannerGate::Verdict::fire;
+            }
             if (config.spike_factor > 0.0f) {
                 if (metrics.skipped) {
                     spike_steps.push_back(completed);
@@ -1136,6 +1616,12 @@ static int run_impl(Config config, std::string * error) {
             if (planner_frozen_at < 0) {
                 kl_recent.push_back(metrics.ar_kl);
                 if (kl_recent.size() > 20) kl_recent.erase(kl_recent.begin());
+            }
+            // The gate's freeze. It leaves the KL stop nothing to read.
+            if (gate_fired) {
+                if (!freeze_here("planner_ce")) { fail(error, "planner-freeze checkpoint publication failed"); return 1; }
+                std::fprintf(stderr, "[yue2-aitk] held-out planner CE has not beaten %.4f (step %d) in %d readings: planner frozen at step %d; decoder-only until step %d\n",
+                             gate.best, gate.best_step, gate.stale, completed, end_step());
             }
             if (config.target_loss > 0.0f && planner_frozen_at < 0) {
                 // Same composite the server reports: AR CE + weighted KL + NAR
@@ -1231,6 +1717,7 @@ static int run_impl(Config config, std::string * error) {
                     }
                 }
             }
+            poll_params(config, params_watch);
             if (completed % config.save_every == 0 || completed == end_step())
                 if (!save_checkpoint(completed)) { fail(error, "checkpoint publication failed"); return 1; }
             // Decoder stop: the reconstruction meter has flattened over the

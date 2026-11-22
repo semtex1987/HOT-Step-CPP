@@ -16,14 +16,16 @@ import { useTranslation } from 'react-i18next';
 
 import { useTrainingStore } from '../../stores/trainingStore';
 import { Toggle } from '../shared/Toggle';
+import { INPUT } from './yue2CardUi';
 import { JobProgress } from './JobProgress';
 import { useMm3Status } from './useMm3Status';
+import { Yue2StageCard } from './Yue2StageCard';
+import { useActiveTrainingJob } from '../../queries/training-runs/hooks';
 
-const CARD = 'rounded-xl border border-zinc-200 dark:border-white/5 bg-white dark:bg-suno-card p-4';
 
 export const Mm3CodesCard: React.FC<{ datasetId: string }> = ({ datasetId }) => {
   const { t } = useTranslation();
-  const activeJob = useTrainingStore(s => s.activeJob);
+  const activeJob = useActiveTrainingJob();
   const startMm3Codes = useTrainingStore(s => s.startMm3Codes);
   const storeError = useTrainingStore(s => s.error);
   const { status, error } = useMm3Status(datasetId);
@@ -32,6 +34,9 @@ export const Mm3CodesCard: React.FC<{ datasetId: string }> = ({ datasetId }) => 
   // mm3-codes path, byte-identical to before the gate existed. The laundered
   // export writes a SEPARATE sibling cache, so the two coexist.
   const [launder, setLaunder] = useState(false);
+  const [force, setForce] = useState(false);
+  const [only, setOnly] = useState('');
+  const [limit, setLimit] = useState(0);
 
   const kind = activeJob?.kind;
   const jobStatus = activeJob?.status;
@@ -54,7 +59,12 @@ export const Mm3CodesCard: React.FC<{ datasetId: string }> = ({ datasetId }) => 
 
   const run = async () => {
     setBusy(true);
-    try { await startMm3Codes(launder ? { launder: true } : undefined); } finally { setBusy(false); }
+    try { await startMm3Codes({
+        ...(launder ? { launder: true } : {}),
+        ...(force ? { force: true } : {}),
+        ...(only.trim() ? { only: only.trim() } : {}),
+        ...(limit > 0 ? { limit } : {}),
+      }); } finally { setBusy(false); }
   };
 
   return (
@@ -66,26 +76,11 @@ export const Mm3CodesCard: React.FC<{ datasetId: string }> = ({ datasetId }) => 
         </div>
       )}
 
-      <div className={CARD}>
-        <div className="flex items-center gap-2 mb-2">
-          <FileCode2 size={15} className="text-amber-500" />
-          <h3 className="text-sm font-semibold text-zinc-900 dark:text-white">
-            {t('trainingStudio.mm3.codesTitle', 'RVQ codes')}
-          </h3>
-        </div>
-        <p className="text-[11px] text-zinc-500 leading-relaxed mb-3">
-          {t('trainingStudio.mm3.codesBlurb',
-            'MiniMax-Music3 ships no audio-to-code encoder, so the tokens the LM learns from are produced '
-            + 'here, natively, by the adopted community encoder. Run this once per dataset; re-running '
-            + 'overwrites with whichever encoder is installed now.')}
-        </p>
-        <p className="text-[11px] text-zinc-500 leading-relaxed mb-3">
-          {t('trainingStudio.mm3.notTensors',
-            'This replaces the ACE-Step tensor cache: the two pipelines share nothing, and an ACE variant '
-            + 'can never be used by a MiniMax-Music3 run.')}
-        </p>
-
-        {blocked ? (
+      <Yue2StageCard
+        icon={<FileCode2 size={15} className="text-amber-500" />}
+        title={t('trainingStudio.mm3.codesTitle', 'RVQ codes')}
+        done={launder ? hasLaundered : hasCodes}
+        action={blocked ? (
           <div className="flex items-start gap-2 text-xs text-amber-600 dark:text-amber-400">
             <AlertTriangle size={14} className="mt-0.5 flex-shrink-0" />
             <span>
@@ -94,19 +89,6 @@ export const Mm3CodesCard: React.FC<{ datasetId: string }> = ({ datasetId }) => 
           </div>
         ) : (
           <>
-            <Toggle
-              accent="amber"
-              checked={launder}
-              onChange={setLaunder}
-              className="mb-3"
-              label={t('trainingStudio.mm3.launderLabel', 'Cover-launder the codes (dense mixes)')}
-              info={t('trainingStudio.mm3.launderInfo',
-                'Renders each track back through the model (rec7 states through the flow DiT) before encoding, '
-                + 'so vocals buried in a dense mix still reach the code targets. On: slower (about 3 minutes per '
-                + 'track, capped at 6 minutes of audio) and writes a separate cache alongside the plain one; the '
-                + 'training form then picks which cache a run uses. Off: the plain export, unchanged from before '
-                + 'this option existed.')}
-            />
             <div className="flex items-center gap-3 flex-wrap">
               <button
                 onClick={() => void run()}
@@ -138,13 +120,69 @@ export const Mm3CodesCard: React.FC<{ datasetId: string }> = ({ datasetId }) => 
             </p>
           </>
         )}
-      </div>
+        footer={mine && activeJob ? <div className="mt-3"><JobProgress /></div> : undefined}
+      >
+        <p className="text-[11px] text-zinc-500 leading-relaxed mb-3">
+          {t('trainingStudio.mm3.codesBlurb',
+            'MiniMax-Music3 ships no audio-to-code encoder, so the tokens the LM learns from are produced '
+            + 'here, natively, by the adopted community encoder. Run this once per dataset; re-running '
+            + 'overwrites with whichever encoder is installed now.')}
+        </p>
+        <p className="text-[11px] text-zinc-500 leading-relaxed mb-3">
+          {t('trainingStudio.mm3.notTensors',
+            'This replaces the ACE-Step tensor cache: the two pipelines share nothing, and an ACE variant '
+            + 'can never be used by a MiniMax-Music3 run.')}
+        </p>
 
-      {mine && activeJob && (
-        <div className={CARD}>
-          <JobProgress />
-        </div>
-      )}
+        {!blocked && (
+          <Toggle
+              accent="amber"
+              checked={launder}
+              onChange={setLaunder}
+              className="mb-3"
+              label={t('trainingStudio.mm3.launderLabel', 'Cover-launder the codes (dense mixes)')}
+              info={t('trainingStudio.mm3.launderInfo',
+                'Renders each track back through the model (rec7 states through the flow DiT) before encoding, '
+                + 'so vocals buried in a dense mix still reach the code targets. On: slower (about 3 minutes per '
+                + 'track, capped at 6 minutes of audio) and writes a separate cache alongside the plain one; the '
+                + 'training form then picks which cache a run uses. Off: the plain export, unchanged from before '
+                + 'this option existed.')}
+          />
+        )}
+        {!blocked && (
+          <div className="grid grid-cols-2 gap-3 mb-3">
+            <label className="flex flex-col gap-1">
+              <span className="text-[11px] font-medium text-zinc-500 uppercase tracking-wider">
+                {t('trainingStudio.mm3.codesOnly', 'Name filter')}
+              </span>
+              <input className={INPUT}
+                value={only} onChange={e => setOnly(e.target.value)}
+                title={t('trainingStudio.mm3.codesOnlyHint',
+                  'Only encodes tracks whose name contains this text, case-insensitive. Blank encodes every track.') as string} />
+            </label>
+            <label className="flex flex-col gap-1">
+              <span className="text-[11px] font-medium text-zinc-500 uppercase tracking-wider">
+                {t('trainingStudio.mm3.codesLimit', 'Source limit')} <span className="normal-case">(0 = {t('trainingStudio.mm3.codesNoLimit', 'no limit')})</span>
+              </span>
+              <input type="number" min={0} step={1}
+                className={INPUT}
+                value={limit} onChange={e => setLimit(Math.max(0, Math.floor(Number(e.target.value)) || 0))}
+                title={t('trainingStudio.mm3.codesLimitHint',
+                  'Caps how many tracks this run encodes, for a quick test before the whole dataset.') as string} />
+            </label>
+            <div className="col-span-2">
+              <Toggle
+                accent="amber"
+                checked={force}
+                onChange={setForce}
+                label={t('trainingStudio.mm3.codesForce', 'Force re-encode')}
+                info={t('trainingStudio.mm3.codesForceHint',
+                  'Clears this cache first (the laundered one when the toggle above is on), so every track is encoded again.')}
+              />
+            </div>
+          </div>
+        )}
+      </Yue2StageCard>
     </div>
   );
 };

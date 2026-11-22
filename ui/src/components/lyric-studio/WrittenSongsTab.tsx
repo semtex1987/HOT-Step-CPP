@@ -1,11 +1,15 @@
 import React, { useState, useCallback, useEffect } from 'react';
+import { useMutation } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { Trash2, Pencil, Music2, Wand2, Play, Loader2, ChevronDown, ChevronRight, Send, FileText, Headphones, Sparkles, Zap, Download } from 'lucide-react';
-import { lireekApi, streamRefine, skipThinking } from '../../services/lireekApi';
+import { Trash2, Pencil, Music2, Wand2, Play, Loader2, ChevronDown, ChevronRight, Send, FileText, Headphones, Sparkles, Zap, Download, Shuffle } from 'lucide-react';
+import { lireekApi, skipThinking } from '../../services/lireekApi';
+import { runLyricOperation } from '../../services/lyricWorkflowApi';
+import { useAuth } from '../../context/AuthContext';
 import type { Generation, Profile } from '../../services/lireekApi';
 import { StreamingPanel } from './StreamingPanel';
 import { StyledSelect } from '../shared/StyledSelect';
 import { ParamLabel } from '../shared/ParamLabel';
+import { getCachedProviders } from './ProviderSelector';
 import { useStreamingStore, startStreamGenerate } from '../../stores/streamingStore';
 import { useBackendStore } from '../../stores/backendStore';
 import { MM3_BACKEND_ID } from '../../utils/captionForBackend';
@@ -68,10 +72,9 @@ const GenerationStatusBadge: React.FC<{ gen: Generation }> = ({ gen }) => {
  * The MM3 caption for one written song, plus WHERE it comes from.
  *
  * On MiniMax-Music3 the caption that renders is a choice. Rendering new lyrics
- * under one of the artist's own training-track captions — verbatim, not a fresh
- * caption in the same style — is what reliably produces a song in the band's
- * style and, especially, one that ends naturally. So the default is a source
- * track picked by tempo, and this song's own caption becomes the opt-in.
+ * under one of the artist's own training-track captions, verbatim, is a strong
+ * style prompt and tends to end naturally. The default is this song's own
+ * caption; a source track (by tempo, or a named one) is the opt-in.
  *
  * On ACE-Step none of this appears and the box behaves exactly as it always has.
  */
@@ -328,7 +331,21 @@ const Yue2PlannerCaptionField: React.FC<{ gen: Generation; onSave: (value: strin
   </div>
 );
 
+/** Falls back to the first cached provider when the wired-in selection is
+ *  still empty — covers first-load clicks that land before the picker's own
+ *  provider fetch resolves. Pure, so it's tested without the network. */
+export function resolveGenerationProvider(
+  model: { provider: string; model?: string },
+  cachedProviders: Array<{ id: string; default_model: string }>,
+): { provider: string; model?: string } {
+  if (model.provider) return model;
+  const first = cachedProviders[0];
+  if (!first) return model;
+  return { provider: first.id, model: model.model || first.default_model };
+}
+
 interface WrittenSongsTabProps {
+  instrumentalOnly?: boolean;
   generations: Generation[];
   profiles: Profile[];
   /** The album these songs belong to. Its preset owns the YuE2 adapter, and
@@ -339,6 +356,10 @@ interface WrittenSongsTabProps {
   onRefresh: () => void;
   onGenerateAudio: (gen: Generation) => void;
   onSendToCreate?: (gen: Generation) => void;
+  /** Open the "Render as another album" picker for this song. */
+  onRenderAs?: (gen: Generation) => void;
+  /** Open the "Render a song from another album" picker for this album. */
+  onRenderFrom?: () => void;
   onViewRecordings?: (genId: number) => void;
   showToast: (msg: string) => void;
   generationModel: { provider: string; model?: string };
@@ -346,11 +367,12 @@ interface WrittenSongsTabProps {
 }
 
 export const WrittenSongsTab: React.FC<WrittenSongsTabProps> = ({
-  generations, profiles, lyricsSetId, mm3SourceTracks = [], onRefresh, onGenerateAudio,
-  onSendToCreate, onViewRecordings, showToast, generationModel, refinementModel,
+  generations, profiles, lyricsSetId, mm3SourceTracks = [], onRefresh, onGenerateAudio, instrumentalOnly = false,
+  onSendToCreate, onRenderAs, onRenderFrom, onViewRecordings, showToast, generationModel, refinementModel,
 }) => {
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const { t } = useTranslation();
+  const { token } = useAuth();
   const [generating, setGenerating] = useState(false);
   const [refiningId, setRefiningId] = useState<number | null>(null);
   const [genCount, setGenCount] = useState(1);
@@ -360,7 +382,8 @@ export const WrittenSongsTab: React.FC<WrittenSongsTabProps> = ({
   // The choice has no column to live in, so it is per-generation localStorage.
   // This map is only a render mirror of that: absent means "not touched this
   // session", and the stored value (default Automatic) is read on demand.
-  const mm3Mode = useBackendStore(s => s.activeBackendId) === MM3_BACKEND_ID;
+  const mm3Mode = useBackendStore(s => s.activeBackendId === MM3_BACKEND_ID
+    && (s.capabilities[s.activeBackendId]?.core.captionSource ?? 'mm3-tracks') === 'mm3-tracks');
   const [captionSelections, setCaptionSelections] = useState<Record<number, Mm3CaptionSelection>>({});
 
   // ── YuE2 caption source ──
@@ -377,7 +400,8 @@ export const WrittenSongsTab: React.FC<WrittenSongsTabProps> = ({
   //
   // One lookup serves every card; the per-song CHOICE is stored per
   // (dataset, song) instead.
-  const yue2Mode = useBackendStore(s => s.activeBackendId) === YUE2_BACKEND_ID;
+  const yue2Mode = useBackendStore(s => s.activeBackendId === YUE2_BACKEND_ID
+    && (s.capabilities[s.activeBackendId]?.core.captionSource ?? 'yue2-dataset') === 'yue2-dataset');
   const yue2Catalogue = useBackendStore(s => s.models[YUE2_BACKEND_ID] ?? null);
   const fetchBackendModels = useBackendStore(s => s.fetchModels);
   const [yue2Tracks, setYue2Tracks] = useState<Yue2SourceTrack[]>([]);
@@ -423,6 +447,7 @@ export const WrittenSongsTab: React.FC<WrittenSongsTabProps> = ({
   const [refineStreamDone, setRefineStreamDone] = useState(false);
 
   const handleQuickGenerate = useCallback(async (noThink = false) => {
+    if (!token) { showToast('Not authenticated'); return; }
     if (profiles.length === 0) {
       showToast('Build a profile first');
       return;
@@ -431,28 +456,40 @@ export const WrittenSongsTab: React.FC<WrittenSongsTabProps> = ({
 
     const profile = profiles[0];
     try {
-      for (let i = 0; i < genCount; i++) {
+        // generationModel comes from the lifted selection in LyricStudioV2,
+        // which the picker only fills in once its own provider fetch resolves.
+        // On first load the button is clickable before that happens, so fall
+        // back to the same cache the picker uses rather than send an empty
+        // provider the server will reject.
+        const resolved = generationModel.provider
+          ? generationModel
+          : resolveGenerationProvider(generationModel, await getCachedProviders());
+        if (!resolved.provider) {
+          showToast('No LLM provider available');
+          return;
+        }
         await startStreamGenerate(
           profile.id,
           {
             profile_id: profile.id,
-            provider: generationModel.provider,
-            model: generationModel.model,
+            provider: resolved.provider,
+            model: resolved.model,
             user_subject: userSubject.trim() || undefined,
             no_think: noThink || undefined,
+            count: genCount,
           },
           () => onRefresh(),
         );
-      }
       showToast(`Generated ${genCount} new song${genCount > 1 ? 's' : ''}`);
     } catch (err: any) {
       showToast(`Failed: ${err.message}`);
     } finally {
       setGenerating(false);
     }
-  }, [profiles, genCount, generationModel, onRefresh, showToast, userSubject]);
+  }, [profiles, genCount, generationModel, onRefresh, showToast, userSubject, token]);
 
   const handleRefine = async (gen: Generation) => {
+    if (!token) { showToast('Not authenticated'); return; }
     const { provider, model } = refinementModel;
     if (!provider) {
       showToast('Select a refinement model first');
@@ -464,9 +501,8 @@ export const WrittenSongsTab: React.FC<WrittenSongsTabProps> = ({
     setRefineStreamPhase('');
     setRefineStreamDone(false);
     try {
-      await streamRefine(
-        gen.id,
-        { provider, model },
+      await runLyricOperation(
+        { type: 'refine', targetId: gen.id, provider, model },
         {
           onChunk: (text) => setRefineStreamText(prev => {
             const next = prev + text;
@@ -478,7 +514,6 @@ export const WrittenSongsTab: React.FC<WrittenSongsTabProps> = ({
             showToast(`Refined: ${gen.title || 'Untitled'}`);
             onRefresh();
           },
-          onError: (err) => showToast(`Refinement failed: ${err}`),
         },
       );
       setRefineStreamDone(true);
@@ -490,24 +525,24 @@ export const WrittenSongsTab: React.FC<WrittenSongsTabProps> = ({
     }
   };
 
-  const handleDelete = async (gen: Generation) => {
+  const deleteMut = useMutation({
+    mutationFn: (gen: Generation) => lireekApi.deleteGeneration(gen.id),
+    onSuccess: () => { showToast('Deleted'); onRefresh(); },
+  });
+
+  const metadataMut = useMutation({
+    mutationFn: ({ genId, field, value }: { genId: number; field: string; value: any }) =>
+      lireekApi.updateMetadata(genId, { [field]: value }),
+    onSuccess: () => onRefresh(),
+  });
+
+  const handleDelete = (gen: Generation) => {
     if (!confirm(`Delete "${gen.title || 'Untitled'}"?`)) return;
-    try {
-      await lireekApi.deleteGeneration(gen.id);
-      showToast('Deleted');
-      onRefresh();
-    } catch (err: any) {
-      showToast(`Failed: ${err.message}`);
-    }
+    deleteMut.mutate(gen);
   };
 
-  const handleSaveField = async (genId: number, field: string, value: any) => {
-    try {
-      await lireekApi.updateMetadata(genId, { [field]: value });
-      onRefresh();
-    } catch (err: any) {
-      showToast(`Failed to save: ${err.message}`);
-    }
+  const handleSaveField = (genId: number, field: string, value: any) => {
+    metadataMut.mutate({ genId, field, value });
   };
 
   // Show streaming panel if either generation or refinement is active
@@ -530,7 +565,7 @@ export const WrittenSongsTab: React.FC<WrittenSongsTabProps> = ({
           ) : (
             <>
               <Wand2 className="w-4 h-4" />
-              {t('lyric.generateLyrics')}
+              {instrumentalOnly ? t('lyric.generateInstrumental', 'Generate instrumental') : t('lyric.generateLyrics')}
             </>
           )}
         </button>
@@ -557,8 +592,18 @@ export const WrittenSongsTab: React.FC<WrittenSongsTabProps> = ({
             className="w-16"
           />
         </div>
-        {profiles.length === 0 && (
+        {(profiles.length === 0) && (
           <span className="text-xs text-amber-400/60">{t('lyric.buildProfileFirst')}</span>
+        )}
+        {onRenderFrom && (
+          <button
+            onClick={onRenderFrom}
+            title={t('lyric.renderFromHint', "Render a song written for another album with this album's preset and caption source")}
+            className="ml-auto flex items-center gap-2 px-3 py-2 rounded-xl bg-pink-500/15 text-pink-300 hover:bg-pink-500/25 text-sm font-medium transition-colors border border-pink-500/20"
+          >
+            <Shuffle className="w-4 h-4" />
+            {t('lyric.renderFromButton', 'Render from…')}
+          </button>
         )}
       </div>
       {/* Optional subject input */}
@@ -630,9 +675,12 @@ export const WrittenSongsTab: React.FC<WrittenSongsTabProps> = ({
                 className={`rounded-xl border border-zinc-200 dark:border-white/5 hover:border-zinc-300 dark:border-white/10 overflow-hidden transition-colors ls2-card-in ls2-stagger-${Math.min(idx + 1, 11)}`}
               >
                 {/* Header */}
-                <button
-                  className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-white/[0.02] transition-colors"
+                <div
+                  role="button"
+                  tabIndex={0}
+                  className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-white/[0.02] transition-colors cursor-pointer"
                   onClick={() => setExpandedId(isExpanded ? null : gen.id)}
+                  onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); setExpandedId(isExpanded ? null : gen.id); } }}
                 >
                   {isExpanded
                     ? <ChevronDown className="w-4 h-4 text-zinc-500 flex-shrink-0" />
@@ -684,7 +732,7 @@ export const WrittenSongsTab: React.FC<WrittenSongsTabProps> = ({
                       <span className="text-[11px] text-zinc-500 font-mono">{gen.key}</span>
                     ) : null}
                   </div>
-                </button>
+                </div>
 
                 {/* Expanded content */}
                 {isExpanded && (
@@ -802,11 +850,21 @@ export const WrittenSongsTab: React.FC<WrittenSongsTabProps> = ({
                           <Play className="w-3.5 h-3.5" />
                           {t('lyric.generateAudio')}
                         </button>
+                        {onRenderAs && (
+                          <button
+                            onClick={() => onRenderAs(gen)}
+                            title={t('lyric.renderAsHint', "Render these lyrics with another album's preset and caption source")}
+                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-pink-500/15 text-pink-300 hover:bg-pink-500/25 text-sm font-medium transition-colors border border-pink-500/20"
+                          >
+                            <Shuffle className="w-3.5 h-3.5" />
+                            {t('lyric.renderAsButton', 'Render as…')}
+                          </button>
+                        )}
                         <button
                           onClick={() => handleRefine(gen)}
-                          disabled={refiningId === gen.id}
+                          disabled={refiningId === gen.id || gen.lyrics?.trim() === '[Instrumental]'}
                           className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-purple-500/20 text-purple-300 hover:bg-purple-500/30 text-sm font-medium transition-colors disabled:opacity-50"
-                          title="Refine these lyrics using the refinement LLM"
+                          title={gen.lyrics?.trim() === '[Instrumental]' ? t('lyric.instrumentalNoRefine', 'Instrumental tracks have no lyrics to refine') : t('lyric.refineHint', 'Refine these lyrics using the refinement LLM')}
                         >
                           {refiningId === gen.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
                           {t('lyric.refine')}
@@ -832,6 +890,7 @@ export const WrittenSongsTab: React.FC<WrittenSongsTabProps> = ({
 
                       {/* Editable lyrics */}
                       <div>
+                        {gen.lyrics?.trim() === '[Instrumental]' ? <p className="text-sm text-zinc-500">{t('lyric.instrumentalNoRefine', 'Instrumental tracks have no lyrics to refine')}</p> : <>
                         <h3 className="text-sm font-semibold text-zinc-600 dark:text-zinc-400 uppercase tracking-wider mb-2">{t('lyric.lyrics')}</h3>
                         <textarea
                           className="w-full p-4 rounded-xl bg-black/20 dark:bg-black/40 border border-zinc-200 dark:border-white/5 text-sm text-zinc-800 dark:text-zinc-200 font-mono leading-relaxed focus:outline-none focus:border-pink-500/30 resize-y transition-colors"
@@ -839,6 +898,7 @@ export const WrittenSongsTab: React.FC<WrittenSongsTabProps> = ({
                           defaultValue={gen.lyrics || ''}
                           onBlur={(e) => { if (e.target.value !== (gen.lyrics || '')) handleSaveField(gen.id, 'lyrics', e.target.value); }}
                         />
+                        </>}
                       </div>
                     </div>
                   </div>

@@ -12,6 +12,7 @@
 
 #pragma once
 #include "backend.h"
+#include "bpe.h"
 #include "ggml-backend.h"
 #include "ggml.h"
 #include "gguf-weights.h"
@@ -19,6 +20,7 @@
 #include "weight-source.h"
 #include "yyjson.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -218,7 +220,7 @@ static struct ggml_tensor * qwen3_build_self_attn(struct ggml_context * ctx,
     struct ggml_tensor * attn = use_flash_attn ? ggml_flash_attn_ext(ctx, q, k, v, mask, scale, 0.0f, 0.0f) :
                                                  qwen3_attn_f32(ctx, q, k, v, mask, scale);
     if (use_flash_attn) {
-        ggml_flash_attn_ext_set_prec(attn, GGML_PREC_F32);
+        ggml_prec_set_acc(attn, GGML_PREC_F32);
     }
 
     // 7) Reshape back: [D, Nh, S] -> [Nh*D, S]
@@ -229,10 +231,14 @@ static struct ggml_tensor * qwen3_build_self_attn(struct ggml_context * ctx,
 }
 
 // MLP: SwiGLU (fused gate+up or separate)
+// down_scale != 1 scales the down_proj input and undoes it on the output. Metal's
+// matrix-matrix kernel stages the f32 activation as half, and the ACE-Step 1.7B LM
+// has SwiGLU outliers past 65504 (77k seen), which turn into inf there.
 static struct ggml_tensor * qwen3_build_mlp(struct ggml_context * ctx,
                                             Qwen3Layer *          ly,
                                             struct ggml_tensor *  x,  // [H, S]
-                                            int                   S) {
+                                            int                   S,
+                                            float                 down_scale = 1.0f) {
     (void) S;
     struct ggml_tensor * ff;
     if (ly->gate_up) {
@@ -243,7 +249,12 @@ static struct ggml_tensor * qwen3_build_mlp(struct ggml_context * ctx,
         struct ggml_tensor * up   = qwen3_linear_lora(ctx, ly->up_proj, qwen3_lora_slot(ly->lora, QW_LORA_UP), x);
         ff                        = ggml_swiglu_split(ctx, gate, up);
     }
-    return qwen3_linear_lora(ctx, ly->down_proj, qwen3_lora_slot(ly->lora, QW_LORA_DOWN), ff);
+    if (down_scale == 1.0f) {
+        return qwen3_linear_lora(ctx, ly->down_proj, qwen3_lora_slot(ly->lora, QW_LORA_DOWN), ff);
+    }
+    ff                       = ggml_scale(ctx, ff, down_scale);
+    struct ggml_tensor * out = qwen3_linear_lora(ctx, ly->down_proj, qwen3_lora_slot(ly->lora, QW_LORA_DOWN), ff);
+    return ggml_scale(ctx, out, 1.0f / down_scale);
 }
 
 // Single layer: input [H, S] -> output [H, S]
@@ -545,6 +556,44 @@ static void qwen3_forward(Qwen3GGML * m, const int * token_ids, int S, float * o
 
     ggml_backend_sched_reset(m->sched);
     ggml_free(ctx);
+}
+
+// MuLaCover style vector (upstream pipeline._encode_style). tags: the caller's lowercased,
+// trimmed tag line, tokenized bare (no chat template) with the trailing <|endoftext|> that
+// upstream's Qwen tokenizer also appends. Pools the final hidden row (batch 1, so no left
+// padding) and L2-normalises it in float. Empty tags give zeros, as upstream. More than
+// QWEN3_STYLE_MAX_TOKENS tokens is refused before anything is allocated, as upstream.
+// out: [H] float; *ids gets the token ids (empty for empty tags). False with *err on refusal.
+#define QWEN3_STYLE_MAX_TOKENS 8192
+
+static bool qwen3_style_vector(Qwen3GGML * m, const BPETokenizer * tok, const std::string & tags, float * out,
+                               std::vector<int> * ids_out, std::string * err) {
+    const int H = m->cfg.hidden_size;
+    std::fill(out, out + H, 0.0f);
+    ids_out->clear();
+    if (tags.empty()) {
+        return true;
+    }
+    std::vector<int> ids = bpe_encode(tok, tags, true);
+    const int        S   = (int) ids.size();
+    if (S > QWEN3_STYLE_MAX_TOKENS) {
+        *err = "tags are " + std::to_string(S) + " Qwen tokens; the style encoder takes at most " +
+               std::to_string(QWEN3_STYLE_MAX_TOKENS);
+        return false;
+    }
+    std::vector<float> hidden((size_t) H * S);
+    qwen3_forward(m, ids.data(), S, hidden.data());
+    const float * last = hidden.data() + (size_t) H * (S - 1);
+    double        ss   = 0.0;
+    for (int i = 0; i < H; i++) {
+        ss += (double) last[i] * last[i];
+    }
+    const float inv = 1.0f / std::max((float) std::sqrt(ss), 1e-12f);  // torch F.normalize eps
+    for (int i = 0; i < H; i++) {
+        out[i] = last[i] * inv;
+    }
+    *ids_out = std::move(ids);
+    return true;
 }
 
 // Embedding lookup via ggml graph (reuses text encoder weights + scheduler)

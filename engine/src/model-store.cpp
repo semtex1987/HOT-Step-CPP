@@ -20,6 +20,11 @@
 #include "silence-latent.h"
 #include "timer.h"
 #include "weight-source.h"
+#include "minimax/mm3-dav-encode.h"
+#include "minimax/mm3-refiner-clap.h"
+#include "minimax/mm3-refiner-dit.h"  // no mm3-dit-graph.h in this translation unit, so no MM3_DIT_MAX_NODES clash
+#include "minimax/mm3-refiner-mert.h"
+#include "minimax/mm3-vocoder-graph.h"
 
 #include <algorithm>
 #include <cassert>
@@ -79,6 +84,9 @@ struct ModelKeyHash {
             // StableStep adapters are merged into the SA3 DiT at load —
             // distinct adapter specs must cache as distinct models.
             h ^= std::hash<std::string>{}(k.adapter_stack) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        } else if (k.kind == MODEL_MM3_REFINER_MERT) {
+            // the layer statistics come from the refiner GGUF named in adapter_path
+            h ^= std::hash<std::string>{}(k.adapter_path) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         }
         return h;
     }
@@ -110,6 +118,9 @@ struct ModelKeyEq {
         if (a.kind == MODEL_SA3_GGML) {
             // StableStep adapter spec is baked into the loaded DiT weights.
             return a.adapter_stack == b.adapter_stack;
+        }
+        if (a.kind == MODEL_MM3_REFINER_MERT) {
+            return a.adapter_path == b.adapter_path;
         }
         return true;
     }
@@ -684,14 +695,170 @@ Sa3GgmlRefine * store_require_sa3_ggml(ModelStore * s, const ModelKey & k) {
         }
     }
     Sa3GgmlRefine * m = new Sa3GgmlRefine();
-    // k.path = models root with the 4 sa3-*.gguf
-    if (!sa3_ggml_load(m, k.path.c_str(), specs.empty() ? nullptr : &specs)) {
+    // k.path = "<models root>/<generation DiT file>"; the other 3 sa3-*.gguf
+    // sit beside it. Keying on the DiT path gives each quant its own entry.
+    const size_t      slash = k.path.find_last_of("/\\");
+    const std::string dir   = slash == std::string::npos ? std::string(".") : k.path.substr(0, slash);
+    const std::string dit   = slash == std::string::npos ? k.path : k.path.substr(slash + 1);
+    if (!sa3_ggml_load(m, dir.c_str(), dit.c_str(), specs.empty() ? nullptr : &specs)) {
         sa3_ggml_free(m);
         delete m;
         return nullptr;
     }
     install_entry(s, k, m, bytes_of_sa3_ggml(m), "SA3-Refine-GGML", del_sa3_ggml);
     fprintf(stderr, "[Store] Load SA3-Refine-GGML: %.0f ms (%zu adapters)\n", t.ms(), specs.size());
+    return m;
+}
+
+
+// ── MiniMax-Music3 latent refiner modules ───────────────────────────────────
+// Each loader reports why it failed through a thread-local string, so the refiner
+// job can name the bad file instead of saying "load failed".
+
+static thread_local std::string g_mm3_last_error;
+
+std::string store_mm3_last_error() {
+    return g_mm3_last_error;
+}
+
+static void del_mm3_enc(void * p) {
+    mm3_enc_free(static_cast<MM3Enc *>(p));
+    delete static_cast<MM3Enc *>(p);
+}
+
+static void del_mm3_mert(void * p) {
+    mm3_mert_free(static_cast<Mm3Mert *>(p));
+    delete static_cast<Mm3Mert *>(p);
+}
+
+static void del_mm3_dit(void * p) {
+    mm3_dit_free(static_cast<Mm3RefinerDit *>(p));
+    delete static_cast<Mm3RefinerDit *>(p);
+}
+
+static void del_mm3_voc(void * p) {
+    mm3_refvoc_free(static_cast<Mm3RefVoc *>(p));
+    delete static_cast<Mm3RefVoc *>(p);
+}
+
+static void del_mm3_clap(void * p) {
+    mm3_clap_free(static_cast<Mm3Clap *>(p));
+    delete static_cast<Mm3Clap *>(p);
+}
+
+static size_t buffer_bytes(const WeightCtx & w) {
+    return w.buffer ? ggml_backend_buffer_get_size(w.buffer) : 0;
+}
+
+MM3Enc * store_require_mm3_enc(ModelStore * s, const ModelKey & k) {
+    std::lock_guard<std::mutex> lock(s->mtx);
+    if (auto * hit = cache_hit<MM3Enc>(s, k)) {
+        return hit;
+    }
+    if (s->policy == EVICT_STRICT) {
+        evict_all_except(s, k);
+    }
+    Timer       t;
+    MM3Enc *    m = new MM3Enc();
+    std::string err;
+    g_mm3_last_error.clear();
+    if (!mm3_enc_load(m, k.path.c_str(), &err)) {
+        g_mm3_last_error = err;
+        delete m;
+        return nullptr;
+    }
+    m->strict_f32 = true;  // the refiner's DAV latents must meet its parity gate, which TF32 does not
+    install_entry(s, k, m, m->vram, "MM3-DAV-Enc", del_mm3_enc);
+    fprintf(stderr, "[Store] Load MM3-DAV-Enc: %.0f ms\n", t.ms());
+    return m;
+}
+
+Mm3Mert * store_require_mm3_refiner_mert(ModelStore * s, const ModelKey & k) {
+    std::lock_guard<std::mutex> lock(s->mtx);
+    if (auto * hit = cache_hit<Mm3Mert>(s, k)) {
+        return hit;
+    }
+    if (s->policy == EVICT_STRICT) {
+        evict_all_except(s, k);
+    }
+    Timer       t;
+    Mm3Mert *   m = new Mm3Mert();
+    std::string err;
+    g_mm3_last_error.clear();
+    if (!mm3_mert_load(m, k.path, k.adapter_path, &err)) {
+        g_mm3_last_error = err;
+        delete m;
+        return nullptr;
+    }
+    install_entry(s, k, m, buffer_bytes(m->wctx), "MM3-Refiner-MERT", del_mm3_mert);
+    fprintf(stderr, "[Store] Load MM3-Refiner-MERT: %.0f ms\n", t.ms());
+    return m;
+}
+
+Mm3RefinerDit * store_require_mm3_refiner_dit(ModelStore * s, const ModelKey & k) {
+    std::lock_guard<std::mutex> lock(s->mtx);
+    if (auto * hit = cache_hit<Mm3RefinerDit>(s, k)) {
+        return hit;
+    }
+    if (s->policy == EVICT_STRICT) {
+        evict_all_except(s, k);
+    }
+    Timer           t;
+    Mm3RefinerDit * m = new Mm3RefinerDit();
+    std::string     err;
+    g_mm3_last_error.clear();
+    if (!mm3_dit_load(m, k.path, &err)) {
+        g_mm3_last_error = err;
+        delete m;
+        return nullptr;
+    }
+    install_entry(s, k, m, buffer_bytes(m->wctx), "MM3-Refiner-DiT", del_mm3_dit);
+    fprintf(stderr, "[Store] Load MM3-Refiner-DiT: %.0f ms\n", t.ms());
+    return m;
+}
+
+Mm3RefVoc * store_require_mm3_refiner_voc(ModelStore * s, const ModelKey & k) {
+    std::lock_guard<std::mutex> lock(s->mtx);
+    if (auto * hit = cache_hit<Mm3RefVoc>(s, k)) {
+        return hit;
+    }
+    if (s->policy == EVICT_STRICT) {
+        evict_all_except(s, k);
+    }
+    Timer       t;
+    Mm3RefVoc * m = new Mm3RefVoc();
+    std::string err;
+    g_mm3_last_error.clear();
+    if (!mm3_refvoc_load(m, k.path, &err)) {
+        g_mm3_last_error = err;
+        delete m;
+        return nullptr;
+    }
+    install_entry(s, k, m, m->vram, "MM3-Refiner-Voc", del_mm3_voc);
+    fprintf(stderr, "[Store] Load MM3-Refiner-Voc: %.0f ms\n", t.ms());
+    return m;
+}
+
+Mm3Clap * store_require_mm3_refiner_clap(ModelStore * s, const ModelKey & k) {
+    std::lock_guard<std::mutex> lock(s->mtx);
+    if (auto * hit = cache_hit<Mm3Clap>(s, k)) {
+        return hit;
+    }
+    if (s->policy == EVICT_STRICT) {
+        evict_all_except(s, k);
+    }
+    Timer       t;
+    Mm3Clap *   m = new Mm3Clap();
+    std::string err;
+    g_mm3_last_error.clear();
+    if (!mm3_clap_load(m, k.path, &err)) {
+        g_mm3_last_error = err;
+        mm3_clap_free(m);
+        delete m;
+        return nullptr;
+    }
+    install_entry(s, k, m, buffer_bytes(m->wctx), "MM3-Refiner-CLAP", del_mm3_clap);
+    fprintf(stderr, "[Store] Load MM3-Refiner-CLAP: %.0f ms\n", t.ms());
     return m;
 }
 
@@ -898,6 +1065,34 @@ MetadataFSM * store_fsm(ModelStore * s, const char * lm_path, int vocab_size) {
     return fsm;
 }
 
+bool st_read_null_cond(const char * st_dir, std::vector<float> & out) {
+    out.clear();
+    STMulti sm = {};
+    if (!st_multi_open(&sm, st_dir)) {
+        return false;
+    }
+    auto [shard_idx, e] = sm.find("null_condition_emb");
+    if (e) {
+        ggml_type nce_type = st_ggml_type(*e);
+        size_t    n        = 1;
+        for (int d = 0; d < e->n_dims; d++) n *= (size_t) e->shape[d];
+        const void * raw = sm.data(shard_idx, *e);
+        if (nce_type == GGML_TYPE_BF16) {
+            out.resize(n);
+            const uint16_t * src = (const uint16_t *) raw;
+            for (size_t i = 0; i < n; i++) {
+                uint32_t w = (uint32_t) src[i] << 16;
+                memcpy(&out[i], &w, 4);
+            }
+        } else if (nce_type == GGML_TYPE_F32) {
+            out.resize(n);
+            memcpy(out.data(), raw, n * sizeof(float));
+        }
+    }
+    st_multi_close(&sm);
+    return !out.empty();
+}
+
 const DiTMeta * store_dit_meta(ModelStore * s, const char * dit_path) {
     std::lock_guard<std::mutex> lock(s->mtx);
     std::string                 key = dit_path ? dit_path : "";
@@ -1003,31 +1198,12 @@ const DiTMeta * store_dit_meta(ModelStore * s, const char * dit_path) {
 
         // null_condition_emb: read from safetensors model file (not available for ONNX)
         if (!is_onnx) {
-            STMulti sm = {};
-            if (st_multi_open(&sm, dit_path)) {
-                auto [shard_idx, e] = sm.find("null_condition_emb");
-                if (e) {
-                    ggml_type nce_type = st_ggml_type(*e);
-                    size_t    n = 1;
-                    for (int d = 0; d < e->n_dims; d++) n *= (size_t) e->shape[d];
-                    const void * raw = sm.data(shard_idx, *e);
-                    meta->null_cond_cpu.resize(n);
-                    if (nce_type == GGML_TYPE_BF16) {
-                        const uint16_t * src = (const uint16_t *) raw;
-                        for (size_t i = 0; i < n; i++) {
-                            uint32_t w = (uint32_t) src[i] << 16;
-                            memcpy(&meta->null_cond_cpu[i], &w, 4);
-                        }
-                    } else if (nce_type == GGML_TYPE_F32) {
-                        memcpy(meta->null_cond_cpu.data(), raw, n * sizeof(float));
-                    }
-                }
-                st_multi_close(&sm);
-            }
+            st_read_null_cond(dit_path, meta->null_cond_cpu);
         } else {
-            // ONNX path: null_condition_emb is baked into the ONNX graph
-            // Leave null_cond_cpu empty — the TRT sampler handles CFG internally
-            fprintf(stderr, "[Store] ONNX DiT: null_condition_emb handled by TRT graph\n");
+            // ONNX path: the graph is the decoder only and has no
+            // null_condition_emb. Leave null_cond_cpu empty; pipeline-synth.cpp
+            // takes it from the safetensors fallback folder.
+            fprintf(stderr, "[Store] ONNX DiT: null_condition_emb comes from the safetensors fallback\n");
         }
     }
 

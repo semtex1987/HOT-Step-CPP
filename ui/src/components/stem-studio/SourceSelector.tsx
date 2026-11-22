@@ -1,21 +1,11 @@
+import { useQuery } from '@tanstack/react-query';
+import { studioRecentSongsOptions } from '../../queries/studios/resources';
 // SourceSelector.tsx — Upload or pick existing track for stem extraction
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useCallback, useRef } from 'react';
 import { Upload, Music, Search, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useAuth } from '../../context/AuthContext';
-
-interface Song {
-  id: string;
-  title: string;
-  audio_url: string;
-  mastered_audio_url?: string;
-  source: string;
-  created_at: string;
-  artist_name?: string;
-  style?: string;
-  lyrics?: string;
-  caption?: string;
-}
+import { useUpload } from '../../queries/writes';
 
 interface SourceSelectorProps {
   sourceAudioUrl: string;
@@ -31,46 +21,34 @@ const SOURCE_FILTERS = [
 ];
 
 export const SourceSelector: React.FC<SourceSelectorProps> = ({ sourceAudioUrl, sourceFileName, onSourceChange }) => {
-  const { token } = useAuth();
+  const { token, sessionEpoch } = useAuth();
+  void sessionEpoch;
   const { t } = useTranslation();
   const [uploadDragging, setUploadDragging] = useState(false);
-  const [uploading, setUploading] = useState(false);
+  const { mutate: uploadAudio, isPending: uploading } = useUpload<{ audio_url?: string }>();
   const [showPicker, setShowPicker] = useState(false);
-  const [songs, setSongs] = useState<Song[]>([]);
   const [filter, setFilter] = useState('all');
   const [search, setSearch] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
 
-  // Fetch songs for the picker (requires auth token)
-  useEffect(() => {
-    if (!showPicker || !token) return;
-    const url = filter === 'all' ? '/api/songs/recent?limit=50' : `/api/songs/recent?source=${filter}&limit=50`;
-    fetch(url, { headers: { Authorization: `Bearer ${token}` } })
-      .then(r => r.json())
-      .then(data => setSongs(data.songs || []))
-      .catch(() => setSongs([]));
-  }, [showPicker, filter, token]);
+  const songsQuery = useQuery({
+    ...studioRecentSongsOptions(filter === 'all' ? 'all' : filter),
+    enabled: showPicker && !!token,
+  });
+  const songs = songsQuery.data?.songs ?? [];
 
   const filteredSongs = songs.filter(s =>
     !search || s.title.toLowerCase().includes(search.toLowerCase()) ||
     (s.artist_name || '').toLowerCase().includes(search.toLowerCase())
   );
 
-  const handleUpload = useCallback(async (file: File) => {
-    setUploading(true);
-    try {
-      const formData = new FormData();
-      formData.append('audio', file);
-      const res = await fetch('/api/upload/audio', { method: 'POST', body: formData });
-      if (!res.ok) throw new Error('Upload failed');
-      const data = await res.json();
-      onSourceChange(data.audio_url, file.name);
-    } catch (err: any) {
-      console.error('Upload failed:', err);
-    } finally {
-      setUploading(false);
-    }
-  }, [onSourceChange]);
+  const handleUpload = useCallback((file: File) => {
+    uploadAudio({
+      path: '/upload/audio',
+      files: [{ field: 'audio', file }],
+      onSuccess: data => { if (data.audio_url) onSourceChange(data.audio_url, file.name); },
+    });
+  }, [onSourceChange, uploadAudio]);
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
@@ -86,6 +64,7 @@ export const SourceSelector: React.FC<SourceSelectorProps> = ({ sourceAudioUrl, 
 
   return (
     <div style={styles.container}>
+      {(songsQuery.error) && <div role="alert" className="text-sm text-red-500">{(songsQuery.error)?.message}</div>}
       <h3 style={styles.sectionTitle}>{t('stem.sourceAudio')}</h3>
 
       {/* Current selection */}

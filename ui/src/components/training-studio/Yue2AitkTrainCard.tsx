@@ -1,62 +1,69 @@
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { yue2SamplerSnapshot } from '../../stores/globalParamsStore';
+import { AlertTriangle, Loader2, Play } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Download, Loader2, Play, RotateCcw, Save, Upload, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { YUE2_JOINT_BASE_MATCHED_DEFAULTS, YUE2_JOINT_BASE_MATCHED_VALUES, YUE2_JOINT_FIXED_RECIPE_DROPOUTS, YUE2_JOINT_FORM_DEFAULTS, YUE2_JOINT_LADDER_PREVIEW, YUE2_JOINT_LEGACY_VALUES, YUE2_JOINT_LOKR_STOP, YUE2_JOINT_LORA_STOP, YUE2_JOINT_PRESETS, YUE2_JOINT_TUNED_KEYS } from '../../../../server/src/contracts/trainingRecipes';
+import { pollWhile } from '../../queries/contract';
+import { trainingQueries } from '../../queries/training-data/queries';
+import { useJobSelection, useReload, useRunEvents, useScopedId } from '../../queries/training-runs/hooks';
+import { activeJob as isActiveJob, runQueries, trainingWritePlan } from '../../queries/training-runs/queries';
+import { waitForQuery } from '../../queries/wait';
 
-import { YUE2_JOINT_PRESETS_KEY, type Yue2JointPreset } from './yue2JointPresets';
-import { TrainingChart } from './TrainingChart';
-import { StyledSelect } from '../shared/StyledSelect';
-import { Yue2LadderReview } from './Yue2LadderReview';
-import { Yue2OptimizerFields } from './Yue2OptimizerFields';
-import { Toggle } from '../shared/Toggle';
-import { ParamLabel } from '../shared/ParamLabel';
-import { usePersistedState } from '../../hooks/usePersistedState';
+import { preferencesApi } from '../../services/preferencesApi';
+import { subscribeEventSource } from '../../services/sharedEventSource';
 import {
   cancelJob,
   captionMissingYue2,
-  getJob,
-  getYue2AitkPrepare,
-  listYue2AitkRuns,
-  listYue2JointPreviews,
-  listJobs,
+  dispatchYue2Batch,
   jobStreamUrl,
+  pickLadderRun,
   startYue2AitkPrepare,
-  startYue2JointTrain,
-  type Yue2AitkPrepareRequest,
+  updateYue2JointIntervals,
   type TrainingJobSummary,
   type TrainingMetricEvent,
   type TrainingStreamEvent,
-  type Yue2AitkRunRecord,
-  type Yue2JointTrainRequest,
-  type Yue2JointBaseInfo,
+  type Yue2AitkPrepareRequest,
   type Yue2JointPreviewOptions,
-  type Yue2JointPreviewRecord,
+  type Yue2JointTrainRequest
 } from '../../services/trainingApi';
-import { dispatchYue2Batch, listTrainingWorkers, type TrainingWorkerStatus } from '../../services/trainingApi';
-import { yue2AdapterHalfBytes, formatMB } from '../../utils/yue2AdapterSize';
+import { currentWorkerRef } from '../../services/trainingOperations';
+import * as preparationApi from '../../services/trainingPreparationApi';
 import { useTrainingStore } from '../../stores/trainingStore';
-import { descentRate, formatDurationMs } from '../../utils/trainingEta';
+import { formatDurationMs } from '../../utils/trainingEta';
+import { formatMB, yue2AdapterHalfBytes } from '../../utils/yue2AdapterSize';
+import { ParamLabel } from '../shared/ParamLabel';
+import { StyledSelect } from '../shared/StyledSelect';
+import { Toggle } from '../shared/Toggle';
+import { PreviewField, TrainingPreviewSettings, TrainingCheckpointLadder, TrainingRunPicker, TrainingPresetChoice } from './TrainingPreviewPanel';
+import { TrainingRunPanel } from './Yue2StageCard';
+import { Yue2LadderReview } from './Yue2LadderReview';
+import { Yue2OptimizerFields } from './Yue2OptimizerFields';
+import { Yue2SplitChart } from './Yue2SplitChart';
+import { trainingRunEta } from './trainingRunEta';
+import { lossDescentRate, lossTargetEta } from './trainingTargetEta';
+import { TrainingEtaLine } from './TrainingEtaLine';
+import { reduceYue2Metric, type Yue2Point } from './yue2ChartData';
+import { attachHoldout, captureJointOverrides, submitJointStart } from './yue2JointCommand';
+import { YUE2_JOINT_PRESETS_KEY, type Yue2JointPreset } from './yue2JointPresets';
+import { ChangedSettingsRow, readStored, useNamedPresets, UserPresetRow, writeStored } from './trainingUserPresets';
+import { useActiveTrainingJob } from '../../queries/training-runs/hooks';
 
 const JOB_KEY = 'hs-yue2-aitk-job:';
 export const FORM_KEY = 'hs-yue2-aitk-form:';
 export const PREP_KEY = 'hs-yue2-aitk-prepare:';
+// These dataset-scoped keys are local editing drafts; the accepted operation
+// carries its own captured form and source revisions.
 const METRIC_CAP = 2000;
-// Chart caches (~120 KB a run) were never deleted and filled the 5 MB storage
-// quota, after which every unguarded write on the Train page threw and blanked
-// it. Clear them once per page load, before any other write; a live job's
-// stream replays its history, and the card below keeps only the job on screen.
-try {
-  if (typeof window !== 'undefined') for (const key of Object.keys(window.localStorage)) {
-    if (key.startsWith(JOB_KEY) && key.includes(':metrics:')) window.localStorage.removeItem(key);
-  }
-} catch { /* storage unavailable */ }
+// The card prunes other jobs' chart caches when selecting a job. Preserve
+// the displayed job across page loads so terminal history needs no replay.
 // `loss` is absent once the planner is frozen: the trainer then reports only
 // the decoder's terms and the composite has no AR part. Those steps still
 // count for progress, pace and the gradient norm.
-type JointStepPoint = { step: number; loss?: number; ep: number; arKl?: number; narMse?: number; narRecon?: number; frozen?: boolean; gradNorm?: number; stepMs?: number; elapsedMs?: number; ma5?: number; ma20?: number };
-type JointMilestone = { epoch: number; loss: number; path: string };
+type JointStepPoint = Yue2Point;
+type JointMilestone = { epoch: number; loss: number; path: string; decoderOnly?: boolean };
 function jointLossRate(points: JointStepPoint[]): number | null {
-  const means = points.map(p => p.ma20).filter((v): v is number => typeof v === 'number');
-  return means.length >= 9 ? descentRate(means) : null;
+  return lossDescentRate(points.map(p => p.ma20).filter((v): v is number => typeof v === 'number'));
 }
 /** Steps in the KL trend fit; the engine's kKlTrendWindow (yue2-aitk-runtime.cpp). */
 const KL_TREND_WINDOW = 30;
@@ -75,43 +82,53 @@ function klStopReading(kls: number[], mode: 'mean' | 'trend'): { value: number; 
   const slope = sxy / sxx;
   return { value: ym + slope * (n - 1 - xm), slope };
 }
-function jointEta(points: JointStepPoint[], form: Yue2JointTrainRequest): string {
+function jointCapEta(points: JointStepPoint[], form: Yue2JointTrainRequest) {
+  const last = points[points.length - 1];
+  const durations = points.map(p => p.stepMs).filter((ms): ms is number => typeof ms === 'number' && ms > 0).slice(-20);
+  if (!last || !durations.length) return null;
+  // Previews render in parallel with training here, so none are left to add.
+  return trainingRunEta({ step: last.step, totalSteps: form.steps, msPerStep: durations.reduce((s, ms) => s + ms, 0) / durations.length, everySteps: 0, previews: [] });
+}
+/** The stop-mode branches' text; null when the run just stops at its step cap, which the shared ETA line states. */
+function jointEta(points: JointStepPoint[], form: Yue2JointTrainRequest): string | null {
   const last = points[points.length - 1];
   const durations = points.map(p => p.stepMs).filter((ms): ms is number => typeof ms === 'number' && ms > 0).slice(-20);
   if (!last || !durations.length) return '';
   const pace = durations.reduce((sum, ms) => sum + ms, 0) / durations.length;
   const remaining = Math.max(0, form.steps - last.step);
+  const capMs = jointCapEta(points, form)?.ms ?? 0;
   if (form.stopMode === 'kl' && form.targetKl && form.targetKl > 0) {
     const all = points.map(p => p.arKl).filter((v): v is number => typeof v === 'number');
     const reading = klStopReading(all, form.targetKlMode ?? 'mean');
-    if (!reading) return `AR KL warming up · cap ${formatDurationMs(remaining * pace)}`;
+    if (!reading) return `AR KL warming up · cap ${formatDurationMs(capMs)}`;
     const mean = reading.value;
-    if (mean >= form.targetKl) return `KL target reached · cap ${formatDurationMs(remaining * pace)}`;
+    if (mean >= form.targetKl) return `KL target reached · cap ${formatDurationMs(capMs)}`;
     const older = points.slice(-40, -20).map(p => p.arKl).filter((v): v is number => typeof v === 'number');
     const rate = reading.slope ?? (older.length === 20 ? (mean - older.reduce((s, v) => s + v, 0) / 20) / 20 : 0);
-    if (!(rate > 0)) return `AR KL ${mean.toFixed(2)} of ${form.targetKl} · cap ${formatDurationMs(remaining * pace)}`;
+    if (!(rate > 0)) return `AR KL ${mean.toFixed(2)} of ${form.targetKl} · cap ${formatDurationMs(capMs)}`;
     const stepsToTarget = (form.targetKl - mean) / rate;
     return stepsToTarget > remaining
-      ? `KL ${mean.toFixed(2)} · target unlikely before cap · cap ${formatDurationMs(remaining * pace)}`
+      ? `KL ${mean.toFixed(2)} · target unlikely before cap · cap ${formatDurationMs(capMs)}`
       : `KL ${mean.toFixed(2)} · target ETA ${formatDurationMs(Math.max(1, stepsToTarget) * pace)}`;
   }
   if (form.stopMode !== 'loss' || !(form.targetLoss && form.targetLoss > 0))
-    return `cap ETA ${formatDurationMs(remaining * pace)}`;
-  const current = last.ma20;
-  const rate = jointLossRate(points);
-  if (rate === null || current === undefined) return `target ETA estimating · cap ${formatDurationMs(remaining * pace)}`;
-  if (current <= form.targetLoss) return `target reached · cap ${formatDurationMs(remaining * pace)}`;
-  if (!(rate > 0)) return `target trend stalled · cap ${formatDurationMs(remaining * pace)}`;
-  const stepsToTarget = (current - form.targetLoss) / rate;
-  if (stepsToTarget > remaining) return `target unlikely before cap · cap ${formatDurationMs(remaining * pace)}`;
-  return `target ETA ${formatDurationMs(Math.max(1, stepsToTarget) * pace)}`;
+    return null;
+  return lossTargetEta({ current: last.ma20, rate: jointLossRate(points), target: form.targetLoss, remaining, paceMs: pace, capMs });
 }
 /** A named snapshot of the training settings. Per-run and per-machine values
  *  (dataset/checkpoint/output paths, resume record) are deliberately not part
  *  of a preset: a preset answers "how do I train", never "against which run". */
 const PRESET_EXCLUDED_KEYS: ReadonlySet<keyof Yue2JointTrainRequest> = new Set([
-  'trainingMethod', 'autoPrepare', 'preparation', 'checkpoint', 'dataset', 'output', 'resume', 'alignmentEnabled',
+  'trainingMethod', 'autoPrepare', 'preparation', 'checkpoint', 'dataset', 'output', 'resume', 'alignmentEnabled', 'gpuUuid',
 ]);
+const FIXED_RECIPE_SCHEDULE = { steps: 1500, seed: 42, saveEvery: 200 } as const;
+/** The recipe default for the chosen adapter type: picking LoRA/DoRA fills
+ *  alpha and the KL stop, which are that type's defaults, not edits (#318).
+ *  The adapter type itself still shows as changed. */
+export function baselineFor(f: Pick<Yue2JointTrainRequest, 'adapterType' | 'rank' | 'method'>): Record<string, unknown> {
+  return { ...DEFAULT_FORM, ...((f.adapterType ?? 'lora') === 'lokr' ? LOKR_STOP : { alpha: f.rank ?? 64, ...LORA_STOP }),
+    ...(f.method === 'fixed-recipe' ? FIXED_RECIPE_SCHEDULE : {}) } as unknown as Record<string, unknown>;
+}
 function snapshotPresetSettings(form: Yue2JointTrainRequest, lyricTiming: boolean): Partial<Yue2JointTrainRequest> {
   const settings: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(form)) {
@@ -125,70 +142,14 @@ function snapshotPresetSettings(form: Yue2JointTrainRequest, lyricTiming: boolea
 // parallel with training (everySteps 0 = no pauses): 300 s draft takes
 // (12 decoder steps), the same settings the Refine tab's ladders used.
 // 2026-09-30: two takes, one on the fixed seed and one on a fresh random seed.
-const LADDER_PREVIEW: Yue2JointPreviewOptions = { enabled: true, everySteps: 0, parallel: true, takes: 2, odeSteps: 12, narCacheRatio: 0, seconds: 300, seed: 424242,
-  previewMaxFrames: 7500, baseline: false, control: false };
+const LADDER_PREVIEW: Yue2JointPreviewOptions = YUE2_JOINT_LADDER_PREVIEW as Yue2JointPreviewOptions;
 function defaultPreview(_everySteps: number): Yue2JointPreviewOptions { return { ...LADDER_PREVIEW }; }
-const DEFAULT_FORM: Yue2JointTrainRequest = {
-  trainingMethod: 'aitk', checkpoint: '', dataset: '', output: '',
-  // NAR budget recipe (2026-09-21): the run still ends on the planner's KL to
-  // base, but the decoder gets twice the learning rate on the way there.
-  // lr 2e-4 with the planner at 0.3x leaves the planner's ABSOLUTE rate at
-  // 6e-5 — the same 1e-4 x 0.6 Recipe A used — so the AR walks an unchanged
-  // path to KL 1.4 while the decoder, which is where likeness lives, moves
-  // twice as far per step. The two halves are independent: the NAR's
-  // conditioning prefix is a detached recompute and NAR backward only ever
-  // uploads to the NAR adapters (yue2-aitk-joint-step.h), so the decoder's
-  // rate cannot perturb the planner's KL. Gen-time NAR strength 2.0 was
-  // beating 1.0 by ear; this is that, trained in rather than dialled in.
-  // 750 is a cap, not a target — an artist that has not reached KL 1.4 by
-  // then is not going to.
-  //
-  // Prodigy by default (2026-09-21, later the same day): once its weight
-  // update was bias-corrected (lm-optim.h) it beat this AdamW recipe by ear
-  // AND by clock on the same album — KL 1.4 in 214 steps against AdamW's
-  // 308, d settling at ~1e-3 where AdamW had been told 2e-4. `lr` is ignored
-  // under Prodigy (base_lr is gamma = 1.0); the planner scale still applies,
-  // now on top of d. The pre-fix Prodigy history — "learns too fast,
-  // corrupts the AR" — was the missing bias correction, not the optimizer.
-  // 2026-09-27: the base-matched recipe replaced all of the above (Rob's ear
-  // test on Dookie: "better in every way"). Presets: see PRESETS.
-  // The server forces the recipe's fixed parts whatever this form says
-  // (applyBaseMatchedRecipe); the lines below that name tuned-only knobs are
-  // history the migration in readStoredForm clears from stored forms.
-  // device '' = the server picks this build's first GPU (CUDA0, Vulkan0, MTL0).
-  method: 'base-matched', steps: 200, saveEvery: 20, gradAccum: 4, narCropFrames: 1500, seed: 42, device: '', base: '', lyricTiming: false, cursorWeight: 0,
-  optimizer: 'adamw-lm', cautious: false, prodigyD0: 1e-6, muonLrScale: 1, muonNsSteps: 5,
-  // LoKr 64/4/256 (2026-09-22, Rob's pick after the size sweep): scale
-  // all four sites factorized. 2026-09-29 (Rob): dim 128 at alpha 256 on
-  // every preset, ~213 MB for the AR+NAR pair.
-  // rank stays 64 so switching back to LoRA restores the LoRA recipe.
-  rank: 64, alpha: 256, adapterType: 'lokr', lokrDim: 128, lokrFactor: 4,
-  // LoKr under Prodigy (Rob's ear tests, 2026-09-22): LoRA's KL 1.4 overcooks
-  // both halves; KL 1.0 with the planner at 0.6 and the decoder at 1.0 is the
-  // tested recipe. LoRA keeps KL 1.4 with the planner at 0.3 (LORA_STOP).
-  // Trend (2026-09-22): the 20-step mean lagged the KL trend by ~10 steps.
-  // Presets (2026-09-24, Rob): Balanced is the default. The KL target stops
-  // the planner; the decoder trains on to the step cap.
-  stopMode: 'steps',
-  // Planner freeze (2026-09-23): the KL target used to end the whole run, so
-  // the decoder, which carries timbre, stopped wherever the planner did. The
-  // checkpoint-mix ear test (AR200+NAR150 over AR200+NAR100) said the decoder
-  // wants more. Now the planner freezes at its KL and the decoder trains 100
-  // more steps; the KL checkpoint is still saved, so the old stop point is
-  // one of the rungs. Caption dropout 0.5: the measured recipe, so a new
-  // caption lands on the artist rather than beside one memorised track.
-  narExtraSteps: 0, captionDropout: 0,
-  autoRefine: false,
-  // The ladder's previews render while training runs, so the engine stays up.
-  preview: LADDER_PREVIEW, stopEngine: false,
-};
+const DEFAULT_FORM: Yue2JointTrainRequest = YUE2_JOINT_FORM_DEFAULTS as Yue2JointTrainRequest;
 // Tuned-recipe knobs the server forces under base-matched; cleared from
 // stored forms so a saved value from before 2026-09-27 cannot linger.
-const TUNED_KEYS = ['targetKl', 'targetLoss', 'targetKlMode', 'narExtraSteps', 'klWeight', 'captionDropout', 'plannerLrScale', 'narLrScale',
-  'spikeFactor', 'spikeStop', 'spikeStopWindow', 'reconStop', 'reconStopWindow', 'reconTarget', 'lrSchedule', 'lrFloor', 'lrDecaySteps',
-  'lrDecayShape', 'klOvershootMargin', 'lrCycleSteps', 'lrCycleMult', 'klCheckpointEvery', 'refineWarmup', 'rungAdaptiveLr'] as const;
-const LORA_STOP = { targetKl: 1.4, plannerLrScale: 0.3, narLrScale: undefined };
-const LOKR_STOP = { targetKl: 1.0, plannerLrScale: 0.6, narLrScale: 1 };
+const TUNED_KEYS = YUE2_JOINT_TUNED_KEYS;
+const LORA_STOP = YUE2_JOINT_LORA_STOP;
+const LOKR_STOP = YUE2_JOINT_LOKR_STOP;
 // Presets (2026-09-27 ear test on a full album). All three are the
 // base-matched recipe (the server applies its fixed parts); they differ in
 // updates, songs per update, decoder crop and checkpoint spacing; all three
@@ -200,34 +161,20 @@ const LOKR_STOP = { targetKl: 1.0, plannerLrScale: 0.6, narLrScale: 1 };
 // 5090 (x2 for 8 songs) x updates, for the relative-time label.
 // Legacy (2026-09-29, Rob): the tuned recipe the card shipped before
 // base-matched (v1.3.4's defaults), for anyone who wants its speed back.
-// Two deliberate gaps: lyric timing stays off (it needs stems + alignment
-// first), and a cache cut for base-matched keeps its loudness on Start.
+// One deliberate gap: lyric timing stays off (it needs stems + alignment
+// first).
 // It stops at the planner's KL target, so steps is a cap; minutes assumes
-// the ~250 updates of 1 song a Prodigy run took to KL 1.2.
-const LEGACY_VALUES: Partial<Yue2JointTrainRequest> = {
-  method: 'tuned', optimizer: 'prodigy', cautious: true, lr: 2e-4, plannerLrScale: 0.6, narLrScale: 1,
-  stopMode: 'kl', targetKl: 1.2, targetKlMode: 'trend', narExtraSteps: 0, captionDropout: 0.5,
-  spikeFactor: 5, spikeStop: 3, spikeStopWindow: 20, adapterType: 'lokr', lokrDim: 64, lokrFactor: 4, alpha: 256,
-  // Base-matched knobs back to the engine's own defaults.
-  warmup: undefined, weightDecay: undefined, beta2: undefined, abcDropout: undefined, arLossWeight: undefined,
-  textDropout: undefined, lyricDropout: undefined, bothDropout: undefined, arCropFrames: undefined,
-};
+// the ~250 updates of 1 song a Prodigy run took to KL 1.2. Target 1.0
+// since 2026-10-06: past ~1 the planner lost the lead sheet's tempo late in a take.
+const LEGACY_VALUES: Partial<Yue2JointTrainRequest> = YUE2_JOINT_LEGACY_VALUES as Partial<Yue2JointTrainRequest>;
 // Leaving Legacy: the tuned-only knobs go (the server forces them anyway)
 // and the optimizer returns to the base-matched presets' pick.
-const BASE_MATCHED_VALUES: Partial<Yue2JointTrainRequest> = {
-  method: 'base-matched', optimizer: 'adamw-lm', cautious: false, lr: undefined,
-  ...Object.fromEntries(TUNED_KEYS.map(key => [key, undefined])),
-};
-const PRESETS = [
-  { key: 'legacy', label: 'Legacy', steps: 500, gradAccum: 1, narCropFrames: 1500, saveEvery: 25, lokrDim: 64, minutes: 22 },
-  { key: 'fast', label: 'Fast', steps: 100, gradAccum: 4, narCropFrames: 1500, saveEvery: 10, lokrDim: 128, minutes: 28 },
-  { key: 'balanced', label: 'Balanced', steps: 200, gradAccum: 4, narCropFrames: 1500, saveEvery: 20, lokrDim: 128, minutes: 57 },
-  { key: 'thorough', label: 'Thorough', steps: 300, gradAccum: 8, narCropFrames: 1500, saveEvery: 30, lokrDim: 128, minutes: 170 },
-] as const;
+const BASE_MATCHED_VALUES: Partial<Yue2JointTrainRequest> = YUE2_JOINT_BASE_MATCHED_VALUES as Partial<Yue2JointTrainRequest>;
+const PRESETS = YUE2_JOINT_PRESETS;
 const presetValues = (p: typeof PRESETS[number]): Partial<Yue2JointTrainRequest> => ({
   ...(p.key === 'legacy' ? LEGACY_VALUES : { ...BASE_MATCHED_VALUES, stopMode: 'steps' as const }),
   steps: p.steps, gradAccum: p.gradAccum, narCropFrames: p.narCropFrames, saveEvery: p.saveEvery, lokrDim: p.lokrDim });
-const activePreset = (f: Yue2JointTrainRequest) => PRESETS.find(p => (f.method === 'tuned') === (p.key === 'legacy')
+const activePreset = (f: Yue2JointTrainRequest) => f.method === 'fixed-recipe' ? undefined : PRESETS.find(p => (f.method === 'tuned') === (p.key === 'legacy')
   && (p.key !== 'legacy' || f.targetKl === LEGACY_VALUES.targetKl) && f.steps === p.steps && (f.gradAccum ?? 4) === p.gradAccum
   && (f.narCropFrames ?? 0) === p.narCropFrames && f.saveEvery === p.saveEvery && (f.adapterType !== 'lokr' || f.lokrDim === p.lokrDim))?.key;
 /** Presets show their cost relative to Balanced rather than wall-clock times
@@ -235,22 +182,10 @@ const activePreset = (f: Yue2JointTrainRequest) => PRESETS.find(p => (f.method =
 const presetTime = (p: { minutes: number }) => `${Number((p.minutes / PRESETS[2].minutes).toFixed(1))}×`;
 /** Mirror of BASE_MATCHED_DEFAULTS in server/src/services/training/yue2JointTrainRunner.ts,
  *  shown as each blank field's placeholder. The server fills blanks from its own copy. */
-const BASE_MATCHED_DEFAULTS = {
-  lr: 1e-4, weightDecay: 0.1, beta2: 0.95, abcDropout: 0.5, narCropFrames: 1500, arLossWeight: 0.25,
-  gradAccum: 4, textDropout: 0.1, lyricDropout: 0.1, bothDropout: 0.1, warmupFraction: 0.03,
-  arCropFrames: 0,
-} as const;
+const BASE_MATCHED_DEFAULTS = YUE2_JOINT_BASE_MATCHED_DEFAULTS;
 type PrepareForm = Yue2AitkPrepareRequest;
 
 
-
-function readStored<T>(key: string, fallback: T): T {
-  if (typeof window === 'undefined') return fallback;
-  try {
-    const value = window.localStorage.getItem(key);
-    return value ? JSON.parse(value) as T : fallback;
-  } catch { return fallback; }
-}
 
 /** A form saved before a field existed is missing that key, so loading merges
  *  the stored values over the defaults: the user's saved values win, new
@@ -268,7 +203,7 @@ function readStoredForm(datasetId: string): Yue2JointTrainRequest {
     if (stored.saveEvery === 250) stored.saveEvery = 50;
     if (stored.rank === 32) stored.rank = 64;
     if (stored.alpha === 32) stored.alpha = 64;
-    window.localStorage.setItem(migration, '1');
+    writeStored(migration, 1);
   }
   // Recipe A (2026-09-20): values still sitting on the old defaults move to
   // the new ones; anything the user changed on purpose stays.
@@ -282,7 +217,7 @@ function readStoredForm(datasetId: string): Yue2JointTrainRequest {
     if (stored.lr === undefined) stored.lr = 1e-4;
     if (stored.plannerLrScale === undefined) stored.plannerLrScale = 0.6;
     if (stored.preview?.enabled) stored.preview = { ...stored.preview, enabled: false };
-    window.localStorage.setItem(recipeA, '1');
+    writeStored(recipeA, 1);
   }
   // NAR budget (2026-09-21): forms still sitting on Recipe A's values move to
   // the new defaults; anything the user set deliberately stays put.
@@ -293,14 +228,14 @@ function readStoredForm(datasetId: string): Yue2JointTrainRequest {
     if (stored.steps === 500) stored.steps = 750;
     if (stored.lr === 1e-4) stored.lr = 2e-4;
     if (stored.plannerLrScale === 0.6) stored.plannerLrScale = 0.3;
-    window.localStorage.setItem(narBudget, '1');
+    writeStored(narBudget, 1);
   }
   // Prodigy default (2026-09-21): Recipe A had moved everyone to adamw, so a
   // stored adamw is the old default, not a choice, and moves with it.
   const prodigy = `${FORM_KEY}${datasetId}:defaults-prodigy`;
   if (typeof window !== 'undefined' && !window.localStorage.getItem(prodigy)) {
     if (stored.optimizer === 'adamw') stored.optimizer = 'prodigy';
-    window.localStorage.setItem(prodigy, '1');
+    writeStored(prodigy, 1);
   }
   // LoKr default (2026-09-22): a form that never chose an adapter type was on
   // the LoRA default, so it moves; its alpha moves only if it was still the
@@ -311,7 +246,7 @@ function readStoredForm(datasetId: string): Yue2JointTrainRequest {
       stored.adapterType = 'lokr'; stored.lokrDim = 64; stored.lokrFactor = 4;
       if (stored.alpha === undefined || stored.alpha === 64) stored.alpha = 256;
     }
-    window.localStorage.setItem(lokrDefault, '1');
+    writeStored(lokrDefault, 1);
   }
   // LoKr stop recipe (2026-09-22): a LoKr form still on LoRA's KL 1.4 moves to
   // the LoKr pair; a deliberately edited target stays.
@@ -321,7 +256,7 @@ function readStoredForm(datasetId: string): Yue2JointTrainRequest {
       if (stored.targetKl === undefined || stored.targetKl === 1.4) stored.targetKl = LOKR_STOP.targetKl;
       if (stored.narLrScale === undefined) stored.narLrScale = LOKR_STOP.narLrScale;
     }
-    window.localStorage.setItem(lokrStop, '1');
+    writeStored(lokrStop, 1);
   }
   // LoKr recipe 2 (2026-09-22): planner 0.3 -> 0.6, decoder 0.5 -> 1.0, for
   // LoKr forms still on the first recipe's values.
@@ -331,19 +266,19 @@ function readStoredForm(datasetId: string): Yue2JointTrainRequest {
       if (stored.plannerLrScale === undefined || stored.plannerLrScale === 0.3) stored.plannerLrScale = LOKR_STOP.plannerLrScale;
       if (stored.narLrScale === undefined || stored.narLrScale === 0.5) stored.narLrScale = LOKR_STOP.narLrScale;
     }
-    window.localStorage.setItem(lokrRecipe2, '1');
+    writeStored(lokrRecipe2, 1);
   }
   // LoKr recipe 3 (2026-09-22): target KL 0.9 -> 1.0.
   const lokrRecipe3 = `${FORM_KEY}${datasetId}:defaults-lokr-recipe-3`;
   if (typeof window !== 'undefined' && !window.localStorage.getItem(lokrRecipe3)) {
     if (stored.adapterType === 'lokr' && stored.targetKl === 0.9) stored.targetKl = LOKR_STOP.targetKl;
-    window.localStorage.setItem(lokrRecipe3, '1');
+    writeStored(lokrRecipe3, 1);
   }
   // Preview 90 s (2026-09-22): a form still on the old 40 s default moves.
   const preview90 = `${FORM_KEY}${datasetId}:defaults-preview-90`;
   if (typeof window !== 'undefined' && !window.localStorage.getItem(preview90)) {
     if (stored.preview && stored.preview.seconds === 40) stored.preview = { ...stored.preview, seconds: 90, previewMaxFrames: 2250 };
-    window.localStorage.setItem(preview90, '1');
+    writeStored(preview90, 1);
   }
   // 2026-09-23 defaults: save every 25, cautious on, LoKr KL 1.1. Values still
   // on the previous defaults move; deliberate ones stay.
@@ -352,7 +287,7 @@ function readStoredForm(datasetId: string): Yue2JointTrainRequest {
     if (stored.saveEvery === 50) stored.saveEvery = 25;
     if (stored.optimizer !== 'adamw' && (stored.cautious === undefined || stored.cautious === false)) stored.cautious = true;
     if (stored.adapterType === 'lokr' && stored.targetKl === 1.0) stored.targetKl = LOKR_STOP.targetKl;
-    window.localStorage.setItem(d0923, '1');
+    writeStored(d0923, 1);
   }
   // Planner freeze + caption dropout (2026-09-23): fields a form never set
   // take the new defaults; deliberate values stay.
@@ -360,36 +295,36 @@ function readStoredForm(datasetId: string): Yue2JointTrainRequest {
   if (typeof window !== 'undefined' && !window.localStorage.getItem(freeze)) {
     if (stored.narExtraSteps === undefined) stored.narExtraSteps = DEFAULT_FORM.narExtraSteps;
     if (stored.captionDropout === undefined) stored.captionDropout = DEFAULT_FORM.captionDropout;
-    window.localStorage.setItem(freeze, '1');
+    writeStored(freeze, 1);
   }
   // Presets (2026-09-24): stored forms move to Balanced once.
   // 2026-09-24: presets end at the KL; the decoder trains on during refinement.
   const klEnd = `${FORM_KEY}${datasetId}:defaults-kl-end`;
   if (typeof window !== 'undefined' && !window.localStorage.getItem(klEnd)) {
     if (stored.stopMode === 'kl' && stored.narExtraSteps === stored.steps) stored.narExtraSteps = 0;
-    window.localStorage.setItem(klEnd, '1');
+    writeStored(klEnd, 1);
   }
   const presets = `${FORM_KEY}${datasetId}:defaults-presets`;
   if (typeof window !== 'undefined' && !window.localStorage.getItem(presets)) {
     Object.assign(stored, presetValues(PRESETS[2]));
-    window.localStorage.setItem(presets, '1');
+    writeStored(presets, 1);
   }
   const autoRefine = `${FORM_KEY}${datasetId}:defaults-auto-refine`;
   if (typeof window !== 'undefined' && !window.localStorage.getItem(autoRefine)) {
     if (stored.autoRefine === undefined) stored.autoRefine = DEFAULT_FORM.autoRefine;
-    window.localStorage.setItem(autoRefine, '1');
+    writeStored(autoRefine, 1);
   }
   const recon = `${FORM_KEY}${datasetId}:defaults-recon-stop`;
   if (typeof window !== 'undefined' && !window.localStorage.getItem(recon)) {
     if (stored.reconStop === undefined) { stored.reconStop = DEFAULT_FORM.reconStop; stored.reconStopWindow = DEFAULT_FORM.reconStopWindow; }
     // The old two-point knee shipped with 3; the fitted knee needs 10 points.
     if (stored.reconStopWindow === 3) stored.reconStopWindow = DEFAULT_FORM.reconStopWindow;
-    window.localStorage.setItem(recon, '1');
+    writeStored(recon, 1);
   }
   const spike = `${FORM_KEY}${datasetId}:defaults-spike-guard`;
   if (typeof window !== 'undefined' && !window.localStorage.getItem(spike)) {
     if (stored.spikeFactor === undefined) { stored.spikeFactor = DEFAULT_FORM.spikeFactor; stored.spikeStop = DEFAULT_FORM.spikeStop; stored.spikeStopWindow = DEFAULT_FORM.spikeStopWindow; }
-    window.localStorage.setItem(spike, '1');
+    writeStored(spike, 1);
   }
   // 2026-09-25 defaults: wsd schedule, AR KL target 1.0. A form that never
   // touched the schedule, or is still sitting on the old KL 1.2, moves;
@@ -398,14 +333,14 @@ function readStoredForm(datasetId: string): Yue2JointTrainRequest {
   if (typeof window !== 'undefined' && !window.localStorage.getItem(d0925)) {
     if (stored.lrSchedule === undefined) stored.lrSchedule = 'wsd';
     if (stored.targetKl === 1.2) stored.targetKl = 1.0;
-    window.localStorage.setItem(d0925, '1');
+    writeStored(d0925, 1);
   }
   // 2026-09-25 (Rob): checkpoint previews are the Refine tab's job; a primary
   // run renders none by default. Turned off once; tick it again to keep it.
   const previewOff = `${FORM_KEY}${datasetId}:defaults-2026-09-25-preview-off`;
   if (typeof window !== 'undefined' && !window.localStorage.getItem(previewOff)) {
     if (stored.preview?.enabled) stored.preview = { ...stored.preview, enabled: false };
-    window.localStorage.setItem(previewOff, '1');
+    writeStored(previewOff, 1);
   }
   // 2026-09-27 (Rob): the base-matched recipe replaces the tuned one. Every
   // stored form moves to it once, on the Balanced preset; the tuned-only
@@ -416,7 +351,7 @@ function readStoredForm(datasetId: string): Yue2JointTrainRequest {
     stored.method = 'base-matched'; stored.stopMode = 'steps'; stored.optimizer = 'adamw-lm'; stored.cautious = false;
     stored.autoRefine = false; stored.cursorWeight = 0;
     Object.assign(stored, presetValues(PRESETS[2]));
-    window.localStorage.setItem(baseMatched, '1');
+    writeStored(baseMatched, 1);
   }
   // 2026-09-27 (Rob): the run's own ladder is previewed and scored on this
   // page, so previews are on and the engine stays up. Turned on once.
@@ -424,7 +359,7 @@ function readStoredForm(datasetId: string): Yue2JointTrainRequest {
   if (typeof window !== 'undefined' && !window.localStorage.getItem(ladderPreviews)) {
     stored.preview = { ...LADDER_PREVIEW, ...(stored.preview?.caption ? { caption: stored.preview.caption } : {}), ...(stored.preview?.lyrics ? { lyrics: stored.preview.lyrics } : {}) };
     stored.stopEngine = false;
-    window.localStorage.setItem(ladderPreviews, '1');
+    writeStored(ladderPreviews, 1);
   }
   // 2026-09-28 reset: the chain above runs on every new dataset's empty form
   // too, and Recipe A (lr undefined -> 1e-4) plus NAR budget (1e-4 -> 2e-4)
@@ -436,25 +371,20 @@ function readStoredForm(datasetId: string): Yue2JointTrainRequest {
     for (const key of Object.keys(stored) as (keyof Yue2JointTrainRequest)[]) {
       if (!PRESET_EXCLUDED_KEYS.has(key)) delete stored[key];
     }
-    window.localStorage.setItem(`${FORM_KEY}${datasetId}`, JSON.stringify(stored));
-    window.localStorage.setItem(resetAll, '1');
+    writeStored(`${FORM_KEY}${datasetId}`, stored);
+    writeStored(resetAll, 1);
   }
-  // 2026-09-30 (Rob): two takes per rung, a fixed-seed one to compare rungs
-  // like for like and a random-seed one that is a new song every rung.
-  const twoTakes = `${FORM_KEY}${datasetId}:defaults-ladder-two-takes-2026-09-30`;
-  if (typeof window !== 'undefined' && !window.localStorage.getItem(twoTakes)) {
-    stored.preview = { ...LADDER_PREVIEW, ...stored.preview, takes: 2 };
-    window.localStorage.setItem(`${FORM_KEY}${datasetId}`, JSON.stringify(stored));
-    window.localStorage.setItem(twoTakes, '1');
+  // 2026-10-15: one take per rung by default (was two since 2026-09-30); the
+  // count is now a field in the previews section.
+  const oneTake = `${FORM_KEY}${datasetId}:defaults-ladder-one-take-2026-10-15`;
+  if (typeof window !== 'undefined' && !window.localStorage.getItem(oneTake)) {
+    stored.preview = { ...LADDER_PREVIEW, ...stored.preview, takes: 1 };
+    writeStored(`${FORM_KEY}${datasetId}`, stored);
+    writeStored(oneTake, 1);
   }
   // Legacy is the one preset that runs the tuned recipe; anything else is base-matched.
-  return { ...DEFAULT_FORM, ...stored, method: stored.method === 'tuned' ? 'tuned' : 'base-matched' };
+  return { ...DEFAULT_FORM, ...stored, preview: { ...LADDER_PREVIEW, ...stored.preview }, method: stored.method === 'tuned' || stored.method === 'fixed-recipe' ? stored.method : 'base-matched' };
 }
-function writeStored(key: string, value: unknown): void {
-  if (typeof window === 'undefined') return;
-  try { window.localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage may be full or unavailable */ }
-}
-
 function isJointJob(job: TrainingJobSummary, datasetId: string): boolean {
   return job.datasetId === datasetId && job.kind === 'yue2-joint-train';
 }
@@ -462,11 +392,93 @@ function isPrepareJob(job: TrainingJobSummary, datasetId: string): boolean {
   return job.datasetId === datasetId && job.kind === 'yue2-prepare-aitk';
 }
 
-export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: string; cursorReady?: boolean; lyricTiming: boolean; onLyricTimingChange: (value: boolean) => void; onTimingLockedChange?: (locked: boolean) => void; exposeStart?: (fn: () => Promise<string | null>) => void }> = ({ datasetId, legacyManifest, cursorReady = false, lyricTiming, onLyricTimingChange, onTimingLockedChange, exposeStart }) => {
+export function createPresetLoadGate() {
+  let pending = false;
+  return {
+    get pending() { return pending; },
+    begin() { if (pending) return false; pending = true; return true; },
+    release() { pending = false; },
+    capture<T>(fn: () => T): T {
+      if (pending) throw new Error('Wait for the preset to finish loading before starting training.');
+      return fn();
+    },
+  };
+}
+
+/** GH #307: change the checkpoint and preview interval of the run training
+ *  now. Blank fields stay as they are; the trainer takes the rest up between
+ *  steps. Preview every shows only on a run that pauses for previews. */
+const LiveIntervals: React.FC<{ datasetId: string; jobId: string; worker?: string | null; options?: Record<string, unknown> }> = ({ datasetId, jobId, worker, options }) => {
   const { t } = useTranslation();
-  const [blindRungs] = usePersistedState('hs-yue2-blind-rungs', true);
-  const [form, setForm] = useState<Yue2JointTrainRequest>(() => readStoredForm(datasetId));
-  const [job, setJob] = useState<TrainingJobSummary | null>(null);
+  const preview = options?.preview as Yue2JointPreviewOptions | undefined;
+  const [saveEvery, setSaveEvery] = useState('');
+  const [previewEvery, setPreviewEvery] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState('');
+  const current = { saveEvery: typeof options?.saveEvery === 'number' ? options.saveEvery : undefined, previewEvery: preview?.enabled && preview.everySteps > 0 ? preview.everySteps : undefined };
+  const apply = async () => {
+    setBusy(true); setNote('');
+    try {
+      const done = await updateYue2JointIntervals(datasetId, jobId, {
+        ...(saveEvery ? { saveEvery: Number(saveEvery) } : {}), ...(previewEvery ? { previewEvery: Number(previewEvery) } : {}) }, { worker });
+      setSaveEvery(''); setPreviewEvery('');
+      setNote(t('trainingStudio.yue2.method.intervalsApplied', 'Now: checkpoint every {{save}}', { save: done.saveEvery })
+        + (done.previewEvery ? t('trainingStudio.yue2.method.intervalsAppliedPreview', ', preview every {{preview}}', { preview: done.previewEvery }) : ''));
+    } catch (err) { setNote(err instanceof Error ? err.message : String(err)); }
+    finally { setBusy(false); }
+  };
+  const field = 'w-24 px-2 py-1 rounded-lg text-xs bg-white/70 dark:bg-black/20 border border-zinc-300/70 dark:border-white/10 text-zinc-800 dark:text-zinc-100';
+  return (
+    <div className="mt-2 flex items-end gap-3 flex-wrap">
+      <label className="flex flex-col gap-1">
+        <ParamLabel label={t('trainingStudio.yue2.method.liveSaveEvery', 'Checkpoint every')} className="text-[10px] font-medium text-zinc-500 uppercase tracking-wider"
+          info={t('trainingStudio.yue2.method.liveSaveEveryInfo', 'Change how often this run saves a checkpoint, without stopping it. Counted from step 0: 50 saves at 50, 100, 150 and so on. Takes effect after the step in progress.')} />
+        <input className={field} type="number" min={1} value={saveEvery} placeholder={current.saveEvery === undefined ? '' : String(current.saveEvery)} onChange={e => setSaveEvery(e.target.value)} />
+      </label>
+      {current.previewEvery !== undefined && <label className="flex flex-col gap-1">
+        <ParamLabel label={t('trainingStudio.yue2.method.livePreviewEvery', 'Preview every')} className="text-[10px] font-medium text-zinc-500 uppercase tracking-wider"
+          info={t('trainingStudio.yue2.method.livePreviewEveryInfo', 'Change how many steps this run trains between preview pauses, counted from the last pause. If the new pause is already behind the current step, the run pauses for a preview after the step in progress.')} />
+        <input className={field} type="number" min={1} value={previewEvery} placeholder={String(current.previewEvery)} onChange={e => setPreviewEvery(e.target.value)} />
+      </label>}
+      <button type="button" onClick={() => void apply()} disabled={busy || (!saveEvery && !previewEvery)}
+        className="px-3 py-1 rounded-lg text-xs font-semibold bg-amber-500/80 text-black hover:bg-amber-400 disabled:opacity-40">
+        {t('trainingStudio.yue2.method.liveApply', 'Apply to this run')}
+      </button>
+      {note && <span className="text-[11px] text-zinc-600 dark:text-zinc-400">{note}</span>}
+    </div>
+  );
+};
+
+export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: string; cursorReady?: boolean; lyricTiming: boolean; onLyricTimingChange: (value: boolean) => void; onTimingLockedChange?: (locked: boolean) => void; exposeStart?: (fn: () => Promise<Record<string, unknown>>) => void }> = ({ datasetId, legacyManifest, cursorReady = false, lyricTiming, onLyricTimingChange, onTimingLockedChange, exposeStart }) => {
+  const { t } = useTranslation();
+  const [storedForm, setForm] = useState<Yue2JointTrainRequest>(() => readStoredForm(datasetId));
+  // Saved forms, imported presets and resume records can contain old overrides.
+  // Display, persist and submit the same schedule the server will run.
+  const form = useMemo(() => storedForm.method === 'fixed-recipe'
+    ? { ...storedForm, ...FIXED_RECIPE_SCHEDULE } : storedForm, [storedForm]);
+  const latestForm = useRef(form);
+  latestForm.current = form;
+  const latestLyricTiming = useRef(lyricTiming);
+  latestLyricTiming.current = lyricTiming;
+  const presetLoadRequest = useRef(0);
+  const trainingWorker = useTrainingStore(s => s.trainingWorker);
+  const client = useQueryClient();
+  // Keep the canonical Query owner, with the persisted terminal chart also
+  // gating the bridge if the HTTP snapshot briefly lags completion.
+  const [jobId, selectJob] = useScopedId(trainingWorker, datasetId);
+  const jobQuery = useQuery({ ...trainingQueries.job(trainingWorker, jobId), enabled: !!jobId,
+    refetchInterval: pollWhile<TrainingJobSummary>(isActiveJob) });
+  const job = jobQuery.data ?? null;
+  const cachedTerminal = useMemo(() => {
+    const saved = readStored<{ status?: TrainingJobSummary['status'] }>(`${JOB_KEY}${datasetId}:metrics:${jobId}`, {});
+    return !!saved.status && !isActiveJob({ status: saved.status });
+  }, [datasetId, trainingWorker, jobId]);
+  useRunEvents(job && isActiveJob(job) && !cachedTerminal ? job.id : null, trainingWorker);
+  const setJob = (selected: TrainingJobSummary | null) => {
+    if (selected) client.setQueryData(trainingQueries.job(trainingWorker, selected.id).queryKey, selected);
+    selectJob(selected?.id ?? '');
+  };
+  const [jointPipelineId, setJointPipelineId] = useScopedId(trainingWorker, datasetId);
   // Tracks with no .yue2.txt are re-captioned from the audio before training
   // (on by default): otherwise they train on the long ACE caption. Gemini's
   // model list is the live one the Label panel uses.
@@ -479,42 +491,72 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
     ? savedCaption.provider : captionDefault;
   const autoCaption = form.autoCaption === false || !captionProvider ? null
     : { provider: captionProvider, ...(captionProvider === 'gemini' && savedCaption?.model ? { model: savedCaption.model } : {}) };
-  const [captioning, setCaptioning] = useState<TrainingJobSummary | null>(null);
-  const captionMissing = async () => {
-    if (!autoCaption) return;
-    const started = await captionMissingYue2(datasetId, autoCaption);
-    if (!started.jobId) return;
-    let j = await getJob(started.jobId);
-    setCaptioning(j);
-    while (j.status === 'queued' || j.status === 'running') {
-      await new Promise(r => setTimeout(r, 1500));
-      j = await getJob(started.jobId);
-      setCaptioning(j);
-    }
-    setCaptioning(null);
-    if (j.status !== 'done') throw new Error(`Captioning failed: ${j.error || j.status}`);
-    const left = (await captionMissingYue2(datasetId, { checkOnly: true })).missing ?? 0;
-    if (left) throw new Error(`${left} track(s) still have no YuE2 caption after captioning; see the Label log on the Dataset page. Not training on the ACE captions.`);
-  };
-  const [error, setError] = useState('');
+  const [captionJobId, setCaptionJobId] = useState<string | null>(null);
+  // The progress line renders the one job cache entry. The waiter below polls
+  // that same entry, so this observer only reads it — a second cadence here
+  // would fetch the job twice.
+  const captionQuery = useQuery({
+    ...trainingQueries.job(trainingWorker, captionJobId ?? ''),
+    enabled: !!captionJobId,
+    refetchInterval: false,
+  });
+  const captioning = captionJobId ? captionQuery.data ?? null : null;
+  // No onError: the caller's catch (run, or the run-all orchestrator) sets the
+  // error line, as before; the service is silent so that line is sole notifier.
+  const captionStartMut = useMutation({
+    mutationFn: async (cap: { provider: 'gemini' | 'moss'; model?: string }) => {
+      const started = await captionMissingYue2(datasetId, cap, { worker: trainingWorker });
+      // The stages list shows the captioning job as soon as it starts.
+      await trainingWritePlan(client, trainingWorker);
+      if (!started.jobId) return;
+      setCaptionJobId(started.jobId);
+      // The one non-React waiter owns the cadence (1.5 s active, backing off
+      // while failing) instead of a hand-rolled loop with its own timer.
+      const j = await waitForQuery<TrainingJobSummary>(
+        trainingQueries.job(trainingWorker, started.jobId),
+        job => isActiveJob(job),
+      );
+      setCaptionJobId(null);
+      if (j.status !== 'done') throw new Error(`Captioning failed: ${j.error || j.status}`);
+      const left = (await captionMissingYue2(datasetId, { checkOnly: true }, { worker: trainingWorker })).missing ?? 0;
+      if (left) throw new Error(`${left} track(s) still have no YuE2 caption after captioning; see the Label log on the Dataset page. Not training on the ACE captions.`);
+    },
+  });
+  const captionMissing = () => { if (!autoCaption) return; return captionStartMut.mutateAsync(autoCaption); };
+  const [commandError, setError] = useState('');
   const [starting, setStarting] = useState(false);
   // Saved presets keep their names and settings; only the leftover tuned-era
   // learning rate (see the 2026-09-28 reset) is dropped from them, once.
-  const [presets, setPresets] = useState<Yue2JointPreset[]>(() => {
-    const list = readStored<Yue2JointPreset[]>(YUE2_JOINT_PRESETS_KEY, []);
-    const flag = `${YUE2_JOINT_PRESETS_KEY}:lr-reset-2026-09-28`;
-    if (typeof window === 'undefined' || window.localStorage.getItem(flag)) return list;
-    const cleaned = list.map(p => {
-      if (p.settings.lr !== 2e-4 && p.settings.lr !== 1e-4) return p;
-      const { lr: _lr, ...settings } = p.settings;
-      return { ...p, settings };
-    });
-    window.localStorage.setItem(YUE2_JOINT_PRESETS_KEY, JSON.stringify(cleaned));
-    window.localStorage.setItem(flag, '1');
-    return cleaned;
+  const presetState = useNamedPresets<Yue2JointTrainRequest>({
+    storageKey: YUE2_JOINT_PRESETS_KEY, fileKind: 'hot-step-yue2-joint-preset',
+    snapshot: () => snapshotPresetSettings(form, lyricTiming), excluded: PRESET_EXCLUDED_KEYS as ReadonlySet<string>,
+    initial: () => {
+      const list = readStored<Yue2JointPreset[]>(YUE2_JOINT_PRESETS_KEY, []);
+      const flag = `${YUE2_JOINT_PRESETS_KEY}:lr-reset-2026-09-28`;
+      if (typeof window === 'undefined' || window.localStorage.getItem(flag)) return list;
+      const cleaned = list.map(p => {
+        if (p.settings.lr !== 2e-4 && p.settings.lr !== 1e-4) return p;
+        const { lr: _lr, ...settings } = p.settings;
+        return { ...p, settings };
+      });
+      writeStored(YUE2_JOINT_PRESETS_KEY, cleaned);
+      writeStored(flag, 1);
+      return cleaned;
+    },
   });
-  const [presetName, setPresetName] = useState('');
-  const [presetError, setPresetError] = useState('');
+  const { presets, setError: setPresetError } = presetState;
+  const [presetLoading, setPresetLoading] = useState(false);
+  const presetLoadGate = useRef(createPresetLoadGate());
+  const pendingPresetApplication = useRef<{ form: Yue2JointTrainRequest; lyricTiming: boolean } | null>(null);
+  useEffect(() => {
+    const pending = pendingPresetApplication.current;
+    // Match the applied state object; the fixed-recipe display is a normalized copy.
+    if (pending && storedForm === pending.form && lyricTiming === pending.lyricTiming) {
+      pendingPresetApplication.current = null;
+      presetLoadGate.current.release();
+      setPresetLoading(false);
+    }
+  }, [storedForm, lyricTiming]);
   // The saved form, with the dataset's own manifest over whatever was saved:
   // a saved path that differs came from another dataset and trained its album.
   const readPrepare = (): PrepareForm => {
@@ -525,15 +567,18 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
     return legacyManifest ? { ...saved, legacyManifest } : saved;
   };
   const [prepare, setPrepare] = useState<PrepareForm>(readPrepare);
-  const [bases, setBases] = useState<Yue2JointBaseInfo[]>([]);
-  const [defaultBase, setDefaultBase] = useState('');
-  const [defaultDevice, setDefaultDevice] = useState('');
-  const [prepareJob, setPrepareJob] = useState<TrainingJobSummary | null>(null);
+  const prepareQuery = useQuery(runQueries.prepare(trainingWorker, datasetId));
+  const bases = prepareQuery.data?.bases ?? [];
+  const defaultBase = prepareQuery.data?.defaultBase ?? '';
+  const defaultDevice = prepareQuery.data?.defaultDevice ?? '';
+  const gpuQuery = useQuery({ ...runQueries.gpus(), enabled: defaultDevice === 'CUDA0' });
+  const nvidiaGpus = gpuQuery.data?.gpus ?? [];
+  const [prepareJob, setPrepareJob] = useJobSelection(trainingWorker, datasetId);
   const [prepareManifest, setPrepareManifest] = useState('');
   const [appliedPrepareJobId, setAppliedPrepareJobId] = useState(() => readStored<string>(`${PREP_KEY}${datasetId}:applied`, ''));
-  const [defaultsAvailable, setDefaultsAvailable] = useState<boolean | null>(null);
-  const [missingDefaults, setMissingDefaults] = useState<string[]>([]);
-  const [defaultsRevision, setDefaultsRevision] = useState(0);
+  const defaultsAvailable = prepareQuery.data ? !!prepareQuery.data.defaults : null;
+  const missingDefaults = prepareQuery.data?.missing ?? [];
+  const refreshDefaults = () => { void prepareQuery.refetch(); };
   const yue2RunAllActive = useTrainingStore(s => s.yue2RunAllActive);
   const batchDraft = useTrainingStore(s => s.yue2BatchDraft);
   const datasets = useTrainingStore(s => s.datasets);
@@ -542,68 +587,78 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
   const setPhase = useTrainingStore(s => s.setPhase);
   const [batchStarting, setBatchStarting] = useState(false);
   const [batchClearCache, setBatchClearCache] = useState(false);
-  const trainingWorker = useTrainingStore(s => s.trainingWorker);
   const setTrainingWorker = useTrainingStore(s => s.setTrainingWorker);
-  const [workers, setWorkers] = useState<TrainingWorkerStatus[]>([]);
+  const workersQuery = useQuery({ ...trainingQueries.workers(), enabled: !!batchDraft?.length && !trainingWorker });
+  const workers = workersQuery.data ?? [];
   const [runOn, setRunOn] = useState('');
-  useEffect(() => {
-    if (!batchDraft?.length || trainingWorker) return;
-    void listTrainingWorkers().then(setWorkers).catch(() => setWorkers([]));
-  }, [!!batchDraft?.length, trainingWorker]);
   // A batch draft turns this card into the recipe editor for N datasets: the
   // form is the same, Start sends it to the server-side batch instead of one
   // run, and the per-dataset paths are resolved per item by the runner.
+  // The batch write targets runOn, so its invalidation plans for runOn too —
+  // planning the local trainingWorker left the worker's queues stale. No
+  // onError: runBatch's catch sets the error line (sole notifier).
+  const dispatchMut = useMutation({
+    mutationFn: async ({ worker, ...input }: { worker: string } & Parameters<typeof dispatchYue2Batch>[1]) => {
+      await dispatchYue2Batch(worker, input);
+      return worker;
+    },
+    onSuccess: worker => { void trainingWritePlan(client, worker); },
+  });
   const runBatch = async () => {
-    if (!batchDraft?.length) return;
+    if (!batchDraft?.length || presetLoadGate.current.pending) return;
     setBatchStarting(true); setError('');
     try {
-      const timingWeight = lyricTiming
+      const batchTiming = form.method === 'fixed-recipe' ? false : lyricTiming;
+      const timingWeight = batchTiming
         ? (typeof form.cursorWeight === 'number' && Number.isFinite(form.cursorWeight) ? form.cursorWeight : 0.08) : 0;
-      const recipe = { ...form, autoCaption: autoCaption ?? (false as const), cursorWeight: timingWeight, dataset: '', output: '', resume: '',
-        ...(form.preview ? { preview: { ...defaultPreview(form.saveEvery), ...form.preview,
+      const recipe = { ...form, gpuUuid: runOn ? undefined : form.gpuUuid,
+        device: runOn ? '' : defaultDevice === 'CUDA0' ? 'CUDA0' : form.device,
+        autoCaption: autoCaption ?? (false as const), cursorWeight: timingWeight, dataset: '', output: '', resume: '',
+        ...(form.preview ? { preview: { ...defaultPreview(form.saveEvery), ...form.preview, sampler: yue2SamplerSnapshot(),
           everySteps: form.preview.parallel ? 0 : form.saveEvery, previewMaxFrames: Math.max(8, Math.min(360, form.preview.seconds || 300)) * 25 } } : {}) };
       if (runOn) {
-        await dispatchYue2Batch(runOn, { datasetIds: batchDraft, lyricTiming, clearCache: batchClearCache, recipe });
+        await dispatchMut.mutateAsync({ worker: runOn, datasetIds: batchDraft, lyricTiming: batchTiming, clearCache: batchClearCache, recipe });
         setBatchDraft(null);
         await setTrainingWorker(runOn);
         return;
       }
-      await startBatch({ datasetIds: batchDraft, lyricTiming, clearCache: batchClearCache, recipe });
+      await startBatch({ datasetIds: batchDraft, lyricTiming: batchTiming, clearCache: batchClearCache, recipe });
       setPhase('train');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally { setBatchStarting(false); }
   };
-  const [aitkRuns, setAitkRuns] = useState<Yue2AitkRunRecord[]>([]);
-  const [ladderNonce, setLadderNonce] = useState(0);
+  const runsQuery = useQuery({ ...runQueries.jointRuns(datasetId),
+    refetchInterval: pollWhile<Awaited<ReturnType<typeof import('../../services/trainingApi').listYue2AitkRuns>>>(data =>
+      !data || data.runs.some(run => run.live) || job?.status === 'queued' || job?.status === 'running', 5000) });
+  const aitkRuns = runsQuery.data?.runs ?? [];
   const [resumeChoice, setResumeChoice] = useState('');
   const [liveMetric, setLiveMetric] = useState<TrainingMetricEvent | null>(null);
+  const [gateReading, setGateReading] = useState<TrainingMetricEvent['plannerGate']>();
+  const gate = form.plannerGate;
+  // On a resume the run's own gate and split apply; the preview is for new runs.
+  const gateResuming = !!resumeChoice || !!form.resume?.trim();
+  const holdoutQuery = useQuery({ ...runQueries.holdout(trainingWorker, datasetId, gate?.evalSeed ?? 42), enabled: !!gate && !gateResuming });
+  // What Decoder steps held before the gate raised it, so switching the gate off puts it back.
+  const narBeforeGate = useRef<number | undefined>(undefined);
+  const [chartVram, setChartVram] = useState<number>();
   // AITK's joint runner emits step metrics without an epoch stream. Keep the
   // history here in the same step-domain shape used by the legacy YuE2 chart.
   // The job SSE endpoint replays its buffer, so this also reconstructs the
   // curve after a reload or EventSource reconnect.
   const [stepHistory, setStepHistory] = useState<JointStepPoint[]>([]);
+  const [historyUnavailable, setHistoryUnavailable] = useState(false);
   // The KL stop reading at every step, for the chart: the same computation the
   // engine makes, so the line crosses the target where the run stops.
-  const klMode = form.targetKlMode ?? 'mean';
-  const chartSteps = useMemo(() => {
-    const kls: number[] = [];
-    return stepHistory.map(point => {
-      if (typeof point.arKl === 'number') kls.push(point.arKl);
-      const reading = typeof point.arKl === 'number' ? klStopReading(kls, klMode) : null;
-      const p = { ...point, loss: point.loss ?? Number.NaN };
-      return reading ? { ...p, klStop: reading.value } : p;
-    });
-  }, [stepHistory, klMode]);
   // The planner freezes at its KL target: from then on steps carry no loss.
   const frozenAt = useMemo(() => {
-    const first = stepHistory.findIndex(p => p.frozen || p.loss === undefined);
+    const first = stepHistory.findIndex(p => p.frozen);
     return first > 0 && !stepHistory[first - 1].frozen && stepHistory[first - 1].loss !== undefined ? stepHistory[first - 1].step : undefined;
   }, [stepHistory]);
   const [milestones, setMilestones] = useState<JointMilestone[]>([]);
   const [jobLogs, setJobLogs] = useState<string[]>([]);
   const [showJobLogs, setShowJobLogs] = useState(false);
-  const [jointPreviews, setJointPreviews] = useState<Yue2JointPreviewRecord[]>([]);
+
 
   useEffect(() => {
     // The dataset's own manifest always wins, including when it arrives late.
@@ -613,135 +668,143 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
   }, [legacyManifest, prepare.legacyManifest]);
 
   useEffect(() => {
-    let cancelled = false;
-    void getYue2AitkPrepare(datasetId).then(result => {
-      const defaults = result.defaults;
-      if (cancelled) return;
-      setBases(result.bases ?? []);
-      setDefaultBase(result.defaultBase ?? '');
-      setDefaultDevice(result.defaultDevice ?? '');
-      setDefaultsAvailable(!!defaults);
-      setMissingDefaults(result.missing ?? []);
+      const defaults = prepareQuery.data?.defaults;
       if (!defaults) return;
+      // A saved path with the default's file name in another folder is the same
+      // model from before a data-folder move, so the installed default wins.
+      const fileName = (file: string) => file.split(/[\\/]/).pop()?.toLowerCase() ?? '';
+      const takeDefault = (saved: unknown, value: unknown) => typeof value === 'string'
+        && (!saved || (typeof saved === 'string' && saved !== value && fileName(saved) === fileName(value)));
       setPrepare(previous => ({
         ...previous,
-        ...Object.fromEntries(Object.entries(defaults).filter(([key, value]) => key !== 'models' && !previous[key as keyof PrepareForm] && typeof value === 'string')),
-        models: { ...previous.models, ...Object.fromEntries(Object.entries(defaults.models ?? {}).filter(([key, value]) => !previous.models[key as keyof PrepareForm['models']] && typeof value === 'string')) },
+        ...Object.fromEntries(Object.entries(defaults).filter(([key, value]) => key !== 'models' && takeDefault(previous[key as keyof PrepareForm], value))),
+        // The model paths are provenance only (preparation runs none of them),
+        // and the server names what made the cache: show its answer, never a
+        // path saved before the cache was re-made.
+        models: { ...previous.models, ...defaults.models },
       }));
-    }).catch(() => { /* Defaults are advisory; manual paths remain available. */ });
-    return () => { cancelled = true; };
-  }, [datasetId, defaultsRevision]);
+  }, [datasetId, trainingWorker, prepareQuery.data]);
 
-  useEffect(() => {
-    let cancelled = false;
-    const refresh = () => listYue2AitkRuns(datasetId).then(result => {
-      if (cancelled) return;
-      setAitkRuns(result.runs);
-    }).catch(() => { /* the ladder keeps its last list */ });
-    void refresh();
-    const running = job?.status === 'queued' || job?.status === 'running';
-    const timer = running ? window.setInterval(refresh, 5000) : undefined;
-    return () => { cancelled = true; if (timer !== undefined) window.clearInterval(timer); };
-  }, [datasetId, job?.id, job?.status, ladderNonce]);
+  useReload(runQueries.jointRuns(datasetId).queryKey, `${job?.id ?? ''}:${job?.status ?? ''}`);
   // The ladder shown under the run: the run picked (on the Review page or in
   // the ladder's run list), else the run this card's job made, else the live
   // one, else the newest. Its previews are fetched for that run.
   const pickedLadderRun = useTrainingStore(s => s.refineLadderRun);
   const setPickedLadderRun = useTrainingStore(s => s.setRefineLadderRun);
-  const ladderRunRec = aitkRuns.find(r => r.jobId === pickedLadderRun) ?? aitkRuns.find(r => r.jobId === job?.id) ?? aitkRuns.find(r => r.live) ?? [...aitkRuns].sort((a, b) => b.createdAt - a.createdAt)[0];
+  // A job training on a worker has no local run record until the mirror's
+  // first pass lands it. While that's true, an explicit pick still wins, but
+  // there's no history to fall back to: an older local run must not silently
+  // stand in for the live one underway.
+  const activeJob = job && isJointJob(job, datasetId) && (job.status === 'queued' || job.status === 'running') ? job : undefined;
+  const ladderRunRec = pickLadderRun(aitkRuns, pickedLadderRun, activeJob?.id);
   const ladderRunId = ladderRunRec?.jobId;
+  const awaitingMirror = !ladderRunRec && !!activeJob && !!trainingWorker;
 
-  useEffect(() => {
-    let cancelled = false;
-    if (!ladderRunId) { setJointPreviews([]); return; }
-    const refresh = () => listYue2JointPreviews(datasetId, ladderRunId)
-      .then(result => { if (!cancelled) setJointPreviews(result.previews); })
-      .catch(() => { if (!cancelled) setJointPreviews([]); });
-    void refresh();
-    // Previews land while the run trains and for a while after it ends
-    // (the parallel chain drains), so keep polling a live or just-finished run.
-    const fresh = typeof job?.finishedAt === 'number' && Date.now() - job.finishedAt < 30 * 60_000;
-    const timer = job?.status === 'queued' || job?.status === 'running' || fresh || ladderRunRec?.live
-      ? window.setInterval(refresh, 5000) : undefined;
-    return () => { cancelled = true; if (timer !== undefined) window.clearInterval(timer); };
-  }, [datasetId, ladderRunId, job?.status, ladderNonce]);
+  const previewsQuery = useQuery({ ...runQueries.previews(datasetId, ladderRunId ?? ''), enabled: !!ladderRunId,
+    refetchInterval: pollWhile(() => !!ladderRunRec?.live || job?.status === 'queued' || job?.status === 'running'
+      || typeof job?.finishedAt === 'number' && Date.now() - job.finishedAt < 30 * 60_000, 5000) });
+  const jointPreviews = previewsQuery.data?.previews ?? [];
 
   useEffect(() => {
     setLiveMetric(null);
+    setGateReading(undefined);
+    setChartVram(undefined);
     setStepHistory([]);
+    setHistoryUnavailable(false);
     setMilestones([]);
     setJobLogs([]);
     setShowJobLogs(false);
     if (!job?.id) return;
     const metricKey = `${JOB_KEY}${datasetId}:metrics:${job.id}`;
-    // Only the job on screen keeps a cached chart (see the load-time sweep).
+    // Only the job on screen keeps a cached chart.
     try {
       for (const key of Object.keys(window.localStorage)) {
         if (key.startsWith(JOB_KEY) && key.includes(':metrics:') && !key.startsWith(metricKey)) window.localStorage.removeItem(key);
       }
     } catch { /* storage unavailable */ }
-    const saved = readStored<{ steps?: JointStepPoint[]; milestones?: JointMilestone[] }>(metricKey, {});
+    const saved = readStored<{ steps?: JointStepPoint[]; milestones?: JointMilestone[]; status?: TrainingJobSummary['status']; historyUnavailable?: boolean }>(metricKey, {});
     if (saved.steps?.length) setStepHistory(saved.steps);
     const savedMilestones = readStored<JointMilestone[]>(`${metricKey}:milestones`, saved.milestones ?? []);
     if (savedMilestones.length) setMilestones(savedMilestones);
-    const stream = new EventSource(jobStreamUrl(job.id));
-    stream.onmessage = event => {
+    // An uncached finished job needs one replay. Legacy series lack status,
+    // so retain their history when the job itself is known terminal.
+    const complete = !saved.historyUnavailable && (saved.status ? !isActiveJob({ status: saved.status })
+      : !!saved.steps?.length && !isActiveJob(job));
+    if (complete) return;
+    let steps = saved.steps ?? [];
+    let points = savedMilestones;
+    let status: TrainingJobSummary['status'] = 'running';
+    let unavailable = false;
+    let dirty = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const persist = () => {
+      clearTimeout(timer);
+      timer = undefined;
+      if (!dirty || unavailable) return;
+      writeStored(metricKey, { steps, status });
+      writeStored(`${metricKey}:milestones`, points);
+      dirty = false;
+    };
+    const schedulePersist = () => {
+      dirty = true;
+      timer ??= setTimeout(persist, 1000);
+    };
+    const stop = subscribeEventSource(jobStreamUrl(job.id, { worker: trainingWorker }), { message: data => {
       try {
-        const item = JSON.parse(event.data) as TrainingStreamEvent;
-        if (item.type === 'metric' && item.metric === 'step') {
+        const item = JSON.parse(data) as TrainingStreamEvent;
+        if (item.type === 'metric' && item.metric === 'vram') {
+          setChartVram(item.usedMb ?? item.vramMb ?? (item.totalMb !== undefined && item.freeMb !== undefined ? item.totalMb - item.freeMb : undefined));
+        } else if (item.type === 'metric' && item.metric === 'step') {
           setLiveMetric(item);
           if (typeof item.step === 'number' && Number.isFinite(item.step)) {
-            setStepHistory(previous => {
-              const existing = previous.find(point => point.step === item.step);
-              const prior = previous.filter(point => point.step !== item.step);
-              const stepMs = typeof item.stepMs === 'number' ? item.stepMs : undefined;
-              if (typeof item.narRecon === 'number' && item.loss === undefined && item.stepMs === undefined) {
-                // Checkpoint meters: attach to the step's point.
-                const merged = { ...(existing ?? { step: item.step!, ep: item.step! }), narRecon: item.narRecon };
-                const withRecon = [...prior, merged].sort((a, b) => a.step - b.step).slice(-METRIC_CAP);
-                writeStored(metricKey, { steps: withRecon });
-                return withRecon;
-              }
-              const next = [...prior, { ...(existing?.narRecon !== undefined ? { narRecon: existing.narRecon } : {}), step: item.step!, ep: item.step!,
-                ...(typeof item.loss === 'number' && Number.isFinite(item.loss) ? { loss: item.loss } : {}),
-                ...(typeof item.narMse === 'number' ? { narMse: item.narMse } : {}),
-                ...(item.plannerFrozen ? { frozen: true } : {}),
-                ...(typeof item.arKl === 'number' ? { arKl: item.arKl } : {}),
-                ...(typeof item.gradNorm === 'number' ? { gradNorm: item.gradNorm } : {}),
-                // Cumulative training time from the server (survives preview
-                // pauses and resumes); wall clock since start only as a fallback.
-                ...(typeof item.trainMs === 'number' ? { elapsedMs: item.trainMs }
-                  : typeof job.startedAt === 'number' && typeof item.ts === 'number'
-                    ? { elapsedMs: Math.max(0, item.ts - job.startedAt) } : {}),
-                ...(stepMs !== undefined ? { stepMs } : {}) }];
-              next.sort((a, b) => a.step - b.step);
-              const capped = next.slice(-METRIC_CAP);
-              const mean = (pts: JointStepPoint[]) => { const v = pts.map(p => p.loss).filter((x): x is number => typeof x === 'number'); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : undefined; };
-              const withMean = capped.map((point, index) => point.loss === undefined ? point : { ...point,
-                ma5: mean(capped.slice(Math.max(0, index - 4), index + 1)),
-                ...(index >= 19 ? { ma20: mean(capped.slice(index - 19, index + 1)) } : {}) });
-              writeStored(metricKey, { steps: withMean });
-              return withMean;
-            });
+            steps = reduceYue2Metric(steps, { ...item,
+              // Older trainers lack cumulative time; retain the job-clock fallback.
+              trainMs: item.trainMs ?? (typeof job.startedAt === 'number' && typeof item.ts === 'number'
+                ? Math.max(0, item.ts - job.startedAt) : undefined),
+            }, METRIC_CAP);
+            setStepHistory(steps);
+            schedulePersist();
           }
+        } else if (item.type === 'metric' && item.metric === 'eval' && item.plannerGate) {
+          setGateReading(item.plannerGate);
         } else if (item.type === 'metric' && item.metric === 'milestone'
           && typeof item.step === 'number' && typeof item.path === 'string') {
-          setMilestones(previous => {
-            const next = [...previous.filter(point => point.path !== item.path), { epoch: item.step!, loss: item.loss ?? 0, path: item.path! }];
-            writeStored(`${metricKey}:milestones`, next);
-            return next;
-          });
+          points = [...points.filter(point => point.path !== item.path), { epoch: item.step, loss: item.loss ?? 0, path: item.path,
+            ...(item.decoderOnly ? { decoderOnly: true } : {}) }];
+          setMilestones(points);
+          schedulePersist();
         } else if (item.type === 'log') {
           const stamp = new Date(item.ts).toLocaleTimeString();
           setJobLogs(previous => [...previous, `${stamp} ${item.level}: ${item.message}`].slice(-100));
         } else if (item.type === 'status' && !['queued', 'running'].includes(item.status)) {
-          stream.close();
+          status = item.status;
+          dirty = true;
+          persist();
+          stop();
         }
       } catch { /* Ignore malformed replay frames; polling remains authoritative. */ }
-    };
-    stream.onerror = () => { /* EventSource reconnects; job polling handles terminal state. */ };
-    return () => stream.close();
-  }, [job?.id, job?.startedAt]);
+    }, error: () => {
+      // A failed terminal replay is final, and cannot complete a chart cache.
+      if (!isActiveJob(job)) {
+        stop();
+        unavailable = true;
+        dirty = false;
+        clearTimeout(timer);
+        try {
+          window.localStorage.removeItem(metricKey);
+          window.localStorage.removeItem(`${metricKey}:milestones`);
+        } catch { /* storage unavailable */ }
+        setHistoryUnavailable(true);
+      }
+      persist();
+    } }, { replayOnly: !isActiveJob(job), isTerminal: data => {
+      try {
+        const item = JSON.parse(data) as TrainingStreamEvent;
+        return item.type === 'status' && !['queued', 'running'].includes(item.status);
+      } catch { return false; }
+    } });
+    return () => { stop(); persist(); };
+  }, [datasetId, trainingWorker, job?.id, job?.startedAt]);
 
   useEffect(() => {
     setForm(readStoredForm(datasetId));
@@ -749,6 +812,7 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
     setPrepare(readPrepare());
     setPrepareManifest(readStored<string>(`${PREP_KEY}${datasetId}:manifest`, ''));
     setJob(null);
+    setJointPipelineId('');
     setPrepareJob(null);
     setAppliedPrepareJobId(readStored<string>(`${PREP_KEY}${datasetId}:applied`, ''));
     setError('');
@@ -758,13 +822,13 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
     const restore = async () => {
       if (storedPrepareId) {
         try {
-          const restored = await getJob(storedPrepareId);
+          const restored = await client.query(trainingQueries.job(trainingWorker, storedPrepareId));
           if (!cancelled && isPrepareJob(restored, datasetId)) setPrepareJob(restored);
         } catch { /* Fall back to the job list below. */ }
       }
       if (storedId) {
         try {
-          const restored = await getJob(storedId);
+          const restored = await client.query(trainingQueries.job(trainingWorker, storedId));
           if (!cancelled && isJointJob(restored, datasetId)) {
             setJob(restored);
             return;
@@ -772,144 +836,89 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
         } catch { /* Fall back to the dataset job list. */ }
       }
       try {
-        const result = await listJobs(datasetId);
+        const result = await client.query(runQueries.jobs(trainingWorker, datasetId));
         const latestPrepare = result
           .filter(item => isPrepareJob(item, datasetId))
           .sort((a, b) => b.createdAt - a.createdAt)[0];
         if (!cancelled && latestPrepare) {
           setPrepareJob(latestPrepare);
-          window.localStorage.setItem(`${PREP_KEY}${datasetId}:job`, JSON.stringify(latestPrepare.id));
+          writeStored(`${PREP_KEY}${datasetId}:job`, latestPrepare.id);
         }
         const latest = result
           .filter(item => isJointJob(item, datasetId))
           .sort((a, b) => b.createdAt - a.createdAt)[0];
         if (!cancelled && latest) {
           setJob(latest);
-          window.localStorage.setItem(`${JOB_KEY}${datasetId}`, JSON.stringify(latest.id));
+          writeStored(`${JOB_KEY}${datasetId}`, latest.id);
         }
       } catch { /* The form remains usable when history is unavailable. */ }
     };
     void restore();
     return () => { cancelled = true; };
-  }, [datasetId]);
+  }, [datasetId, trainingWorker]);
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
-      window.localStorage.setItem(`${FORM_KEY}${datasetId}`, JSON.stringify(form));
+      writeStored(`${FORM_KEY}${datasetId}`, form);
     }
   }, [datasetId, form]);
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
-      window.localStorage.setItem(`${PREP_KEY}${datasetId}`, JSON.stringify(prepare));
-      if (prepareJob) window.localStorage.setItem(`${PREP_KEY}${datasetId}:job`, JSON.stringify(prepareJob.id));
-      if (prepareManifest) window.localStorage.setItem(`${PREP_KEY}${datasetId}:manifest`, JSON.stringify(prepareManifest));
-      window.localStorage.setItem(`${PREP_KEY}${datasetId}:applied`, JSON.stringify(appliedPrepareJobId));
+      writeStored(`${PREP_KEY}${datasetId}`, prepare);
+      if (prepareJob) writeStored(`${PREP_KEY}${datasetId}:job`, prepareJob.id);
+      if (prepareManifest) writeStored(`${PREP_KEY}${datasetId}:manifest`, prepareManifest);
+      writeStored(`${PREP_KEY}${datasetId}:applied`, appliedPrepareJobId);
     }
   }, [datasetId, prepare, prepareJob, prepareManifest, appliedPrepareJobId]);
-
-  useEffect(() => {
-    if (typeof window !== 'undefined') window.localStorage.setItem(YUE2_JOINT_PRESETS_KEY, JSON.stringify(presets));
-  }, [presets]);
 
   // "Perform all stages" runs in the store and can outlive this card: after a
   // page remount it starts training through the old instance, so the job never
   // reaches this one. Adopt any joint job the store reports for this dataset.
-  const storeJob = useTrainingStore(s => s.activeJob);
+  const storeJob = useActiveTrainingJob();
   useEffect(() => {
     if (!storeJob || !isJointJob(storeJob, datasetId) || storeJob.id === job?.id) return;
     setJob(storeJob);
-    window.localStorage.setItem(`${JOB_KEY}${datasetId}`, JSON.stringify(storeJob.id));
+    writeStored(`${JOB_KEY}${datasetId}`, storeJob.id);
   }, [datasetId, storeJob?.id]);
 
-  useEffect(() => {
-    if (!job || !['queued', 'running'].includes(job.status)) return;
-    const id = job.id;
-    const timer = window.setInterval(() => {
-      void getJob(id).then(next => {
-        if (next.datasetId === datasetId) setJob(next);
-      }).catch(err => setError(err instanceof Error ? err.message : String(err)));
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [datasetId, job?.id, job?.status]);
 
+
+  const pipelineQuery = useQuery({ ...runQueries.preparation(jointPipelineId), enabled: !!jointPipelineId });
+  const pipelineJobQuery = useQuery({ ...runQueries.preparationJob(jointPipelineId), enabled: !!jointPipelineId,
+    refetchInterval: pollWhile<TrainingJobSummary | null>(data => !!jointPipelineId && isActiveJob(data)) });
   useEffect(() => {
-    if (!prepareJob || !['queued', 'running'].includes(prepareJob.status)) return;
-    const id = prepareJob.id;
-    const timer = window.setInterval(() => {
-      void getJob(id).then(next => {
-        if (next.datasetId === datasetId) {
-          setPrepareJob(next);
-          if (next.status === 'done' && prepareManifest && appliedPrepareJobId !== next.id) {
-            setForm(previous => ({ ...previous, checkpoint: prepare.checkpoint, dataset: prepareManifest }));
-            setAppliedPrepareJobId(next.id);
-          }
-        }
-      }).catch(err => setError(err instanceof Error ? err.message : String(err)));
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [datasetId, prepareJob?.id, prepareJob?.status, prepareManifest, prepare.checkpoint, appliedPrepareJobId]);
+    const current = pipelineJobQuery.data;
+    if (current && isJointJob(current, datasetId)) {
+      setJob(current);
+      writeStored(`${JOB_KEY}${datasetId}`, current.id);
+    }
+    const pipeline = pipelineQuery.data;
+    if (pipeline && ['done', 'failed', 'cancelled', 'interrupted'].includes(pipeline.status)) {
+      if (pipeline.error) setError(pipeline.error);
+      setJointPipelineId('');
+    }
+  }, [datasetId, jointPipelineId, pipelineQuery.data, pipelineJobQuery.data]);
+
+
+
 
   useEffect(() => {
     if (prepareJob?.status === 'done' && prepareManifest && appliedPrepareJobId !== prepareJob.id) {
-      setForm(previous => ({ ...previous, checkpoint: prepare.checkpoint, dataset: prepareManifest }));
+      setForm(previous => ({ ...previous, checkpoint: previous.method === 'fixed-recipe' ? '' : prepare.checkpoint, dataset: prepareManifest }));
       setAppliedPrepareJobId(prepareJob.id);
     }
   }, [prepareJob?.id, prepareJob?.status, prepareManifest, prepare.checkpoint, appliedPrepareJobId]);
 
   const set = <K extends keyof Yue2JointTrainRequest>(key: K, value: Yue2JointTrainRequest[K]) =>
     setForm(previous => ({ ...previous, [key]: value }));
-  const savePreset = () => {
-    const name = presetName.trim();
-    if (!name) { setPresetError(t('trainingStudio.yue2.method.presetNameRequired', 'Give the preset a name first.')); return; }
-    // Saving under an existing name updates that preset, after asking (#203).
-    const existing = presets.find(preset => preset.name.toLowerCase() === name.toLowerCase());
-    if (existing && !window.confirm(t('trainingStudio.yue2.method.presetOverwrite', 'Replace the preset "{{name}}" with the current settings?', { name: existing.name }))) return;
-    setPresetError('');
-    const saved: Yue2JointPreset = { version: 2, name: existing?.name ?? name, settings: snapshotPresetSettings(form, lyricTiming) };
-    setPresets(previous => existing ? previous.map(preset => preset === existing ? saved : preset) : [...previous, saved]);
-    setPresetName('');
-  };
-  const exportPreset = (preset: Yue2JointPreset) => {
-    const url = URL.createObjectURL(new Blob([JSON.stringify({ kind: 'hot-step-yue2-joint-preset', ...preset }, null, 2)], { type: 'application/json' }));
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${preset.name.replace(/[^a-zA-Z0-9 _-]/g, '_')}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-  const presetFileRef = useRef<HTMLInputElement>(null);
-  const importPresets = async (file: File) => {
-    try {
-      const parsed = JSON.parse(await file.text()) as unknown;
-      const incoming = (Array.isArray(parsed) ? parsed : [parsed]).filter((item): item is Yue2JointPreset =>
-        !!item && typeof item === 'object' && typeof (item as Yue2JointPreset).name === 'string'
-        && !!(item as Yue2JointPreset).settings && typeof (item as Yue2JointPreset).settings === 'object');
-      if (!incoming.length) throw new Error('no preset in that file');
-      setPresets(previous => {
-        const next = [...previous];
-        for (const item of incoming) {
-          // A shared file must not carry someone else's paths into this machine's run.
-          const settings = Object.fromEntries(Object.entries(item.settings)
-            .filter(([key]) => !PRESET_EXCLUDED_KEYS.has(key as keyof Yue2JointTrainRequest))) as Partial<Yue2JointTrainRequest>;
-          let name = item.name.trim() || 'Imported preset';
-          for (let n = 2; next.some(p => p.name.toLowerCase() === name.toLowerCase()); n++) name = `${item.name.trim()} (${n})`;
-          next.push({ version: 2, name, settings });
-        }
-        return next;
-      });
-      setPresetError('');
-    } catch (err) {
-      setPresetError(t('trainingStudio.yue2.method.presetImportFailed', 'Could not import that file: {{error}}', { error: err instanceof Error ? err.message : String(err) }));
-    }
-  };
   // Settings that differ from the recipe defaults, per-run paths excluded
   // (#200). Each one can be reset on its own, or all at once.
   const changedSettings = Object.entries(snapshotPresetSettings(form, lyricTiming))
-    .filter(([key, value]) => JSON.stringify(value) !== JSON.stringify((DEFAULT_FORM as unknown as Record<string, unknown>)[key]));
+    .filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(baselineFor(form)[key]));
   const resetSetting = (key: string) => {
     if (key === 'lyricTiming') { onLyricTimingChange(false); return; }
-    setForm(previous => ({ ...previous, [key]: (DEFAULT_FORM as unknown as Record<string, unknown>)[key] }));
+    setForm(previous => ({ ...previous, [key]: baselineFor(previous)[key] }));
   };
   const resetAllSettings = () => {
     setForm(previous => {
@@ -919,91 +928,124 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
     });
     if (lyricTiming) onLyricTimingChange(false);
   };
-  const loadPreset = (preset: Yue2JointPreset) => {
-    // A preset saved before adapter types existed was a LoRA recipe; without
-    // this it would load its LoRA alpha onto the LoKr default.
-    setForm(previous => ({ ...previous, adapterType: 'lora', ...LORA_STOP, cautious: false, ...preset.settings }));
-    if (preset.version === 2 && typeof preset.settings.lyricTiming === 'boolean') onLyricTimingChange(preset.settings.lyricTiming);
-  };
-  const removePreset = (name: string) => {
-    if (!window.confirm(t('trainingStudio.yue2.method.presetDeleteConfirm', 'Delete the preset "{{name}}"?', { name }))) return;
-    setPresets(previous => previous.filter(preset => preset.name !== name));
-  };
-  const updatePreset = (preset: Yue2JointPreset) => {
-    if (!window.confirm(t('trainingStudio.yue2.method.presetOverwrite', 'Replace the preset "{{name}}" with the current settings?', { name: preset.name }))) return;
-    const saved: Yue2JointPreset = { version: 2, name: preset.name, settings: snapshotPresetSettings(form, lyricTiming) };
-    setPresets(previous => previous.map(p => p === preset ? saved : p));
+  const loadPreset = async (preset: Yue2JointPreset) => {
+    if (!presetLoadGate.current.begin()) return;
+    const request = ++presetLoadRequest.current;
+    setPresetLoading(true);
+    setPresetError('');
+    let applying = false;
+    try {
+      const { result } = await preferencesApi.presets.resolveYue2Joint(preset, form, lyricTiming);
+      if (request !== presetLoadRequest.current) return;
+      if (latestForm.current !== form || latestLyricTiming.current !== lyricTiming) {
+        throw new Error(t('trainingStudio.yue2.method.presetFormChanged',
+          'The form changed while the preset was loading. Choose the preset again.'));
+      }
+      pendingPresetApplication.current = { form: result.effectiveForm, lyricTiming: result.lyricTiming };
+      applying = true;
+      setForm(result.effectiveForm);
+      onLyricTimingChange(result.lyricTiming);
+    } catch (err) {
+      if (request !== presetLoadRequest.current) return;
+      setPresetError(t('trainingStudio.yue2.method.presetLoadFailed', 'Could not load preset: {{error}}',
+        { error: err instanceof Error ? err.message : String(err) }));
+    } finally {
+      if (!applying && request === presetLoadRequest.current) {
+        presetLoadGate.current.release();
+        setPresetLoading(false);
+      }
+    }
   };
   // A saved preset is "on" when every setting it stores matches the form.
   const current = snapshotPresetSettings(form, lyricTiming) as Record<string, unknown>;
   const userPresetActive = (preset: Yue2JointPreset) => Object.entries(preset.settings)
     .every(([key, value]) => JSON.stringify(value) === JSON.stringify(current[key]));
+  const captureJointRequest = async (): Promise<Record<string, unknown>> => {
+    const request = presetLoadGate.current.capture(() =>
+      captureJointOverrides(form, prepare, lyricTiming, defaultDevice, resumeChoice));
+    // The songs shown on the card are the songs held out: the ids go with the request.
+    if (request.plannerGate && !request.resume && !resumeChoice) {
+      const seed = form.plannerGate?.evalSeed ?? 42;
+      const pick = await client.fetchQuery({ ...runQueries.holdout(trainingWorker, datasetId, seed), staleTime: 0 });
+      if (pick.error) throw new Error(pick.error);
+      attachHoldout(request, pick.holdoutIds);
+    }
+    if (!resumeChoice && !form.resume?.trim()) await captionMissing();
+    return request;
+  };
+  // No onError: a failed start rejects into run's catch, which sets the
+  // error line (sole notifier), as before.
+  const prepareStartMut = useMutation({
+    mutationFn: (snapshot: Parameters<typeof preparationApi.startYue2Preparation>[0]) => preparationApi.startYue2Preparation(snapshot),
+    onSuccess: () => trainingWritePlan(client, trainingWorker),
+  });
   const run = async (): Promise<string | null> => {
+    if (presetLoadGate.current.pending) return null;
+    const worker = currentWorkerRef();
     setStarting(true); setError('');
     try {
-      const timingWeight = lyricTiming
-        ? (typeof form.cursorWeight === 'number' && Number.isFinite(form.cursorWeight) ? form.cursorWeight : 0.08)
-        : 0;
-      const [resumeRunId, resumeStepText] = resumeChoice.split('|');
-      const selectedResume = resumeRunId && resumeStepText ? { resumeRunId, resumeStep: Number(resumeStepText) } : {};
-      if (!resumeChoice && !form.resume?.trim()) await captionMissing();
-      const request = { ...form, autoCaption: undefined, lyricTiming, alignmentEnabled: lyricTiming, cursorWeight: timingWeight,
-        autoPrepare: !resumeChoice && !form.resume?.trim(), preparation: prepare,
-        checkpoint: '', output: '',
-        ...(form.preview ? { preview: { ...defaultPreview(form.saveEvery), ...form.preview,
-          everySteps: form.preview.parallel ? 0 : form.saveEvery, previewMaxFrames: Math.max(8, Math.min(360, form.preview.seconds || 300)) * 25 } } : {}),
-        ...(form.resume?.trim() && !resumeChoice ? { resume: form.resume.trim() } : {}),
-        ...selectedResume };
-      const result = await startYue2JointTrain(datasetId, request);
+      const request = await captureJointRequest();
+      const pipeline = await submitJointStart(datasetId, request, {
+        getContext: preparationApi.getYue2PreparationContext,
+        start: snapshot => prepareStartMut.mutateAsync(snapshot),
+      }, undefined, worker);
       // A new run takes the ladder over from whatever was picked before.
       setPickedLadderRun('');
-      if (typeof window !== 'undefined') window.localStorage.setItem(`${JOB_KEY}${datasetId}`, JSON.stringify(result.jobId));
-      setJob(await getJob(result.jobId));
-      return result.jobId;
+      setJointPipelineId(pipeline.id);
+      return pipeline.id;
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       return null;
     } finally { setStarting(false); }
   };
-  // "Perform all stages" (Yue2TrainStages) drives its final training stage
-  // through this card's own start so it always trains with the form the user
-  // sees. The card hands out the freshest `run` after every render.
-  const startRef = useRef<(() => Promise<string | null>) | null>(null);
+  // The preparation command captures this form before any stage starts.
+  const startRef = useRef<(() => Promise<Record<string, unknown>>) | null>(null);
   useEffect(() => {
-    startRef.current = run;
-    if (exposeStart) exposeStart(() => startRef.current ? startRef.current() : Promise.resolve(null));
+    startRef.current = captureJointRequest;
+    if (exposeStart) exposeStart(() => startRef.current ? startRef.current() : Promise.reject(new Error('Joint form is unavailable')));
   });
-  const prepareDataset = async () => {
-    setStarting(true); setError('');
-    try {
-      const result = await startYue2AitkPrepare(datasetId, { ...prepare, lyricTiming });
-      setPrepareManifest(result.manifest);
-      setAppliedPrepareJobId('');
-      setPrepareJob(await getJob(result.jobId));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally { setStarting(false); }
-  };
-  const stop = async () => {
-    if (!job) return;
+  const prepareMut = useMutation({
+    mutationFn: async () => {
+      const result = await startYue2AitkPrepare(datasetId, { ...prepare,
+        lyricTiming: form.method === 'fixed-recipe' ? false : lyricTiming,
+        ...(form.method === 'fixed-recipe' ? { captionGrammar: 'fixed-recipe' as const, base: form.base } : {}) }, { worker: trainingWorker });
+      return { result, job: await client.query(trainingQueries.job(trainingWorker, result.jobId)) };
+    },
+    onSuccess: r => { setPrepareManifest(r.result.manifest); setAppliedPrepareJobId(''); setPrepareJob(r.job); void trainingWritePlan(client, trainingWorker); },
+    onError: err => setError(err instanceof Error ? err.message : String(err)),
+  });
+  const prepareDataset = () => {
+    if (presetLoadGate.current.pending) return;
     setError('');
-    try {
-      await cancelJob(job.id);
-      setJob(await getJob(job.id));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
+    void prepareMut.mutateAsync().catch(() => null);
   };
-  const stopPrepare = async () => {
+  const pipelineCancelMut = useMutation({
+    mutationFn: (pipelineId: string) => preparationApi.commandYue2Preparation(pipelineId, 'cancel'),
+    onSuccess: () => { void trainingWritePlan(client, trainingWorker); },
+    onError: err => setError(err instanceof Error ? err.message : String(err)),
+  });
+  // Shared by Stop (train job) and the prepare Stop: silent is threaded through
+  // the target because this card's stop error line is the sole notifier.
+  const cancelMut = useMutation({
+    mutationFn: async (v: { jobId: string; worker: string | null }) => {
+      await cancelJob(v.jobId, { worker: v.worker, silent: true });
+      return client.query(trainingQueries.job(v.worker, v.jobId));
+    },
+    onSuccess: (_measured, v) => { void trainingWritePlan(client, v.worker); },
+    onError: err => setError(err instanceof Error ? err.message : String(err)),
+  });
+  const stop = () => {
+    if (!job && !jointPipelineId) return;
+    setError('');
+    if (jointPipelineId) void pipelineCancelMut.mutateAsync(jointPipelineId).catch(() => null);
+    else if (job) void cancelMut.mutateAsync({ jobId: job.id, worker: trainingWorker }).then(measured => setJob(measured)).catch(() => null);
+  };
+  const stopPrepare = () => {
     if (!prepareJob) return;
     setError('');
-    try {
-      await cancelJob(prepareJob.id);
-      setPrepareJob(await getJob(prepareJob.id));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
+    void cancelMut.mutateAsync({ jobId: prepareJob.id, worker: trainingWorker }).then(measured => setPrepareJob(measured)).catch(() => null);
   };
+  const error = commandError || prepareQuery.error?.message || runsQuery.error?.message || previewsQuery.error?.message || pipelineQuery.error?.message || pipelineJobQuery.error?.message || '';
   const selectResume = (value: string) => {
     setResumeChoice(value);
     if (!value) { setForm(previous => ({ ...previous, resume: '', dataset: '' })); return; }
@@ -1020,37 +1062,32 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
       cursorWeight: saved.alignment?.cursorWeight ?? previous.cursorWeight }));
     if (saved.alignment) onLyricTimingChange(saved.alignment.enabled === true);
   };
-  const active = job?.status === 'queued' || job?.status === 'running';
+  const active = !!jointPipelineId || job?.status === 'queued' || job?.status === 'running';
   const preparing = prepareJob?.status === 'queued' || prepareJob?.status === 'running';
   const input = 'w-full px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-800 border border-zinc-300 dark:border-white/10 text-sm text-zinc-800 dark:text-zinc-200 outline-none focus:border-amber-500/50 focus:ring-1 focus:ring-amber-500/20 disabled:opacity-50';
   // Shared with field()'s own input below — a reset needs the same lock its
   // input has, and 'seed' is also the resume-restored field name the preview
   // sub-object's own seed key collides with (field() has no notion of which
   // object it is reading from), so resumeChoice locks it too.
-  const fieldLocked = (key: string) =>
-    (!!resumeChoice && ['seed', 'device', 'rank', 'alpha', 'adapterType', 'lokrDim', 'lokrFactor', 'saveEvery', 'cursorWeight'].includes(key))
+  const fieldLocked = (key: string, source: unknown = form) =>
+    (source === form && form.method === 'fixed-recipe' && Object.hasOwn(FIXED_RECIPE_SCHEDULE, key))
+    || (!!resumeChoice && ['seed', 'device', 'rank', 'alpha', 'adapterType', 'lokrDim', 'lokrFactor', 'saveEvery', 'cursorWeight'].includes(key))
     || active || starting || preparing || yue2RunAllActive;
   const field = (label: string, key: string, type = 'text', source: unknown = form, update?: (value: string) => void, info?: string, meta?: string, onReset?: () => void) => (
-    <label className="flex flex-col gap-1">
-      <ParamLabel label={label} info={info} meta={meta} className="text-[10px] font-medium text-zinc-500 uppercase tracking-wider" onReset={onReset} />
-      <input className={input} type={type} value={String((source as Record<string, unknown>)[key] ?? '')} disabled={fieldLocked(key)}
+    <PreviewField label={label} info={info} meta={meta} onReset={onReset}>
+      <input className={input} type={type} step={key === 'arScale' ? 0.1 : undefined} min={key === 'arScale' ? 0 : undefined} value={String((source as Record<string, unknown>)[key] ?? '')} disabled={fieldLocked(key, source)}
         onChange={event => update ? update(event.target.value) : set(key as keyof Yue2JointTrainRequest, type === 'number' ? Number(event.target.value) : event.target.value as never)} />
-    </label>
+    </PreviewField>
   );
   // The lyric timing toggle lives in its own card on the stages page; it is
   // locked while this card is resuming, preparing or training.
-  const busy = active || preparing || starting || yue2RunAllActive;
+  const busy = active || preparing || starting || prepareMut.isPending || yue2RunAllActive;
   const timingLocked = !!resumeChoice || active || preparing || starting;
   useEffect(() => { onTimingLockedChange?.(timingLocked); }, [timingLocked, onTimingLockedChange]);
   const progress = job && job.total > 0 ? ` · ${job.done}/${job.total}` : '';
   return (
-    <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-5">
-      <h3 className="text-sm font-semibold text-amber-700 dark:text-amber-300">
-        {t('trainingStudio.yue2.method.aitkTitle', 'Joint Training')}
-      </h3>
-      <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-2 leading-relaxed">
-        {t('trainingStudio.yue2.method.autoTrainHint', 'Start training prepares the dataset automatically, then trains the planner (AR) and decoder (NAR) adapters together with the YuE2 report recipe. Unchanged prepared data is reused.')}
-      </p>
+    <TrainingRunPanel title={t('trainingStudio.yue2.method.aitkTitle', 'Joint Training')}
+      description={t('trainingStudio.yue2.method.autoTrainHint', 'Start training prepares the dataset automatically, then trains the planner (AR) and decoder (NAR) adapters together with the YuE2 report recipe. Unchanged prepared data is reused.')}>
       <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
         <div>
           <label className="flex flex-col gap-1">
@@ -1071,7 +1108,7 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
                 { value: '', label: t('trainingStudio.yue2.method.resumeStartNew', 'Start a new run') },
                 ...aitkRuns.flatMap(run => run.checkpoints.filter(checkpoint => !!checkpoint.optimizerPath).map(checkpoint => ({
                   value: `${run.jobId}|${checkpoint.step}`,
-                  label: `${new Date(run.createdAt).toLocaleString()} · step ${checkpoint.step}${checkpoint.loss !== undefined ? ` · 20-step mean loss ${checkpoint.loss.toFixed(4)}` : ''} · ${run.status}${run.resumeError ? ` — ${run.resumeError}` : ''}${run.live ? ' — running' : ''}`,
+                  label: `${new Date(run.createdAt).toLocaleString()} · step ${checkpoint.step}${checkpoint.loss !== undefined ? ` · 20-step ${checkpoint.decoderOnly ? 'decoder ' : ''}mean loss ${checkpoint.loss.toFixed(4)}` : ''} · ${run.status}${run.resumeError ? ` — ${run.resumeError}` : ''}${run.live ? ' — running' : ''}`,
                   disabled: !!run.resumeError || run.live,
                 }))),
                 ...aitkRuns.filter(run => !run.checkpoints.some(checkpoint => !!checkpoint.optimizerPath)).map(run => ({
@@ -1157,7 +1194,7 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
         {(defaultsAvailable === false || missingDefaults.length > 0) && <p className="mt-2 text-[11px] text-amber-700 dark:text-amber-300">{t('trainingStudio.yue2.method.defaultsMissing', 'Model paths were not found automatically. Install the YuE2 training assets in Model Manager or enter their paths here.')} {missingDefaults.join('; ')}</p>}
         <details className="mt-3">
           <summary className="cursor-pointer text-[11px] font-medium text-zinc-600 dark:text-zinc-400">{t('trainingStudio.yue2.method.advancedPaths', 'Advanced paths and provenance')}</summary>
-        <button type="button" disabled={active || preparing || starting || yue2RunAllActive} onClick={() => setDefaultsRevision(value => value + 1)} className="mt-2 text-xs text-amber-700 dark:text-amber-300 hover:underline">{t('trainingStudio.yue2.method.refreshPaths', 'Check installed assets again')}</button>
+        <button type="button" disabled={active || preparing || starting || yue2RunAllActive} onClick={() => refreshDefaults()} className="mt-2 text-xs text-amber-700 dark:text-amber-300 hover:underline">{t('trainingStudio.yue2.method.refreshPaths', 'Check installed assets again')}</button>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-3">
           {field(t('trainingStudio.yue2.method.legacyManifest', 'Existing YuE2 manifest'), 'legacyManifest', 'text', prepare, value => setPrepare(previous => ({ ...previous, legacyManifest: value })),
             t('trainingStudio.yue2.method.legacyManifestInfo', 'On-disk path to the legacy YuE2 manifest that native preparation converts from. Usually filled in automatically from the dataset; set it by hand only to prepare from a different manifest.'))}
@@ -1177,12 +1214,12 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
           {form.resume?.trim() && field(t('trainingStudio.yue2.method.resumeDataset', 'Prepared manifest for resume'), 'dataset', 'text', form, undefined,
             t('trainingStudio.yue2.method.resumeDatasetInfo', 'The prepared dataset manifest that matches the run being resumed by record below. Filled in automatically when a resume record is set; only needed if you are pointing at a different prepared copy.'))}
         </div>
-        <button type="button" onClick={() => void prepareDataset()} disabled={preparing || active || starting || yue2RunAllActive || !prepare.legacyManifest || !prepare.checkpoint || !prepare.tokenizer || !prepare.output || !prepare.models.vae || !prepare.models.semantic || !prepare.models.sheetsage}
+        <button type="button" onClick={prepareDataset} disabled={presetLoading || preparing || active || starting || prepareMut.isPending || yue2RunAllActive || !prepare.legacyManifest || !prepare.checkpoint || !prepare.tokenizer || !prepare.output || !prepare.models.vae || !prepare.models.semantic || !prepare.models.sheetsage}
           className="mt-3 px-3 py-1.5 rounded-lg text-xs font-semibold border border-amber-500/50 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 disabled:opacity-40">
           {preparing ? t('trainingStudio.yue2.method.preparing', 'Preparing dataset…') : t('trainingStudio.yue2.method.prepare', 'Prepare native dataset')}
         </button>
         {prepareJob && <span className="ml-3 text-[11px] text-zinc-600 dark:text-zinc-400">{prepareJob.status} · {prepareJob.phase || 'waiting'}</span>}
-        {preparing && <button type="button" onClick={() => void stopPrepare()} className="ml-3 text-xs text-red-600 dark:text-red-400 hover:underline">{t('trainingStudio.yue2.method.cancel', 'Stop')}</button>}
+        {preparing && <button type="button" disabled={cancelMut.isPending} onClick={stopPrepare} className="ml-3 text-xs text-red-600 dark:text-red-400 hover:underline">{t('trainingStudio.yue2.method.cancel', 'Stop')}</button>}
         {prepareJob?.error && <div className="mt-2 text-xs text-red-600 dark:text-red-400">{prepareJob.error}</div>}
       </details>
       <div className="mt-4">
@@ -1190,82 +1227,38 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
           <ParamLabel label={t('trainingStudio.yue2.method.preset', 'Preset')}
             className="text-[10px] font-medium text-zinc-500 uppercase tracking-wider"
             info={t('trainingStudio.yue2.method.presetInfo', 'Fast, Balanced and Thorough are the same recipe; they differ in how many updates run, how many songs each update averages, and how often a checkpoint is saved (each saves ten). All three train the decoder on 60 s crops. Legacy is the previous recipe: one song per update, stopping once the planner has moved a set distance from the base model, so it can finish sooner, but its adapters scored lower by ear than the three new presets. Each preset shows its time relative to Balanced. For scale, Balanced takes about an hour on a 15-track album on an RTX 5090; a slower GPU or a longer album takes proportionally longer.')} />
-          {!activePreset(form) && !presets.some(userPresetActive) && <span className="text-[11px] text-zinc-500">{t('trainingStudio.yue2.method.presetCustom', 'custom')}</span>}
+          {form.method !== 'fixed-recipe' && !activePreset(form) && !presets.some(userPresetActive) && <span className="text-[11px] text-zinc-500">{t('trainingStudio.yue2.method.presetCustom', 'custom')}</span>}
         </div>
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          {PRESETS.map(p => <button key={p.key} type="button" disabled={active || starting || preparing || yue2RunAllActive}
-            onClick={() => setForm(previous => ({ ...previous, ...presetValues(p) }))}
-            className={`flex flex-col items-center gap-1 px-4 py-3 rounded-xl border-2 transition-colors disabled:opacity-40 ${activePreset(form) === p.key
-              ? 'border-blue-500 bg-blue-500/15 text-blue-700 dark:text-blue-300'
-              : 'border-zinc-300 dark:border-white/15 text-zinc-800 dark:text-zinc-100 hover:border-blue-500/50 hover:bg-blue-500/5'}`}>
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+          <TrainingPresetChoice selected={form.method === 'fixed-recipe'} disabled={busy || presetLoading} onClick={() => { onLyricTimingChange(false); setForm(previous => ({ ...previous,
+            // The base is the user's pick, not part of the recipe: re-picking
+            // HOT-Approved keeps it (bf16 only when none was chosen).
+            method: 'fixed-recipe', base: previous.base || 'bf16', checkpoint: '', adapterType: 'lora', rank: 64, alpha: 64,
+            ...FIXED_RECIPE_SCHEDULE,
+            optimizer: 'adamw-lm', cautious: false, lr: 1e-4, weightDecay: 0.01,
+            beta1: 0.9, beta2: 0.999, lrSchedule: 'constant', warmup: 0,
+            stopMode: 'steps', arLossWeight: 0.5, klWeight: 0.2, plannerLrScale: 0.5,
+            gradAccum: 1, arCropFrames: 0, narCropFrames: 1500,
+            ...YUE2_JOINT_FIXED_RECIPE_DROPOUTS,
+            lyricTiming: false, cursorWeight: 0, calibrated: false, autoRefine: false,
+          })); }}>
+            <span className="text-base font-bold">{t('trainingStudio.yue2.method.preset_fixed-recipe', 'HOT-Approved')}</span>
+            <span className="text-xs text-zinc-500">1500 × 1 {t('trainingStudio.yue2.method.presetFixedSong', 'song')}</span>
+          </TrainingPresetChoice>
+          {PRESETS.map(p => <TrainingPresetChoice key={p.key} selected={activePreset(form) === p.key} disabled={active || starting || preparing || yue2RunAllActive}
+            onClick={() => setForm(previous => ({ ...previous,
+              ...(previous.method === 'fixed-recipe' ? DEFAULT_FORM : {}), ...presetValues(p) }))}>
             <span className="text-base font-bold">{t(`trainingStudio.yue2.method.preset_${p.key}`, p.label)}</span>
             <span className="text-xs text-zinc-500">{p.key === 'legacy' ? t('trainingStudio.yue2.method.presetLegacySteps', 'up to {{steps}} × 1 song', { steps: p.steps }) : `${p.steps} × ${p.gradAccum} songs`} · {p.key === 'balanced' ? t('trainingStudio.yue2.method.presetBaseline', '1× time (baseline)') : t('trainingStudio.yue2.method.presetRelative', '{{ratio}} the time', { ratio: presetTime(p) })}</span>
-          </button>)}
+          </TrainingPresetChoice>)}
         </div>
-        {activePreset(form) === 'legacy' && <p className="mt-2 text-[11px] text-amber-700 dark:text-amber-300">{t('trainingStudio.yue2.method.presetLegacyNote', 'Legacy runs the previous recipe (Prodigy, one song per update, stops at planner KL 1.2, LoKr 64). It may train faster, but quality will not be as good as the new presets: they fixed the endings, structure and late-run degradation this recipe has. Lyric timing is off and the audio cache is not re-cut for it, so it is close to the old recipe rather than exact.')}</p>}
-        <div className="mt-3 flex items-center gap-2 flex-wrap">
-          <ParamLabel label={t('trainingStudio.yue2.method.presets', 'Your presets')}
-            className="text-[10px] font-medium text-zinc-500 uppercase tracking-wider"
-            info={t('trainingStudio.yue2.method.presetHint', 'A preset captures the training settings (steps, save cadence, seed, device, optimizer, rank/alpha and stop target), never the dataset, checkpoint or output paths. Click a name to load it; the save icon overwrites it with the current settings, the download icon exports it to share.')} />
-          {presets.map(preset => {
-            const on = userPresetActive(preset);
-            return <span key={preset.name} className={`inline-flex items-center gap-1 rounded-lg border-2 pl-3 pr-1 py-1 text-xs ${on
-              ? 'border-blue-500 bg-blue-500/15 text-blue-700 dark:text-blue-300'
-              : 'border-zinc-300 dark:border-white/15 text-zinc-800 dark:text-zinc-100'}`}>
-              <button type="button" onClick={() => loadPreset(preset)} disabled={busy}
-                title={t('trainingStudio.yue2.method.presetLoad', 'Load this preset into the form')}
-                className="font-semibold hover:underline disabled:no-underline disabled:opacity-40">{preset.name}</button>
-              <button type="button" onClick={() => updatePreset(preset)} disabled={busy}
-                title={t('trainingStudio.yue2.method.presetUpdate', 'Overwrite this preset with the current settings')}
-                className="rounded p-0.5 text-zinc-400 hover:text-amber-600 dark:hover:text-amber-400 disabled:opacity-40"><Save size={12} /></button>
-              <button type="button" onClick={() => exportPreset(preset)}
-                title={t('trainingStudio.yue2.method.presetExport', 'Download this preset as a .json file to share or back up')}
-                className="rounded p-0.5 text-zinc-400 hover:text-amber-600 dark:hover:text-amber-400"><Download size={12} /></button>
-              <button type="button" onClick={() => removePreset(preset.name)}
-                title={t('trainingStudio.yue2.method.presetRemove', 'Delete this preset')}
-                className="rounded p-0.5 text-zinc-400 hover:text-red-600 dark:hover:text-red-400"><X size={12} /></button>
-            </span>;
-          })}
-          <input className={`${input} !w-48 !py-1 !text-xs`} placeholder={t('trainingStudio.yue2.method.presetNamePlaceholder', 'New preset name')}
-            value={presetName} disabled={busy}
-            onChange={event => { setPresetName(event.target.value); setPresetError(''); }}
-            onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); void savePreset(); } }} />
-          <button type="button" onClick={() => void savePreset()} disabled={busy}
-            className="px-2.5 py-1 rounded-lg text-[11px] font-semibold border border-amber-500/50 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 disabled:opacity-40">
-            {t('trainingStudio.yue2.method.presetSave', 'Save current settings')}
-          </button>
-          <button type="button" onClick={() => presetFileRef.current?.click()} disabled={busy}
-            title={t('trainingStudio.yue2.method.presetImportTitle', 'Add presets from a .json file exported here or by someone else')}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border border-zinc-300 dark:border-white/10 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-500/10 disabled:opacity-40">
-            <Upload size={12} />{t('trainingStudio.yue2.method.presetImport', 'Import')}
-          </button>
-          <input ref={presetFileRef} type="file" accept=".json,application/json" className="hidden"
-            onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void importPresets(file); }} />
-        </div>
-        {presetError && <p className="mt-1 text-[11px] text-red-600 dark:text-red-400">{presetError}</p>}
-        <div className="mt-3 flex items-center gap-2 flex-wrap">
-          <span className="text-[10px] font-medium text-zinc-500 uppercase tracking-wider">
-            {t('trainingStudio.yue2.method.changedSettings', 'Changed from defaults')}
-          </span>
-          {changedSettings.length === 0
-            ? <span className="text-[11px] text-zinc-500">{t('trainingStudio.yue2.method.noChangedSettings', 'none: this form is the recipe defaults')}</span>
-            : <>
-              {changedSettings.map(([key, value]) => (
-                <span key={key} className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 pl-2 pr-1 py-0.5 text-[11px] text-sky-700 dark:text-sky-300">
-                  {key}{typeof value === 'object' ? '' : `: ${String(value)}`}
-                  <button type="button" onClick={() => resetSetting(key)} disabled={active || preparing || starting || yue2RunAllActive}
-                    title={t('trainingStudio.yue2.method.resetSetting', 'Reset this setting to its default')}
-                    className="rounded p-0.5 hover:text-sky-900 dark:hover:text-white disabled:opacity-40">
-                    <RotateCcw size={11} />
-                  </button>
-                </span>
-              ))}
-              <button type="button" onClick={resetAllSettings} disabled={active || preparing || starting || yue2RunAllActive}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-semibold border border-zinc-300 dark:border-white/10 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-500/10 disabled:opacity-40">
-                <RotateCcw size={11} />{t('trainingStudio.yue2.method.resetAll', 'Reset all to defaults')}
-              </button>
-            </>}
-        </div>
+        {form.method === 'fixed-recipe' && <p className="mt-2 text-[11px] text-zinc-500">{t('trainingStudio.yue2.method.fixedRecipeNote', 'Fixed recipe: 1500 steps, seed 42 and a checkpoint every 200 steps. These fields are locked. The server also fixes the adapter, optimizer, loss, crop and timing settings. The base defaults to bf16 and can be changed below.')}</p>}
+        {form.method === 'fixed-recipe' && (form.base || 'bf16') !== 'bf16' && <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-300">{t('trainingStudio.yue2.method.fixedRecipeBaseNote', 'Not ear-tested on this base: HOT-Approved was tuned and scored on bf16. A quantized base uses less VRAM.')}</p>}
+        {activePreset(form) === 'legacy' && <p className="mt-2 text-[11px] text-amber-700 dark:text-amber-300">{t('trainingStudio.yue2.method.presetLegacyNote', 'Legacy runs the previous recipe (Prodigy, one song per update, stops at planner KL 1.0, LoKr 256). It may train faster, but quality will not be as good as the new presets: they fixed the endings, structure and late-run degradation this recipe has. Lyric timing is off and the audio cache is not re-cut for it, so it is close to the old recipe rather than exact.')}</p>}
+        <UserPresetRow state={presetState} isActive={userPresetActive} onLoad={preset => void loadPreset(preset)} busy={busy} loading={presetLoading}
+          info={t('trainingStudio.yue2.method.presetHint', 'A preset captures the training settings (steps, save cadence, seed, device, optimizer, rank/alpha and stop target), never the dataset, checkpoint or output paths. Click a name to load it; the save icon overwrites it with the current settings, the download icon exports it to share.')} />
+        <ChangedSettingsRow changed={changedSettings} onReset={resetSetting} onResetAll={resetAllSettings}
+          disabled={active || preparing || starting || yue2RunAllActive} />
       </div>
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-3">
         <label className="flex flex-col gap-1">
@@ -1287,14 +1280,34 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
             }))}
           />
         </label>
-        {field(t('trainingStudio.yue2.method.device', 'Device'), 'device', 'text', form, undefined,
-          t('trainingStudio.yue2.method.deviceInfo', 'Which GPU trains this run, for a machine with more than one: CUDA0, CUDA1 on an NVIDIA build, Vulkan0, Vulkan1 on a Vulkan build. Leave empty for the first GPU.'),
+        {defaultDevice === 'CUDA0' ? <label className="flex flex-col gap-1">
+          <ParamLabel
+            label={t('trainingStudio.yue2.method.trainingGpu', 'Training GPU')}
+            className="text-[10px] font-medium text-zinc-500 uppercase tracking-wider"
+            info={t('trainingStudio.yue2.method.trainingGpuInfo', 'Choose the NVIDIA card for this run. Settings uses the GPU selected in the Settings page. CUDA names the chosen card CUDA0 inside the trainer.')}
+          />
+          <StyledSelect
+            accent="amber"
+            value={nvidiaGpus.find(gpu => gpu.uuid.toLowerCase() === form.gpuUuid?.toLowerCase())?.uuid ?? form.gpuUuid ?? ''}
+            disabled={!!resumeChoice || active || starting || preparing || yue2RunAllActive}
+            className="w-full"
+            onChange={value => set('gpuUuid', value)}
+            options={[
+              { value: '', label: t('trainingStudio.yue2.method.trainingGpuSettings', 'Settings GPU') },
+              ...nvidiaGpus.map(gpu => ({ value: gpu.uuid, label: `GPU ${gpu.index}: ${gpu.name} (${Math.round(gpu.memoryMB / 1024)} GB)` })),
+              ...(form.gpuUuid && !nvidiaGpus.some(gpu => gpu.uuid.toLowerCase() === form.gpuUuid?.toLowerCase())
+                ? [{ value: form.gpuUuid, label: t('trainingStudio.yue2.method.trainingGpuUnavailable', 'Unavailable GPU: {{uuid}}', { uuid: form.gpuUuid }) }]
+                : []),
+            ]}
+          />
+        </label> : field(t('trainingStudio.yue2.method.device', 'Device'), 'device', 'text', form, undefined,
+          t('trainingStudio.yue2.method.deviceInfo', 'The ggml device for this run, such as Vulkan0 or Vulkan1. Leave empty for the first GPU.'),
           t('trainingStudio.yue2.method.deviceMeta', 'default {{device}}', { device: defaultDevice || 'CUDA0' }))}
         <label className="flex flex-col gap-1">
           <ParamLabel
             label={t('trainingStudio.yue2.method.adapterType', 'Adapter type')}
             className="text-[10px] font-medium text-zinc-500 uppercase tracking-wider"
-            info={t('trainingStudio.yue2.method.adapterTypeInfo', 'The adapter parameterization trained. LoRA is the standard low-rank pair. LoKr trains a Kronecker-factored delta per site instead, at a similar file size for more capacity; it is the default and what every preset was tested with. Switching resets rank/alpha (or dim/factor/alpha) and the KL stop to that type\'s tested defaults.')}
+            info={t('trainingStudio.yue2.method.adapterTypeInfo', 'The adapter parameterization trained. LoRA is the standard low-rank pair. LoKr trains a Kronecker-factored delta per site instead, at a similar file size for more capacity; it is the default and what every preset was tested with. DoRA is a LoRA pair plus a learned magnitude per output row, so it uses the LoRA rank and alpha; it is untested on this model and needs a little more VRAM and time per update. Switching resets rank/alpha (or dim/factor/alpha) and the KL stop to that type\'s tested defaults.')}
           />
           <StyledSelect
             accent="amber"
@@ -1302,7 +1315,7 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
             disabled={!!resumeChoice || active || starting || preparing || yue2RunAllActive}
             className="w-full"
             onChange={value => {
-              const adapterType = value === 'lokr' ? 'lokr' : 'lora';
+              const adapterType = value === 'lokr' || value === 'dora' ? value : 'lora';
               // LoKr's scale is alpha/dim, so alpha follows the dim by default
               // (LyCORIS scale 1); LoRA gets its rank/alpha defaults back.
               setForm(previous => adapterType === 'lokr'
@@ -1312,6 +1325,7 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
             options={[
               { value: 'lora' as const, label: t('trainingStudio.yue2.method.adapterLora', 'LoRA') },
               { value: 'lokr' as const, label: t('trainingStudio.yue2.method.adapterLokr', 'LoKr') },
+              { value: 'dora' as const, label: t('trainingStudio.yue2.method.adapterDora', 'DoRA') },
             ]}
           />
         </label>
@@ -1320,7 +1334,27 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
         {field(t('trainingStudio.yue2.method.steps', 'Updates'), 'steps', 'number', form, undefined,
           t('trainingStudio.yue2.method.stepsInfo', 'How many optimizer updates to train. Each update averages "songs per update" songs, so Fast (100 × 4) sees 400 songs, Balanced (200 × 4) 800 and Thorough (300 × 8) 2400. The run ends here; pick a checkpoint by ear.'),
           t('trainingStudio.yue2.method.stepsMeta', 'Balanced 200'))}
-        {field(t('trainingStudio.yue2.method.saveEvery', 'Save every'), 'saveEvery', 'number', form, undefined,
+        {form.method === 'tuned' && form.stopMode === 'kl' ? (
+          // Legacy: save by steps or by planner KL. In KL mode saveEvery stays
+          // the step cadence for the decoder phase, where the KL is frozen.
+          <label className="flex flex-col gap-1">
+            <ParamLabel label={t('trainingStudio.yue2.method.saveEvery', 'Save every')}
+              info={t('trainingStudio.yue2.method.saveEveryKlInfo', 'Steps saves a checkpoint every N steps. AR KL saves a rung each time the planner KL crosses the next multiple of the value, up to the KL target, with previews on each. Once the planner freezes at the target the KL stops moving, so the decoder phase saves (and previews) every {{steps}} steps.', { steps: form.saveEvery })}
+              meta={form.klCheckpointEvery! > 0 ? t('trainingStudio.yue2.method.saveEveryKlMeta', 'default 0.15') : t('trainingStudio.yue2.method.saveEveryStepsMeta', 'default 25')}
+              className="text-[10px] font-medium text-zinc-500 uppercase tracking-wider" />
+            <StyledSelect accent="amber" className="w-full" value={form.klCheckpointEvery! > 0 ? 'kl' : 'steps'} disabled={fieldLocked('saveEvery')}
+              onChange={value => setForm(previous => ({ ...previous, klCheckpointEvery: value === 'kl' ? 0.15 : undefined }))}
+              options={[
+                { value: 'steps' as const, label: t('trainingStudio.yue2.method.saveEverySteps', 'Steps') },
+                { value: 'kl' as const, label: t('trainingStudio.yue2.method.saveEveryKl', 'AR KL') },
+              ]} />
+            {form.klCheckpointEvery! > 0
+              ? <input className={input} type="number" step="0.05" min="0.01" max="1" value={form.klCheckpointEvery} disabled={fieldLocked('saveEvery')}
+                  onChange={event => set('klCheckpointEvery', Number(event.target.value))} />
+              : <input className={input} type="number" value={String(form.saveEvery ?? '')} disabled={fieldLocked('saveEvery')}
+                  onChange={event => set('saveEvery', Number(event.target.value))} />}
+          </label>
+        ) : field(t('trainingStudio.yue2.method.saveEvery', 'Save every'), 'saveEvery', 'number', form, undefined,
           t('trainingStudio.yue2.method.saveEveryInfo', 'How many steps between saved checkpoints. Lower gives more rungs to pick from (and more previews, if enabled) at the cost of disk space and time; higher saves less often. The presets save ten rungs: every 10 on Fast, 20 on Balanced, 30 on Thorough.'),
           t('trainingStudio.yue2.method.saveEveryMeta', 'Balanced 20'))}
         {field(t('trainingStudio.yue2.method.seed', 'Seed'), 'seed', 'number', form, undefined,
@@ -1403,54 +1437,241 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
             </label>
           ))}
         </div>
+        {/* Legacy (tuned) recipe knobs. The server forces its own values under
+            base-matched, so the block stays visible but locked there. */}
+        {(() => {
+          const off = form.method !== 'tuned' || busy;
+          const kl = (form.stopMode ?? 'steps') === 'kl';
+          const label = 'text-[10px] font-medium text-zinc-500 uppercase tracking-wider';
+          const num = (key: keyof Yue2JointTrainRequest, name: string, info: string, meta: string) => (
+            <label key={key} className="flex flex-col gap-1">
+              <ParamLabel label={name} info={info} meta={meta || undefined} className={label}
+                onReset={off || form[key] === undefined ? undefined : () => set(key, undefined)} />
+              <input className={`${input} placeholder:text-zinc-500`} type="number" step="any" placeholder="recipe default"
+                value={String(form[key] ?? '')} disabled={off}
+                onChange={event => set(key, (event.target.value === '' ? undefined : Number(event.target.value)) as never)} />
+            </label>
+          );
+          const decoderOn = kl && (form.narExtraSteps ?? 0) > 0;
+          return <div className={`mt-4 pt-3 border-t border-zinc-300/70 dark:border-white/10 ${form.method !== 'tuned' ? 'opacity-50' : ''}`}>
+            <span className={label}>{t('trainingStudio.yue2.method.legacyTitle', 'Legacy recipe')}</span>
+            <p className="mt-1 text-[11px] text-zinc-500">{form.method === 'tuned'
+              ? t('trainingStudio.yue2.method.legacyHint', "The knobs only the Legacy recipe reads. Blank uses the recipe's own value.")
+              : t('trainingStudio.yue2.method.legacyLockedHint', 'Only the Legacy preset uses these; base-matched fixes its own values.')}</p>
+            <div className="grid grid-cols-3 md:grid-cols-6 gap-3 mt-2">
+              <label className="flex flex-col gap-1">
+                <ParamLabel label={t('trainingStudio.yue2.method.stopMode', 'Train until')} className={label}
+                  info={t('trainingStudio.yue2.method.stopModeInfo', 'What ends the run: an AR KL target (the planner has moved a set distance from the base model), a plain step count, or a target loss. Legacy uses the KL target, the tested stop. Updates is the cap either way.')} />
+                <StyledSelect accent="amber" value={form.stopMode ?? 'steps'} disabled={off} className="w-full"
+                  onChange={value => set('stopMode', value)}
+                  options={[
+                    { value: 'kl' as const, label: t('trainingStudio.yue2.method.stopKl', 'AR KL target') },
+                    { value: 'steps' as const, label: t('trainingStudio.yue2.method.stopSteps', 'Step count') },
+                    { value: 'loss' as const, label: t('trainingStudio.yue2.method.stopLoss', 'Target loss') },
+                  ]} />
+              </label>
+              {kl && num('targetKl', t('trainingStudio.yue2.method.targetKl', 'AR KL target'),
+                t('trainingStudio.yue2.method.targetKlFieldInfo', 'How far the planner may move from the base model before the run stops (or the planner freezes, with the decoder phase below on). Higher trains a stronger likeness but risks planner damage (looping outros); lower stays safer but weaker.'),
+                t('trainingStudio.yue2.method.targetKlLegacyMeta', 'Legacy 1.0'))}
+              {kl && <label className="flex flex-col gap-1">
+                <ParamLabel label={t('trainingStudio.yue2.method.targetKlMode', 'KL reading')} className={label}
+                  info={t('trainingStudio.yue2.method.targetKlModeInfo', 'How the KL target is read off the training curve. The 30-step trend line reacts at once to where the curve is heading; the 20-step mean is smoother but lags about 10 steps, so the run trains a little past the target before it notices.')} />
+                <StyledSelect accent="amber" value={form.targetKlMode ?? 'mean'} disabled={off} className="w-full"
+                  onChange={value => set('targetKlMode', value)}
+                  options={[
+                    { value: 'trend' as const, label: t('trainingStudio.yue2.method.targetKlTrend', '30-step trend') },
+                    { value: 'mean' as const, label: t('trainingStudio.yue2.method.targetKlMean', '20-step mean') },
+                  ]} />
+              </label>}
+              {(form.stopMode ?? 'steps') === 'loss' && num('targetLoss', t('trainingStudio.yue2.method.targetLoss', 'Target loss'),
+                t('trainingStudio.yue2.method.targetLossInfo', 'Stops the run once the trailing 20-step mean of the composite loss (AR CE + KL weight × AR KL + NAR flow MSE) is at or below this. Lower trains longer.'), '')}
+              {num('plannerLrScale', t('trainingStudio.yue2.method.plannerLrScale', 'Planner LR scale'),
+                t('trainingStudio.yue2.method.plannerLrScaleInfo', 'The planner (AR) half trains at the learning rate × this. Higher reaches the KL target sooner; lower is gentler and less prone to planner damage.'), 'Legacy 0.6')}
+              {num('narLrScale', t('trainingStudio.yue2.method.narLrScale', 'Decoder LR scale'),
+                t('trainingStudio.yue2.method.narLrScaleInfo', 'The decoder (NAR, where timbre and likeness live) half trains at the learning rate × this. Lower it if renders garble words or lose audio quality.'), 'Legacy 1')}
+              {num('klWeight', t('trainingStudio.yue2.method.klWeight', 'KL anchor'),
+                t('trainingStudio.yue2.method.klWeightInfo', 'How strongly the planner loss is pulled back toward the base model each step. Higher keeps the planner closer to the base (safer, less likeness); lower lets it drift further per step.'), 'default 0.2')}
+              {num('captionDropout', t('trainingStudio.yue2.method.captionDropout', 'Caption dropout'),
+                t('trainingStudio.yue2.method.captionDropoutInfo', "The share of steps trained on the trigger word alone instead of the song's full caption, so a new caption at generation time still lands on the artist. 0 trains on the caption every step."), 'Legacy 0.5')}
+              {num('spikeFactor', t('trainingStudio.yue2.method.spikeFactor', 'Spike guard'),
+                t('trainingStudio.yue2.method.spikeFactorInfo', 'Skip any update whose gradient norm is over this many times the recent median, so one bad step cannot corrupt the adapter. 0 turns the guard off.'), 'Legacy 5')}
+              {num('spikeStop', t('trainingStudio.yue2.method.spikeStop', 'Stop after spikes'),
+                t('trainingStudio.yue2.method.spikeStopInfo', 'End the run when this many updates are skipped within the window, keeping the last pre-spike weights. 0 never stops on spikes alone.'), 'Legacy 3')}
+              {num('spikeStopWindow', t('trainingStudio.yue2.method.spikeStopWindow', 'Spike window'),
+                t('trainingStudio.yue2.method.spikeStopWindowInfo', 'How many steps the skipped updates must fall within to end the run.'), 'Legacy 20')}
+              <label className="flex flex-col gap-1">
+                <ParamLabel label={t('trainingStudio.yue2.method.lrSchedule', 'LR schedule')} className={label}
+                  info={t('trainingStudio.yue2.method.lrScheduleInfo', 'How the learning rate changes over the run. cosine and linear decay to zero at the step cap, so a run that stops early on its KL keeps the weights mid-decay. wsd stays flat until a stop is near, then decays for a set number of steps so the kept weights are annealed. constant stays flat. sgdr cycles the rate in growing loops.')} />
+                <StyledSelect accent="amber" value={form.lrSchedule ?? 'cosine'} disabled={off} className="w-full"
+                  onChange={value => set('lrSchedule', value)}
+                  options={[
+                    { value: 'cosine' as const, label: 'cosine' },
+                    { value: 'cosine-floor' as const, label: 'cosine to a floor' },
+                    { value: 'constant' as const, label: 'constant' },
+                    { value: 'linear' as const, label: 'linear' },
+                    { value: 'wsd' as const, label: 'wsd' },
+                    { value: 'sgdr' as const, label: 'sgdr' },
+                  ]} />
+              </label>
+              {form.lrSchedule === 'cosine-floor' && num('lrFloor', t('trainingStudio.yue2.method.lrFloor', 'LR floor'),
+                t('trainingStudio.yue2.method.lrFloorInfo', 'Where the cosine decay ends, as a fraction of the learning rate, instead of zero.'), '')}
+              {form.lrSchedule === 'wsd' && num('lrDecaySteps', t('trainingStudio.yue2.method.lrDecaySteps', 'Decay steps'),
+                t('trainingStudio.yue2.method.lrDecayStepsInfo', 'How many steps the wsd decay lasts once a stop triggers it. Longer is a gentler anneal.'), '')}
+              {form.lrSchedule === 'wsd' && kl && num('klOvershootMargin', t('trainingStudio.yue2.method.klOvershootMargin', 'KL overshoot'),
+                t('trainingStudio.yue2.method.klOvershootMarginInfo', 'How far the KL may pass the target during the decay before the stop acts at once instead of waiting for the decay to finish.'), 'default 0.1')}
+              {form.lrSchedule === 'wsd' && <label className="flex flex-col gap-1">
+                <ParamLabel label={t('trainingStudio.yue2.method.lrDecayShape', 'Decay shape')} className={label}
+                  info={t('trainingStudio.yue2.method.lrDecayShapeInfo', 'The curve of the wsd decay: linear steps down evenly; cosine eases in and out.')} />
+                <StyledSelect accent="amber" value={form.lrDecayShape ?? 'linear'} disabled={off} className="w-full"
+                  onChange={value => set('lrDecayShape', value)}
+                  options={[{ value: 'linear' as const, label: 'linear' }, { value: 'cosine' as const, label: 'cosine' }]} />
+              </label>}
+              {form.lrSchedule === 'sgdr' && num('lrCycleSteps', t('trainingStudio.yue2.method.lrCycleSteps', 'First cycle'),
+                t('trainingStudio.yue2.method.lrCycleStepsInfo', 'The length of the first sgdr cycle, in steps.'), '')}
+              {form.lrSchedule === 'sgdr' && num('lrCycleMult', t('trainingStudio.yue2.method.lrCycleMult', 'Cycle growth'),
+                t('trainingStudio.yue2.method.lrCycleMultInfo', 'How much longer each sgdr cycle is than the last. 1 keeps them equal.'), '')}
+            </div>
+            <Toggle
+              accent="amber"
+              className="mt-3"
+              checked={decoderOn}
+              disabled={off || !kl}
+              onChange={checked => setForm(previous => checked
+                ? { ...previous, narExtraSteps: 250, reconStop: previous.reconStop ?? 0.005, reconStopWindow: previous.reconStopWindow ?? 10, reconKeepDelta: previous.reconKeepDelta ?? 0.003 }
+                : { ...previous, narExtraSteps: 0 })}
+              label={t('trainingStudio.yue2.method.decoderPhase', 'Train the decoder on after the KL stop')}
+              info={t('trainingStudio.yue2.method.decoderPhaseInfo', 'At the KL target the planner freezes instead of the run ending, and the decoder (timbre, where likeness lives) trains alone until its reconstruction meter flattens: the gain over the last few checkpoints, read off a fitted line, drops under the minimum below. It is the plateau test the Refine page used. A decoder checkpoint whose reconstruction did not beat the best so far by the keep threshold is deleted, so the ladder keeps only real gains. Updates is still the cap. Needs "Train until" on the AR KL target.')}
+            />
+            {decoderOn && <div className="grid grid-cols-3 md:grid-cols-6 gap-3 mt-2">
+              {num('narExtraSteps', t('trainingStudio.yue2.method.narExtraSteps', 'Decoder budget'),
+                t('trainingStudio.yue2.method.narExtraStepsInfo', 'The most steps the decoder trains alone after the freeze. The plateau stop usually ends it sooner; Updates caps it too.'), 'default 250')}
+              {num('reconStop', t('trainingStudio.yue2.method.reconStop', 'Plateau: min gain'),
+                t('trainingStudio.yue2.method.reconStopInfo', 'Stop once the reconstruction meter improves by less than this fraction over the window. 0 trains to the budget.'), 'default 0.005')}
+              {num('reconStopWindow', t('trainingStudio.yue2.method.reconStopWindow', 'Plateau window'),
+                t('trainingStudio.yue2.method.reconStopWindowInfo', 'How many checkpoints the gain line is fitted over. Wider smooths noise but reacts later.'), 'default 10')}
+              {num('reconKeepDelta', t('trainingStudio.yue2.method.reconKeepDelta', 'Keep threshold'),
+                t('trainingStudio.yue2.method.reconKeepDeltaInfo', 'A decoder-phase checkpoint is kept only if its reconstruction beats the best so far by at least this much. 0 keeps every checkpoint.'), 'default 0.003')}
+              {num('reconTarget', t('trainingStudio.yue2.method.reconTarget', 'Recon target'),
+                t('trainingStudio.yue2.method.reconTargetInfo', 'Also stop once the reconstruction meter is at or under this. Blank: the plateau alone decides.'), 'off')}
+            </div>}
+          </div>;
+        })()}
+        {(() => {
+          const label = 'text-[10px] font-medium text-zinc-500 uppercase tracking-wider';
+          const locked = busy || gateResuming;
+          const gateNum = (key: 'every' | 'minEpochs' | 'patience' | 'epsilon' | 'evalSeed', name: string, info: string, meta: string) => (
+            <label key={key} className="flex flex-col gap-1">
+              <ParamLabel label={name} info={info} meta={meta} className={label} />
+              <input className={input} type="number" step="any" placeholder={meta.replace('default ', '')} value={String(gate?.[key] ?? '')} disabled={locked}
+                onChange={event => setForm(previous => ({ ...previous, plannerGate: { ...previous.plannerGate, [key]: event.target.value === '' ? undefined : Number(event.target.value) } }))} />
+            </label>
+          );
+          const pick = holdoutQuery.data;
+          return <div className="mt-4 pt-3 border-t border-zinc-300/70 dark:border-white/10">
+            <span className={label}>{t('trainingStudio.yue2.method.gateTitle', 'Held-out planner gate')}</span>
+            <Toggle
+              accent="amber"
+              className="mt-2"
+              checked={!!gate}
+              disabled={locked}
+              onChange={checked => {
+                if (checked) {
+                  narBeforeGate.current = form.narExtraSteps;
+                  setForm(previous => ({ ...previous, plannerGate: {}, narExtraSteps: (previous.narExtraSteps ?? 0) > 0 ? previous.narExtraSteps : 250 }));
+                } else setForm(previous => ({ ...previous, plannerGate: undefined, narExtraSteps: narBeforeGate.current }));
+              }}
+              label={t('trainingStudio.yue2.method.gateEnable', 'Freeze the planner when held-out loss stops improving')}
+              info={t('trainingStudio.yue2.method.gateEnableInfo', 'Holds a few songs out of training and scores the planner on them every few updates. Once the minimum epochs have passed, a run of readings that do not beat the best by the epsilon freezes the planner where it is (no rollback); the decoder then trains on for its own budget. Off by default.')}
+            />
+            {gate && <>
+              <p className="mt-1 text-[11px] text-zinc-500">{t('trainingStudio.yue2.method.gateStarting', 'These are starting settings, not validated ones.')} {t('trainingStudio.yue2.method.gateCost', 'Each reading takes about 4 s for 5 held-out songs; checking every 10 updates adds about 25% to the joint phase.')}</p>
+              <div className="grid grid-cols-3 md:grid-cols-6 gap-3 mt-2">
+                {gateNum('every', t('trainingStudio.yue2.method.gateEvery', 'Check every'),
+                  t('trainingStudio.yue2.method.gateEveryInfo', 'Optimiser updates between held-out readings. Lower reacts sooner and costs more time.'), 'default 10')}
+                {gateNum('minEpochs', t('trainingStudio.yue2.method.gateMinEpochs', 'Min epochs'),
+                  t('trainingStudio.yue2.method.gateMinEpochsInfo', 'The planner cannot freeze before this many passes over the training songs (the held-out ones do not count).'), 'default 5')}
+                {gateNum('patience', t('trainingStudio.yue2.method.gatePatience', 'Patience'),
+                  t('trainingStudio.yue2.method.gatePatienceInfo', 'How many readings in a row may fail to beat the best before the planner freezes.'), 'default 3')}
+                {gateNum('epsilon', t('trainingStudio.yue2.method.gateEpsilon', 'Epsilon'),
+                  t('trainingStudio.yue2.method.gateEpsilonInfo', 'A reading counts as better only if it is below the best by more than this, in absolute cross-entropy.'), 'default 0.001')}
+                {gateNum('evalSeed', t('trainingStudio.yue2.method.gateSeed', 'Eval seed'),
+                  t('trainingStudio.yue2.method.gateSeedInfo', 'Seeds both the choice of held-out songs and the readings, so every reading scores the same draws.'), 'default 42')}
+                <label className="flex flex-col gap-1">
+                  <ParamLabel label={t('trainingStudio.yue2.method.gateNarSteps', 'Decoder steps after freeze')} className={label}
+                    info={t('trainingStudio.yue2.method.gateNarStepsInfo', 'The most steps the decoder trains alone after the planner freezes. Must be above 0. Updates caps the run as well.')} meta="default 250" />
+                  <input className={input} type="number" step="1" value={String(form.narExtraSteps ?? '')} disabled={locked}
+                    onChange={event => set('narExtraSteps', event.target.value === '' ? undefined : Number(event.target.value))} />
+                </label>
+              </div>
+              {gateResuming
+                ? <p className="mt-2 text-[11px] text-zinc-500">{t('trainingStudio.yue2.method.gateResume', "Resuming keeps the run's own gate settings, held-out songs and decoder budget; no new songs are held out.")}</p>
+                : holdoutQuery.isError ? <p className="mt-2 text-[11px] text-red-600 dark:text-red-400">{holdoutQuery.error instanceof Error ? holdoutQuery.error.message : String(holdoutQuery.error)}</p>
+                : pick?.error ? <p className="mt-2 text-[11px] text-red-600 dark:text-red-400">{pick.error}</p>
+                : pick ? <p className="mt-2 text-[11px] text-zinc-600 dark:text-zinc-400">
+                  {t('trainingStudio.yue2.method.gateHoldout', 'Holding out {{count}} of {{songs}} songs ({{training}} left to train on): {{ids}}',
+                    { count: pick.holdoutIds.length, songs: pick.songs, training: pick.training, ids: pick.holdoutIds.join(', ') })}</p>
+                : <p className="mt-2 text-[11px] text-zinc-500">{t('trainingStudio.yue2.method.gateLoading', 'Choosing held-out songs…')}</p>}
+              {(form.narExtraSteps ?? 0) <= 0 && <p className="mt-1 text-[11px] text-red-600 dark:text-red-400">{t('trainingStudio.yue2.method.gateNeedsNar', "Set Decoder steps after freeze above 0: the gate needs the decoder's budget.")}</p>}
+            </>}
+          </div>;
+        })()}
       </details>
-      <details className="mt-3 rounded-lg border border-zinc-300/70 dark:border-white/10 bg-white/30 dark:bg-black/10 p-3">
-        <summary className="cursor-pointer text-[11px] font-semibold text-zinc-700 dark:text-zinc-300">
-          {t('trainingStudio.yue2.method.previewTitle', 'Checkpoint previews (optional)')}
-        </summary>
-        <Toggle
-          accent="amber"
-          className="mt-2"
-          checked={form.stopEngine !== false}
-          disabled={active || preparing || starting || yue2RunAllActive}
-          onChange={checked => setForm(previous => ({ ...previous, stopEngine: checked }))}
-          label={t('trainingStudio.yue2.method.stopEngine', 'Stop the engine during training')}
-          info={t('trainingStudio.yue2.method.stopEngineHelp', 'Off by default since the ladder previews render while training runs and need the engine up (about 14 GB for the trainer plus 10-12 GB for the engine and a render). On: the trainer gets the whole GPU, generation is unavailable, and no previews render until the run ends; use it on a smaller card and render the ladder afterwards.')}
-        />
-        <Toggle
-          accent="amber"
-          className="mt-2"
-          checked={form.preview?.enabled ?? false}
-          disabled={active || preparing || starting || yue2RunAllActive}
-          onChange={checked => setForm(previous => ({ ...previous, preview: { ...(previous.preview ?? defaultPreview(form.saveEvery)), enabled: checked } }))}
-          label={t('trainingStudio.yue2.method.previewEnable', 'Render a preview at every saved checkpoint')}
-          info={t('trainingStudio.yue2.method.previewManual', 'On by default: each checkpoint gets one draft take (12 decoder steps, 300 s) rendered while training continues, so the ladder is ready to score when the run ends. Off: render rungs by hand from the ladder below.')}
-          defaultValue={LADDER_PREVIEW.enabled}
-        />
-        {form.preview?.enabled && form.stopEngine === false && <Toggle
-          accent="amber"
-          size="sm"
-          className="mt-2"
-          checked={form.preview.parallel !== false}
-          disabled={active || preparing || starting || yue2RunAllActive}
-          onChange={checked => setForm(previous => ({ ...previous, preview: { ...defaultPreview(previous.saveEvery), ...previous.preview, parallel: checked }, ...(checked ? { stopEngine: false } : {}) }))}
-          label={t('trainingStudio.yue2.method.previewParallel', 'In parallel with training')}
-          info={t('trainingStudio.yue2.method.previewParallelInfo', 'Render each checkpoint\'s preview while training continues; needs the engine up (this also turns "Stop the engine during training" off). Off: training pauses at each checkpoint, renders, and resumes, which fits a smaller card but takes longer.')}
-          defaultValue={LADDER_PREVIEW.parallel}
-        />}
-        {form.preview?.enabled && form.stopEngine !== false && <p className="mt-2 text-[11px] text-zinc-500">{t('trainingStudio.yue2.method.previewEngineStopped', 'The engine is stopped during training, so only the final checkpoint gets a preview automatically; render the other rungs from the ladder after the run.')}</p>}
-        {form.preview?.enabled && <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-3">
+      <TrainingPreviewSettings
+        title={t('trainingStudio.yue2.method.previewTitle', 'Checkpoint previews (optional)')}
+        enabled={form.preview?.enabled ?? false}
+        disabled={active || preparing || starting || yue2RunAllActive}
+        onEnabledChange={checked => setForm(previous => ({ ...previous, preview: { ...(previous.preview ?? defaultPreview(form.saveEvery)), enabled: checked } }))}
+        enableLabel={t('trainingStudio.yue2.method.previewEnable', 'Render a preview at every saved checkpoint')}
+        enableInfo={t('trainingStudio.yue2.method.previewManual', 'On by default: each checkpoint gets one draft take (12 decoder steps, 300 s) rendered while training continues, so the ladder is ready to score when the run ends. Off: render rungs by hand from the ladder below.')}
+        enableDefault={LADDER_PREVIEW.enabled}
+        lead={
+          <Toggle
+            accent="amber"
+            className="mt-2"
+            checked={form.stopEngine !== false}
+            disabled={active || preparing || starting || yue2RunAllActive}
+            onChange={checked => setForm(previous => ({ ...previous, stopEngine: checked }))}
+            label={t('trainingStudio.yue2.method.stopEngine', 'Stop the engine during training')}
+            info={t('trainingStudio.yue2.method.stopEngineHelp', 'Off by default since the ladder previews render while training runs and need the engine up (about 14 GB for the trainer plus 10-12 GB for the engine and a render). On: the trainer gets the whole GPU, generation is unavailable, and no previews render until the run ends; use it on a smaller card and render the ladder afterwards.')}
+          />
+        }
+        afterToggle={<>
+          {form.preview?.enabled && form.stopEngine === false && <Toggle
+            accent="amber"
+            size="sm"
+            className="mt-2"
+            checked={form.preview.parallel !== false}
+            disabled={active || preparing || starting || yue2RunAllActive}
+            onChange={checked => setForm(previous => ({ ...previous, preview: { ...defaultPreview(previous.saveEvery), ...previous.preview, parallel: checked }, ...(checked ? { stopEngine: false } : {}) }))}
+            label={t('trainingStudio.yue2.method.previewParallel', 'In parallel with training')}
+            info={t('trainingStudio.yue2.method.previewParallelInfo', 'Render each checkpoint\'s preview while training continues; needs the engine up (this also turns "Stop the engine during training" off). Off: training pauses at each checkpoint, renders, and resumes, which fits a smaller card but takes longer.')}
+            defaultValue={LADDER_PREVIEW.parallel}
+          />}
+          {form.preview?.enabled && form.stopEngine !== false && <p className="mt-2 text-[11px] text-zinc-500">{t('trainingStudio.yue2.method.previewEngineStopped', 'The engine is stopped during training, so only the final checkpoint gets a preview automatically; render the other rungs from the ladder after the run.')}</p>}
+        </>}
+      >
+        {form.preview?.enabled && <>
           {field(t('trainingStudio.yue2.method.previewSeconds', 'Preview seconds'), 'seconds', 'number', form.preview, value => setForm(previous => {
             const seconds = Math.max(8, Math.min(360, Number(value) || 300));
             return { ...previous, preview: { ...defaultPreview(previous.saveEvery), ...previous.preview, seconds, previewMaxFrames: seconds * 25 } };
-          }), t('trainingStudio.yue2.method.previewSecondsInfo', 'How long the rendered preview sample is, from 8 to 120 seconds. Longer previews show more of the song but take longer to render at every checkpoint.'), t('trainingStudio.yue2.method.previewSecondsMeta', 'default 300'),
+          }), t('trainingStudio.yue2.method.previewSecondsInfo', 'How long the rendered preview sample is, from 8 to 360 seconds. Longer previews show more of the song but take longer to render at every checkpoint.'), t('trainingStudio.yue2.method.previewSecondsMeta', 'default 300'),
             !busy && form.preview.seconds !== LADDER_PREVIEW.seconds
               ? () => setForm(previous => ({ ...previous, preview: { ...defaultPreview(previous.saveEvery), ...previous.preview, seconds: LADDER_PREVIEW.seconds, previewMaxFrames: LADDER_PREVIEW.seconds * 25 } }))
               : undefined)}
           {field(t('trainingStudio.yue2.method.previewSeed', 'Preview seed'), 'seed', 'number', form.preview, value => setForm(previous => ({ ...previous, preview: { ...defaultPreview(previous.saveEvery), ...previous.preview, seed: Number(value) } })),
             t('trainingStudio.yue2.method.previewSeedInfo', 'The random seed used for every preview render, so previews across checkpoints are directly comparable rather than each landing on a different random take.'), t('trainingStudio.yue2.method.previewSeedMeta', 'default 424242'),
-            !fieldLocked('seed') && form.preview.seed !== LADDER_PREVIEW.seed
+            !fieldLocked('seed', form.preview) && form.preview.seed !== LADDER_PREVIEW.seed
               ? () => setForm(previous => ({ ...previous, preview: { ...defaultPreview(previous.saveEvery), ...previous.preview, seed: LADDER_PREVIEW.seed } }))
+              : undefined)}
+          {field(t('trainingStudio.yue2.method.previewTakes', 'Takes per checkpoint'), 'takes', 'number', form.preview, value => setForm(previous => ({ ...previous, preview: { ...defaultPreview(previous.saveEvery), ...previous.preview, takes: Math.max(1, Math.min(4, Math.round(Number(value)) || 1)) } })),
+            t('trainingStudio.yue2.method.previewTakesInfo', 'How many preview tracks each checkpoint renders, 1 to 4. Take 1 uses the preview seed, so it compares like for like across checkpoints; every extra take uses a fresh random seed. Each take adds its render time to every checkpoint.'), t('trainingStudio.yue2.method.previewTakesMeta', 'default 1'),
+            !busy && (form.preview.takes ?? 1) !== LADDER_PREVIEW.takes
+              ? () => setForm(previous => ({ ...previous, preview: { ...defaultPreview(previous.saveEvery), ...previous.preview, takes: LADDER_PREVIEW.takes } }))
+              : undefined)}
+          {field(t('trainingStudio.yue2.method.previewArScale', 'Preview AR scale'), 'arScale', 'number', form.preview, value => setForm(previous => ({ ...previous, preview: { ...defaultPreview(previous.saveEvery), ...previous.preview, arScale: Math.max(0, Number(value) || 0) } })),
+            t('trainingStudio.yue2.method.previewArScaleInfo', 'Music adapter strength for checkpoint previews, including manual renders. Default 0.6. The sound (NAR) adapter stays at 1.0.'), t('trainingStudio.yue2.method.previewArScaleMeta', 'default 0.6'),
+            !busy && form.preview.arScale !== LADDER_PREVIEW.arScale
+              ? () => setForm(previous => ({ ...previous, preview: { ...defaultPreview(previous.saveEvery), ...previous.preview, arScale: LADDER_PREVIEW.arScale } }))
               : undefined)}
           <label className="flex flex-col gap-1 md:col-span-2">
             <ParamLabel label={t('trainingStudio.yue2.method.previewLyrics', 'Preview lyrics')}
@@ -1514,8 +1735,8 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
             />
             <textarea className={`${input} min-h-20 resize-y`} value={form.preview.lyrics ?? ''} disabled={active || preparing || starting || yue2RunAllActive} onChange={event => setForm(previous => ({ ...previous, preview: { ...defaultPreview(previous.saveEvery), ...previous.preview, lyrics: event.target.value } }))} />
           </label>
-        </div>}
-      </details>
+        </>}
+      </TrainingPreviewSettings>
       <p className="text-[11px] text-zinc-500 mt-2">{t('trainingStudio.yue2.method.autoOutput', 'Adapters are saved in your global adapters folder under yue2-joint-adapters/triggerword_date_time.')}</p>
       {error && <div className="mt-3 flex items-start gap-2 text-xs text-red-600 dark:text-red-400"><AlertTriangle size={14} className="mt-0.5 shrink-0" />{error}</div>}
       {job?.error && <div className="mt-2 text-xs text-red-600 dark:text-red-400">{job.error}</div>}
@@ -1542,7 +1763,7 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
           <ParamLabel
             label={t('trainingStudio.workers.runOn', 'Run on')}
             className="text-[11px] font-semibold text-zinc-700 dark:text-zinc-300"
-            info={t('trainingStudio.workers.runOnInfo', 'A training worker trains the batch on its own GPU. Each dataset is captioned here first (Gemini, when captioning is on), its audio and sidecars are sent to the worker (only files it does not already have), and it joins the worker\'s batch. Switch "Train on" at the top to that worker to follow the run, listen to previews and score rungs.')}
+            info={t('trainingStudio.workers.runOnInfo', 'A training worker trains the batch on its own GPU. Each dataset is captioned here first (Gemini, when captioning is on), its audio and sidecars are sent to the worker (only files it does not already have), and it joins the worker\'s batch. Switch "Train on" at the top to that worker to follow the run. The ladder, its previews and scoring stay here: they open on this run once it lands in this machine\'s own index.')}
           />
           <StyledSelect
             accent="amber"
@@ -1554,7 +1775,7 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
           />
         </div>}
         <div className="mt-2 flex items-center gap-3">
-          <button type="button" onClick={() => void runBatch()} disabled={batchStarting || yue2RunAllActive}
+          <button type="button" onClick={() => void runBatch()} disabled={presetLoading || batchStarting || yue2RunAllActive}
             className="px-4 py-2 rounded-lg text-xs font-semibold bg-amber-500 text-black hover:bg-amber-400 disabled:opacity-40 flex items-center gap-2">
             {batchStarting ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
             {t('trainingStudio.yue2.aitkBatch.start', 'Start batch ({{count}})', { count: batchDraft.length })}
@@ -1563,60 +1784,63 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
         </div>
       </div>}
       <div className="mt-4 flex items-center gap-3 flex-wrap">
-        <button type="button" onClick={() => void run()} disabled={!!batchDraft?.length || active || preparing || starting || yue2RunAllActive || (resumeChoice || form.resume?.trim() ? !form.dataset : (!prepare.legacyManifest || !prepare.tokenizer)) || (!resumeChoice && lyricTiming && !cursorReady)}
+        <button type="button" onClick={() => void run()} disabled={presetLoading || !!batchDraft?.length || active || preparing || starting || !!jointPipelineId || yue2RunAllActive}
           className="px-4 py-2 rounded-lg text-xs font-semibold bg-amber-500 text-black hover:bg-amber-400 disabled:opacity-40 flex items-center gap-2">
           {starting ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
-          {active ? (job?.phase === 'preparing' ? t('trainingStudio.yue2.method.preparing', 'Preparing dataset…') : t('trainingStudio.yue2.method.running', 'Joint training is running')) : t('trainingStudio.yue2.method.start', 'Start joint training')}
+          {jointPipelineId && !job ? t('trainingStudio.yue2.method.admitting', 'Starting joint training…') : active ? (job?.phase === 'preparing' ? t('trainingStudio.yue2.method.preparing', 'Preparing dataset…') : t('trainingStudio.yue2.method.running', 'Joint training is running')) : t('trainingStudio.yue2.method.start', 'Start joint training')}
         </button>
-        {active && <button type="button" onClick={() => void stop()} className="text-xs text-red-600 dark:text-red-400 hover:underline">{t('trainingStudio.yue2.method.cancel', 'Stop')}</button>}
-        {job && <span className="text-[11px] text-zinc-600 dark:text-zinc-400">{job.status} · {job.phase || 'waiting'}{!(ladderRunRec && blindRungs) && progress}
-          {!(ladderRunRec && blindRungs) && liveMetric?.step !== undefined && ` · step ${liveMetric.step}${liveMetric.loss !== undefined ? ` · loss ${liveMetric.loss.toFixed(4)}` : ''}`}
+        {active && <button type="button" disabled={cancelMut.isPending || pipelineCancelMut.isPending} onClick={stop} className="text-xs text-red-600 dark:text-red-400 hover:underline">{t('trainingStudio.yue2.method.cancel', 'Stop')}</button>}
+        {job && <span className="text-[11px] text-zinc-600 dark:text-zinc-400">{job.status} · {job.phase || 'waiting'}{progress}
+          {liveMetric?.step !== undefined && ` · step ${liveMetric.step}${liveMetric.loss !== undefined ? ` · ${liveMetric.decoderOnly ? 'decoder loss' : 'loss'} ${liveMetric.loss.toFixed(4)}` : ''}`}
+        </span>}
+        {job && gateReading && <span className="text-[11px] text-zinc-600 dark:text-zinc-400">
+          {t('trainingStudio.yue2.method.gateReading', 'held-out CE {{ce}} · best {{best}} (step {{bestStep}}) · stale {{stale}}/{{patience}}{{armed}}',
+            { ce: gateReading.ce.toFixed(4), best: gateReading.best.toFixed(4), bestStep: gateReading.bestStep, stale: gateReading.stale, patience: gateReading.patience,
+              armed: gateReading.armed ? '' : ' · not armed yet' })}
         </span>}
       </div>
-      {!(ladderRunRec && blindRungs) && stepHistory.length > 1 && (
+      {job?.status === 'running' && isJointJob(job, datasetId) && <LiveIntervals key={job.id} datasetId={datasetId} jobId={job.id} worker={trainingWorker}
+        options={aitkRuns.find(r => r.jobId === job.id)?.options} />}
+      {stepHistory.length > 0 && (
         <div className="mt-3">
-          <TrainingChart
-            epochs={[]}
-            steps={chartSteps}
-            milestones={milestones}
-            target={form.stopMode === 'loss' ? (form.targetLoss ?? 0) : 0}
-            klTarget={form.stopMode === 'kl' ? (form.targetKl ?? 0) : 0}
-            klStopLabel={(form.targetKlMode ?? 'mean') === 'trend' ? 'KL trend (stop reading)' : 'KL 20-step mean (stop reading)'}
-            maxEpochs={form.steps}
-          />
+          <Yue2SplitChart points={stepHistory} milestones={milestones} totalSteps={job?.total ?? 0} vramMb={chartVram}
+            options={aitkRuns.find(r => r.jobId === job?.id)?.options} />
           {frozenAt !== undefined && <div className="mt-1 text-[11px] text-amber-700 dark:text-amber-300">
-            {t('trainingStudio.yue2.method.plannerFrozen', 'Planner frozen at step {{step}} (KL target reached). The decoder is still training, faster: the loss and KL lines end here, the step counter and pace below keep moving.', { step: frozenAt })}
+            {t('trainingStudio.yue2.method.plannerFrozen', "Planner frozen at step {{step}} (KL target reached). The decoder is still training, faster: the planner's CE and KL lines end here, the step counter and pace below keep moving.", { step: frozenAt })}
           </div>}
           <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] tabular-nums text-zinc-500">
-            {frozenAt === undefined && <span>MA5 {stepHistory[stepHistory.length - 1].ma5?.toFixed(4) ?? '—'}</span>}
-            {frozenAt === undefined && <span>20-step stop mean {stepHistory[stepHistory.length - 1].ma20?.toFixed(4) ?? '—'}</span>}
             {jointLossRate(stepHistory) !== null && <span>loss rate {jointLossRate(stepHistory)!.toFixed(5)}/step</span>}
-            <span>{stepHistory[stepHistory.length - 1].step} / {form.steps} steps</span>
-            {stepHistory[stepHistory.length - 1].elapsedMs !== undefined && <span>elapsed {formatDurationMs(stepHistory[stepHistory.length - 1].elapsedMs!)}</span>}
-            {stepHistory[stepHistory.length - 1].stepMs !== undefined && <span>pace {(stepHistory.slice(-20).reduce((sum, point) => sum + (point.stepMs ?? 0), 0) / Math.max(1, stepHistory.slice(-20).filter(point => point.stepMs !== undefined).length) / 1000).toFixed(2)}s/step</span>}
-            {job?.status === 'running' && <span>{jointEta(stepHistory, form)}</span>}
+            {stepHistory.at(-1)?.elapsedMs !== undefined && <span>elapsed {formatDurationMs(stepHistory.at(-1)!.elapsedMs!)}</span>}
+            {job?.status === 'running' && (jointEta(stepHistory, form) !== null ? <span>{jointEta(stepHistory, form)}</span> : jointCapEta(stepHistory, form) && <TrainingEtaLine eta={jointCapEta(stepHistory, form)!} />)}
           </div>
         </div>
       )}
+      {historyUnavailable && <p className="mt-3 text-xs text-zinc-500">
+        {t('trainingStudio.yue2.method.historyUnavailable', 'Training history for this run is no longer available.')}
+      </p>}
       {jobLogs.length > 0 && <details className="mt-2" open={showJobLogs} onToggle={event => setShowJobLogs(event.currentTarget.open)}>
         <summary className="cursor-pointer text-[11px] text-zinc-600 dark:text-zinc-400">{t('trainingStudio.yue2.method.showLogs', 'Show training log (last 100 lines)')}</summary>
         <pre className="mt-2 max-h-40 overflow-auto rounded-lg bg-zinc-950 p-2 text-[10px] leading-4 text-zinc-300 whitespace-pre-wrap">{jobLogs.join('\n')}</pre>
       </details>}
-      {ladderRunRec && <div className="mt-3 rounded-lg border border-sky-500/30 bg-sky-500/5 p-3">
-        <p className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">{t('trainingStudio.yue2.method.ladderTitle', 'Checkpoint ladder')} · {new Date(ladderRunRec.createdAt).toLocaleString()}{ladderRunRec.live ? ` · ${t('trainingStudio.yue2.method.ladderLive', 'training')}` : ''}</p>
-        {aitkRuns.length > 1 && <div className="mt-2 flex flex-col gap-1 max-w-md">
-          <ParamLabel label={t('trainingStudio.yue2.method.ladderRun', 'Run')}
-            className="text-[10px] font-medium text-zinc-500 uppercase tracking-wider"
-            info={t('trainingStudio.yue2.method.ladderRunInfo', 'This dataset has more than one joint run. Pick which run\'s ladder to listen to and score. Each run keeps its own scores.')} />
-          <StyledSelect accent="amber" className="w-full" value={ladderRunRec.jobId} onChange={setPickedLadderRun}
-            options={[...aitkRuns].sort((a, b) => b.createdAt - a.createdAt).map(r => ({ value: r.jobId,
-              label: `${new Date(r.createdAt).toLocaleString()} · ${r.live ? t('trainingStudio.yue2.method.ladderLive', 'training') : r.status} · ${r.checkpoints.filter(c => c.arPath && c.narPath).length} ${t('trainingStudio.yue2.method.ladderRungs', 'rungs')}` }))} />
-        </div>}
-        <p className="mt-1 text-[11px] text-zinc-500">{t('trainingStudio.yue2.method.ladderHint', 'Every saved checkpoint is a rung. Previews render while the run trains: two 300 s draft takes of the dataset\'s first sung track per rung. Take 1 uses the same seed on every rung, so the rungs sing roughly the same song and what changes between them is the training; compare rungs on it. Take 2 uses a new random seed each time, so it is a song no other rung made; it shows how the checkpoint does on a fresh draw, and catches failures the fixed seed happens to miss. A rung with no previews yet says so, and Render adds takes. Score likeness and corruption 1-5, then press Use this rung on your pick: it becomes the dataset\'s adapter and you can clean up the rest. Scores also feed the Review page and "Finish scored" for batches.')}</p>
-        <Yue2LadderReview datasetId={datasetId} datasetName={datasets.find(d => d.id === datasetId)?.name} run={ladderRunRec} previews={jointPreviews}
-          renderOpts={{ seconds: form.preview?.seconds ?? 300, takes: form.preview?.takes ?? 2, draft: (form.preview?.odeSteps ?? 12) > 0 && (form.preview?.odeSteps ?? 12) < 32 }}
-          onChanged={() => setLadderNonce(n => n + 1)} onError={setError} idPrefix="train-rung" />
+      {awaitingMirror && <div className="mt-3 rounded-lg border border-sky-500/30 bg-sky-500/5 p-3">
+        <p className="text-xs text-zinc-700 dark:text-zinc-300">{t('trainingStudio.yue2.method.awaitingMirror', 'Waiting for the first sync from {{worker}}', { worker: trainingWorker })}</p>
       </div>}
-    </div>
+      {ladderRunRec && <TrainingCheckpointLadder>
+        <p className="text-xs font-semibold text-zinc-700 dark:text-zinc-300 flex items-center gap-1.5">{t('trainingStudio.yue2.method.ladderTitle', 'Checkpoint ladder')} · {new Date(ladderRunRec.createdAt).toLocaleString()}{ladderRunRec.live ? ` · ${t('trainingStudio.yue2.method.ladderLive', 'training')}` : ''}
+          {ladderRunRec.origin && <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-violet-500/15 text-violet-700 dark:text-violet-300"
+            title={t('trainingStudio.review.originInfo', 'Trained on this worker and mirrored here; previews and scoring run here.') as string}>{ladderRunRec.origin.worker}</span>}</p>
+        {aitkRuns.length > 1 && <div className="mt-2 flex flex-col gap-1 max-w-md">
+          <TrainingRunPicker label={t('trainingStudio.yue2.method.ladderRun', 'Run')}
+            info={t('trainingStudio.yue2.method.ladderRunInfo', 'This dataset has more than one joint run. Pick which run\'s ladder to listen to and score. Each run keeps its own scores.')}
+            value={ladderRunRec.jobId} onChange={setPickedLadderRun}
+            options={[...aitkRuns].sort((a, b) => b.createdAt - a.createdAt).map(r => ({ value: r.jobId,
+              label: `${new Date(r.createdAt).toLocaleString()} · ${r.live ? t('trainingStudio.yue2.method.ladderLive', 'training') : r.status} · ${r.checkpoints.filter(c => c.arPath && c.narPath).length} ${t('trainingStudio.yue2.method.ladderRungs', 'rungs')}${r.origin ? ` · ${r.origin.worker}` : ''}` }))} />
+        </div>}
+        <p className="mt-1 text-[11px] text-zinc-500">{t('trainingStudio.yue2.method.ladderHint', 'Every saved checkpoint is a rung. Previews render while the run trains: by default one 300 s draft take of the dataset\'s first sung track per rung, on the same seed every rung, so the rungs sing roughly the same song and what changes between them is the training; compare rungs on it. Takes per checkpoint adds more, each on a new random seed: a song no other rung made, which shows how the checkpoint does on a fresh draw and catches failures the fixed seed happens to miss. A rung with no previews yet says so, and Render adds takes. Score likeness and corruption 1-5, then press Use this rung on your pick: it becomes the dataset\'s adapter and you can clean up the rest. Scores also feed the Review page and "Finish scored" for batches.')}</p>
+        <Yue2LadderReview datasetId={datasetId} datasetName={datasets.find(d => d.id === datasetId)?.name} run={ladderRunRec} previews={jointPreviews}
+          renderOpts={{ seconds: form.preview?.seconds ?? 300, takes: form.preview?.takes ?? 1, arScale: form.preview?.arScale ?? LADDER_PREVIEW.arScale, draft: (form.preview?.odeSteps ?? 12) > 0 && (form.preview?.odeSteps ?? 12) < 32 }}
+          onError={setError} idPrefix="train-rung" />
+      </TrainingCheckpointLadder>}
+    </TrainingRunPanel>
   );
 };

@@ -41,10 +41,13 @@ import { spawn } from 'child_process';
 import { pushLog } from '../../routes/logs.js';
 import { buildGpuEnv } from '../gpuDevices.js';
 import { withFfmpegOnPath } from '../../config.js';
-import { restartAceServer, stopAceServer } from '../aceEngineProcess.js';
+import { resumeEngines, suspendEngines } from '../aceEngineProcess.js';
 import { YUE2_LICENSE_NOTICE } from '../backends/yue2/index.js';
+import type { HeartmulaJobKind } from '../../contracts/heartmulaTraining.js';
 import { aceTrainExe } from './aceTrain.js';
 import { getDataset } from './datasetsRepo.js';
+import { buildSamples } from './datasetScan.js';
+import { selectYue2Audio, stageYue2Audio } from './yue2AudioStaging.js';
 import { refreshYue2PresetsForNewRun } from './lyricStudioExport.js';
 import {
   buildYue2PreprocessArgs, buildYue2TrainArgs, missingYue2TrainModels,
@@ -70,6 +73,8 @@ export function numOr(v: string | undefined, d?: number): number | undefined {
 // ── stderr -> events ────────────────────────────────────────────────────────
 
 export interface RelayState {
+  /** The child's exit code, set once it has exited (null = killed). */
+  exitCode?: number | null;
   /** Set when the joint trainer reports the planner frozen (KL stop). */
   frozenAt?: number;
   fatalMessage: string;
@@ -77,6 +82,9 @@ export interface RelayState {
   lastStep: number;
   totalSteps: number;
   lastLoss?: number;
+  /** `lastLoss` came from a decoder-only step (the planner is frozen), so it
+   *  is the decoder's flow loss, not the planner+decoder composite. */
+  lastLossDecoderOnly?: boolean;
   /** The newest snapshot this run exported, absolute. */
   lastCkpt?: string;
   /** The final `<stem>.safetensors`, once the export line has been seen. */
@@ -346,7 +354,7 @@ export type Yue2Kind =
 /** Which kinds keep a machine-readable train-log.jsonl beside their output.
  *  The two trainers do, because yue2Runs/yue2ArRuns read it back to reconstruct
  *  a run; the three cache stages have no run directory to put one in. */
-function wantsJsonl(kind: Yue2Kind): boolean {
+function wantsJsonl(kind: string): boolean {
   return kind === 'yue2-nar-train' || kind === 'yue2-ar-train' || kind === 'yue2-joint-train';
 }
 
@@ -369,7 +377,7 @@ export const YUE2_IDLE_MS = 60 * 60 * 1000;
 
 export async function runYue2AceTrain<S extends RelayState>(
   job: TrainingJob,
-  kind: Yue2Kind,
+  kind: Yue2Kind | HeartmulaJobKind,
   args: string[],
   idleMs: number,
   verifyOutput: () => string | null,
@@ -379,6 +387,8 @@ export async function runYue2AceTrain<S extends RelayState>(
   // false keeps the engine up (generation stays available and shares the GPU),
   // the mirror of the DiT trainer's stopEngine. Default: stop it.
   stopEngine = true,
+  // Exit codes that are not a failure (HeartMuLa: 3 = paused at a checkpoint).
+  okCodes: readonly number[] = [0],
 ): Promise<S> {
   const exe = aceTrainExe();
   if (!exe) {
@@ -397,15 +407,15 @@ export async function runYue2AceTrain<S extends RelayState>(
     emitProgress(job);
     log(job, 'info', 'Stopping the engine to free VRAM…');
     // Not gated on a live child: a crashed engine leaves a respawn scheduled and
-    // stopAceServer is what cancels it.
-    engineExited = await stopAceServer(`Paused for ${kind}`);
+    // suspendEngines is what cancels it.
+    engineExited = await suspendEngines(`Paused for ${kind}`);
   } else {
     log(job, 'info', 'Keeping the engine running: generation stays available and shares the GPU with training.');
   }
 
   try {
     if (!engineExited) {
-      throw new Error('The engine did not shut down — YuE2 training needs its VRAM. '
+      throw new Error(`The engine did not shut down — ${kind.startsWith('heartmula') ? 'HeartMuLa' : 'YuE2'} training needs its VRAM. `
         + 'Restart the app and try again.');
     }
     if (isCancelled(job)) return st;
@@ -476,7 +486,8 @@ export async function runYue2AceTrain<S extends RelayState>(
       throw new Error(`${kind} printed nothing for ${Math.round(idleMs / 60000)} min and was stopped as hung`
         + (stderrTail.length ? `: ${stderrTail.slice(-3).join(' | ')}` : ''));
     }
-    if (code !== 0) {
+    st.exitCode = code;
+    if (code === null || !okCodes.includes(code)) {
       // The child's OWN last lines, not a generic message: these tools report
       // a real sentence ("no yue2-vae-standard-*.gguf under …", "--decode
       // ffmpeg needs --ffmpeg <path>") and throwing it away would leave the
@@ -500,7 +511,7 @@ export async function runYue2AceTrain<S extends RelayState>(
     emitProgress(job);
     log(job, 'info', 'Restarting the engine…');
     pushLog(`[Training] ${kind} job ${job.id}: restarting the engine…`);
-    const back = await restartAceServer();
+    const back = await resumeEngines();
     if (!back) {
       log(job, 'warn', 'Engine did not answer /health within 90 s — restart the app if generation fails');
     }
@@ -525,21 +536,19 @@ export async function runYue2PreprocessJob(job: TrainingJob): Promise<void> {
     return;
   }
 
-  const args = buildYue2PreprocessArgs(opts);
-
   const st: RelayState = { fatalMessage: '', doneSeen: false, lastStep: 0, totalSteps: 0 };
   try {
+    const ds = getDataset(job.datasetId);
+    if (!ds) throw new Error('Dataset not found');
+    const samples = await buildSamples(ds);
+    if (isCancelled(job)) return;
+    const selected = selectYue2Audio(samples);
+    const audioDir = stageYue2Audio(samples, opts.outDir);
+    const args = buildYue2PreprocessArgs({ ...opts, audioDir });
+    log(job, 'info', `Staged ${selected.files.length} of ${samples.length} dataset rows for YuE2 preprocessing.`);
     log(job, 'info',
       `Encoding to YuE2 latents at ${opts.clipSeconds} s clips (caption mode: ${opts.captionMode}). `
       + `Peak VRAM about ${(YUE2_VRAM_MODEL.encodeComputeMb / 1024).toFixed(1)} GB.`);
-    // The one thing the engine cannot tell the user, because it never sees the
-    // dataset: --audio is scanned FLAT and the dataset's exclusions and its
-    // recursive flag do not reach it (11 §4.2). Said once, plainly, rather
-    // than left to be discovered as a clip count that does not add up.
-    log(job, 'warn',
-      'yue2-preprocess scans the source folder directly: subfolders are not searched, and rows you '
-      + 'excluded in the dataset grid ARE encoded. Compare the source count below with the dataset\'s.');
-
     await runYue2AceTrain(job, 'yue2-preprocess', args, YUE2_IDLE_MS, () => {
       if (!fs.existsSync(opts.manifestPath)) return 'yue2-preprocess finished but wrote no manifest';
       const s = readYue2PreprocessSummary(opts.manifestPath);

@@ -1,29 +1,46 @@
 /**
  * mm3CaptionSource.ts — where a MiniMax-Music3 render's caption comes from.
  *
- * Rendering a NEW song's lyrics under one of the artist's OWN training tracks'
- * Structured Captions — word for word, not a fresh caption in the same style —
- * is the most reliable way to get a song that sounds like the band and, in
- * particular, the most reliable way to get a natural ending. So the MM3 caption
- * used for a written song is a CHOICE, not simply the caption the LLM wrote for
- * it:
+ * The MM3 caption used for a written song is a CHOICE:
  *
- *   auto    (default) the source track whose tempo is nearest this song's,
- *           among the album's tracks that have an MM3 caption. Ties go to the
- *           first in album order.
+ *   custom  (default) the generation's own `caption_mm3`, the one the LLM wrote
+ *           with the lyrics. A song with none falls through to auto.
+ *   auto    the source track whose tempo is nearest this song's, among the
+ *           album's tracks that have an MM3 caption. Ties go to the first in
+ *           album order.
  *   track   a specific source track the user picked, by title.
- *   custom  the generation's own `caption_mm3`, exactly as before this existed.
+ *
+ * Rendering new lyrics under one of the artist's own training captions, word
+ * for word, is a strong style prompt and tends to end naturally, which is why
+ * the dataset options exist. They are the opt-in: the song's own caption was
+ * written for these lyrics, so it is what renders unless the user picks
+ * otherwise.
  *
  * The choice lives in localStorage — there is no column for it — keyed by
- * generation id. The album's captioned tracks are cached alongside, keyed by
+ * generation id. The album's captioned tracks are cached in memory, keyed by
  * lyrics-set id, so the two non-React render paths (the Lyric Studio audio
- * queue and Send-to-Create) can resolve a caption without an API call.
+ * queue and Send-to-Create) can resolve a caption synchronously.
  *
  * Nothing here touches ACE-Step: every entry point is gated on the MM3 backend
  * being the active one.
  */
 
 export type Mm3CaptionMode = 'auto' | 'track' | 'custom';
+
+/** Replace source facts while preserving the target's genre and arrangement. */
+export function withSourceAttributes(caption: string, bpm?: number, key?: string, scale?: string): string {
+  const line = caption.match(/^Basic Attributes:[^\r\n]*/m)?.[0];
+  const genre = line?.replace(/^Basic Attributes:\s*/, '')
+    .replace(/\bbpm is [^.]+\.\s*/i, '')
+    .replace(/\bkey is [^,]+, and scale is [^.]+\.\s*/i, '').trim() || '';
+  const root = key?.trim().split(/\s+/)[0];
+  const mode = scale || key?.trim().split(/\s+/).slice(1).join(' ');
+  const replacement = `Basic Attributes: ${[bpm && bpm > 0 ? `bpm is ${Math.round(bpm)}.` : '',
+    root && mode ? `key is ${root}, and scale is ${mode.toLowerCase()}.` : '', genre].filter(Boolean).join(' ')}`;
+  if (line) return caption.replace(line, replacement);
+  if (/^Global Metadata\s*$/m.test(caption)) return caption.replace(/^Global Metadata[^\S\r\n]*(?=\r?$)/m, `Global Metadata\n${replacement}`);
+  return `Global Metadata\n${replacement}\n${caption}`;
+}
 
 /** One album source track that carries an MM3 Structured Caption. */
 export interface Mm3SourceTrack {
@@ -32,7 +49,7 @@ export interface Mm3SourceTrack {
   caption: string;
 }
 
-/** The per-generation choice. Absent from storage means `{ mode: 'auto' }`. */
+/** The per-generation choice. Absent from storage means `{ mode: 'custom' }`. */
 export interface Mm3CaptionSelection {
   mode: Mm3CaptionMode;
   /** Only meaningful for mode 'track'. */
@@ -74,10 +91,21 @@ function _write(key: string, value: unknown): void {
   }
 }
 
+// The album's captioned tracks are a copy of server data, so they live in
+// memory: every render path calls ensureMm3SourceTracks first, which refetches
+// on a miss. They used to sit in localStorage, one entry per album ever opened,
+// and filled the quota. Clear what earlier builds left there.
+const sourceTracks = new Map<number, Mm3SourceTrack[]>();
+try {
+  for (const key of Object.keys(localStorage)) {
+    if (key.startsWith(MM3_SOURCE_TRACKS_PREFIX)) localStorage.removeItem(key);
+  }
+} catch { /* storage unavailable */ }
+
 export function readMm3CaptionSelection(generationId: number): Mm3CaptionSelection {
   const stored = _read<Mm3CaptionSelection>(MM3_CAPTION_SOURCE_PREFIX + generationId);
   if (!stored || (stored.mode !== 'auto' && stored.mode !== 'track' && stored.mode !== 'custom')) {
-    return { mode: 'auto' };
+    return { mode: 'custom' };
   }
   return stored;
 }
@@ -88,7 +116,7 @@ export function writeMm3CaptionSelection(generationId: number, sel: Mm3CaptionSe
 
 export function readMm3SourceTracks(lyricsSetId: number | undefined): Mm3SourceTrack[] {
   if (!lyricsSetId) return [];
-  return _read<Mm3SourceTrack[]>(MM3_SOURCE_TRACKS_PREFIX + lyricsSetId) ?? [];
+  return sourceTracks.get(lyricsSetId) ?? [];
 }
 
 /** The render paths are plain modules that may run before the album's detail
@@ -115,7 +143,7 @@ export async function ensureMm3SourceTracks(lyricsSetId: number | undefined): Pr
 /** Cache the album's captioned tracks so the render paths can resolve without
  *  an API call. Called whenever an album's detail data is loaded. */
 export function cacheMm3SourceTracks(lyricsSetId: number, tracks: Mm3SourceTrack[]): void {
-  _write(MM3_SOURCE_TRACKS_PREFIX + lyricsSetId, tracks);
+  sourceTracks.set(lyricsSetId, tracks);
 }
 
 /** Keep only the source songs that actually carry an MM3 caption, in album
@@ -212,6 +240,6 @@ export function resolveMm3CaptionForGeneration(
   gen: { id?: number; bpm?: number; caption_mm3?: string | null },
   lyricsSetId: number | undefined,
 ): Mm3ResolvedCaption {
-  const sel = gen.id ? readMm3CaptionSelection(gen.id) : { mode: 'auto' as const };
+  const sel = gen.id ? readMm3CaptionSelection(gen.id) : { mode: 'custom' as const };
   return resolveMm3Caption(gen, readMm3SourceTracks(lyricsSetId), sel);
 }

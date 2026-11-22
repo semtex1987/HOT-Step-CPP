@@ -13,8 +13,9 @@
 // v1 files (the old export, shaped like getGlobalParams() output) are still
 // accepted via a small reverse-mapping in applyProfileData().
 
-import { useGlobalParamsStore, scopedKey, normalizeModelSelection } from '../stores/globalParamsStore';
+import { useGlobalParamsStore, scopedKey, normalizeModelSelection, normalizeMm3RefinerSettings } from '../stores/globalParamsStore';
 import { writePersistedState } from '../hooks/usePersistedState';
+import { mergeProfileField } from './profileMerge';
 
 // ── Content fields (CreatePanel state, persisted via usePersistedState) ──
 // profile key → localStorage key
@@ -39,13 +40,21 @@ const CONTENT_KEYS: Record<string, string> = {
 // localStorage key is `hs-<field>` unless overridden in FIELD_KEY_OVERRIDES.
 // This grouping is the single source of truth for collect/apply AND the
 // profile inspector, so a field added here shows up in every path at once.
-export const PARAM_GROUPS: { title: string; fields: string[] }[] = [
+// `ace`: the group is ACE-Step's own (its DiT, adapters and LM), so a profile
+// saved on another engine leaves it out.
+export const PARAM_GROUPS: { title: string; fields: string[]; ace?: true }[] = [
   {
     title: 'Models',
+    ace: true,
     fields: ['ditModel', 'lmModel', 'vaeModel', 'embeddingModel'],
   },
   {
+    title: 'Seed & Batch',
+    fields: ['seed', 'randomSeed', 'batchSize'],
+  },
+  {
     title: 'Adapters',
+    ace: true,
     fields: [
       'adapter', 'adapterScale', 'adapterStack', 'adapterStackMode', 'adapterStackBudget',
       'adapterSectionAlignAt', 'adapterSectionIsolation', 'adapterMode', 'adapterRuntimeQuant',
@@ -54,10 +63,10 @@ export const PARAM_GROUPS: { title: string; fields: string[] }[] = [
   },
   {
     title: 'DiT Sampling',
+    ace: true,
     fields: [
-      'inferenceSteps', 'guidanceScale', 'cfgCutoffRatio', 'lmCfgCutoffRatio', 'cacheRatio',
-      'shift', 'inferMethod', 'scheduler', 'guidanceMode', 'seed', 'randomSeed',
-      'batchSize', 'storkSubsteps', 'beatStability', 'frequencyDamping', 'temporalSmoothing',
+      'inferenceSteps', 'guidanceScale', 'cfgIntervalStart', 'cfgIntervalEnd', 'retakeSeed', 'retakeVariance', 'cfgCutoffRatio', 'lmCfgCutoffRatio', 'cacheRatio',
+      'shift', 'inferMethod', 'scheduler', 'guidanceMode', 'storkSubsteps', 'beatStability', 'frequencyDamping', 'temporalSmoothing',
       'apgMomentum', 'apgNormThreshold', 'dcwEnabled', 'dcwMode', 'dcwLowScaler', 'dcwHighScaler',
       'latentShift', 'latentRescale', 'customTimesteps',
       'denoiseStrength', 'denoiseSmoothing', 'denoiseMix',
@@ -66,10 +75,20 @@ export const PARAM_GROUPS: { title: string; fields: string[] }[] = [
     ],
   },
   {
+    // Backend-declared knobs (capabilities().extensions), e.g. the YuE2 NAR
+    // solver/scheduler, CADS and plan-strength sliders. Per backend, like
+    // pluginParams. Merged on apply (see applyProfileData), so a profile
+    // saved before this group existed leaves the live knobs untouched.
+    title: 'Backend Knobs',
+    fields: ['backendParams'],
+  },
+  {
     title: 'LM / Thinking',
+    ace: true,
     fields: [
       'lmSeed', 'lmSeedFollowsDit', 'skipLm', 'skipLrc', 'useCotCaption',
-      'lmTemperature', 'lmCfgScale', 'lmTopK', 'lmTopP', 'lmNegativePrompt', 'lmCodesStrength',
+      'lmTemperature', 'lmCfgScale', 'lmTopK', 'lmTopP', 'lmMinP', 'lmCfgMinP', 'lmCfgLogprob', 'lmCfgRescale',
+      'lmNegativePrompt', 'lmCodesStrength',
       'lmCodesMode', 'lmCodesSteps',
     ],
   },
@@ -78,10 +97,11 @@ export const PARAM_GROUPS: { title: string; fields: string[] }[] = [
     fields: [
       'postProcessingEnabled', 'spectralLifterEnabled', 'slDenoiseStrength', 'slNoiseFloor',
       'slHfMix', 'slTransientBoost', 'slShimmerReduction',
-      'masteringEnabled', 'masteringReference', 'timbreReference', 'timbreAudioPath',
+      'masteringEnabled', 'masteringReference', 'timbreReference', 'timbreAudioPath', 'timbreReferenceStrength',
       'vocalNaturalizerEnabled', 'gainOffsetDb', 'naturalizeAmount', 'natVibratoRate',
       'natVibratoDepth', 'natFormantStrength', 'natMetallicReduction', 'natQuantizationMask',
       'natTransitionSmooth', 'ppVaeReencode', 'ppVaeBlend',
+      'mm3RefinerEnabled', 'mm3RefinerSteps', 'mm3RefinerWindowSeconds', 'mm3RefinerOverlapSeconds', 'mm3RefinerMix',
       'stableStepOn', 'stableStepStrength', 'stableStepBackend',
       'stableStepAdapters', 'stableStepPreserveDynamics', 'stableStepVocalPpVae',
       'stableStepVocalTrimDb',
@@ -140,7 +160,7 @@ function readLS<T>(key: string, fallback: T): T {
  * untouched when it's absent from the data, so an old profile (which always
  * has these keys) still applies exactly as before.
  */
-export function collectProfileData(includeContent = true): ProfileData {
+export function collectProfileData(includeContent = true, ace = true): ProfileData {
   const s = useGlobalParamsStore.getState();
   const out: ProfileData = { _format: 'hot-step-preset', _version: 2 };
   if (includeContent) {
@@ -148,8 +168,11 @@ export function collectProfileData(includeContent = true): ProfileData {
       out[field] = readLS(lsKey, undefined);
     }
   }
-  for (const field of PROFILE_FIELDS) {
-    out[field] = s[field];
+  // Another engine's profile carries no ACE-Step groups, so applying it
+  // leaves ACE's DiT, adapters and LM exactly as they are.
+  for (const g of PARAM_GROUPS) {
+    if (g.ace && !ace) continue;
+    for (const field of g.fields) out[field] = s[field];
   }
   return out;
 }
@@ -197,13 +220,15 @@ export function applyProfileData(raw: ProfileData): void {
   }
 
   const partial: Record<string, unknown> = {};
+  const live = useGlobalParamsStore.getState() as unknown as Record<string, unknown>;
   for (const field of PROFILE_FIELDS) {
     if (p[field] !== undefined) {
-      const value = field === 'vaeModel'
+      let value: unknown = field === 'vaeModel'
         ? normalizeModelSelection('vaeModel', p[field])
         : field === 'stableStepBackend'
           ? normalizeModelSelection('stableStepBackend', p[field])
           : p[field];
+      value = mergeProfileField(field, value, live[field], p._mergeMaps === true);
       partial[field] = value;
       try { localStorage.setItem(fieldStorageKey(field), JSON.stringify(value)); } catch { /* full */ }
     }
@@ -213,6 +238,13 @@ export function applyProfileData(raw: ProfileData): void {
   if (p.lmCodesStrength !== undefined && p.lmCodesMode === undefined) {
     partial.lmCodesMode = 'ratio';
     try { localStorage.setItem('hs-lmCodesMode', JSON.stringify('ratio')); } catch { /* full */ }
+  }
+  if (Object.keys(partial).some(key => key.startsWith('mm3Refiner'))) {
+    const refiner = normalizeMm3RefinerSettings({ ...live, ...partial });
+    Object.assign(partial, refiner);
+    for (const [key, value] of Object.entries(refiner)) {
+      try { localStorage.setItem(fieldStorageKey(key), JSON.stringify(value)); } catch { /* full */ }
+    }
   }
   useGlobalParamsStore.setState(partial);
 }

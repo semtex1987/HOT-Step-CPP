@@ -65,6 +65,10 @@ export interface GlobalParams {
   // Generation
   inferenceSteps: number; setInferenceSteps: (v: number) => void;
   guidanceScale: number; setGuidanceScale: (v: number) => void;
+  cfgIntervalStart: number; setCfgIntervalStart: (v: number) => void;
+  cfgIntervalEnd: number; setCfgIntervalEnd: (v: number) => void;
+  retakeSeed: number; setRetakeSeed: (v: number) => void;
+  retakeVariance: number; setRetakeVariance: (v: number) => void;
   cfgCutoffRatio: number; setCfgCutoffRatio: (v: number) => void;
   lmCfgCutoffRatio: number; setLmCfgCutoffRatio: (v: number) => void;
   cacheRatio: number; setCacheRatio: (v: number) => void;
@@ -73,7 +77,7 @@ export interface GlobalParams {
   inferMethod: string; setInferMethod: (v: string) => void;
   scheduler: string; setScheduler: (v: string) => void;
   guidanceMode: string; setGuidanceMode: (v: string) => void;
-  seed: number; setSeed: (v: number) => void;
+  seed: number | string; setSeed: (v: number | string) => void;
   randomSeed: boolean; setRandomSeed: (v: boolean) => void;
   // LM Seed — independent from seed/randomSeed above; drives LM-phase
   // sampling. When lmSeedFollowsDit is true, it's tied to `seed` instead.
@@ -119,6 +123,10 @@ export interface GlobalParams {
   lmTopP: number; setLmTopP: (v: number) => void;
   // Anti-loop repetition penalty on code sampling (local HOT-Step feature)
   lmRepPenalty: number; setLmRepPenalty: (v: number) => void;
+  lmMinP: number; setLmMinP: (v: number) => void;
+  lmCfgMinP: number; setLmCfgMinP: (v: number) => void;
+  lmCfgLogprob: boolean; setLmCfgLogprob: (v: boolean) => void;
+  lmCfgRescale: number; setLmCfgRescale: (v: number) => void;
   lmRepWindow: number; setLmRepWindow: (v: number) => void;
   lmRepMode: LmRepMode; setLmRepMode: (v: LmRepMode) => void;
   lmDryBase: number; setLmDryBase: (v: number) => void;
@@ -139,6 +147,7 @@ export interface GlobalParams {
   masteringReference: string; setMasteringReference: (v: string) => void;
   timbreReference: boolean; setTimbreReference: (v: boolean) => void;
   timbreAudioPath: string; setTimbreAudioPath: (v: string) => void;
+  timbreReferenceStrength: number; setTimbreReferenceStrength: (v: number) => void;
   // Naturalizer
   vocalNaturalizerEnabled: boolean; setVocalNaturalizerEnabled: (v: boolean) => void;
   // Pre-VST gain offset
@@ -154,6 +163,11 @@ export interface GlobalParams {
   ppVaeReencode: boolean; setPpVaeReencode: (v: boolean) => void;
   ppVaeBlend: number; setPpVaeBlend: (v: number) => void;
   // StableStep (SA3 refine)
+  mm3RefinerEnabled: boolean; setMm3RefinerEnabled: (v: boolean) => void;
+  mm3RefinerSteps: number; setMm3RefinerSteps: (v: number) => void;
+  mm3RefinerWindowSeconds: number; setMm3RefinerWindowSeconds: (v: number) => void;
+  mm3RefinerOverlapSeconds: number; setMm3RefinerOverlapSeconds: (v: number) => void;
+  mm3RefinerMix: number; setMm3RefinerMix: (v: number) => void;
   stableStepOn: boolean; setStableStepOn: (v: boolean) => void;
   stableStepStrength: number; setStableStepStrength: (v: number) => void;
   stableStepBackend: 'auto' | 'gguf'; setStableStepBackend: (v: 'auto' | 'gguf') => void;

@@ -1,18 +1,24 @@
 // YuE2 checkpoint preview catalogue and request validation (plan 27).
 // Rendering is intentionally injected by the joint runner: this module only
 // owns bounded, durable metadata and safe file resolution.
+import { removeSync } from '../fsRemove.js';
 import fs from 'fs';
 import path from 'path';
 import { randomInt, randomUUID } from 'crypto';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 
 import type { Yue2JointPreviewOptions } from './types.js';
 import { aceClient } from '../aceClient.js';
+import { runOnGpuLane } from '../generation/gpuLane.js';
+import { getFFmpegPath } from '../../config.js';
 import { yue2PersistedSelection, type Yue2PersistedSelection } from '../backends/yue2/index.js';
-import { yue2SelectModel, yue2Synth, yue2Warm, yue2Unload, yue2FinalDetail, splitMultipartMixed, type Yue2Selection } from '../backends/yue2/client.js';
+import { yue2LmOverrides } from '../backends/yue2/generate.js';
+import { yue2SelectModel, yue2Synth, yue2Warm, yue2Unload, yue2FinalDetail, splitMultipartMixed, isYue2VaeVariant, type Yue2Selection } from '../backends/yue2/client.js';
 import { classifyYue2Score, yue2PlanUsable, yue2PickPlan, yue2StyleNormsForRun, type Yue2ScoreLegibility } from '../backends/yue2/scoreHealth.js';
 
 export const YUE2_JOINT_PREVIEW_DEFAULTS: Yue2JointPreviewOptions = {
-  enabled: false, everySteps: 0, seconds: 90, seed: 424242,
+  enabled: false, everySteps: 0, seconds: 90, seed: 424242, arScale: 0.6,
   previewMaxFrames: 2250, baseline: false, control: false,
 };
 
@@ -65,6 +71,25 @@ export class Yue2PreviewCleanupError extends Error { readonly code = 'PREVIEW_CL
 const MAX_RECORDS = 256;
 const MAX_JSON_BYTES = 4 * 1024 * 1024;
 
+/** Keys the preview sampler snapshot may carry (the Create panel's YuE2 LM tab). */
+const SAMPLER_KEY = /^yue2(Plan|Sem|End)[A-Za-z]+$|^yue2CfgScale$/;
+
+export function parseYue2PreviewSampler(raw: unknown): Record<string, number | string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, number | string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (SAMPLER_KEY.test(k) && ((typeof v === 'number' && Number.isFinite(v)) || (typeof v === 'string' && v.length <= 32))) out[k] = v;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** The wire fields a preview request gets from the sampler snapshot. */
+function previewSamplerFields(sampler: Record<string, number | string> | undefined): Record<string, number> {
+  if (!sampler) return {};
+  const cfg = Number(String(sampler.yue2CfgScale ?? '').trim() || NaN);
+  return { ...yue2LmOverrides(sampler), ...(Number.isFinite(cfg) && cfg > 0 ? { cfg_scale: cfg } : {}) };
+}
+
 export function parseYue2JointPreviewOptions(raw: unknown, everySteps: number): Yue2JointPreviewOptions {
   const b = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
   const integer = (key: string, fallback: number, lo: number, hi: number): number => {
@@ -81,6 +106,7 @@ export function parseYue2JointPreviewOptions(raw: unknown, everySteps: number): 
   };
   return {
     enabled,
+    arScale: typeof b.arScale === 'number' && Number.isFinite(b.arScale) && b.arScale >= 0 ? b.arScale : YUE2_JOINT_PREVIEW_DEFAULTS.arScale,
     everySteps: integer('everySteps', everySteps, 0, 100000),
     seconds: integer('seconds', 90, 8, 360),
     ...(integer('takes', 1, 1, 4) > 1 ? { takes: integer('takes', 1, 1, 4) } : {}),
@@ -95,6 +121,7 @@ export function parseYue2JointPreviewOptions(raw: unknown, everySteps: number): 
     ...(text('lyrics') ? { lyrics: text('lyrics') } : {}),
     ...(b.lyricsSource === 'dataset' ? { lyricsSource: 'dataset' as const } : {}),
     ...(text('previewSongId') ? { previewSongId: text('previewSongId') } : {}),
+    ...(parseYue2PreviewSampler(b.sampler) ? { sampler: parseYue2PreviewSampler(b.sampler) } : {}),
   };
 }
 
@@ -137,7 +164,8 @@ export function pruneYue2JointPreviews(output: string, keepStep: number): number
   let gone = 0;
   for (const r of all) {
     if (r.step === keepStep || !r.file) continue;
-    fs.rmSync(path.join(output, 'previews', r.file), { force: true });
+    removeSync(path.join(output, 'previews', r.file), { force: true });
+    removeSync(path.join(output, 'previews', r.file.replace(/\.wav$/i, '.mp3')), { force: true });
     delete r.file;
     r.updatedAt = Date.now();
     gone++;
@@ -147,6 +175,30 @@ export function pruneYue2JointPreviews(output: string, keepStep: number): number
 }
 export function listYue2JointPreviews(output: string): Yue2JointPreviewRecord[] {
   return read(output).sort((a, b) => b.step - a.step || b.updatedAt - a.updatedAt);
+}
+const execFileAsync = promisify(execFile);
+const mp3Encodes = new Map<string, Promise<string | null>>();
+/** A preview as a 192 kbps MP3 beside its WAV, for the ladder player. A 300 s
+ *  16-bit PCM stereo 48 kHz WAV is ~58 MB and holds one of Chrome's six connections per host for
+ *  as long as it streams, which queued every other request on the page. Encoded
+ *  on first request and kept; null without ffmpeg or on failure, so the caller
+ *  serves the WAV. Scoring, cleanup and downloads keep using the WAV. */
+export function yue2JointPreviewMp3(wav: string): Promise<string | null> {
+  const mp3 = wav.replace(/\.wav$/i, '.mp3');
+  try { if (fs.statSync(mp3).mtimeMs >= fs.statSync(wav).mtimeMs) return Promise.resolve(mp3); } catch { /* not encoded yet */ }
+  let pending = mp3Encodes.get(mp3);
+  if (!pending) {
+    const ffmpeg = getFFmpegPath();
+    const tmp = `${mp3}.${process.pid}.tmp`;
+    pending = (ffmpeg
+      ? execFileAsync(ffmpeg, ['-y', '-loglevel', 'error', '-i', wav, '-c:a', 'libmp3lame', '-b:a', '192k', '-f', 'mp3', tmp], { timeout: 120_000 })
+        .then(() => { fs.renameSync(tmp, mp3); return mp3; })
+        .catch(() => { removeSync(tmp, { force: true }); return null; })
+      : Promise.resolve(null))
+      .finally(() => mp3Encodes.delete(mp3));
+    mp3Encodes.set(mp3, pending);
+  }
+  return pending;
 }
 export function resolveYue2JointPreview(output: string, file: string): string | null {
   if (!/^[A-Za-z0-9._-]+\.wav$/i.test(file)) return null;
@@ -172,7 +224,12 @@ function writeSharedSheet(output: string, sheet: SharedSheet): SharedSheet {
   return sheet;
 }
 
-export async function renderYue2JointPreview(input: {
+/** Selection, rendering and unload/restore share one lease with user generation. */
+export function renderYue2JointPreview(input: Parameters<typeof renderYue2JointPreviewOnLane>[0]): Promise<Yue2JointPreviewRecord> {
+  return runOnGpuLane(() => renderYue2JointPreviewOnLane(input), { label: 'YuE2 joint preview', family: 'yue2' });
+}
+
+async function renderYue2JointPreviewOnLane(input: {
   output: string; step: number; options: Yue2JointPreviewOptions;
   arAdapter: string; narAdapter: string; dataset?: string; signal?: AbortSignal;
   deps?: { select: typeof yue2SelectModel; warm: typeof yue2Warm; synth: typeof yue2Synth;
@@ -189,6 +246,8 @@ export async function renderYue2JointPreview(input: {
     poll: aceClient.pollJob.bind(aceClient), result: aceClient.getJobResult.bind(aceClient), cancel: aceClient.cancelJob.bind(aceClient), unload: yue2Unload };
   let activeJob: string | undefined;
   let activeTerminal = true;
+  // The user's planner/composer sampler settings, on every request below.
+  const sampler = previewSamplerFields(input.options.sampler);
   // Plans are judged against the dataset's own sheets: checks they fail are the style.
   const norms = yue2StyleNormsForRun(input.output, input.dataset);
   let caption = input.options.caption || '';
@@ -234,8 +293,8 @@ export async function renderYue2JointPreview(input: {
       if (input.signal?.aborted) throw new Error('preview cancelled');
       const unity = { global: 1, attn: 1, mlp: 1, early: 1, mid: 1, late: 1 };
       const selected: Yue2Selection = { lm: base.lm, lm_adapter: kind === 'baseline' ? [] : [
-        { path: input.arAdapter, scales: unity }, { path: input.narAdapter, scales: unity },
-      ], vae_variant: base.vae_variant === 'legacy' ? 'legacy' : 'standard' };
+        { path: input.arAdapter, scales: { ...unity, global: input.options.arScale ?? YUE2_JOINT_PREVIEW_DEFAULTS.arScale! } }, { path: input.narAdapter, scales: unity },
+      ], vae_variant: isYue2VaeVariant(base.vae_variant) ? base.vae_variant : 'standard' };
       await api.select(selected);
       await api.warm({ vae_variant: selected.vae_variant });
       const records: Yue2JointPreviewRecord[] = seeds.map(seed => ({ id: randomUUID(), step: input.step, kind, status: 'rendering',
@@ -254,7 +313,7 @@ export async function renderYue2JointPreview(input: {
           // Fixed re-plan seeds: every rung draws the same sequence, so rungs
           // differ by their weights, not by luck.
           const planSeed = seeds[0] + 7919 * (a - 1);
-          const planSub = await api.synth({ style: caption, lyrics, cot: 'full', seed: planSeed, plan_only: true });
+          const planSub = await api.synth({ style: caption, lyrics, cot: 'full', seed: planSeed, plan_only: true, ...sampler });
           activeJob = planSub.job_id; activeTerminal = false;
           const planDeadline = Date.now() + 10 * 60_000;
           for (;;) {
@@ -298,15 +357,16 @@ export async function renderYue2JointPreview(input: {
         for (const r of records) recordYue2JointPreview(input.output, r);
       }
       const requested = shared && supplied ? [supplied.seed, records[1].seed] : [supplied ? supplied.seed : seeds[0]];
-      const draft = { ...(input.options.odeSteps ? { ode_steps: input.options.odeSteps } : {}),
+      // vae_variant on the request itself: the engine decodes a request without
+      // one on Standard, whatever select/warm made resident.
+      const draft = { vae_variant: selected.vae_variant, ...(input.options.odeSteps ? { ode_steps: input.options.odeSteps } : {}),
         ...(input.options.narCacheRatio !== undefined ? { nar_cache_ratio: input.options.narCacheRatio } : {}) };
       const sub = shared && supplied
-        ? await api.synth({ cot: 'full', semantic_retries: PREVIEW_REPLAN_ATTEMPTS, ...draft,
+        ? await api.synth({ cot: 'full', semantic_retries: PREVIEW_REPLAN_ATTEMPTS, ...draft, ...sampler,
             songs: records.map((_, i) => ({ style: caption, lyrics, abc: takeAbc[i]!, seed: requested[i] })) } as Parameters<typeof api.synth>[0])
-        : await api.synth({ style: kind === 'control' ? 'downtempo electronic, calm and spacious' : caption, lyrics: kind === 'control' ? '' : lyrics, cot: 'full', seed: requested[0],
+        : await api.synth({ style: kind === 'control' ? 'downtempo electronic, calm and spacious' : caption, lyrics: kind === 'control' ? '' : lyrics, cot: 'full', seed: requested[0], ...sampler,
         ...(supplied ? { abc: supplied.abc, semantic_retries: PREVIEW_REPLAN_ATTEMPTS } : { preview_max_frames: input.options.previewMaxFrames }),
-        ...(input.options.odeSteps ? { ode_steps: input.options.odeSteps } : {}),
-        ...(input.options.narCacheRatio !== undefined ? { nar_cache_ratio: input.options.narCacheRatio } : {}) });
+        ...draft });
       activeJob = sub.job_id;
       activeTerminal = false;
       const renderDeadline = Date.now() + 30 * 60_000;
@@ -388,7 +448,7 @@ export async function renderYue2JointPreview(input: {
     if (last && last.status === 'rendering') { last.status = 'failed'; last.error = err?.message || String(err); last.updatedAt = Date.now(); recordYue2JointPreview(input.output, last); }
     throw err;
   } finally {
-    const restore: Yue2Selection = { lm: base.lm, vae_variant: base.vae_variant === 'legacy' ? 'legacy' : 'standard', lm_adapter: [] };
+    const restore: Yue2Selection = { lm: base.lm, vae_variant: isYue2VaeVariant(base.vae_variant) ? base.vae_variant : 'standard', lm_adapter: [] };
     let cleanupError: unknown;
     if (activeJob && !activeTerminal) {
       try { await api.cancel(activeJob); } catch { /* bounded polling below */ }

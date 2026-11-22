@@ -8,18 +8,20 @@
 // backend changes required.
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import { X, Sparkles, Dice5, Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { useAuth } from '../../context/AuthContext';
 import {
   runLlmInspire,
-  fetchInspireProviders,
   generateRandomSubject,
   type InspireProvider,
 } from '../../services/inspireApi';
 import { VOCAL_LANGUAGES } from '../../constants/languages';
+// The studios area's provider list: Insta-Gen reads the same cache entry.
+import { inspireProvidersOptions } from '../../queries/studios/resources';
 import { StyledSelect } from '../shared/StyledSelect';
 import { ParamLabel } from '../shared/ParamLabel';
+import { QueryError } from '../shared/QueryError';
 
 // ── Result type for the parent callback ──────────────────────────────────
 export interface AiGenerateResult {
@@ -55,11 +57,12 @@ function savePersisted(key: string, value: string) {
 // ── Component ────────────────────────────────────────────────────────────
 export const AiGenerateModal: React.FC<AiGenerateModalProps> = ({ isOpen, onClose, onResult }) => {
   const { } = useTranslation();
-  const { token } = useAuth();
 
   // ── Provider state ──
-  const [providers, setProviders] = useState<InspireProvider[]>([]);
-  const [providersLoading, setProvidersLoading] = useState(true);
+  const providersQuery = useQuery({ ...inspireProvidersOptions(), enabled: isOpen });
+  const providers = useMemo<InspireProvider[]>(
+    () => (providersQuery.data ?? []).filter(p => p.available), [providersQuery.data]);
+  const providersLoading = providersQuery.isPending;
   const [selectedProvider, setSelectedProvider] = useState(() => loadPersisted(STORAGE_KEY_PROVIDER));
   const [selectedModel, setSelectedModel] = useState(() => loadPersisted(STORAGE_KEY_MODEL));
 
@@ -69,31 +72,17 @@ export const AiGenerateModal: React.FC<AiGenerateModalProps> = ({ isOpen, onClos
   const [language, setLanguage] = useState('en');
 
   // ── Submission state ──
-  const [loading, setLoading] = useState(false);
   const [loadingStage, setLoadingStage] = useState('');
-  const [error, setError] = useState('');
-  const [randomLoading, setRandomLoading] = useState(false);
 
-  // ── Load providers on open ──
+  // ── Auto-select the first provider if none persisted or it is unavailable ──
   useEffect(() => {
-    if (!isOpen) return;
-    setProvidersLoading(true);
-    fetchInspireProviders()
-      .then(list => {
-        const available = list.filter(p => p.available);
-        setProviders(available);
-        // Auto-select first if none persisted or persisted one is unavailable
-        if (available.length > 0 && !available.find(p => p.id === selectedProvider)) {
-          const first = available[0];
-          setSelectedProvider(first.id);
-          setSelectedModel(first.default_model);
-          savePersisted(STORAGE_KEY_PROVIDER, first.id);
-          savePersisted(STORAGE_KEY_MODEL, first.default_model);
-        }
-      })
-      .catch(() => { /* leave empty */ })
-      .finally(() => setProvidersLoading(false));
-  }, [isOpen]);
+    if (!isOpen || providers.length === 0 || providers.find(p => p.id === selectedProvider)) return;
+    const first = providers[0];
+    setSelectedProvider(first.id);
+    setSelectedModel(first.default_model);
+    savePersisted(STORAGE_KEY_PROVIDER, first.id);
+    savePersisted(STORAGE_KEY_MODEL, first.default_model);
+  }, [isOpen, providers]);  // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Current provider's models ──
   const currentProvider = useMemo(
@@ -134,48 +123,33 @@ export const AiGenerateModal: React.FC<AiGenerateModalProps> = ({ isOpen, onClos
   }, [selectedProvider, subject, genreText]);
 
   // ── Random subject ──
-  const handleRandomSubject = useCallback(async () => {
-    if (!selectedProvider) return;
-    setRandomLoading(true);
-    try {
+  const randomSubjectMut = useMutation({
+    mutationFn: () => {
       const genres = parseGenres(genreText);
-      const result = await generateRandomSubject(
-        { provider: selectedProvider, model: selectedModel || undefined, genres: genres.length > 0 ? genres : undefined },
-        token || undefined,
+      return generateRandomSubject(
+        { provider: selectedProvider!, model: selectedModel || undefined, genres: genres.length > 0 ? genres : undefined },
+        { silent: true },
       );
-      setSubject(result);
-    } catch (err: any) {
-      setError(err.message || 'Failed to generate subject');
-    } finally {
-      setRandomLoading(false);
-    }
-  }, [selectedProvider, selectedModel, genreText, parseGenres, token]);
+    },
+    onSuccess: result => setSubject(result),
+  });
+  const randomLoading = randomSubjectMut.isPending;
 
   // ── Submit ──
-  const handleSubmit = useCallback(async () => {
-    if (!canSubmit || loading) return;
-    setError('');
-    setLoading(true);
-    setLoadingStage('Generating song with AI…');
-
-    try {
+  const generateMut = useMutation({
+    mutationFn: () => {
       const genres = parseGenres(genreText);
-      // If no genres provided, use a neutral default so the LLM has context
       const effectiveGenres = genres.length > 0 ? genres : ['any genre'];
       const effectiveSubject = subject.trim() || 'a creative and interesting topic of your choice';
-
-      const result = await runLlmInspire(
-        {
-          provider: selectedProvider,
-          model: selectedModel || undefined,
-          genres: effectiveGenres,
-          subject: effectiveSubject,
-          language,
-        },
-        token || undefined,
-      );
-
-      // Build the result for the parent
+      return runLlmInspire({
+        provider: selectedProvider!,
+        model: selectedModel || undefined,
+        genres: effectiveGenres,
+        subject: effectiveSubject,
+        language,
+      }, { silent: true }).then(result => ({ result, effectiveGenres, effectiveSubject }));
+    },
+    onSuccess: ({ result, effectiveGenres, effectiveSubject }) => {
       const aiResult: AiGenerateResult = {
         caption: result.caption || effectiveGenres.join(', '),
         lyrics: result.lyrics || '',
@@ -187,21 +161,23 @@ export const AiGenerateModal: React.FC<AiGenerateModalProps> = ({ isOpen, onClos
         duration: result.duration || 0,
         vocalLanguage: language,
       };
-
       onResult(aiResult);
       onClose();
-
       // Reset form for next use (keep provider/model persisted)
       setSubject('');
       setGenreText('');
-      setError('');
-    } catch (err: any) {
-      setError(err.message || 'AI generation failed');
-    } finally {
-      setLoading(false);
-      setLoadingStage('');
-    }
-  }, [canSubmit, loading, parseGenres, genreText, subject, selectedProvider, selectedModel, language, token, onResult, onClose]);
+    },
+  });
+  const loading = generateMut.isPending;
+  const error = randomSubjectMut.error?.message || generateMut.error?.message || '';
+
+  const handleSubmit = useCallback(() => {
+    if (!canSubmit || loading) return;
+    setLoadingStage('Generating song with AI…');
+    generateMut.mutate(undefined, {
+      onSettled: () => setLoadingStage(''),
+    });
+  }, [canSubmit, loading, generateMut]);
 
   // ── Keyboard shortcuts ──
   useEffect(() => {
@@ -262,7 +238,9 @@ export const AiGenerateModal: React.FC<AiGenerateModalProps> = ({ isOpen, onClos
                 className={labelClass}
                 info="Which configured LLM writes the caption, lyrics, title and metadata. Model picks which of that provider's models does the writing. Switching either changes the writing style and quality of what comes back, not what it is asked to write about."
               />
-              {providersLoading ? (
+              {providersQuery.isError && providers.length === 0 ? (
+                <QueryError error={providersQuery.error} onRetry={() => void providersQuery.refetch()} compact />
+              ) : providersLoading ? (
                 <div className="flex items-center gap-2 text-xs text-zinc-500 py-2">
                   <Loader2 size={14} className="animate-spin" />
                   Loading providers…
@@ -322,7 +300,7 @@ export const AiGenerateModal: React.FC<AiGenerateModalProps> = ({ isOpen, onClos
                   info="What the song should be about, given to the LLM as the writing prompt for the lyrics and caption. Leave it empty and the AI picks its own topic; Random asks the LLM to invent one that fits the genres above."
                 />
                 <button
-                  onClick={handleRandomSubject}
+                  onClick={() => randomSubjectMut.mutate()}
                   disabled={loading || randomLoading || !selectedProvider}
                   className="flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-medium text-violet-400 hover:text-violet-300 hover:bg-violet-400/10 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                   title="Generate a random subject"

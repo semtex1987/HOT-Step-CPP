@@ -42,6 +42,7 @@
 #include <ggml-backend.h>
 #include <ggml.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -76,13 +77,56 @@ struct MM3LmAdapterScales {
     float early  = 1.0f;  // layers 0..11
     float mid    = 1.0f;  // layers 12..23
     float late   = 1.0f;  // layers 24..35
+    // Opt-in DoRA dial fix (mm3_lm_dora_set_scales), off = the legacy render.
+    // The MM3 side of the request key ACE reads as adapter_runtime_dora; it
+    // lives here because MM3 jobs never populate g_hotstep_params.
+    bool  dora_renorm = false;
 
     bool operator==(const MM3LmAdapterScales & o) const {
         return global == o.global && attn == o.attn && mlp == o.mlp && early == o.early && mid == o.mid &&
-               late == o.late;
+               late == o.late && dora_renorm == o.dora_renorm;
     }
 
     bool operator!=(const MM3LmAdapterScales & o) const { return !(*this == o); }
+};
+
+// Adapter strength along the song, applied by the AR loop between iterations.
+// A LoRA delta is position-blind: trained on whole songs it learns thousands
+// of "emit another frame" lessons and one "stop", and that overwrites the
+// base model's own instinct to open and to close a song. The schedule hands
+// those parts back: the base alone for the first `in_sec`, full strength for
+// the body, then from `out_sec` a ramp to `floor` over `out_len_sec`
+// (0 = a hard handoff). The ramp moves in `step_sec` steps because every
+// change rebuilds the decode graph (weights and KV cache stay). The KV built
+// under one strength stays in the cache under the next; nothing is spliced.
+// All zero = off: the render is bit-identical to a build without it.
+struct MM3LmAdapterSchedule {
+    float in_sec      = 0.0f;
+    float out_sec     = 0.0f;
+    float out_len_sec = 0.0f;
+    float floor       = 0.0f;
+    float step_sec    = 10.0f;
+
+    bool active() const { return in_sec > 0.0f || out_sec > 0.0f; }
+
+    // Multiplier on the global scale at song time t seconds.
+    float at(float t) const {
+        if (t < in_sec) {
+            return 0.0f;
+        }
+        if (out_sec <= 0.0f || t < out_sec) {
+            return 1.0f;
+        }
+        float u = 1.0f;
+        if (out_len_sec > 0.0f) {
+            float e = t - out_sec;
+            if (step_sec > 0.0f) {
+                e = std::floor(e / step_sec) * step_sec;
+            }
+            u = e / out_len_sec < 1.0f ? e / out_len_sec : 1.0f;
+        }
+        return 1.0f - (1.0f - floor) * u;
+    }
 };
 
 // Which component of a module a safetensors key carries. PEFT LoRA files use
@@ -133,6 +177,14 @@ struct MM3LmAdapterPair {
     // before any graph is built (see MM3LmAdapter::dora_pending).
     ggml_tensor * m          = nullptr;
     ggml_tensor * nrm        = nullptr;
+    // Host-side, filled by mm3_lm_dora_prepare, so nrm can follow the dials:
+    //   ||W + s*BA||^2 = n0 + 2s*n1 + s^2*n2   per output row,
+    //   n0 = ||W||^2, n1 = <W, BA>, n2 = ||BA||^2.
+    // nrm_base is the pass's own ||W + base_scale*BA||, re-uploaded verbatim at
+    // the trained scale so an undialled render is bit-identical to before.
+    // nrm_s is the scale nrm currently holds (mm3_lm_dora_set_scales).
+    std::vector<float> dora_n0, dora_n1, dora_n2, dora_nrm_base;
+    mutable float      dora_nrm_s = 0.0f;
 
     // ── LoHa: delta = (A1 B1) (.) (A2 B2) ──────────────────────────────────
     // The second pair shares a/b's shapes. MERGE MODE ONLY — the delta is a
@@ -232,6 +284,47 @@ struct MM3LmAdapter {
         return v;
     }
 };
+
+// With sc.dora_renorm, point every DoRA module's nrm at ||W + s*BA||_col for
+// the request's effective scale s, so the runtime is m * (W + s*BA) /
+// ||W + s*BA|| at any dial — the same W' mm3_lm_merge_apply writes. Without
+// it, nrm stays at the trained scale: the legacy render, byte for byte, at
+// every dial. Host maths from the pass's row terms, one [out] upload per
+// module whose scale changed; nothing when it did not. At the trained scale
+// the pass's own nrm goes back verbatim. s == 0 is skipped: the graph applies
+// neither delta nor rescale there.
+//
+// Writes tensor data, so call it only between generations (mm3_lm_set_adapter's
+// contract); `ad` is const there, hence the mutable nrm_s.
+static void mm3_lm_dora_set_scales(const MM3LmAdapter * ad, const MM3LmAdapterScales & sc) {
+    if (!ad || ad->dora_n == 0 || ad->dora_pending) {
+        return;
+    }
+    std::vector<float> nr;
+    for (int l = 0; l < MM3_LM_ADAPTER_LAYERS; l++) {
+        for (int mod = 0; mod < MM3_LM_ADAPTER_MODULES; mod++) {
+            const MM3LmAdapterPair & p = ad->mods[l][mod];
+            if (!p.has_dora() || !p.has_lora() || p.dora_nrm_base.empty()) {
+                continue;
+            }
+            const float s = sc.dora_renorm ? ad->effective(l, mod, sc) : p.base_scale;
+            if (s == 0.0f || s == p.dora_nrm_s) {
+                continue;
+            }
+            if (s == p.base_scale) {
+                nr = p.dora_nrm_base;
+            } else {
+                nr.resize(p.dora_n0.size());
+                for (size_t o = 0; o < nr.size(); o++) {
+                    const double v = (double) p.dora_n0[o] + 2.0 * s * p.dora_n1[o] + (double) s * s * p.dora_n2[o];
+                    nr[o]          = (float) std::sqrt(std::max(v, 0.0));
+                }
+            }
+            ggml_backend_tensor_set(p.nrm, nr.data(), 0, nr.size() * sizeof(float));
+            p.dora_nrm_s = s;
+        }
+    }
+}
 
 static void mm3_lm_adapter_free(MM3LmAdapter * ad) {
     if (!ad) {
@@ -662,11 +755,16 @@ static MM3LmAdapter * mm3_lm_adapter_load(const char * path, std::string * err, 
             }
             return nullptr;
         }
-        if (!pissa_residual_read(pd_path, &rm, &pd_sites, &rerr)) {
+        const bool fingerprinted = st_find(st, "hot_step.pissa.fingerprint") != nullptr;
+        if (!pissa_residual_read(pd_path, &rm, &pd_sites, &rerr, fingerprinted)) {
             st_close(&st);
             if (err) {
                 *err = "PiSSA residual unreadable: " + rerr;
             }
+            return nullptr;
+        }
+        if (!pissa_residual_check_fingerprint(st, path, pd_path, rm.fingerprint, err)) {
+            st_close(&st);
             return nullptr;
         }
     }
@@ -817,6 +915,16 @@ static MM3LmAdapter * mm3_lm_adapter_load(const char * path, std::string * err, 
                 }
                 mm3_lm_adapter_free(ad);
                 return nullptr;
+            }
+            for (float v : f32) {
+                if (!std::isfinite(v)) {
+                    st_close(&st);
+                    if (err) {
+                        *err = "non-finite DoRA magnitude in " + e.name;
+                    }
+                    mm3_lm_adapter_free(ad);
+                    return nullptr;
+                }
             }
             ggml_backend_tensor_set(p.m, f32.data(), 0, (size_t) n * sizeof(float));
             continue;
@@ -1049,6 +1157,24 @@ static MM3LmAdapter * mm3_lm_adapter_load(const char * path, std::string * err, 
         }
         mm3_lm_adapter_free(ad);
         return nullptr;
+    }
+    // ...and DoRA is all or nothing. A module without its magnitude would
+    // apply as plain LoRA inside a DoRA adapter; the exporter never writes
+    // that, so a file that does is malformed.
+    if (ad->dora_n > 0) {
+        for (int l = 0; l < MM3_LM_ADAPTER_LAYERS; l++) {
+            for (int mod = 0; mod < MM3_LM_ADAPTER_MODULES; mod++) {
+                const MM3LmAdapterPair & p = ad->mods[l][mod];
+                if (p.has_lora() && !p.m) {
+                    if (err) {
+                        *err = "DoRA adapter has no lora_magnitude_vector for layer " + std::to_string(l) +
+                               " module " + std::to_string(mod);
+                    }
+                    mm3_lm_adapter_free(ad);
+                    return nullptr;
+                }
+            }
+        }
     }
     // The norms need the resident base weights, which this loader does not
     // have. Until mm3_lm_dora_prepare() runs, nrm is UNINITIALISED and no graph

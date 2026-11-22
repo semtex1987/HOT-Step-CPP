@@ -130,6 +130,11 @@ export interface GenerationParams {
   lmNegativePrompt: string;
   /** LM repetition penalty (>1 enables) + lookback window in codes. */
   lmRepPenalty?: number;
+  /** Code-phase min-p and opt-in CFG refinements (0/false = off). */
+  lmMinP?: number;
+  lmCfgMinP?: number;
+  lmCfgLogprob?: boolean;
+  lmCfgRescale?: number;
   lmRepWindow?: number;
   /** How the penalty is applied: 'presence' (legacy), 'frequency', or 'dry'. */
   lmRepMode?: LmRepMode;
@@ -145,6 +150,10 @@ export interface GenerationParams {
   // DiT settings
   inferenceSteps: number;
   guidanceScale: number;
+  cfgIntervalStart?: number;
+  cfgIntervalEnd?: number;
+  retakeSeed?: number;
+  retakeVariance?: number;
   cfgCutoffRatio?: number;
   lmCfgCutoffRatio?: number;
   cacheRatio?: number;
@@ -157,7 +166,7 @@ export interface GenerationParams {
   guidanceMode: string;
 
   // Seed (DiT / generation phase)
-  seed: number;
+  seed: number | string;  // decimal string above 2^53 (utils/seed.ts)
   randomSeed: boolean;
 
   // LM Seed — independent from the seed above. Controls the LM phase's
@@ -196,6 +205,7 @@ export interface GenerationParams {
   adapterSectionIsolation?: boolean;
   /** Runtime-mode delta quantization ('bf16' | 'q8_0' | 'q4_0' | aliased 'q4_k'). */
   adapterRuntimeQuant?: string;
+  adapterRuntimeDora?: boolean;
   /** Merge-mode low-VRAM storage: re-encode merged weights to the base's native
    *  quant instead of F32 promotion. */
   adapterMergeLowVram?: boolean;
@@ -255,6 +265,7 @@ export interface GenerationParams {
   masteringEnabled?: boolean;
   masteringReference?: string;
   timbreReference?: boolean | string;  // true = reuse mastering ref, string = dedicated timbre audio path
+  timbreReferenceStrength?: number;  // ACE only; absent = 1
 
   // Pre-VST gain offset (dB adjustment to unmastered track before VST chain)
   gainOffsetDb?: number;           // -10 to +10, 0 = no change
@@ -304,6 +315,11 @@ export interface GenerationParams {
   ppVaeBlend?: number;         // 0.0 = fully PP-VAE, 1.0 = fully original
 
   // StableStep (SA3 SDEdit refine of the instrumental)
+  mm3RefinerEnabled?: boolean;
+  mm3RefinerSteps?: number;
+  mm3RefinerWindowSeconds?: number;
+  mm3RefinerOverlapSeconds?: number;
+  mm3RefinerMix?: number;
   stableStepOn?: boolean;
   stableStepStrength?: number; // 0.10–0.60 init noise level (default 0.3)
   stableStepBackend?: StableStepBackend; // engine backend (default 'auto')
@@ -397,7 +413,8 @@ export interface GenerationJob {
    *  serve this job on GET /api/generate/mm3/stream/:jobId. Absent on every
    *  other backend, and on any MM3 render that did not ask for streaming. */
   /** YuE2 queue coalescing: the jobs this one rendered with, lead first. */
-  batch?: { lead: string; members: string[] } | null;
+  /** kind 'lm': ACE jobs that shared one LM pass and rendered one by one. */
+  batch?: { lead: string; members: string[]; kind?: string } | null;
   mm3_streaming?: boolean;
   /** True when windows render while the planner runs (audio in seconds); false
    *  when the engine fell back to dispatching them after planning; null until
@@ -427,19 +444,14 @@ export interface GenerationJob {
   } | null;
 }
 
-/** User profile */
-export interface User {
-  id: string;
-  username: string;
-  bio: string;
-  avatar_url: string;
-  banner_url: string;
-  created_at: string;
-}
+// User profile shape is shared with the server (server/src/contracts/auth.ts)
+// so it can't drift from what GET /api/auth/* actually returns.
+import type { AuthUser } from '../../server/src/contracts/auth';
+export type { AuthUser as User } from '../../server/src/contracts/auth';
 
 /** Auth state from auto-login */
 export interface AuthState {
-  user: User | null;
+  user: AuthUser | null;
   token: string | null;
 }
 
@@ -461,87 +473,16 @@ export interface AceModels {
   defaults: Record<string, unknown>;
 }
 
-/** File or directory entry from the adapter browser */
-export interface BrowseEntry {
-  name: string;
-  path: string;
-  type: 'dir' | 'file';
-  size?: number;
-}
+// BrowseEntry and AdapterFile are shared with the server
+// (server/src/contracts/adapters.ts) instead of a second hand-kept copy.
+export type { BrowseEntry, AdapterFile } from '../../server/src/contracts/adapters';
 
-/** Adapter file from folder scan */
-export interface AdapterFile {
-  name: string;
-  path: string;
-  size: number;
-  /** Trigger word embedded in the adapter's safetensors metadata ('' = none). */
-  trigger?: string;
-  /**
-   * The position that trigger sat at in the training captions. 'replace' means
-   * the trigger WAS the whole caption, so inference must drop the caption too.
-   */
-  triggerPosition?: 'prepend' | 'append' | 'replace' | '';
-}
-
-/** Model registry file entry */
-export interface RegistryFile {
-  id: string;
-  filename: string;
-  // 'moss' is the odd one out: an ANALYSIS model (audio -> caption), not a
-  // generation component. It is in this registry because it downloads the same
-  // way, but nothing in the generation pipeline reads it.
-  role: 'dit' | 'lm' | 'embedding' | 'vae' | 'pp-vae' | 'supersep' | 'whisper' | 'stablestep' | 'runtime' | 'mm3' | 'moss' | 'yue2';
-  subdir?: string;
-  displayName: string;
-  scale?: 'standard' | 'xl' | null;
-  variant?: string | null;
-  quant: string;
-  sizeBytes: number;
-  repo: string;
-  description: string;
-  tags: string[];
-  installed: boolean;
-  /** Installed, but not the bytes the registry now describes — the file was
-   *  republished under the same name. Only ever true for entries that declare
-   *  a sha256; everything else has no way to tell. */
-  outdated?: boolean;
-  /** TensorRT builder-resource entries only: the CUDA compute capability
-   *  (MAJOR*10+MINOR, e.g. 120 for Blackwell consumer) this DLL builds
-   *  engines for. Matched against dit_runtime.sm to mark the one a user
-   *  actually needs. Absent on every other entry. */
-  sm?: number;
-  /** Which generation backend this file belongs to (or "shared" across
-   *  several). Drives the top-level family tab in the Model Manager catalogue.
-   *  Optional — a hand-edited or pre-family registry entry falls back to a
-   *  role→family mapping (see ModelCatalogueTab's familyForFile). */
-  family?: 'as1.5' | 'mm3' | 'yue2' | 'shared';
-}
-
-/** Starter pack definition */
-export interface StarterPack {
-  id: string;
-  name: string;
-  description: string;
-  fileIds: string[];
-  /** See RegistryFile.family — same fallback rules when absent. */
-  family?: 'as1.5' | 'mm3' | 'yue2' | 'shared';
-}
-
-/** Model registry response from server */
-export interface ModelRegistry {
-  packs: StarterPack[];
-  files: RegistryFile[];
-  modelsDir: string;
-}
-
-/** Download job status */
-export interface DownloadJob {
-  jobId: string;
-  fileId: string;
-  filename: string;
-  status: 'queued' | 'downloading' | 'paused' | 'completed' | 'failed' | 'cancelled';
-  bytesDownloaded: number;
-  totalBytes: number;
-  speed: number;
-  error?: string;
-}
+// Model registry types (RegistryFile, StarterPack, DownloadJob) and the
+// ModelRegistry response shape are shared with the server — they used to be
+// a second, independently hand-kept copy here, and had already drifted
+// (missing repoPath/sha256/companions, and the registry response's own
+// variant/cudaMajor fields). See server/src/contracts/modelManager.ts.
+export type {
+  RegistryFile, StarterPack, DownloadJob,
+  ModelRegistryResponse as ModelRegistry,
+} from '../../server/src/contracts/modelManager';

@@ -14,6 +14,24 @@ import { config } from '../config.js';
 
 let db: Database.Database;
 
+/** What initDb() finished with, for the updater's health attestation: `ok`
+ *  once every migration ran, `errors` for any it caught and carried on past. */
+export const dbInitState: { ok: boolean; finishedAt: string | null; errors: string[] } = { ok: false, finishedAt: null, errors: [] };
+
+/** How long a write waits for the other copy's write lock before SQLITE_BUSY.
+ *  better-sqlite3 already defaults to 5000 ms; it is set here so it stays
+ *  true whatever the driver default becomes. Dev and prod can share one
+ *  database (services/instance.ts). */
+export const BUSY_TIMEOUT_MS = 5000;
+
+/** The pragmas every connection to hotstep.db opens with. */
+export function applyConnectionPragmas(conn: Database.Database): void {
+  conn.pragma('journal_mode = WAL');
+  conn.pragma('synchronous = NORMAL');
+  conn.pragma('foreign_keys = ON');
+  conn.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
+}
+
 export function getDb(): Database.Database {
   if (!db) {
     throw new Error('Database not initialized. Call initDb() first.');
@@ -28,10 +46,7 @@ export function initDb(): void {
 
   db = new Database(config.data.dbPath);
 
-  // Performance pragmas
-  db.pragma('journal_mode = WAL');
-  db.pragma('synchronous = NORMAL');
-  db.pragma('foreign_keys = ON');
+  applyConnectionPragmas(db);
 
   // ── Core HOT-Step tables ──────────────────────────────────────────────────
   db.exec(`
@@ -277,9 +292,84 @@ export function initDb(): void {
       created_at   TEXT DEFAULT (datetime('now')),
       updated_at   TEXT DEFAULT (datetime('now'))
     );
+
+    -- MM3 ladder ear scores, per checkpoint and per run, kept apart from the
+    -- YuE2 tables: Dataset-Calibrated Training and the rung-score export read
+    -- those unfiltered, and an MM3 verdict must not feed YuE2's calibration.
+    CREATE TABLE IF NOT EXISTS mm3_rung_scores (
+      checkpoint_dir TEXT PRIMARY KEY,
+      dataset_id     TEXT NOT NULL,
+      dataset_slug   TEXT NOT NULL,
+      run            TEXT NOT NULL,
+      step           INTEGER NOT NULL,
+      loss           REAL,
+      likeness       INTEGER,
+      corruption     INTEGER,
+      notes          TEXT NOT NULL DEFAULT '',
+      blind          INTEGER NOT NULL DEFAULT 0,
+      blind_label    TEXT NOT NULL DEFAULT '',
+      created_at     TEXT DEFAULT (datetime('now')),
+      updated_at     TEXT DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_mm3_rung_scores_run ON mm3_rung_scores(dataset_id, run, step);
+    CREATE TABLE IF NOT EXISTS mm3_album_scores (
+      run          TEXT PRIMARY KEY,
+      dataset_id   TEXT NOT NULL,
+      dataset_slug TEXT NOT NULL,
+      score        INTEGER,
+      instruments  TEXT,
+      vocals       TEXT,
+      notes        TEXT NOT NULL DEFAULT '',
+      created_at   TEXT DEFAULT (datetime('now')),
+      updated_at   TEXT DEFAULT (datetime('now'))
+    );
+
+    -- Compare studio: A/B listening sessions, their takes and per-criterion scores.
+    CREATE TABLE IF NOT EXISTS compare_sessions (
+      id               TEXT PRIMARY KEY,
+      name             TEXT NOT NULL,
+      criteria_json    TEXT NOT NULL DEFAULT '[]',
+      baseline_song_id TEXT,
+      group_name       TEXT NOT NULL DEFAULT '',
+      archived         INTEGER NOT NULL DEFAULT 0,
+      created_at       TEXT DEFAULT (datetime('now')),
+      updated_at       TEXT DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS compare_takes (
+      session_id TEXT NOT NULL,
+      song_id    TEXT NOT NULL,
+      position   INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (session_id, song_id)
+    );
+    CREATE TABLE IF NOT EXISTS compare_scores (
+      session_id TEXT NOT NULL,
+      song_id    TEXT NOT NULL,
+      criterion  TEXT NOT NULL,
+      value      INTEGER,
+      keep       INTEGER,
+      note       TEXT NOT NULL DEFAULT '',
+      updated_at TEXT DEFAULT (datetime('now')),
+      UNIQUE (session_id, song_id, criterion)
+    );
+    CREATE TABLE IF NOT EXISTS audio_metrics (
+      song_id      TEXT NOT NULL,
+      file_mtime   REAL NOT NULL,
+      analyzer_ver TEXT NOT NULL,
+      metrics_json TEXT NOT NULL,
+      peaks_json   TEXT NOT NULL,
+      PRIMARY KEY (song_id, analyzer_ver)
+    );
   `);
 
   // ── Migrations — add columns that may not exist in older databases ────────
+  // Two copies of the app (dev and prod) can run on this database at once, and
+  // the newer one migrates it under the older one. So every change while both
+  // run must be backward compatible in schema AND writes: add tables, add
+  // nullable or defaulted columns, never drop, rename or retype a column,
+  // never add a constraint or trigger the older code's writes would break,
+  // never change what an existing value means. A change that cannot meet this
+  // needs both copies stopped first, a backup (db/backup.ts), and both copies
+  // updated before either starts again.
   // Training datasets migrations
   const trainingMigrations: Array<{ check: string; alter: string }> = [
     {
@@ -377,6 +467,12 @@ export function initDb(): void {
       check: `SELECT COUNT(*) as c FROM pragma_table_info('songs') WHERE name='backend'`,
       alter: `ALTER TABLE songs ADD COLUMN backend TEXT DEFAULT 'ace'`,
     },
+    {
+      // Optimistic revision for Song Builder projects: every project edit and
+      // late render result goes through bumpRevision (services/workflows/revisions.ts).
+      check: `SELECT COUNT(*) as c FROM pragma_table_info('builder_projects') WHERE name='revision'`,
+      alter: `ALTER TABLE builder_projects ADD COLUMN revision INTEGER NOT NULL DEFAULT 0`,
+    },
   ];
   for (const m of songsMigrations) {
     const row = db.prepare(m.check).get() as any;
@@ -460,6 +556,10 @@ export function initDb(): void {
     db.exec('ALTER TABLE generations ADD COLUMN first_downloaded_at TEXT');
   }
   try { db.exec('ALTER TABLE audio_generations ADD COLUMN downloaded_at TEXT'); } catch { /* exists */ }
+  // The album a recording was rendered AS (Lyric Studio "Render as"/"Render
+  // from"): its preset, adapters and caption source, and the album it is
+  // listed under. NULL on older rows means the lyrics' own album.
+  try { db.exec('ALTER TABLE audio_generations ADD COLUMN lyrics_set_id INTEGER'); } catch { /* exists */ }
   if (needsGeneratedBackfill) {
     const filled = db.prepare(`
       UPDATE generations SET
@@ -473,6 +573,8 @@ export function initDb(): void {
   // ── One-time migration: import data from lireek.db if it exists ───────────
   migrateLireekData();
 
+  dbInitState.ok = true;
+  dbInitState.finishedAt = new Date().toISOString();
   console.log(`[DB] Initialized: ${config.data.dbPath}`);
 }
 
@@ -571,6 +673,7 @@ function migrateLireekData(): void {
     console.log(`[DB] ═══════════════════════════════════════════════════════════`);
   } catch (err: any) {
     console.error(`[DB] Migration failed: ${err.message}`);
+    dbInitState.errors.push(`lireek.db migration: ${err.message}`);
     console.error(`[DB] lireek.db was NOT modified — data is safe`);
     try { db.exec('DETACH DATABASE lireek_old'); } catch { /* may not be attached */ }
   } finally {

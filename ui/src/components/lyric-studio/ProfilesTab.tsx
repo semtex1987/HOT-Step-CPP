@@ -1,12 +1,16 @@
 import React, { useState, useCallback } from 'react';
+import { useMutation } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { Trash2, Loader2, Users, Sparkles, ChevronDown, ChevronRight } from 'lucide-react';
-import { lireekApi, streamBuildProfile, skipThinking } from '../../services/lireekApi';
+import { lireekApi, skipThinking } from '../../services/lireekApi';
+import { runLyricOperation } from '../../services/lyricWorkflowApi';
+import { useAuth } from '../../context/AuthContext';
 import type { Profile } from '../../services/lireekApi';
 import { StreamingPanel } from './StreamingPanel';
 
 interface ProfilesTabProps {
   lyricsSetId: number;
+  instrumentalOnly?: boolean;
   profiles: Profile[];
   onRefresh: () => void;
   showToast: (msg: string) => void;
@@ -14,10 +18,11 @@ interface ProfilesTabProps {
 }
 
 export const ProfilesTab: React.FC<ProfilesTabProps> = ({
-  lyricsSetId, profiles, onRefresh, showToast, profilingModel,
+  lyricsSetId, profiles, onRefresh, showToast, profilingModel, instrumentalOnly = false,
 }) => {
   const [building, setBuilding] = useState(false);
   const { t } = useTranslation();
+  const { token } = useAuth();
   const [selectedProfile, setSelectedProfile] = useState<Profile | null>(null);
 
   // Inline streaming state (replaces zustand streamingStore)
@@ -30,6 +35,7 @@ export const ProfilesTab: React.FC<ProfilesTabProps> = ({
   const model = profilingModel.model || '';
 
   const handleBuild = useCallback(async () => {
+    if (!token) { showToast('Not authenticated'); return; }
     setBuilding(true);
     setStreamVisible(true);
     setStreamText('');
@@ -37,7 +43,7 @@ export const ProfilesTab: React.FC<ProfilesTabProps> = ({
     setStreamDone(false);
 
     try {
-      await streamBuildProfile(lyricsSetId, { provider, model: model || undefined }, {
+      await runLyricOperation({ type: 'profile', targetId: lyricsSetId, provider, model: model || undefined }, {
         onChunk: (text) => setStreamText(prev => {
             const next = prev + text;
             return next.length > 200_000 ? '\u2026(earlier output trimmed)\u2026\n' + next.slice(-200_000) : next;
@@ -49,28 +55,22 @@ export const ProfilesTab: React.FC<ProfilesTabProps> = ({
           onRefresh();
           showToast('Profile built successfully');
         },
-        onError: (err) => {
-          setStreamDone(true);
-          setBuilding(false);
-          showToast(`Build failed: ${err}`);
-        },
       });
     } catch (err: any) {
       showToast(`Build failed: ${err.message}`);
       setBuilding(false);
       setStreamDone(true);
     }
-  }, [lyricsSetId, provider, model, onRefresh, showToast]);
+  }, [lyricsSetId, provider, model, onRefresh, showToast, token]);
 
-  const handleDelete = async (profile: Profile) => {
+  const deleteMut = useMutation({
+    mutationFn: (profile: Profile) => lireekApi.deleteProfile(profile.id),
+    onSuccess: () => { showToast('Profile deleted'); onRefresh(); },
+  });
+
+  const handleDelete = (profile: Profile) => {
     if (!confirm('Delete this profile?')) return;
-    try {
-      await lireekApi.deleteProfile(profile.id);
-      showToast('Profile deleted');
-      onRefresh();
-    } catch (err: any) {
-      showToast(`Failed: ${err.message}`);
-    }
+    deleteMut.mutate(profile);
   };
 
   const MetaBadge: React.FC<{ label: string; value: string; color: string }> = ({ label, value, color }) => {
@@ -109,6 +109,7 @@ export const ProfilesTab: React.FC<ProfilesTabProps> = ({
             </>
           )}
         </button>
+        {instrumentalOnly && <span className="text-xs text-zinc-500">{t('lyric.soundProfileHint', 'Build a sound profile from the source captions and audio metadata.')}</span>}
       </div>
 
       {/* Streaming panel */}
@@ -156,7 +157,7 @@ export const ProfilesTab: React.FC<ProfilesTabProps> = ({
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2 mb-1">
                       <span className="text-xs px-2 py-0.5 rounded-md bg-indigo-500/10 text-indigo-400 font-medium">
-                        {profile.provider}
+                        {data?.instrumental ? t('lyric.soundProfile', 'Sound profile') : profile.provider}
                       </span>
                       {profile.model && (
                         <span className="text-xs text-zinc-500 truncate">
@@ -176,6 +177,7 @@ export const ProfilesTab: React.FC<ProfilesTabProps> = ({
                   <div className="flex items-center gap-1" onClick={e => e.stopPropagation()}>
                     <button
                       onClick={() => handleDelete(profile)}
+                      disabled={deleteMut.isPending}
                       className="p-2 rounded-lg hover:bg-red-500/10 text-zinc-600 dark:text-zinc-400 hover:text-red-400 transition-colors opacity-0 group-hover:opacity-100"
                       title={t('lyric.deleteProfile')}
                     >
@@ -185,7 +187,20 @@ export const ProfilesTab: React.FC<ProfilesTabProps> = ({
                 </div>
 
                 {/* Expanded profile detail */}
-                {selectedProfile?.id === profile.id && data && (
+                {selectedProfile?.id === profile.id && data?.instrumental && (
+                  <div className="border-t border-zinc-200 dark:border-white/5 p-4 space-y-3 text-sm text-zinc-500">
+                    <p>{t('lyric.soundProfileFacts', 'Source tempo, keys, genres, signatures and duration range')}</p>
+                    <p>{data.audio_enrichment?.bpmMin}–{data.audio_enrichment?.bpmMax} BPM · {data.audio_enrichment?.durationMin}–{data.audio_enrichment?.durationMax}s</p>
+                    <p>{data.audio_enrichment?.keys?.join(', ')}</p>
+                    <p>{data.audio_enrichment?.genres?.join(', ')} · {data.audio_enrichment?.signatures?.join(', ')}</p>
+                    {[['captionExamples', 'ACE-Step'], ['mm3CaptionExamples', 'MM3'], ['yue2CaptionExamples', 'YuE2']].map(([format, label]) => (
+                      <details key={format}><summary>{label}</summary>
+                        {data.audio_enrichment?.[format]?.map((caption: string, i: number) => <p key={i} className="whitespace-pre-wrap mt-2">{caption}</p>)}
+                      </details>
+                    ))}
+                  </div>
+                )}
+                {selectedProfile?.id === profile.id && data && !data.instrumental && (
                   <div className="border-t border-zinc-200 dark:border-white/5 p-4 space-y-4">
                     {/* Themes */}
                     {data.themes?.length > 0 && (

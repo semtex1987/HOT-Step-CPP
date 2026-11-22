@@ -60,6 +60,10 @@ interface MetadataSectionProps {
   onVocalGenderChange: (v: string) => void;
 }
 
+// Every cell is a 24px label row over a 34px control row (a small select's
+// height), so a slider beside a select lines up.
+const CONTROL_ROW = 'h-[34px] flex items-center';
+
 export const MetadataSection: React.FC<MetadataSectionProps> = ({
   bpm, onBpmChange, keyScale, onKeyScaleChange,
   timeSignature, onTimeSignatureChange,
@@ -70,6 +74,7 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
   const { t } = useTranslation();
   const { capabilities } = useCapabilities();
   const mm3Mode = useBackendStore(s => s.activeBackendId) === 'minimax-m3';
+  const tagsMode = useBackendStore(s => s.activeBackendId) === 'heartmula';
   // YuE2's request carries style, lyrics and an optional score — nothing else.
   // Time signature, vocal gender and language have no slot on the wire and no
   // place in the trained style sentence, so they are dead knobs there. BPM and
@@ -100,17 +105,20 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
       {t('metadataSection.auto')}
     </button>
   );
+  // "0 = Auto", said beside the number rather than under the slider, so the
+  // cell keeps the same height as its neighbour.
+  const autoHint = <span className="text-[10px] text-zinc-500">{t('metadataSection.auto')}</span>;
   return (
     <div className="space-y-3 pt-3 border-t border-zinc-200 dark:border-white/5">
       <h4 className="text-xs font-semibold text-zinc-500 uppercase tracking-wider">{t('metadataSection.musicParameters')}</h4>
 
-      <div className="grid grid-cols-2 gap-3">
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(min(150px,100%),1fr))] gap-3">
         {/* BPM */}
         <div>
           <Slider label={t('metadataSection.bpm')} value={bpm} onChange={onBpmChange}
-            min={0} max={240} step={1} showInput suffix="" defaultValue={0}
+            min={0} max={240} step={1} showInput suffix="" defaultValue={0} controlClassName={CONTROL_ROW}
+            headerRight={bpm === 0 ? autoHint : undefined}
             info={t('metadataSection.bpmInfo')} infoMeta={t('metadataSection.bpmMeta')} />
-          {bpm === 0 && <span className="text-[10px] text-zinc-600">{t('metadataSection.auto')}</span>}
         </div>
 
         {/* Duration — hidden in MM3 mode.
@@ -119,11 +127,11 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
             before the planner's own ending. Every MM3 render is auto, enforced
             server-side (backends/minimax/generate.ts), and a control whose
             single setting is "Auto" is a control worth removing. */}
-        {!mm3Mode && (
+        {(capabilities?.core.duration.editable ?? !mm3Mode) && (
         <div>
           {durationAuto ? (
             isAutoDuration ? (
-              <div className="flex items-center justify-between mb-1.5">
+              <div className="flex items-center justify-between h-6 mb-1.5">
                 <ParamLabel
                   label={t('metadataSection.duration')}
                   info={t('metadataSection.durationAutoHint', { max: durationMax })}
@@ -132,16 +140,16 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
                 {autoChip}
               </div>
             ) : (
-              <Slider label={t('metadataSection.duration')} value={duration} onChange={onDurationChange}
-                min={1} max={durationMax} step={1} suffix="s" showInput headerRight={autoChip}
+              <Slider label={t('metadataSection.duration')} value={Math.min(duration, durationMax)} onChange={onDurationChange}
+                min={1} max={durationMax} step={1} suffix="s" showInput controlClassName={CONTROL_ROW} headerRight={autoChip}
                 info={t('metadataSection.durationInfo')} />
             )
           ) : (
             <>
               <Slider label={t('metadataSection.duration')} value={duration} onChange={onDurationChange}
-                min={-1} max={durationMax} step={1} suffix="s" showInput
+                min={-1} max={durationMax} step={1} suffix="s" showInput controlClassName={CONTROL_ROW}
+                headerRight={duration <= 0 ? autoHint : undefined}
                 info={t('metadataSection.durationInfo')} infoMeta={t('metadataSection.durationMeta')} />
-              {duration <= 0 && <span className="text-[10px] text-zinc-600">{t('metadataSection.auto')}</span>}
             </>
           )}
         </div>
@@ -154,11 +162,12 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
             info={t('metadataSection.keyInfo')}
             meta={t('metadataSection.keyMeta')}
             className="text-xs font-medium text-zinc-500 uppercase tracking-wider"
-            rootClassName="block mb-1.5"
+            rootClassName="flex items-center h-6 mb-1.5"
             onReset={keyScale !== '' ? () => onKeyScaleChange('') : undefined}
           />
           <StyledSelect
             accent="pink"
+            size="sm"
             value={keyScale}
             onChange={onKeyScaleChange}
             className="w-full"
@@ -167,18 +176,19 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
         </div>
 
         {/* Time Signature — no path to MiniMax-Music3 or YuE2, so hidden there */}
-        {!mm3Mode && !yue2Mode && (
+        {(capabilities?.core.timeSignature ?? (!mm3Mode && !yue2Mode && !tagsMode)) && (
           <div>
             <ParamLabel
               label={t('metadataSection.timeSig')}
               info={t('metadataSection.timeSigInfo')}
               meta={t('metadataSection.timeSigMeta')}
               className="text-xs font-medium text-zinc-500 uppercase tracking-wider"
-              rootClassName="block mb-1.5"
+              rootClassName="flex items-center h-6 mb-1.5"
               onReset={timeSignature !== '' ? () => onTimeSignatureChange('') : undefined}
             />
             <StyledSelect
               accent="pink"
+              size="sm"
               value={timeSignature}
               onChange={onTimeSignatureChange}
               className="w-full"
@@ -189,17 +199,18 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
 
         {/* Vocal Gender — written into the caption's Vocal Details in MM3 mode,
             and nowhere at all on YuE2 */}
-        {!yue2Mode && (
+        {!tagsMode && (capabilities?.core.languageMeans !== 'lyrics' || mm3Mode) && (
         <div>
           <ParamLabel
             label={t('metadataSection.vocalGender')}
             info={t('metadataSection.vocalGenderInfo')}
             className="text-xs font-medium text-zinc-500 uppercase tracking-wider"
-            rootClassName="block mb-1.5"
+            rootClassName="flex items-center h-6 mb-1.5"
             onReset={vocalGender !== '' ? () => onVocalGenderChange('') : undefined}
           />
           <StyledSelect
             accent="pink"
+            size="sm"
             value={vocalGender}
             onChange={onVocalGenderChange}
             className="w-full"
@@ -214,26 +225,30 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
         </div>
         )}
 
-        {/* Language — YuE2 infers it from the lyrics; there is no field for it */}
-        {!yue2Mode && (
-        <div className="col-span-2">
-          <ParamLabel
-            label={mm3Mode ? t('metadataSection.lyricsLanguage') : t('metadataSection.vocalLanguage')}
-            info={mm3Mode ? t('metadataSection.lyricsLanguageHint') : t('metadataSection.vocalLanguageInfo')}
-            className="text-xs font-medium text-zinc-500 uppercase tracking-wider"
-            rootClassName="block mb-1.5"
-            onReset={vocalLanguage !== 'en' ? () => onVocalLanguageChange('en') : undefined}
-          />
-          <StyledSelect
-            accent="pink"
-            value={vocalLanguage}
-            onChange={onVocalLanguageChange}
-            className="w-full"
-            options={VOCAL_LANGUAGES.map(l => ({ value: l.value, label: l.label }))}
-          />
-        </div>
-        )}
       </div>
+
+      {/* Language — YuE2 infers it from the lyrics; there is no field for it.
+          Kept outside the two-column grid so it stays full width without
+          forcing a second column in a narrow Create panel. */}
+      {!tagsMode && (capabilities?.core.languageMeans !== 'lyrics' || mm3Mode) && (
+      <div>
+        <ParamLabel
+          label={mm3Mode ? t('metadataSection.lyricsLanguage') : t('metadataSection.vocalLanguage')}
+          info={mm3Mode ? t('metadataSection.lyricsLanguageHint') : t('metadataSection.vocalLanguageInfo')}
+          className="text-xs font-medium text-zinc-500 uppercase tracking-wider"
+          rootClassName="flex items-center h-6 mb-1.5"
+          onReset={vocalLanguage !== 'en' ? () => onVocalLanguageChange('en') : undefined}
+        />
+        <StyledSelect
+          accent="pink"
+          size="sm"
+          value={vocalLanguage}
+          onChange={onVocalLanguageChange}
+          className="w-full"
+          options={VOCAL_LANGUAGES.map(l => ({ value: l.value, label: l.label }))}
+        />
+      </div>
+      )}
     </div>
   );
 };

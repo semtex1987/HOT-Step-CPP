@@ -4,17 +4,26 @@
 // this modal instead of firing immediately. It pre-fills the textarea with the
 // exact prompt the engine would auto-build (fetched from /prompt-preview), lets
 // the user edit it freely, then POSTs the verbatim prompt to /cover-art/generate
-// and polls to completion — dispatching `cover-art-updated` so App.tsx refreshes
-// the song. Auto-generate-after-creation is unaffected (it never opens this).
+// and follows the job with a Query poll — dispatching `cover-art-updated` so
+// App.tsx refreshes the song. Auto-generate-after-creation is unaffected (it never opens this).
 //
 // Mounted once at the SongList root; driven by the `open-cover-art-prompt`
 // window CustomEvent dispatched from the context-menu items.
 
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import ReactDOM from 'react-dom';
+import { QueryObserver, useQueryClient } from '@tanstack/react-query';
 import { X, Image as ImageIcon, Loader2, Sparkles, RotateCcw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { Song } from '../../types';
+import { apiClient } from '../../services/httpClient';
+import { useCoverArtGeneration, songPromptInputs } from '../../hooks/useCoverArtGeneration';
+import { pollWhile } from '../../queries/contract';
+import { coverArtJobOptions, type CoverArtJob } from '../../queries/shell-queue/queue';
+
+const coverArtEnded = (job: CoverArtJob | undefined) => job?.status === 'succeeded' || job?.status === 'failed';
+/** Give up following a job after this long; the server keeps working. */
+const COVER_ART_FOLLOW_MS = 300_000;
 
 /** Detail payload for the `open-cover-art-prompt` window event. */
 export interface OpenCoverArtPromptDetail {
@@ -28,119 +37,76 @@ export function openCoverArtPrompt(song: Song): void {
   }));
 }
 
-/** Build the metadata payload used for both preview and generation. */
-function songPromptInputs(song: Song) {
-  const params: any = song.generationParams || (song as any).generation_params || {};
-  return {
-    title: song.title || '',
-    style: song.style || params?.style || '',
-    lyrics: song.lyrics || params?.lyrics || '',
-    subject: (song as any).cover_art_subject || params?.coverArtSubject || params?.subject || '',
-  };
-}
-
 export const CoverArtPromptModal: React.FC = () => {
   const { t } = useTranslation();
   const [song, setSong] = useState<Song | null>(null);
   const [prompt, setPrompt] = useState('');
   const [defaultPrompt, setDefaultPrompt] = useState('');
   const [loadingPreview, setLoadingPreview] = useState(false);
-  const [generating, setGenerating] = useState(false);
-  const [error, setError] = useState('');
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const { jobId, error, generating, generate, clearError, resetJob, fail } =
+    useCoverArtGeneration(song, prompt);
+  const queryClient = useQueryClient();
 
   const close = useCallback(() => {
-    if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
+    resetJob();
+    clearError();
     setSong(null);
     setPrompt('');
     setDefaultPrompt('');
-    setError('');
-    setGenerating(false);
-  }, []);
+  }, [resetJob, clearError]);
 
   // Listen for open requests
   useEffect(() => {
-    const onOpen = (e: Event) => {
+    const onOpen = async (e: Event) => {
       const detail = (e as CustomEvent<OpenCoverArtPromptDetail>).detail;
       if (!detail?.song) return;
       setSong(detail.song);
-      setError('');
-      setGenerating(false);
-      // Fetch the auto-assembled prompt to pre-fill
+      clearError();
+      // One-shot read that seeds the textarea — never cached, so it goes
+      // straight through the transport (the interceptor reports a failed
+      // preview; the modal opens with an empty prompt either way).
       setLoadingPreview(true);
       setPrompt('');
-      fetch('/api/cover-art/prompt-preview', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(songPromptInputs(detail.song)),
-      })
-        .then(r => (r.ok ? r.json() : Promise.reject()))
-        .then(d => { setPrompt(d.prompt || ''); setDefaultPrompt(d.prompt || ''); })
-        .catch(() => { setPrompt(''); setDefaultPrompt(''); })
-        .finally(() => setLoadingPreview(false));
+      try {
+        const d = await apiClient.post<{ prompt?: string }>('/cover-art/prompt-preview', songPromptInputs(detail.song));
+        setPrompt(d.prompt || '');
+        setDefaultPrompt(d.prompt || '');
+      } catch {
+        setPrompt('');
+        setDefaultPrompt('');
+      } finally {
+        setLoadingPreview(false);
+      }
     };
     window.addEventListener('open-cover-art-prompt', onOpen);
     return () => window.removeEventListener('open-cover-art-prompt', onOpen);
-  }, []);
+  }, [clearError]);
 
-  // Cleanup poll on unmount
-  useEffect(() => () => { if (pollRef.current) clearInterval(pollRef.current); }, []);
-
-  const generate = useCallback(() => {
-    if (!song || !prompt.trim()) return;
-    setGenerating(true);
-    setError('');
-    fetch('/api/cover-art/generate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        songId: song.id,
-        ...songPromptInputs(song),
-        prompt: prompt.trim(),
-      }),
-    })
-      .then(async r => {
-        if (!r.ok) {
-          const d = await r.json().catch(() => ({}));
-          // 503 means the weights are absent, not that anything went wrong.
-          // "Cover art not installed" on its own sent people hunting through
-          // Settings and the Model Manager for a download that lives in the
-          // Post-Processing menu instead (issue #108), so say where it is and
-          // which files are missing.
-          if (r.status === 503) {
-            const missing: string[] = Array.isArray(d.missingFiles) ? d.missingFiles : [];
-            throw new Error(
-              'Cover art models are not downloaded yet. Open the Cover Art section '
-              + 'of the Post-Processing menu in the top bar and download a model there.'
-              + (missing.length ? ` Missing: ${missing.join(', ')}.` : '')
-            );
-          }
-          throw new Error(d.error || 'Failed to start generation');
-        }
-        const { jobId } = await r.json();
-        pollRef.current = setInterval(async () => {
-          try {
-            const jr = await fetch(`/api/cover-art/generate/${jobId}`);
-            if (!jr.ok) return;
-            const job = await jr.json();
-            if (job.status === 'succeeded') {
-              if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
-              window.dispatchEvent(new CustomEvent('cover-art-updated', {
-                detail: { songId: song.id, coverUrl: job.result?.coverUrl },
-              }));
-              close();
-            } else if (job.status === 'failed') {
-              if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
-              setError(job.error || 'Generation failed');
-              setGenerating(false);
-            }
-          } catch { /* network blip — keep polling */ }
-        }, 2000);
-        // Safety stop after 5 minutes
-        setTimeout(() => { if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; setGenerating(false); } }, 300_000);
-      })
-      .catch(err => { setError(err.message); setGenerating(false); });
-  }, [song, prompt, close]);
+  // Follow the job: Query polls it, one request at a time, and stops at a
+  // terminal status. Errors and non-OK replies keep polling (with backoff)
+  // until the job ends or the safety stop fires. Unsubscribing on the first
+  // terminal answer acts on it once.
+  useEffect(() => {
+    if (!jobId || !song) return;
+    const observer = new QueryObserver(queryClient, {
+      ...coverArtJobOptions(jobId),
+      refetchInterval: pollWhile<CoverArtJob>(j => !coverArtEnded(j), 2000),
+    });
+    const timer = setTimeout(() => resetJob(), COVER_ART_FOLLOW_MS);
+    const unsubscribe = observer.subscribe(({ data }) => {
+      if (!coverArtEnded(data)) return;
+      unsubscribe();
+      if (data!.status === 'succeeded') {
+        window.dispatchEvent(new CustomEvent('cover-art-updated', {
+          detail: { songId: song.id, coverUrl: data!.result?.coverUrl },
+        }));
+        close();
+      } else {
+        fail(data!.error || 'Generation failed');
+      }
+    });
+    return () => { unsubscribe(); clearTimeout(timer); };
+  }, [jobId, song, queryClient, close, resetJob, fail]);
 
   if (!song) return null;
 

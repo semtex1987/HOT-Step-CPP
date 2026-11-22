@@ -14,6 +14,7 @@
 #include "minimax/mm3-tokenizer.h"
 #include "minimax/mm3-request.h"
 #include "minimax/mm3-ar-loop.h"
+#include "minimax/mm3-hiddens-file.h"
 #include "minimax/mm3-cond-graph.h"
 #include "minimax/mm3-rvq-encode.h"  // audio -> RVQ codes (open-RVQ 169M)
 #include "minimax/mm3-rec7.h"        // audio -> LM frame hiddens (rec7 state encoder)
@@ -34,6 +35,7 @@
 // yue2/yue2-tok-head.h in transitively; must follow yue2-preprocess-run.h,
 // whose decode helpers it reuses rather than re-implementing.
 #include "train/yue2-tokenize-run.h"
+#include "train/yue2-guide-run.h"
 // YuE2 native forced aligner (docs/plans/yue2/17-mms-fa-port.md §5): fills the
 // cursor_words slot the AR trainer's lyric-cursor loss reads, replacing
 // engine/tools/yue2-cursor-bridge.py and the torchaudio install behind it.
@@ -63,7 +65,11 @@
 #include "train/lm-train-run.h"    // pulls in every lm-*.h (LM LoRA trainer)
 #include "train/preprocess-run.h"  // pulls in st-write.h + preprocess-io.h
 #include "train/spike-run.h"       // Phase-0 training spike (evidence code)
+#include "train/sa3-train-run.h"   // Stable Audio 3 DoRA-rows trainer
+#include "train/heartmula-prepare.h"  // HeartMuLa: audio + text -> codes + prompt ids
+#include "train/heartmula-train-run.h"  // HeartMuLa backbone LoRA trainer
 
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -220,7 +226,8 @@ static void print_usage(void) {
             "                written back into the base, because there is nowhere to put\n"
             "                an F32 residual on a quantized base. Exports a plain rank-2r\n"
             "                LoRA: s(BA - B0A0) = s[B,-B0][A;A0], so no loader learns\n"
-            "                anything. Plain LoRA only, and NOT resumable.\n"
+            "                anything. Plain LoRA only. Resumable: the init is rebuilt\n"
+            "                and checked against the hash in the resume state.\n"
             "                [--pissa-oversample n] default 8, [--pissa-iters n] default 2.\n"
             "                [--hra] Householder Reflection Adaptation: --rank (even)\n"
             "                reflections on each site's INPUT, y = W(Rx). Its own\n"
@@ -232,7 +239,7 @@ static void print_usage(void) {
             "                mode refuses them by name rather than loading an adapter it\n"
             "                would then silently ignore. Mutually exclusive with --dora\n"
             "                and with each other.\n"
-            "                [--attn exact|flash|flash-f32] default exact. flash swaps\n"
+            "                [--attn exact|flash|flash-f32|flash-bf16] default exact. flash swaps\n"
             "                the manual attention chain for the fused\n"
             "                FLASH_ATTN_TRAIN/_BACK pair, so the [S_kv,S,Nh] softmax is\n"
             "                never materialised and attention memory is LINEAR in S\n"
@@ -244,7 +251,17 @@ static void print_usage(void) {
             "                rectangular (exit 2). flash-f32 pins the same ops to strict\n"
             "                f32 (the v1 scalar kernels) — slower, and the mode\n"
             "                --fd-check should use. Gradients under flash are NOT\n"
-            "                bit-identical to exact.\n"
+            "                bit-identical to exact. flash-bf16 casts Q/K/V to BF16\n"
+            "                (BF16 kernels, causal tile skip); CUDA sm_80+ only.\n"
+            "                [--tf32 on|off] default off: F32 GEMMs run strict FP32\n"
+            "                (SIMT). on lets cuBLAS use TF32 tensor cores.\n"
+            "                [--pissa-fold on|off] default off. With --weights bf16 on a\n"
+            "                q8_0 base (CUDA) and --pissa/--hot-pizza: each layer's BF16\n"
+            "                weights are built as W - s B0 A0, so the frozen branch\n"
+            "                leaves the graph (~11 % per step). Not bit-identical.\n"
+            "                [--ckpt-offload on|off] default off. The per-layer\n"
+            "                activation checkpoints live in pinned host RAM, two on\n"
+            "                the GPU: less VRAM for PCIe copies. Bit-identical.\n"
             "  mm3-lm-loss   Teacher-forced training forward, scored. --lm --depth --codes\n"
             "                --caption [--lyrics] [--max-frames N] [--crop-offset N]\n"
             "                [--target-shift N] [--no-prompt]  (falsification diagnostics).\n"
@@ -254,8 +271,9 @@ static void print_usage(void) {
             "  mm3-lm-probe  Wiring gate for the MM3 LM trainer: load the MM3 LM into the\n"
             "                ACE LM trainer's struct and compare its cache-free forward\n"
             "                against the engine's own prefill. --lm <mm3-lm-*.gguf>\n"
-            "                [--tokens a,b,c] [--layers N] [--depth <mm3-depth-*.gguf>].\n"
-            "                Runs the two sides\n"
+            "                [--tokens a,b,c] [--layers N] [--depth <mm3-depth-*.gguf>]\n"
+            "                [--weights f32-window|bf16] [--attn exact|flash|flash-bf16]\n"
+            "                (the trainer's arithmetic). Runs the two sides\n"
             "                SEQUENTIALLY: two 17 GB copies do not fit on one card.\n"
             "  mm3-retarget  Rescue dataset tracks over MM3's 6:00 cap by removing one\n"
             "                repeated section, keeping the intro and the real ending.\n"
@@ -275,6 +293,11 @@ static void print_usage(void) {
             "                golden window from engine/tools/rvq-encoder-fixture.py.\n"
             "                Writes <out>/codes/<id>.codes, int32 [frames+1, 8], row 0 the\n"
             "                duplicated warm-up row. Replaces the WSL python exporter.\n"
+            "                [--guide-k N] also writes <id>.guide: the encoder's top-N\n"
+            "                semantic codes and log-softmax per frame (Y2GD), for the\n"
+            "                synth request's lm_guide_file. mm3-launder takes it too,\n"
+            "                plus [--keep-wav <dir>] to keep its render as <id>.wav and\n"
+            "                [--keep-hiddens <dir>] to keep its condition as <id>.mm3hiddens.\n"
             "  mm3-preprocess  MiniMax-Music3 dataset -> flow-DiT target latents.\n"
             "                --dataset <dataset.json> --enc <mm3-enc-*.gguf> --out <dir>\n"
             "                [--ffmpeg <path>] [--max-duration <sec>] [--tf32 on|off]\n"
@@ -299,8 +322,23 @@ static void print_usage(void) {
             "                [--lm-adapter-scale 1] [--lm-adapter-scale-attn 1]\n"
             "                [--lm-adapter-scale-mlp 1] [--trigger <word>] prepends\n"
             "                \"<word>, \" to every caption, the shape --trigger-prepend trained.\n"
+            "  sa3-train     Stable Audio 3 medium DoRA-rows adapter training (official\n"
+            "                train_lora.py recipe; CUDA or CPU, Vulkan/Metal lack OUT_PROD).\n"
+            "                --manifest <json> --models <dir> --base-dit <sa3-dit-base-BF16.gguf>\n"
+            "                --out <dir> [--steps 1000] [--rank 16] [--alpha 16] [--lr 1e-4]\n"
+            "                [--duration 380] crop seconds (needs ~11 GB VRAM; 30 s ~4 GB)\n"
+            "                [--seed 42] [--checkpoint-every 100] [--export-every 0]\n"
+            "                [--resume] [--cache <dir>] [--inference-dit <gguf>]\n"
+            "                [--train-seconds] also adapt the seconds_total embedder (upstream\n"
+            "                does; the dora-rows-v1 export cannot carry it, so off by default)\n"
+            "                [--bwd mm|outprod] [--tf32 on|off] [--jsonl]. <out>/STOP stops after\n"
+            "                the current step with state saved; --resume continues bit-for-bit.\n"
+            "  sa3-train-check  Replay the official SA3 trainer capture (tools/sa3-training-\n"
+            "                step-fixture.py): --fixtures <dir> --base-dit <gguf> --models <dir>\n"
+            "                [--bwd mm|outprod]. Exit 77 when fixtures or the base are absent.\n"
             "  mm3-train-dit MiniMax-Music3 flow-DiT LoRA training.\n"
             "                --cache <dir from mm3-condition> --models <dir> --out <dir>\n"
+            "                [--dora] learn per-output magnitudes alongside LoRA factors.\n"
             "                [--rank 32] [--alpha 32] [--lr 1e-4] [--steps 200] [--crop 689]\n"
             "                [--grad-accum 1] [--seed 42]\n"
             "                [--song <substring>] overfit one song. Matches a SUBSTRING OF THE\n"
@@ -337,11 +375,11 @@ static void print_usage(void) {
             "                [0, --prefix-frames], so a real ending is learned as a state rather\n"
             "                than one memorised frame. Off = the pinned end crop.\n"
             "                [--weights f32-window|bf16] default f32-window. `bf16` is\n"
-            "                Lever A: the raw BF16 weight goes to mul_mat and the\n"
+            "                Lever A: the BF16 weight goes to mul_mat and the\n"
             "                backward's out_prod nodes are rewritten to mul_mat, so both\n"
-            "                directions reach the tensor cores instead of TF32. Needs CUDA\n"
-            "                and a BF16-native base (convert-mm3.py --quant bf16); falls\n"
-            "                back with a warning otherwise. It CHANGES the trained weights\n"
+            "                directions reach the BF16 tensor cores. Needs CUDA (falls\n"
+            "                back with a warning otherwise); a q8_0/quant/F16 base is\n"
+            "                cast to BF16 in-graph. It CHANGES the trained weights\n"
             "                — activation gradients are BF16-rounded at every layer.\n"
             "                [--depth-loss-weight 1.0] the acoustic loss: teacher-forced CE\n"
             "                through the FROZEN depth decoder, gradient into the adapter via\n"
@@ -370,6 +408,45 @@ static void print_usage(void) {
             "                [--bwd outprod] restore the slow CPU mul_mat backward (510x slower)\n"
             "                [--tf32 on|off] default off\n"
             "                Writes <out>/mm3_lora.safetensors; load with MM3_ADAPTER=<path>.\n"
+            "  heartmula-prepare  Sample list (audio, tags, lyrics) -> HeartCodec codes and\n"
+            "                prompt ids, the cache the HeartMuLa trainer reads.\n"
+            "                --dataset <json>  [{id, audio, tags, lyrics}] or {samples: [...]}\n"
+            "                --out <dir>       holds codes/ and heartmula_prepare.json\n"
+            "                --models <dir>    tokenizer and RVQ, as inference finds them\n"
+            "                [--encoder <dir>] HeartCodec encoder pack; default <models>/heartmula\n"
+            "                [--ffmpeg <path>] decodes non-WAV audio; default ffmpeg on PATH\n"
+            "                [--force]         re-encode samples whose codes are cached\n"
+            "  roundtrip     One track through a backend's training encode and straight back to\n"
+            "                audio, to hear what an adapter can learn from it.\n"
+            "                --backend ace|sa3|heartmula|mm3|yue2  --audio <file>  --models <dir>\n"
+            "                --out <x.wav>     reconstruction; x.source.wav is the encoder's input\n"
+            "                [--max-duration S] crop as that prep does (ace 600, sa3 384, else none)\n"
+            "                [--ffmpeg <path>] default ffmpeg on PATH\n"
+            "                ace:  --vae <name|path> [--normalize none|peak] [--target-db -1]\n"
+            "                      [--dtype f32|bf16] [--vae-chunk 384] [--vae-overlap 48]\n"
+            "                yue2: [--vae standard|legacy] [--loudness-lufs 0 = off, or a target]\n"
+            "                mm3:  [--enc <mm3-enc-*.gguf>]   heartmula: [--seed 42]\n"
+            "  heartmula-train  HeartMuLa backbone LoRA (global q/k/v/o[, mlp]) on a heartmula-prepare\n"
+            "                cache. Contract: engine/docs/HEARTMULA_TRAINING_CONTRACT.md.\n"
+            "                --data <dir>      the heartmula-prepare --out directory\n"
+            "                --out <dir>       state, adapters/step-N.gguf, control/\n"
+            "                --models <dir> [--variant 3B] [--type F16], or --global/--local <gguf>\n"
+            "                [--steps 480] [--rank 64] [--alpha 64] [--lr 1e-4] [--weight-decay 0.01]\n"
+            "                [--grad-accum 4] [--seed 0] [--max-frames 0] [--max-grad-norm 0]\n"
+            "                [--save-every 100] [--stop-after N] [--resume] [--name <adapter>]\n"
+            "                [--weights f16|bf16] [--local-chunk 0 = auto]\n"
+            "                [--attn auto|flash-bf16|flash|exact] global attention (auto: best the GPU runs)\n"
+            "                [--keep-layers auto|-1|0..28] global blocks trained without recompute\n"
+            "                (auto: most that fit; -1 recomputes every block and the local decoder)\n"
+            "                [--lora-mlp] also train the backbone MLP (w1/w2/w3)\n"
+            "                [--trigger <word>] stored in the adapter for generation to prepend\n"
+            "                [--eos] train the end-of-song frame; [--crop-frames N] start-anchored crops\n"
+            "                [--cb0-weighted] loss factors CB0 2.0, CB1..7 0.7..0.1 (normalised)\n"
+            "                --eval base|<adapter.gguf> (repeatable) [--eval-samples id,id]: forward-only\n"
+            "                held-out CE of --data, no training (stdout: HMTRAIN eval events)\n"
+            "                control/checkpoint-now: checkpoint after this step, exit 3;\n"
+            "                control/cancel: stop now, exit 4. stdout: HMTRAIN {json} events.\n"
+            "                [--selftest <fixture dir>] check contract section 5 against the oracle\n"
             "  yue2-preprocess  Folder of audio -> cached YuE2 VAE latents + the manifest\n"
             "                yue2-nar-train reads. Encodes each source ONCE (posterior mean,\n"
             "                [64, frames] f32 channel-major) and cuts fixed clips out of the\n"
@@ -414,6 +491,10 @@ static void print_usage(void) {
             "                yue2-sheet. 0 = off (the old, unnormalized cache keys).\n"
             "                TF32 is forced off (the encoder is 50x outside its parity gate\n"
             "                on a TF32 cuBLAS handle) and there is no escape hatch.\n"
+            "  yue2-guide     Source guide for YuE2 Cover renders: run the real-audio tokenizer\n"
+            "                over one file and keep its top-K codes per 25 Hz frame.\n"
+            "                --audio <file> --out <file.y2gd> [--topk 64] [--lufs -14|0]\n"
+            "                [--tok <yue2-tok-*.gguf> | --models <dir>] [--ffmpeg <exe>]\n"
             "  yue2-tokenize  Fill the codec_ids slot yue2-preprocess reserves: run the YuE2\n"
             "                real-audio semantic tokenizer (MERT-v2-FullSong block 20 + the\n"
             "                8-layer head) over every source the manifest lists, write the\n"
@@ -429,6 +510,8 @@ static void print_usage(void) {
             "                yue2-preprocess uses, at 48 kHz, so codes and latents come from\n"
             "                identical decoded samples.\n"
             "                [--force]  re-encode sources whose codes are already cached\n"
+            "                [--dump-mert]  also write codes/<stem>.mert.f16, the head's instance-normed\n"
+            "                [T25, 1024] input (fp16), for tokenizer-head training\n"
             "                Codes are RAW, in [0, 32768). The + codec_offset (151853) is\n"
             "                added once, at conditioning time, by the trainer.\n"
             "                TF32 is forced off, same rule as yue2-preprocess.\n"
@@ -460,6 +543,8 @@ static void print_usage(void) {
             "                [--only <substr>]  case-insensitive name filter\n"
             "                [--force]  re-transcribe sources that already have abc/abc_error\n"
             "                [--melody-only]  write melody ABC without decoded harmony\n"
+            "                [--refined]      SheetSage2-Refined (sheetsage2-refined-*.gguf beside the base)\n"
+            "                [--key-mode]     with --refined: keys with modes (dorian, mixolydian, ...)\n"
             "                [--threads <n>]  pin the backend's thread count for this run\n"
             "                [--fast]  skip the encoder's exact-precision load (default: exact,\n"
             "                doc 23's fix for the F16-weight matmul narrowing that otherwise\n"
@@ -545,6 +630,19 @@ static void print_usage(void) {
             "                [--target nar_attn|nar_attn_mlp|nar_attn_mlp_proj] default\n"
             "                nar_attn_mlp; --fd-check promotes it to ..._proj unless given\n"
             "                explicitly, so the flow-head probes have tensors to address.\n"
+            "                [--manifest <json>] may repeat: every cache listed trains as one\n"
+            "                set (same latent_dim and clip length).\n"
+            "                [--companion] merge the tokenizer's companion decoder adapter\n"
+            "                (nar_lora_joint_v9) under the NAR first, as the server does at\n"
+            "                render time, so the adapter trains on the decoder it ships on.\n"
+            "                [--audio-loss <w>] add w * an audio-domain loss: the clean-latent\n"
+            "                estimate x_t - t*v is decoded through the frozen VAE and scored\n"
+            "                against the source recording (log-mel + multi-res STFT + stereo\n"
+            "                width), on steps with t <= [--audio-tmax 0.4]. The decode covers\n"
+            "                [--audio-frames 150] frames plus [--audio-margin 25] each side.\n"
+            "                References are decoded like yue2-preprocess did ([--ffmpeg\n"
+            "                ffmpeg] for non-WAV/MP3). With --fd-check it checks the decoder\n"
+            "                against the inference VAE, then gates the audio term alone.\n"
             "                [--style \"text\"] [--lyrics \"text\"] conditioning for the gate's\n"
             "                cot=off prefix (the loop takes captions from the manifest, and\n"
             "                --lyrics only as the fallback for a clip that states none).\n"
@@ -817,8 +915,8 @@ static void print_usage(void) {
             "                                                      identical maths, dtype-agnostic, so a\n"
             "                                                      BF16 weight uses BF16 tensor cores.\n"
             "                                                      ~1.7-1.8x per layer per step on an\n"
-            "                                                      RTX 5090. Needs the vendored patch\n"
-            "                                                      engine/patches/mm-backward.patch.\n"
+            "                                                      RTX 5090. Needs the HOT-ggml\n"
+            "                                                      mm-backward change.\n"
             "    --attn <exact|flash|flash-f32>  exact   attention formulation.\n"
             "                                            exact = the shipped manual chain (mul_mat ->\n"
             "                                                    soft_max_ext -> mul_mat), which retains\n"
@@ -1248,7 +1346,7 @@ static void print_usage(void) {
             "                                            bf16      = those weights stay in the base's\n"
             "                                                        native BF16, roughly halving the\n"
             "                                                        mirror. CUDA only\n"
-            "                                                        (engine/patches/bf16-out-prod.patch).\n"
+            "                                                        (HOT-ggml bf16-out-prod).\n"
             "                                                        Note this also rounds ACTIVATIONS\n"
             "                                                        and GRADIENTS to bf16 at every\n"
             "                                                        trainable-layer GEMM.\n"
@@ -1268,8 +1366,8 @@ static void print_usage(void) {
             "                                                      identical maths, dtype-agnostic, so a\n"
             "                                                      BF16 mirror uses BF16 tensor cores.\n"
             "                                                      ~1.7-1.8x per layer per step on an\n"
-            "                                                      RTX 5090. Needs the vendored patch\n"
-            "                                                      engine/patches/mm-backward.patch.\n"
+            "                                                      RTX 5090. Needs the HOT-ggml\n"
+            "                                                      mm-backward change.\n"
             "    --attn <exact|flash|        exact       attention formulation.\n"
             "            flash-f32>\n"
             "                                            exact = dit_attn_f32 (mul_mat / soft_max_ext /\n"
@@ -1881,7 +1979,7 @@ static int cmd_preprocess(int argc, char ** argv) {
 
 // ─── --bwd: MUL_MAT activation-gradient formulation ─────────────────────────
 //
-// engine/patches/mm-backward.patch teaches ggml_compute_backward a second way to
+// HOT-ggml's mm-backward change teaches ggml_compute_backward a second way to
 // emit the gradient wrt src1 of a MUL_MAT:
 //     mm      : mul_mat(cont(transpose(src0)), grad)
 //     outprod : out_prod(src0, transpose(grad))          <- upstream ggml
@@ -2260,6 +2358,9 @@ static int cmd_mm3_lm_train(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--drop-over-frames")) a.drop_over_frames = atoll(next("--drop-over-frames"));
         else if (!strcmp(argv[i], "--crop-mode"))     a.crop_mode    = next("--crop-mode");
         else if (!strcmp(argv[i], "--weights"))       a.weights      = next("--weights");
+        else if (!strcmp(argv[i], "--tf32"))          a.tf32         = !strcmp(next("--tf32"), "on");
+        else if (!strcmp(argv[i], "--pissa-fold"))    a.pissa_fold   = !strcmp(next("--pissa-fold"), "on");
+        else if (!strcmp(argv[i], "--ckpt-offload"))  a.ckpt_offload = !strcmp(next("--ckpt-offload"), "on");
         else if (!strcmp(argv[i], "--depth-loss-weight")) a.depth_loss_weight = atof(next("--depth-loss-weight"));
         else if (!strcmp(argv[i], "--depth-loss-frames")) a.depth_loss_frames = atoi(next("--depth-loss-frames"));
         else if (!strcmp(argv[i], "--crop-start-frac")) a.crop_start_frac = atof(next("--crop-start-frac"));
@@ -2353,8 +2454,8 @@ static int cmd_mm3_lm_train(int argc, char ** argv) {
     // of the validation below it: the gate runs the same graphs under the same
     // flag, so a typo that silently fell through to "exact" there would report a
     // PASS for a formulation the run never used.
-    if (a.attn != "exact" && a.attn != "flash" && a.attn != "flash-f32") {
-        fprintf(stderr, "ace-train mm3-lm-train: --attn must be exact|flash|flash-f32\n");
+    if (a.attn != "exact" && a.attn != "flash" && a.attn != "flash-f32" && a.attn != "flash-bf16") {
+        fprintf(stderr, "ace-train mm3-lm-train: --attn must be exact|flash|flash-f32|flash-bf16\n");
         return 2;
     }
     // Parameterization exclusivity, the same block train-dit carries
@@ -2380,14 +2481,9 @@ static int cmd_mm3_lm_train(int argc, char ** argv) {
                         "parameterization only\n");
         return 2;
     }
-    // The SVD basis and its frozen negative copy are derived from the base at
-    // step 0. Resuming would rebuild them against a base the trained factors
-    // were never fitted against, and the state file does not carry A0/B0.
-    if (a.pissa && !a.resume_path.empty()) {
-        fprintf(stderr, "ace-train mm3-lm-train: --pissa cannot --resume: the resume state carries the trainable "
-                        "factors but not the frozen PiSSA init they are measured against\n");
-        return 2;
-    }
+    // --pissa --resume is allowed: the frozen A0/B0 are rebuilt from the base
+    // at init (deterministic SVD, or its cache / residual file), and the
+    // resume state's v5 init hash refuses a rebuild that came out different.
     if (a.loha && (a.adapter_type != "lora" || a.dora || a.hira)) {
         fprintf(stderr, "ace-train mm3-lm-train: --loha applies to the LoRA parameterization only and cannot "
                         "combine with --dora or --hira\n");
@@ -2502,6 +2598,10 @@ static int cmd_mm3_lm_train(int argc, char ** argv) {
     }
     if (a.weights != "f32-window" && a.weights != "bf16") {
         fprintf(stderr, "ace-train mm3-lm-train: --weights must be f32-window or bf16\n");
+        return 2;
+    }
+    if (a.pissa_fold && (a.weights != "bf16" || !(a.pissa || a.hot_pizza))) {
+        fprintf(stderr, "ace-train mm3-lm-train: --pissa-fold on needs --weights bf16 and --pissa or --hot-pizza\n");
         return 2;
     }
     if (a.depth_loss_weight < 0.0 || a.depth_loss_frames < 1 || a.depth_loss_frames > 1024) {
@@ -2899,6 +2999,9 @@ static int cmd_mm3_lm_probe(int argc, char ** argv) {
     std::string          lm_path, depth_path;
     std::vector<int32_t> ids;
     int                  layers = 0;   // 0 = all
+    // The trainer's arithmetic options, so the probe can measure what the
+    // BF16 levers do to the forward: --weights bf16, --attn flash|flash-bf16.
+    std::string          weights = "f32-window", attn = "exact";
 
     for (int i = 1; i < argc; i++) {
         auto next = [&](const char * what) -> const char * {
@@ -2908,6 +3011,8 @@ static int cmd_mm3_lm_probe(int argc, char ** argv) {
         if      (!strcmp(argv[i], "--lm"))     lm_path    = next("--lm");
         else if (!strcmp(argv[i], "--depth"))  depth_path = next("--depth");
         else if (!strcmp(argv[i], "--layers")) layers     = atoi(next("--layers"));
+        else if (!strcmp(argv[i], "--weights")) weights   = next("--weights");
+        else if (!strcmp(argv[i], "--attn"))   attn       = next("--attn");
         else if (!strcmp(argv[i], "--tokens")) {
             std::string v = next("--tokens");
             size_t      a = 0;
@@ -3043,12 +3148,17 @@ static int cmd_mm3_lm_probe(int argc, char ** argv) {
 
     ggml_tensor * t_tok = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S);
     ggml_tensor * t_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S);
-    ggml_tensor * t_msk = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S * S);
+    LmLayerOpts popts;
+    popts.weights_bf16  = weights == "bf16";
+    popts.attn_flash    = attn != "exact";
+    popts.attn_prec     = mm3_lm_attn_prec(attn);
+    ggml_tensor * t_msk = lm_mask_alloc(ctx, S * S, popts.attn_flash);
     ggml_set_input(t_tok);
     ggml_set_input(t_pos);
     ggml_set_input(t_msk);
+    fprintf(stderr, "[mm3-lm-probe] trainer side: --weights %s --attn %s\n", weights.c_str(), attn.c_str());
 
-    ggml_tensor * hidden = lm_build_trunk(ctx, &t.lm, t_tok, t_pos, t_msk, (int) S, 0, L);
+    ggml_tensor * hidden = lm_build_trunk(ctx, &t.lm, t_tok, t_pos, t_msk, (int) S, 0, L, popts);
     // The UNTIED head — the one wiring difference from ACE that a copy-paste of
     // the trainer's `mul_mat(lm.embed_tokens, h)` would get silently wrong.
     ggml_tensor * logits = ggml_mul_mat(ctx, t.lm_head, hidden);          // [V, S]
@@ -3065,11 +3175,9 @@ static int cmd_mm3_lm_probe(int argc, char ** argv) {
     }
     std::vector<int32_t> pos((size_t) S);
     for (int64_t i = 0; i < S; i++) pos[(size_t) i] = (int32_t) i;
-    std::vector<float> msk;
-    lm_causal_mask((int) S, &msk);
     ggml_backend_tensor_set(t_tok, ids.data(), 0, (size_t) S * sizeof(int32_t));
     ggml_backend_tensor_set(t_pos, pos.data(), 0, (size_t) S * sizeof(int32_t));
-    ggml_backend_tensor_set(t_msk, msk.data(), 0, msk.size() * sizeof(float));
+    lm_mask_set_causal(t_msk, 0, 0, (int) S, 0);
 
     if (ggml_backend_graph_compute(t.lm.backend, gf2) != GGML_STATUS_SUCCESS) {
         fprintf(stderr, "[mm3-lm-probe] forward compute failed\n");
@@ -3151,6 +3259,26 @@ static int cmd_mm3_retarget(int argc, char ** argv) {
     return mm3_retarget_run(a);
 }
 
+// One source-guide frame (yue2-guide.h layout, MM3ArOptions::guide): the k
+// best semantic ids of an [SV] encoder logits row, best first, with their
+// log-softmax over all SV codes. Written next to the argmax that becomes the
+// .codes file, so the guide and the plank describe the same frames.
+static void mm3_guide_topk(const float * row, int64_t SV, int64_t k, int32_t * ids, float * lp) {
+    float mx = row[0];
+    for (int64_t v = 1; v < SV; v++) mx = std::max(mx, row[v]);
+    double z = 0.0;
+    for (int64_t v = 0; v < SV; v++) z += std::exp((double) (row[v] - mx));
+    const float lse = mx + (float) std::log(z);
+    std::vector<int32_t> order((size_t) SV);
+    for (int64_t v = 0; v < SV; v++) order[(size_t) v] = (int32_t) v;
+    std::partial_sort(order.begin(), order.begin() + k, order.end(),
+                      [&](int32_t a, int32_t b) { return row[a] > row[b] || (row[a] == row[b] && a < b); });
+    for (int64_t j = 0; j < k; j++) {
+        ids[j] = order[(size_t) j];
+        lp[j]  = row[order[(size_t) j]] - lse;
+    }
+}
+
 // ─── mm3-codes ──────────────────────────────────────────────────────────────
 //
 // Audio -> RVQ codes, the input side of MM3 LM training. Replaces the WSL
@@ -3166,7 +3294,7 @@ static int cmd_mm3_retarget(int argc, char ** argv) {
 // DUPLICATED warm-up row the cache format carries and the LM path expects.
 static int cmd_mm3_codes(int argc, char ** argv) {
     std::string ds_path, rvq_path, enc_path, out_dir, fixture, ffmpeg = "ffmpeg";
-    int         max_duration = 0;
+    int         max_duration = 0, guide_k = 0;
     bool        tf32 = false;
 
     for (int i = 1; i < argc; i++) {
@@ -3179,6 +3307,7 @@ static int cmd_mm3_codes(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--enc"))          enc_path     = next("--enc");
         else if (!strcmp(argv[i], "--out"))          out_dir      = next("--out");
         else if (!strcmp(argv[i], "--fixture"))      fixture      = next("--fixture");
+        else if (!strcmp(argv[i], "--guide-k"))      guide_k      = atoi(next("--guide-k"));
         else if (!strcmp(argv[i], "--ffmpeg"))       ffmpeg       = next("--ffmpeg");
         else if (!strcmp(argv[i], "--max-duration")) max_duration = atoi(next("--max-duration"));
         else if (!strcmp(argv[i], "--tf32"))         tf32         = !strcmp(next("--tf32"), "on");
@@ -3396,7 +3525,7 @@ static int cmd_mm3_codes(int argc, char ** argv) {
     }
 
     const std::string tmp_wav = out_dir + "/_mm3_codes_tmp.wav";
-    size_t            idx = 0, ok_n = 0, fail_n = 0;
+    size_t            idx = 0, ok_n = 0, fail_n = 0, missing_n = 0;
     const size_t      n_samples = yyjson_arr_size(samples);
 
     yyjson_val *    s2;
@@ -3405,12 +3534,21 @@ static int cmd_mm3_codes(int argc, char ** argv) {
         idx++;
         const std::string id       = jstr(s2, "id");
         const std::string filename = jstr(s2, "filename");
-        const std::string audio    = jstr(s2, "audio_path");
+        const std::string audio    = pm_resolve_audio(jstr(s2, "audio_path"), ds_path);
         if (audio.empty()) {
             fprintf(stderr, "[mm3-codes] %zu/%zu SKIP %s: no audio_path\n", idx, n_samples, filename.c_str());
             fail_n++;
             continue;
         }
+        if (!pm_file_exists(audio)) {
+            fprintf(stderr, "[mm3-codes] %zu/%zu FAIL %s: audio file not found: %s\n", idx, n_samples,
+                    filename.c_str(), audio.c_str());
+            fail_n++;
+            missing_n++;
+            continue;
+        }
+
+        const auto t_dec0 = std::chrono::steady_clock::now();
 
         // --ffmpeg none: the caller already wrote a stereo WAV at the encoder's
         // rate, and it is read as it stands.
@@ -3461,6 +3599,7 @@ static int cmd_mm3_codes(int argc, char ** argv) {
             continue;
         }
 
+        const auto t_enc0 = std::chrono::steady_clock::now();
         const float *      chans[2] = { planar, planar + T };
         std::vector<float> lat;
         int64_t            L = 0;
@@ -3503,6 +3642,14 @@ static int cmd_mm3_codes(int argc, char ** argv) {
         std::vector<int32_t> sem((size_t) n_frames, 0);
         std::vector<char>    done((size_t) n_frames, 0);
         bool                 song_ok = true;
+        const int64_t        GK = std::min<int64_t>(guide_k, SV);
+        Yue2Guide            guide;
+        if (GK > 0) {
+            guide.T = n_frames;
+            guide.K = GK;
+            guide.ids.resize((size_t) (n_frames * GK));
+            guide.lp.resize((size_t) (n_frames * GK));
+        }
 
         for (size_t wi = 0; wi < win.size() && song_ok; wi++) {
             const int64_t        t0   = win[wi];
@@ -3543,6 +3690,10 @@ static int cmd_mm3_codes(int argc, char ** argv) {
                 memcpy(&feats[(size_t) (t * D)], &wfeats[(size_t) (j * D)], (size_t) D * sizeof(float));
                 sem[(size_t) t]  = argmax_sem(wlogits.data(), j);
                 done[(size_t) t] = 1;
+                if (GK > 0) {
+                    mm3_guide_topk(wlogits.data() + (size_t) (j * SV), SV, GK, &guide.ids[(size_t) (t * GK)],
+                                   &guide.lp[(size_t) (t * GK)]);
+                }
             }
         }
         if (!song_ok) { fail_n++; continue; }
@@ -3580,9 +3731,19 @@ static int cmd_mm3_codes(int argc, char ** argv) {
         if (!cf) { fprintf(stderr, "[mm3-codes] cannot write %s\n", cp.c_str()); fail_n++; continue; }
         fwrite(rows.data(), sizeof(int32_t), rows.size(), cf);
         fclose(cf);
+        if (GK > 0 && !yue2_guide_write(out_dir + "/codes/" + stem + ".guide", guide, &err)) {
+            fprintf(stderr, "[mm3-codes] %s\n", err.c_str());
+            fail_n++;
+            continue;
+        }
         ok_n++;
         fprintf(stderr, "[mm3-codes] %zu/%zu %s  %lld frames -> %s\n", idx, n_samples, stem.c_str(),
                 (long long) n_frames, cp.c_str());
+        const auto t_end = std::chrono::steady_clock::now();
+        fprintf(stderr, "[mm3-codes] %zu/%zu OK %s: decode %lld ms, encode %lld ms\n", idx, n_samples,
+                stem.c_str(),
+                (long long) std::chrono::duration_cast<std::chrono::milliseconds>(t_enc0 - t_dec0).count(),
+                (long long) std::chrono::duration_cast<std::chrono::milliseconds>(t_end - t_enc0).count());
         jl("{\"type\":\"progress\",\"completed\":%zu,\"total\":%zu,\"failed\":%zu,\"phase\":\"codes\"}",
            idx, n_samples, fail_n);
     }
@@ -3614,7 +3775,12 @@ static int cmd_mm3_codes(int argc, char ** argv) {
     mm3_enc_free(&enc);
     mm3_rvq_free(&rvq);
     fprintf(stderr, "[mm3-codes] done: %zu ok, %zu failed\n", ok_n, fail_n);
-    if (ok_n == 0 && fail_n > 0) {
+    if (ok_n == 0 && missing_n == fail_n && fail_n > 0) {
+        // The job card shows only this line, so say why rather than send the
+        // user digging through train-console.log.
+        jl("{\"type\":\"fatal\",\"message\":\"every track failed to encode: no audio file found at the "
+           "paths in dataset.json or beside it. Rebuild the dataset if its audio moved.\"}");
+    } else if (ok_n == 0 && fail_n > 0) {
         jl("{\"type\":\"fatal\",\"message\":\"every track failed to encode\"}");
     } else {
         jl("{\"type\":\"done\",\"ok\":%zu,\"failed\":%zu}", ok_n, fail_n);
@@ -3743,7 +3909,7 @@ static int cmd_mm3_preprocess(int argc, char ** argv) {
         idx++;
         const std::string id       = jstr(s, "id");
         const std::string filename = jstr(s, "filename");
-        const std::string audio    = jstr(s, "audio_path");
+        const std::string audio    = pm_resolve_audio(jstr(s, "audio_path"), ds_path);
         if (audio.empty()) {
             fprintf(stderr, "[mm3-preprocess] %zu/%zu SKIP %s: no audio_path\n", idx, n_samples, filename.c_str());
             fail_n++;
@@ -4458,6 +4624,7 @@ static int cmd_mm3_train_dit(int argc, char ** argv) {
         if      (!strcmp(argv[i], "--cache"))      a.cache_dir  = next("--cache");
         else if (!strcmp(argv[i], "--models"))     a.models_dir = next("--models");
         else if (!strcmp(argv[i], "--out"))        a.out_dir    = next("--out");
+        else if (!strcmp(argv[i], "--dora"))       a.dora       = true;
         else if (!strcmp(argv[i], "--rank"))       a.rank       = atoll(next("--rank"));
         else if (!strcmp(argv[i], "--alpha"))      a.alpha      = (float) atof(next("--alpha"));
         else if (!strcmp(argv[i], "--lr"))         a.lr         = (float) atof(next("--lr"));
@@ -4515,8 +4682,8 @@ static int cmd_mm3_train_dit(int argc, char ** argv) {
     // THE mul_mat BACKWARD REFORMULATION. Without it every LoRA weight gradient
     // is an OUT_PROD, ggml-cuda cannot take it, and all 146 of them run on the
     // CPU with a round trip each way -- measured as 292 backend crossings and
-    // 46 s per step at crop 344 while the GPU sat at 6%. engine/patches/
-    // mm-backward.patch rewrites out_prod(W, transpose(grad)) into the provably
+    // 46 s per step at crop 344 while the GPU sat at 6%. HOT-ggml's
+    // mm-backward change rewrites out_prod(W, transpose(grad)) into the provably
     // identical mul_mat(cont(transpose(W)), grad), which CUDA does implement.
     //
     // Must be set BEFORE any backward is built: the patch latches it into a
@@ -4531,14 +4698,77 @@ static int cmd_mm3_train_dit(int argc, char ** argv) {
     return mm3_train_dit_run(a);
 }
 
+// ─── sa3-train / sa3-train-check ────────────────────────────────────────────
+//
+// Same two environment latches as mm3-train-dit, set before any backward is
+// built: GGML_BACKWARD_MM=1 (HOT-ggml mm-backward) unless --bwd outprod, and
+// NVIDIA_TF32_OVERRIDE=0 unless --tf32 on.
+static void sa3_train_latches(bool bwd_mm, bool tf32) {
+#ifdef _WIN32
+    if (bwd_mm) _putenv("GGML_BACKWARD_MM=1");
+    if (!tf32) _putenv_s("NVIDIA_TF32_OVERRIDE", "0");
+#else
+    if (bwd_mm) setenv("GGML_BACKWARD_MM", "1", 1);
+    if (!tf32) setenv("NVIDIA_TF32_OVERRIDE", "0", 1);
+#endif
+}
+
+static int cmd_sa3_train(int argc, char ** argv) {
+    Sa3TrainArgs a;
+    bool         bwd_mm = true, tf32 = false;
+    std::string  fixtures;
+    const bool   check = !strcmp(argv[0], "sa3-train-check");
+    for (int i = 1; i < argc; i++) {
+        auto next = [&](const char * w) -> const char * {
+            if (i + 1 >= argc) { fprintf(stderr, "ace-train: %s needs a value\n", w); exit(2); }
+            return argv[++i];
+        };
+        if      (!strcmp(argv[i], "--manifest"))         a.manifest      = next("--manifest");
+        else if (!strcmp(argv[i], "--models"))           a.models_dir    = next("--models");
+        else if (!strcmp(argv[i], "--base-dit"))         a.base_dit      = next("--base-dit");
+        else if (!strcmp(argv[i], "--inference-dit"))    a.inference_dit = next("--inference-dit");
+        else if (!strcmp(argv[i], "--out"))              a.out_dir       = next("--out");
+        else if (!strcmp(argv[i], "--cache"))            a.cache_dir     = next("--cache");
+        else if (!strcmp(argv[i], "--fixtures"))         fixtures        = next("--fixtures");
+        else if (!strcmp(argv[i], "--steps"))            a.steps         = atoll(next("--steps"));
+        else if (!strcmp(argv[i], "--rank"))             a.rank          = atoll(next("--rank"));
+        else if (!strcmp(argv[i], "--alpha"))            a.alpha         = (float) atof(next("--alpha"));
+        else if (!strcmp(argv[i], "--lr"))               a.lr            = (float) atof(next("--lr"));
+        else if (!strcmp(argv[i], "--duration"))         a.duration      = atof(next("--duration"));
+        else if (!strcmp(argv[i], "--seed"))             a.seed          = (uint64_t) atoll(next("--seed"));
+        else if (!strcmp(argv[i], "--checkpoint-every")) a.ckpt_every    = atoll(next("--checkpoint-every"));
+        else if (!strcmp(argv[i], "--export-every"))     a.export_every  = atoll(next("--export-every"));
+        else if (!strcmp(argv[i], "--resume"))           a.resume        = true;
+        else if (!strcmp(argv[i], "--train-seconds"))    a.train_seconds = true;
+        else if (!strcmp(argv[i], "--bwd"))              bwd_mm          = strcmp(next("--bwd"), "outprod") != 0;
+        else if (!strcmp(argv[i], "--tf32"))             tf32            = !strcmp(next("--tf32"), "on");
+        else if (!strcmp(argv[i], "--jsonl"))            g_jsonl         = true;
+        else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { print_usage(); return 0; }
+        else { fprintf(stderr, "ace-train: unknown option %s\n", argv[i]); return 2; }
+    }
+    sa3_train_latches(bwd_mm, tf32);
+    if (check) {
+        if (fixtures.empty() || a.base_dit.empty() || a.models_dir.empty()) {
+            fprintf(stderr, "ace-train sa3-train-check: --fixtures, --base-dit and --models are required\n");
+            return 2;
+        }
+        return sa3_train_check(fixtures, a.base_dit, a.models_dir);
+    }
+    if (a.manifest.empty() || a.models_dir.empty() || a.base_dit.empty() || a.out_dir.empty()) {
+        fprintf(stderr, "ace-train sa3-train: --manifest, --models, --base-dit and --out are required\n");
+        return 2;
+    }
+    return sa3_train_run(a);
+}
+
 // ─── yue2-nar-train ─────────────────────────────────────────────────────────
 //
 // YuE2 NAR-half LoRA trainer. Modelled on cmd_mm3_train_dit above, including
 // the two environment latches, which are NOT optional here either:
 //
 //   * GGML_BACKWARD_MM=1 rewrites the activation-gradient arm of MUL_MAT's
-//     backward from OUT_PROD into an equivalent mul_mat (engine/patches/
-//     mm-backward.patch). ggml-cuda implements OUT_PROD F32-only, so without
+//     backward from OUT_PROD into an equivalent mul_mat (HOT-ggml
+//     mm-backward). ggml-cuda implements OUT_PROD F32-only, so without
 //     it every frozen-weight backward falls to the CPU with a round trip each
 //     way — 46 s/step on MM3. The patch latches it into a static on FIRST USE,
 //     so it has to be set before any backward is built.
@@ -4564,7 +4794,11 @@ static int cmd_yue2_nar_train(int argc, char ** argv) {
         if      (!strcmp(argv[i], "--lm"))          a.lm_path    = next("--lm");
         else if (!strcmp(argv[i], "--models"))      a.models_dir = next("--models");
         else if (!strcmp(argv[i], "--vae-dir"))     a.vae_dir    = next("--vae-dir");
-        else if (!strcmp(argv[i], "--manifest"))    a.manifest   = next("--manifest");
+        else if (!strcmp(argv[i], "--manifest")) {
+            const char * v = next("--manifest");
+            if (a.manifest.empty()) a.manifest = v; else a.extra_manifests.push_back(v);
+        }
+        else if (!strcmp(argv[i], "--companion"))   a.companion  = true;
         else if (!strcmp(argv[i], "--out"))         a.out_dir    = next("--out");
         else if (!strcmp(argv[i], "--style"))       a.style      = next("--style");
         else if (!strcmp(argv[i], "--lyrics"))      a.lyrics     = next("--lyrics");
@@ -4608,6 +4842,11 @@ static int cmd_yue2_nar_train(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--nar-layers"))  a.nar_layers = atoi(next("--nar-layers"));
         else if (!strcmp(argv[i], "--abc-dropout")) a.abc_dropout = (float) atof(next("--abc-dropout"));
         else if (!strcmp(argv[i], "--no-abc"))      a.no_abc     = true;
+        else if (!strcmp(argv[i], "--audio-loss"))  a.audio_loss = (float) atof(next("--audio-loss"));
+        else if (!strcmp(argv[i], "--audio-tmax"))  a.audio_tmax = (float) atof(next("--audio-tmax"));
+        else if (!strcmp(argv[i], "--audio-frames")) a.audio_frames = atoll(next("--audio-frames"));
+        else if (!strcmp(argv[i], "--audio-margin")) a.audio_margin = atoll(next("--audio-margin"));
+        else if (!strcmp(argv[i], "--ffmpeg"))      a.ffmpeg     = next("--ffmpeg");
         else if (!strcmp(argv[i], "--dump-cond")) {
             a.dump_cond_name = next("--dump-cond");
             a.dump_cond_mode = next("--dump-cond");
@@ -4639,6 +4878,103 @@ static int cmd_yue2_nar_train(int argc, char ** argv) {
     // MANDATORY: ggml_time_ms() divides by an uninitialised frequency otherwise.
     ggml_time_init();
     return yue2_nar_train_run(a);
+}
+
+// ─── heartmula-prepare ──────────────────────────────────────────────────────
+//
+// Sample list -> HeartCodec codes + prompt ids (train/heartmula-prepare.h).
+// TF32 off first, before any CUDA context: the driver reads it at creation.
+static int cmd_heartmula_prepare(int argc, char ** argv) {
+#ifdef _WIN32
+    _putenv_s("NVIDIA_TF32_OVERRIDE", "0");
+#else
+    setenv("NVIDIA_TF32_OVERRIDE", "0", 1);
+#endif
+    HeartmulaPrepareArgs a;
+    for (int i = 1; i < argc; i++) {
+        auto next = [&](const char * w) -> const char * {
+            if (i + 1 >= argc) { fprintf(stderr, "ace-train: %s needs a value\n", w); exit(2); }
+            return argv[++i];
+        };
+        if      (!strcmp(argv[i], "--dataset")) a.dataset     = next("--dataset");
+        else if (!strcmp(argv[i], "--out"))     a.out_dir     = next("--out");
+        else if (!strcmp(argv[i], "--models"))  a.models_dir  = next("--models");
+        else if (!strcmp(argv[i], "--encoder")) a.encoder_dir = next("--encoder");
+        else if (!strcmp(argv[i], "--ffmpeg"))  a.ffmpeg      = next("--ffmpeg");
+        else if (!strcmp(argv[i], "--force"))   a.force       = true;
+        else { fprintf(stderr, "ace-train heartmula-prepare: unknown option %s\n", argv[i]); return 2; }
+    }
+    try {
+        return heartmula_prepare_run(a);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "heartmula-prepare: %s\n", e.what());
+        return 1;
+    }
+}
+
+// ─── heartmula-train ────────────────────────────────────────────────────────
+//
+// HeartMuLa backbone LoRA (train/heartmula-train-run.h). TF32 off and the
+// mul_mat backward arm on before any CUDA context or graph: the frozen weights
+// are F16/BF16 and the default arm emits an OUT_PROD CUDA refuses for F16
+// (contract section 6.2, G1).
+static int cmd_heartmula_train(int argc, char ** argv) {
+#ifdef _WIN32
+    _putenv_s("NVIDIA_TF32_OVERRIDE", "0");
+    _putenv("GGML_BACKWARD_MM=1");
+#else
+    setenv("NVIDIA_TF32_OVERRIDE", "0", 1);
+    setenv("GGML_BACKWARD_MM", "1", 1);
+#endif
+    HeartmulaTrainArgs a;
+    for (int i = 1; i < argc; i++) {
+        auto next = [&](const char * w) -> const char * {
+            if (i + 1 >= argc) { fprintf(stderr, "ace-train: %s needs a value\n", w); exit(2); }
+            return argv[++i];
+        };
+        const char * o = argv[i];
+        if      (!strcmp(o, "--data"))          a.data_dir    = next(o);
+        else if (!strcmp(o, "--out"))           a.out_dir     = next(o);
+        else if (!strcmp(o, "--models"))        a.models_dir  = next(o);
+        else if (!strcmp(o, "--variant"))       a.variant     = next(o);
+        else if (!strcmp(o, "--type"))          a.type        = next(o);
+        else if (!strcmp(o, "--global"))        a.global_path = next(o);
+        else if (!strcmp(o, "--local"))         a.local_path  = next(o);
+        else if (!strcmp(o, "--name"))          a.name        = next(o);
+        else if (!strcmp(o, "--selftest"))      a.selftest    = next(o);
+        else if (!strcmp(o, "--weights"))       a.weights     = next(o);
+        else if (!strcmp(o, "--steps"))         a.steps       = atoll(next(o));
+        else if (!strcmp(o, "--rank"))          a.rank        = atoi(next(o));
+        else if (!strcmp(o, "--alpha"))         a.alpha       = (float) atof(next(o));
+        else if (!strcmp(o, "--lr"))            a.lr          = (float) atof(next(o));
+        else if (!strcmp(o, "--weight-decay"))  a.wd          = (float) atof(next(o));
+        else if (!strcmp(o, "--grad-accum"))    a.accum       = atoi(next(o));
+        else if (!strcmp(o, "--seed"))          a.seed        = strtoull(next(o), nullptr, 10);
+        else if (!strcmp(o, "--max-frames"))    a.max_frames  = atoll(next(o));
+        else if (!strcmp(o, "--max-grad-norm")) a.clip        = (float) atof(next(o));
+        else if (!strcmp(o, "--save-every"))    a.save_every  = atoi(next(o));
+        else if (!strcmp(o, "--stop-after"))    a.stop_after  = atoll(next(o));
+        else if (!strcmp(o, "--local-chunk"))   a.local_chunk = atoll(next(o));
+        else if (!strcmp(o, "--keep-layers"))   { const char * v = next(o); a.keep = strcmp(v, "auto") ? atoi(v) : -2; }
+        else if (!strcmp(o, "--attn"))          a.attn        = next(o);
+        else if (!strcmp(o, "--lora-dropout"))  a.dropout     = (float) atof(next(o));
+        else if (!strcmp(o, "--lora-mlp"))      a.mlp         = true;
+        else if (!strcmp(o, "--trigger"))       a.trigger     = next(o);
+        else if (!strcmp(o, "--eos"))           a.eos         = true;
+        else if (!strcmp(o, "--crop-frames"))   a.crop_frames = atoll(next(o));
+        else if (!strcmp(o, "--cb0-weighted"))  a.cb0_weighted = true;
+        else if (!strcmp(o, "--eval"))          a.eval.push_back(next(o));
+        else if (!strcmp(o, "--eval-samples"))  a.eval_samples = next(o);
+        else if (!strcmp(o, "--resume"))        a.resume      = true;
+        else { fprintf(stderr, "ace-train heartmula-train: unknown option %s\n", o); return 2; }
+    }
+    ggml_time_init();
+    try {
+        return heartmula_train_run(a);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "heartmula-train: %s\n", e.what());
+        return 1;
+    }
 }
 
 // ─── yue2-preprocess ────────────────────────────────────────────────────────
@@ -4756,6 +5092,7 @@ static int cmd_yue2_tokenize(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--decode"))   a.decode     = next("--decode");
         else if (!strcmp(argv[i], "--limit"))    a.limit      = atoi(next("--limit"));
         else if (!strcmp(argv[i], "--force"))    a.force      = true;
+        else if (!strcmp(argv[i], "--dump-mert")) a.dump_mert = true;
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { print_usage(); return 0; }
         else { fprintf(stderr, "ace-train: unknown option %s\n", argv[i]); return 2; }
     }
@@ -4770,6 +5107,36 @@ static int cmd_yue2_tokenize(int argc, char ** argv) {
     // MANDATORY: ggml_time_ms() divides by an uninitialised frequency otherwise.
     ggml_time_init();
     return yue2_tokenize_run(a);
+}
+
+// ─── yue2-guide ─────────────────────────────────────────────────────────────
+//
+// One file in, one source-guide file out (train/yue2-guide-run.h). TF32 off
+// first, for the same reason as yue2-tokenize.
+static int cmd_yue2_guide(int argc, char ** argv) {
+#ifdef _WIN32
+    _putenv_s("NVIDIA_TF32_OVERRIDE", "0");
+#else
+    setenv("NVIDIA_TF32_OVERRIDE", "0", 1);
+#endif
+    Yue2GuideArgs a;
+    for (int i = 1; i < argc; i++) {
+        auto next = [&](const char * w) -> const char * {
+            if (i + 1 >= argc) { fprintf(stderr, "ace-train: %s needs a value\n", w); exit(2); }
+            return argv[++i];
+        };
+        if      (!strcmp(argv[i], "--audio"))  a.audio      = next("--audio");
+        else if (!strcmp(argv[i], "--out"))    a.out        = next("--out");
+        else if (!strcmp(argv[i], "--tok"))    a.tok_path   = next("--tok");
+        else if (!strcmp(argv[i], "--models")) a.models_dir = next("--models");
+        else if (!strcmp(argv[i], "--ffmpeg")) a.ffmpeg     = next("--ffmpeg");
+        else if (!strcmp(argv[i], "--topk"))   a.topk       = atoi(next("--topk"));
+        else if (!strcmp(argv[i], "--lufs"))   a.lufs       = atof(next("--lufs"));
+        else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { print_usage(); return 0; }
+        else { fprintf(stderr, "ace-train: unknown option %s\n", argv[i]); return 2; }
+    }
+    ggml_time_init();
+    return yue2_guide_run(a);
 }
 
 // ─── yue2-align ─────────────────────────────────────────────────────────────
@@ -4849,6 +5216,8 @@ static int cmd_yue2_sheet(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--fast"))     a.fast       = true;
         else if (!strcmp(argv[i], "--no-repair")) a.repair    = false;
         else if (!strcmp(argv[i], "--melody-only")) a.melody_only = true;
+        else if (!strcmp(argv[i], "--refined"))  a.refined    = true;
+        else if (!strcmp(argv[i], "--key-mode")) a.key_mode   = true;
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { print_usage(); return 0; }
         else { fprintf(stderr, "ace-train: unknown option %s\n", argv[i]); return 2; }
     }
@@ -5848,10 +6217,12 @@ static int cmd_train_dit(int argc, char ** argv) {
 //
 // Output: the standard mm3-codes cache layout (<out>/codes/<id>.codes, warm-up
 // row 0), so the trainer consumes a laundered cache with zero changes.
+// --guide-k N adds <id>.guide beside it (mm3_guide_topk); --keep-wav <dir>
+// keeps the launder render that is otherwise discarded.
 static int cmd_mm3_launder(int argc, char ** argv) {
     std::string ds_path, rvq_path, enc_path, rec7_path, models_dir, out_dir, ffmpeg = "ffmpeg";
-    std::string lm_quant = "q8_0";
-    int         max_duration = 359, steps = 30;
+    std::string lm_quant = "q8_0", keep_wav, keep_hiddens;
+    int         max_duration = 359, steps = 30, guide_k = 0;
     uint64_t    seed = 42;
 
     for (int i = 1; i < argc; i++) {
@@ -5870,6 +6241,9 @@ static int cmd_mm3_launder(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--max-duration")) max_duration = atoi(next("--max-duration"));
         else if (!strcmp(argv[i], "--steps"))        steps        = atoi(next("--steps"));
         else if (!strcmp(argv[i], "--seed"))         seed         = (uint64_t) atoll(next("--seed"));
+        else if (!strcmp(argv[i], "--guide-k"))      guide_k      = atoi(next("--guide-k"));
+        else if (!strcmp(argv[i], "--keep-wav"))     keep_wav     = next("--keep-wav");
+        else if (!strcmp(argv[i], "--keep-hiddens")) keep_hiddens = next("--keep-hiddens");
         else if (!strcmp(argv[i], "--jsonl"))        g_jsonl      = true;
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { print_usage(); return 0; }
         else { fprintf(stderr, "ace-train: unknown option %s\n", argv[i]); return 2; }
@@ -5947,7 +6321,8 @@ static int cmd_mm3_launder(int argc, char ** argv) {
         if (doc) yyjson_doc_free(doc);
         return 1;
     }
-    if (!pm_mkdir_p(out_dir) || !pm_mkdir_p(out_dir + "/codes")) {
+    if (!pm_mkdir_p(out_dir) || !pm_mkdir_p(out_dir + "/codes") || (!keep_wav.empty() && !pm_mkdir_p(keep_wav)) ||
+        (!keep_hiddens.empty() && !pm_mkdir_p(keep_hiddens))) {
         yyjson_doc_free(doc);
         fprintf(stderr, "cannot create %s\n", out_dir.c_str());
         return 1;
@@ -5974,7 +6349,7 @@ static int cmd_mm3_launder(int argc, char ** argv) {
         idx++;
         const std::string id      = jstr(s2, "id");
         const std::string fname   = jstr(s2, "filename");
-        const std::string audio   = jstr(s2, "audio_path");
+        const std::string audio   = pm_resolve_audio(jstr(s2, "audio_path"), ds_path);
         const std::string caption = jstr(s2, "caption");
         const std::string stem    = id.empty() ? std::to_string(idx) : id;
         const std::string cp      = out_dir + "/codes/" + stem + ".codes";
@@ -6085,6 +6460,19 @@ static int cmd_mm3_launder(int argc, char ** argv) {
             memcpy(dst + H, fr.hiddens.data(), (size_t) (NC * H) * sizeof(float));
         }
         if (!song_ok) { fail_n++; continue; }
+        if (!keep_hiddens.empty()) {
+            // The renderer condition itself, for state-swap probes. "external":
+            // rec7 read it from audio, no LM made it (mm3-job.h accepts that key).
+            MM3HiddensFile hf;
+            hf.frames        = T;
+            hf.num_codebooks = LAY;
+            hf.embedding_len = H;
+            hf.model_key     = "external";
+            const std::string hp = keep_hiddens + "/" + stem + ".mm3hiddens";
+            if (!mm3_hiddens_write(hp, hf, cond.data(), &err)) {
+                fprintf(stderr, "[mm3-launder] %s: %s\n", hp.c_str(), err.c_str());
+            }
+        }
 
         // ── 5. the flow DiT, stage 1 skipped, window latents kept ──
         MM3GenRequest greq;
@@ -6105,6 +6493,13 @@ static int cmd_mm3_launder(int argc, char ** argv) {
                     err.c_str());
             fail_n++;
             continue;
+        }
+        if (!keep_wav.empty()) {
+            // The launder render itself: the ceiling for anything built on its codes.
+            const std::string wp = keep_wav + "/" + stem + ".wav";
+            if (!audio_write_wav(wp.c_str(), gres.audio.data(), (int) gres.n_samples, gres.sample_rate)) {
+                fprintf(stderr, "[mm3-launder] cannot write %s\n", wp.c_str());
+            }
         }
         const int64_t NW = (int64_t) gres.window_latents.size();
         if (NW == 0 || gres.window_L.size() != gres.window_latents.size()) {
@@ -6164,6 +6559,14 @@ static int cmd_mm3_launder(int argc, char ** argv) {
         std::vector<float>   feats((size_t) (n_frames * D));
         std::vector<int32_t> sem((size_t) n_frames, 0);
         std::vector<char>    done((size_t) n_frames, 0);
+        const int64_t        GK = std::min<int64_t>(guide_k, SV);
+        Yue2Guide            guide;
+        if (GK > 0) {
+            guide.T = n_frames;
+            guide.K = GK;
+            guide.ids.resize((size_t) (n_frames * GK));
+            guide.lp.resize((size_t) (n_frames * GK));
+        }
         for (size_t wi = 0; wi < win.size() && song_ok; wi++) {
             const int64_t        t0   = win[wi];
             const int64_t        base = starts[(size_t) t0];
@@ -6200,6 +6603,9 @@ static int cmd_mm3_launder(int argc, char ** argv) {
                 }
                 sem[(size_t) t]  = (int32_t) best;
                 done[(size_t) t] = 1;
+                if (GK > 0) {
+                    mm3_guide_topk(row, SV, GK, &guide.ids[(size_t) (t * GK)], &guide.lp[(size_t) (t * GK)]);
+                }
             }
         }
         if (!song_ok) { fail_n++; continue; }
@@ -6227,6 +6633,11 @@ static int cmd_mm3_launder(int argc, char ** argv) {
         if (!cf) { fprintf(stderr, "[mm3-launder] cannot write %s\n", cp.c_str()); fail_n++; continue; }
         fwrite(rows.data(), sizeof(int32_t), rows.size(), cf);
         fclose(cf);
+        if (GK > 0 && !yue2_guide_write(out_dir + "/codes/" + stem + ".guide", guide, &err)) {
+            fprintf(stderr, "[mm3-launder] %s\n", err.c_str());
+            fail_n++;
+            continue;
+        }
         ok_n++;
         fprintf(stderr, "[mm3-launder] %zu/%zu %s  %lld frames in %.0f s -> %s\n", idx, n_samples,
                 stem.c_str(), (long long) n_frames, (double) (ggml_time_ms() - t_song) / 1000.0,
@@ -6356,7 +6767,7 @@ static int cmd_yue2_prepare_aitk(int argc, char ** argv) {
     const auto usage = []() { fprintf(stderr,
         "ace-train yue2-prepare-aitk --legacy-manifest FILE --checkpoint FILE "
         "--tokenizer GGUF_OR_DIR --output NEW_DIR --model vae=FILE "
-        "--model semantic=FILE --model sheetsage=FILE [--trigger WORD]\n"); };
+        "--model semantic=FILE --model sheetsage=FILE [--trigger WORD] [--caption-dropout-trigger TEXT]\n"); };
     yue2_aitk_native_import::Request request;
     std::unordered_set<std::string> seen;
     for (int i = 1; i < argc; ++i) {
@@ -6371,6 +6782,7 @@ static int cmd_yue2_prepare_aitk(int argc, char ** argv) {
         else if (arg == "--tokenizer") request.tokenizer_gguf_or_dir = value;
         else if (arg == "--output") request.output_dir = value;
         else if (arg == "--trigger") request.trigger = raw;
+        else if (arg == "--caption-dropout-trigger") request.caption_dropout_trigger = raw;
         else if (arg == "--lyric-timing") {
             if (raw != "0" && raw != "1") { usage(); return 2; }
             request.lyric_timing = raw == "1";
@@ -6443,6 +6855,51 @@ static int cmd_yue2_joint_train(int argc, char ** argv) {
     if (rc != 0 && !error.empty()) fprintf(stderr, "ace-train yue2-joint-train: %s\n", error.c_str());
     return rc;
 }
+// ─── roundtrip ──────────────────────────────────────────────────────────────
+//
+// Source track -> a backend's training representation -> audio
+// (train/roundtrip-run.h). Included here, not at the top, because the ace path
+// resolves its VAE with resolve_model() above.
+#include "train/roundtrip-run.h"
+
+static int cmd_roundtrip(int argc, char ** argv) {
+    RoundtripArgs a;
+    for (int i = 1; i < argc; i++) {
+        auto next = [&](const char * w) -> const char * {
+            if (i + 1 >= argc) { fprintf(stderr, "ace-train: %s needs a value\n", w); exit(2); }
+            return argv[++i];
+        };
+        if      (!strcmp(argv[i], "--backend"))       a.backend       = next("--backend");
+        else if (!strcmp(argv[i], "--audio"))         a.audio         = next("--audio");
+        else if (!strcmp(argv[i], "--models"))        a.models_dir    = next("--models");
+        else if (!strcmp(argv[i], "--out"))           a.out           = next("--out");
+        else if (!strcmp(argv[i], "--ffmpeg"))        a.ffmpeg        = next("--ffmpeg");
+        else if (!strcmp(argv[i], "--vae"))           a.vae           = next("--vae");
+        else if (!strcmp(argv[i], "--enc"))           a.enc           = next("--enc");
+        else if (!strcmp(argv[i], "--max-duration"))  a.max_duration  = atoi(next("--max-duration"));
+        else if (!strcmp(argv[i], "--normalize"))     a.normalize     = next("--normalize");
+        else if (!strcmp(argv[i], "--target-db"))     a.target_db     = (float) atof(next("--target-db"));
+        else if (!strcmp(argv[i], "--dtype"))         a.dtype         = next("--dtype");
+        else if (!strcmp(argv[i], "--vae-chunk"))     a.vae_chunk     = atoi(next("--vae-chunk"));
+        else if (!strcmp(argv[i], "--vae-overlap"))   a.vae_overlap   = atoi(next("--vae-overlap"));
+        else if (!strcmp(argv[i], "--loudness-lufs")) a.loudness_lufs = atof(next("--loudness-lufs"));
+        else if (!strcmp(argv[i], "--seed"))          a.seed          = strtoull(next("--seed"), nullptr, 10);
+        else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { print_usage(); return 0; }
+        else { fprintf(stderr, "ace-train: unknown option %s\n", argv[i]); return 2; }
+    }
+    if (a.backend.empty() || a.audio.empty() || a.models_dir.empty() || a.out.empty() ||
+        (a.backend == "ace" && a.vae.empty())) {
+        fprintf(stderr, "ace-train roundtrip: --backend, --audio, --models and --out are required "
+                        "(and --vae for ace)\n");
+        return 2;
+    }
+    if (!pm_file_exists(a.audio)) {
+        fprintf(stderr, "ace-train roundtrip: audio not found: %s\n", a.audio.c_str());
+        return 2;
+    }
+    return roundtrip_run(a);
+}
+
 static int ace_train_main(int argc, char ** argv) {
     if (argc < 2) {
         print_usage();
@@ -6463,6 +6920,9 @@ static int ace_train_main(int argc, char ** argv) {
     }
     if (!strcmp(argv[1], "mm3-encode")) {
         return cmd_mm3_encode(argc - 1, argv + 1);
+    }
+    if (!strcmp(argv[1], "roundtrip")) {
+        return cmd_roundtrip(argc - 1, argv + 1);
     }
     if (!strcmp(argv[1], "detok-table")) {
         return cmd_detok_table(argc - 1, argv + 1);
@@ -6491,11 +6951,23 @@ static int ace_train_main(int argc, char ** argv) {
     if (!strcmp(argv[1], "mm3-train-dit")) {
         return cmd_mm3_train_dit(argc - 1, argv + 1);
     }
+    if (!strcmp(argv[1], "sa3-train") || !strcmp(argv[1], "sa3-train-check")) {
+        return cmd_sa3_train(argc - 1, argv + 1);
+    }
+    if (!strcmp(argv[1], "heartmula-prepare")) {
+        return cmd_heartmula_prepare(argc - 1, argv + 1);
+    }
+    if (!strcmp(argv[1], "heartmula-train")) {
+        return cmd_heartmula_train(argc - 1, argv + 1);
+    }
     if (!strcmp(argv[1], "yue2-preprocess")) {
         return cmd_yue2_preprocess(argc - 1, argv + 1);
     }
     if (!strcmp(argv[1], "yue2-tokenize")) {
         return cmd_yue2_tokenize(argc - 1, argv + 1);
+    }
+    if (!strcmp(argv[1], "yue2-guide")) {
+        return cmd_yue2_guide(argc - 1, argv + 1);
     }
     if (!strcmp(argv[1], "yue2-align")) {
         return cmd_yue2_align(argc - 1, argv + 1);

@@ -8,8 +8,11 @@
 // requests. All fetch calls need generous timeouts to survive these stalls.
 
 import { config } from '../config.js';
+import { engineCrashSeq } from './aceEngineProcess.js';
 
-const BASE = config.aceServer.url;
+/** Engine base URL, read per call: the worker the caller is bound to
+ *  (engineWorkers.runWithWorker), the primary everywhere else. */
+const base = () => config.aceServer.url;
 
 // Timeouts (ms) — ace-server is single-threaded httplib, so during heavy
 // compute (DiT steps, adapter merge) it can't respond. These must be
@@ -18,6 +21,39 @@ const TIMEOUT_QUICK  =  15_000;   // health checks, props, job submit
 const TIMEOUT_POLL   =  30_000;   // job polling — fail fast, let watchdog decide on stalls
 const TIMEOUT_RESULT = 300_000;   // fetching large audio results (encode + transfer)
 const TIMEOUT_SA3    = 1_800_000; // /sa3-refine — first call may build a TensorRT engine (many minutes)
+
+/** Combines a caller-supplied AbortSignal with a timeout signal. Node 20+ has
+ *  AbortSignal.any(); server/package.json only requires >=18, so fall back to
+ *  a manual combine (whichever aborts first wins) when it's missing. */
+function withTimeout(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!signal) return timeoutSignal;
+  if (typeof (AbortSignal as any).any === 'function') {
+    return (AbortSignal as any).any([signal, timeoutSignal]);
+  }
+  const combined = new AbortController();
+  const onAbort = (src: AbortSignal) => {
+    if (!combined.signal.aborted) combined.abort((src as any).reason);
+  };
+  if (signal.aborted) onAbort(signal);
+  else signal.addEventListener('abort', () => onAbort(signal), { once: true });
+  if (timeoutSignal.aborted) onAbort(timeoutSignal);
+  else timeoutSignal.addEventListener('abort', () => onAbort(timeoutSignal), { once: true });
+  return combined.signal;
+}
+
+/** GET /sa3/props wire shape (engine hot-step-server.cpp, HOT-Step). */
+export interface Sa3Props {
+  backend: string;              // 'sa3'
+  model: string;                // 'Stable Audio 3'
+  available: boolean;           // any weight set present
+  synth_ready: boolean;         // weights + tokenizer present
+  backend_hint: 'onnx' | 'gguf' | 'none';
+  sample_rate: number;          // 44100
+  prompt_token_limit: number;   // 256
+  files?: { onnx?: { found: boolean }; gguf?: { found: boolean }; tokenizer?: { found: boolean } };
+  adapters: string[];           // sa3-adapters/*.gguf stems
+}
 
 /** Props response from GET /props */
 /** Sample format for a post-processing endpoint's WAV response (`out_fmt`).
@@ -59,6 +95,12 @@ export interface AceRequest {
   /** LM-phase sampling seed (caption/lyrics/audio-codes). Independent from
    *  `seed`, which drives DiT synthesis. -1 or omitted lets the engine pick. */
   lm_seed?: number;
+  /** Seed breeding: second DiT noise seed (-1/omitted = off). */
+  seed_b?: number;
+  /** Seed breeding blend, 0 = seed only, 1 = seed_b only (slerp). */
+  seed_blend?: number;
+  /** Seed morph: blend at the end of the song (-1/omitted = off; blend ramps seed_blend -> this over time). */
+  seed_blend_end?: number;
   lm_batch_size?: number;
   synth_batch_size?: number;
   lm_temperature?: number;
@@ -76,6 +118,12 @@ export interface AceRequest {
   lm_dry_base?: number;
   /** 'dry' only: matched codes required before any penalty applies */
   lm_dry_min_len?: number;
+  /** Code phase: drop codes under this fraction of the top code's probability (0 = off). */
+  lm_min_p?: number;
+  /** Opt-in CFG refinements for the code phase (engine lm-cfg-extras.h). */
+  lm_cfg_min_p?: number;
+  lm_cfg_logprob?: boolean;
+  lm_cfg_rescale?: number;
   lm_top_k?: number;
   lm_negative_prompt?: string;
   negative_prompt?: string;
@@ -91,6 +139,7 @@ export interface AceRequest {
   audio_cover_strength?: number;
   cover_noise_strength?: number;
   cover_noise_method?: string;
+  timbre_reference_strength?: number;  // 1 by default; 0 = no reference, above 1 pulls past it
   repainting_start?: number;
   repainting_end?: number;
   seed_strength?: number;
@@ -140,6 +189,8 @@ export interface AceRequest {
   /** Runtime adapter delta VRAM precision: "bf16" (full), "q8_0" (~½), "q4_k" (~¼).
    *  Quantizes precomputed deltas in VRAM at load; no disk change. Runtime mode only. */
   adapter_runtime_quant?: string;
+  /** Opt in to DoRA magnitude rescaling in runtime DiT adapters. Default false. */
+  adapter_runtime_dora?: boolean;
   /** Merge (low VRAM): re-encode merged weights to the base's native quant instead of
    *  F32 promotion (~¼ the merged-DiT VRAM on a Q8 base). Merge mode only. */
   adapter_merge_lowvram?: boolean;
@@ -164,6 +215,10 @@ export interface AceRequest {
   latent_shift?: number;       // 0.0 = no bias
   latent_rescale?: number;     // 1.0 = no scaling
   custom_timesteps?: string;   // CSV of descending floats, overrides scheduler
+  cfg_interval_start?: number;
+  cfg_interval_end?: number;
+  retake_seed?: number;
+  retake_variance?: number;
   cfg_cutoff_ratio?: number;   // CFG step scheduling: 1.0 = full CFG, 0.5 = 50% CFG then cond-only
   cache_ratio?: number;        // Step-level velocity caching: 0.0 = off, 0.5 = skip ~50% of passes
   // Post-VAE spectral denoiser (HOT-Step)
@@ -209,6 +264,9 @@ export interface AceJobStatus {
  *  Lowercase snake_case mirrors job_phase_str(). */
 export type AceJobPhase =
   | 'queued'
+  | 'loading_refiner'
+  | 'refine_condition'
+  | 'refine_bridge'
   | 'loading_text_enc'
   | 'encoding_text'
   | 'loading_cond_enc'
@@ -260,8 +318,9 @@ export interface PluginParamSchema {
   // conditional visibility
   /** Show only while another param equals (or does not equal) a value,
    *  compared as strings. `not_equals` exists for "hide when off" cases
-   *  where off is one value and on is a whole range. */
-  visible_when?: { key: string; equals?: string; not_equals?: string };
+   *  where off is one value and on is a whole range. Numeric bounds are read
+   *  by the backend extension renderer. */
+  visible_when?: { key: string; equals?: string; not_equals?: string; greater_than?: number; less_than?: number };
 }
 
 /** Plugin metadata from Lua plugin files */
@@ -307,8 +366,40 @@ async function aceFetch(url: string, init?: RequestInit): Promise<Response> {
   }
 }
 
+/** POST to a synchronous engine route that runs on the worker thread
+ *  (/sa3-synth, /sa3-refine). Aborting the fetch closes the socket, which the
+ *  engine checks before every sampling step; it then returns early. GET
+ *  /worker-drain queues behind that call, so after any failed fetch (abort or
+ *  transport error alike) we await it before rethrowing: the caller's lane is
+ *  released only once the engine has stopped. */
+async function workerPost(url: string, init: RequestInit): Promise<Response> {
+  const crashSeqAtStart = engineCrashSeq();
+  try {
+    return await aceFetch(url, init);
+  } catch (err) {
+    await drainWorker(crashSeqAtStart);
+    throw err;
+  }
+}
+
+/** Resolves only on proof that the worker is free: a 2xx from /worker-drain,
+ *  or the engine process having died since `crashSeqAtStart`. A drain that
+ *  fails or times out proves nothing, so it is retried. */
+async function drainWorker(crashSeqAtStart: number, retryMs = 1000): Promise<void> {
+  for (;;) {
+    try {
+      const res = await fetch(`${base()}/worker-drain`, { signal: AbortSignal.timeout(TIMEOUT_SA3) });
+      if (res.ok) return;
+      // Any other status (a 404 from an engine older than the route included)
+      // proves nothing about the render, so keep holding.
+    } catch { /* unreachable or timed out: not proof that it stopped */ }
+    if (engineCrashSeq() !== crashSeqAtStart) return;
+    await new Promise(r => setTimeout(r, retryMs));
+  }
+}
+
 async function aceGet(path: string, timeoutMs = TIMEOUT_QUICK): Promise<Response> {
-  const res = await aceFetch(`${BASE}${path}`, {
+  const res = await aceFetch(`${base()}${path}`, {
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) {
@@ -327,7 +418,7 @@ async function acePost(path: string, body?: unknown, contentType = 'application/
     reqBody = typeof body === 'string' ? body : JSON.stringify(body);
   }
 
-  const res = await aceFetch(`${BASE}${path}`, {
+  const res = await aceFetch(`${base()}${path}`, {
     method: 'POST',
     headers,
     body: reqBody,
@@ -341,16 +432,23 @@ async function acePost(path: string, body?: unknown, contentType = 'application/
   return res;
 }
 
+/** Engines (by URL) that a request with ?keep_loaded=1 went to: each stays
+ *  on EVICT_NEVER for every later job until its own /models/restore-policy
+ *  succeeds. Conservative across an engine restart. */
+const keepLoadedLatched = new Set<string>();
+/** True when the engine this call is scoped to is latched to keep-loaded. */
+export const aceKeepLoadedLatched = (): boolean => keepLoadedLatched.has(base());
+
 export const aceClient = {
   /** GET /health — check if ace-server is alive */
-  async health(): Promise<{ status: string }> {
-    const res = await aceGet('/health');
+  async health(timeoutMs?: number): Promise<{ status: string }> {
+    const res = await aceGet('/health', timeoutMs);
     return res.json();
   },
 
   /** GET /props — available models, config, defaults */
-  async props(): Promise<AceProps> {
-    const res = await aceGet('/props');
+  async props(timeoutMs?: number): Promise<AceProps> {
+    const res = await aceGet('/props', timeoutMs);
     return res.json();
   },
 
@@ -367,7 +465,7 @@ export const aceClient = {
    *  Returns the engine job id — poll via pollJob until status=done. */
   async warm(request: AceWarmRequest, keepLoaded = true): Promise<string> {
     const params = new URLSearchParams();
-    if (keepLoaded) params.set('keep_loaded', '1');
+    if (keepLoaded) { params.set('keep_loaded', '1'); keepLoadedLatched.add(base()); }
     const qs = params.toString();
     const path = qs ? `/warm?${qs}` : '/warm';
     const res = await acePost(path, request);
@@ -386,11 +484,13 @@ export const aceClient = {
   /** POST /lm — submit LM generation job, returns job ID.
    *  mode: 'inspire' (Phase 1 only, no codes) | 'format' (reformat, no codes)
    *  keepLoaded: flip store to EVICT_NEVER before LM loads, so the LM stays
-   *  cached for subsequent gens instead of being freed under STRICT. */
-  async submitLm(request: AceRequest, mode?: 'inspire' | 'format', keepLoaded = false): Promise<string> {
-    const body = mode ? { ...request, lm_mode: mode } : request;
+   *  cached for subsequent gens instead of being freed under STRICT.
+   *  An array is a mixed batch: several jobs' songs in one LM pass (generate
+   *  mode only; the engine checks they share the LM settings). */
+  async submitLm(request: AceRequest | AceRequest[], mode?: 'inspire' | 'format', keepLoaded = false): Promise<string> {
+    const body = mode && !Array.isArray(request) ? { ...request, lm_mode: mode } : request;
     const params = new URLSearchParams();
-    if (keepLoaded) params.set('keep_loaded', '1');
+    if (keepLoaded) { params.set('keep_loaded', '1'); keepLoadedLatched.add(base()); }
     const qs = params.toString();
     const path = qs ? `/lm?${qs}` : '/lm';
     const res = await acePost(path, body);
@@ -403,7 +503,7 @@ export const aceClient = {
   async submitSynth(request: AceRequest | AceRequest[], format: string = 'wav16', keepLoaded = false): Promise<string> {
     const params = new URLSearchParams();
     if (format !== 'mp3') params.set('format', format);
-    if (keepLoaded) params.set('keep_loaded', '1');
+    if (keepLoaded) { params.set('keep_loaded', '1'); keepLoadedLatched.add(base()); }
     const qs = params.toString();
     const path = qs ? `/synth?${qs}` : '/synth';
     const res = await acePost(path, request);
@@ -427,7 +527,7 @@ export const aceClient = {
   ): Promise<string> {
     const params = new URLSearchParams();
     if (format !== 'mp3') params.set('format', format);
-    if (keepLoaded) params.set('keep_loaded', '1');
+    if (keepLoaded) { params.set('keep_loaded', '1'); keepLoadedLatched.add(base()); }
     const qs = params.toString();
     const path = qs ? `/synth?${qs}` : '/synth';
     const boundary = '----HotStepBoundary' + Date.now();
@@ -476,7 +576,7 @@ export const aceClient = {
     parts.push(Buffer.from(`--${boundary}--\r\n`));
     const body = Buffer.concat(parts);
 
-    const res = await aceFetch(`${BASE}${path}`, {
+    const res = await aceFetch(`${base()}${path}`, {
       method: 'POST',
       headers: {
         'Content-Type': `multipart/form-data; boundary=${boundary}`,
@@ -522,7 +622,7 @@ export const aceClient = {
     parts.push(Buffer.from(`--${boundary}--\r\n`));
     const body = Buffer.concat(parts);
 
-    const res = await aceFetch(`${BASE}/understand`, {
+    const res = await aceFetch(`${base()}/understand`, {
       method: 'POST',
       headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
       body,
@@ -549,7 +649,7 @@ export const aceClient = {
   /** GET /job?id=N&result=1 — fetch completed job result.
    *  Uses TIMEOUT_RESULT because the response contains the full MP3/WAV audio. */
   async getJobResult(jobId: string): Promise<Response> {
-    return fetch(`${BASE}/job?id=${jobId}&result=1`, {
+    return fetch(`${base()}/job?id=${jobId}&result=1`, {
       signal: AbortSignal.timeout(TIMEOUT_RESULT),
     });
   },
@@ -558,7 +658,7 @@ export const aceClient = {
    *  Returns null if no latent was captured (non-cover tasks, cancelled, etc). */
   async getJobLatent(jobId: string): Promise<Buffer | null> {
     try {
-      const res = await aceFetch(`${BASE}/job?id=${jobId}&latent=1`, {
+      const res = await aceFetch(`${base()}/job?id=${jobId}&latent=1`, {
         signal: AbortSignal.timeout(TIMEOUT_RESULT),
       });
       if (!res.ok) return null;
@@ -570,17 +670,42 @@ export const aceClient = {
   },
 
   /** POST /job?id=N&cancel=1 — cancel a running job */
-  async cancelJob(jobId: string): Promise<void> {
-    await aceFetch(`${BASE}/job?id=${jobId}&cancel=1`, {
+  async cancelJob(jobId: string, strict = false): Promise<void> {
+    const res = await aceFetch(`${base()}/job?id=${jobId}&cancel=1`, {
       method: 'POST',
       signal: AbortSignal.timeout(TIMEOUT_POLL),
     });
+    // strict: a caller that must know the cancel landed (YuE2 plan wait). The
+    // others stay best-effort, as before.
+    if (strict && !res.ok) throw new Error(`HTTP ${res.status}`);
+  },
+
+  /** Queue the deterministic MM3 latent refiner. Audio mixing and resampling
+   *  belong to the engine; the returned job uses the shared /job endpoints. */
+  async submitMm3Refine(
+    wavBuffer: Buffer,
+    opts: { steps: number; window: number; overlap: number; mix: number },
+  ): Promise<string> {
+    const query = new URLSearchParams(Object.entries(opts).map(([key, value]) => [key, String(value)]));
+    const res = await aceFetch(`${base()}/mm3/refine?${query}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav' },
+      body: wavBuffer,
+      signal: AbortSignal.timeout(TIMEOUT_RESULT),
+    });
+    if (!res.ok) {
+      const reason = await res.text();
+      throw Object.assign(new Error(`MM3 refiner (${res.status}): ${reason}`), { status: res.status });
+    }
+    const data = await res.json() as { id?: string };
+    if (!data.id) throw new Error('MM3 refiner returned no job id');
+    return data.id;
   },
 
   /** POST /job?id=N&drop_songs=MASK — take songs out of a running YuE2
    *  batch (bit b = song b). The rest of the batch carries on. */
   async dropSongs(jobId: string, mask: number): Promise<void> {
-    await aceFetch(`${BASE}/job?id=${jobId}&drop_songs=${mask >>> 0}`, {
+    await aceFetch(`${base()}/job?id=${jobId}&drop_songs=${mask >>> 0}`, {
       method: 'POST',
       signal: AbortSignal.timeout(TIMEOUT_POLL),
     });
@@ -623,7 +748,7 @@ export const aceClient = {
     const qsStr = qs.toString();
     const path = qsStr ? `/spectral-lifter?${qsStr}` : '/spectral-lifter';
 
-    const res = await aceFetch(`${BASE}${path}`, {
+    const res = await aceFetch(`${base()}${path}`, {
       method: 'POST',
       headers: { 'Content-Type': 'audio/wav' },
       body: wavBuffer,
@@ -646,7 +771,7 @@ export const aceClient = {
     if (blend > 0) params.set('blend', blend.toFixed(3));
     if (outFmt) params.set('out_fmt', outFmt);
     const qs = params.toString();
-    const url = qs ? `${BASE}/pp-vae-reencode?${qs}` : `${BASE}/pp-vae-reencode`;
+    const url = qs ? `${base()}/pp-vae-reencode?${qs}` : `${base()}/pp-vae-reencode`;
     const res = await aceFetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'audio/wav' },
@@ -707,8 +832,13 @@ export const aceClient = {
       guidanceMode?: string;
       guidanceScale?: number;                          // only sent when > 1
       pluginParams?: Record<string, string | number>;  // "<plugin>:<key>" -> value
+      /** Postprocess plugin: replaces the built-in latent->audio decode.
+       *  Same field name/semantics as ACE's request.ts postprocessPlugin. */
+      postprocessPlugin?: string;
       /** Response sample format. Omitted = s16. */
       outFmt?: WavOutFormat;
+      /** Queue cancellation, combined with the 30-minute timeout. */
+      signal?: AbortSignal;
     },
   ): Promise<Buffer> {
     const params = new URLSearchParams();
@@ -743,13 +873,14 @@ export const aceClient = {
     if (opts.pluginParams && Object.keys(opts.pluginParams).length > 0) {
       params.set('plugin_params', JSON.stringify(opts.pluginParams));
     }
+    if (opts.postprocessPlugin) params.set('postprocess_plugin', opts.postprocessPlugin);
     if (opts.outFmt) params.set('out_fmt', opts.outFmt);
 
-    const res = await aceFetch(`${BASE}/sa3-refine?${params.toString()}`, {
+    const res = await workerPost(`${base()}/sa3-refine?${params.toString()}`, {
       method: 'POST',
       headers: { 'Content-Type': 'audio/wav' },
       body: wavBuffer,
-      signal: AbortSignal.timeout(TIMEOUT_SA3),
+      signal: withTimeout(opts.signal, TIMEOUT_SA3),
     });
     if (!res.ok) {
       const errBody = await res.text().catch(() => 'Unknown error');
@@ -759,12 +890,112 @@ export const aceClient = {
     return Buffer.from(arrayBuf);
   },
 
+  /** GET /sa3/props — HOT-Step SA3 primary backend readiness probe.
+   *  Cheap: file-existence checks only, never loads a model. Soft-fails to
+   *  null so backends/sa3/index.ts can report `up: false` without throwing. */
+  async sa3Props(): Promise<Sa3Props | null> {
+    try {
+      const res = await fetch(`${base()}/sa3/props`, { signal: AbortSignal.timeout(5_000) });
+      if (!res.ok) return null;
+      return await res.json() as Sa3Props;
+    } catch {
+      return null;
+    }
+  },
+
+  /** POST /sa3-synth — HOT-Step SA3 text-to-audio from pure noise.
+   *
+   *  /sa3-refine minus the input: no WAV body, no strength, no level matching.
+   *  Same tokenized prompt, same steps/sampler/seed, same adapters, same Lua
+   *  plugin routing (engine hot-step-server.cpp /sa3-synth →
+   *  sa3_refine_run_backend with noise_only=true). Returns a WAV at 44.1k (or
+   *  outSr) of exactly `durationSec` seconds. */
+  async submitSa3Synth(
+    opts: {
+      synthModel?: string;
+      /** Actual filename returned by engines that support DiT selection. */
+      onModelResolved?: (filename: string) => void;
+      tokens: number[];       // exactly 256 padded T5Gemma token ids
+      nTokens: number;        // real (non-pad) token count
+      durationSec: number;    // requested length, 1..600 s
+      steps?: number;         // sampler steps (engine default 8)
+      sampler?: 'pingpong' | 'euler';
+      seed?: number;
+      /** Seed breeding: second noise seed (-1/omitted = off). */
+      seedB?: number;
+      /** Seed breeding blend, 0 = seed only, 1 = seedB only (slerp). */
+      seedBlend?: number;
+      outSr?: number;
+      backend?: 'auto' | 'onnx' | 'gguf';
+      adapters?: Array<{ name: string; scale: number }>;
+      solver?: string;
+      scheduler?: string;
+      guidanceMode?: string;
+      guidanceScale?: number;
+      pluginParams?: Record<string, string | number>;
+      /** Postprocess plugin: replaces the built-in latent->audio decode.
+       *  Same field name/semantics as ACE's request.ts postprocessPlugin. */
+      postprocessPlugin?: string;
+      outFmt?: WavOutFormat;
+      /** Diagnostic: bare filename; engine writes the final latent (flat f32,
+       *  [256][L]) to models/sa3-latents/<name> and logs its RMS. */
+      dumpLatent?: string;
+      /** Cancellation: combined with the TIMEOUT_SA3 timeout signal. Aborting
+       *  stops the engine at its next sampling step; the call settles only
+       *  after the engine has stopped (see workerPost). */
+      signal?: AbortSignal;
+    },
+  ): Promise<Buffer> {
+    const params = new URLSearchParams();
+    params.set('tokens', opts.tokens.join(','));
+    params.set('n_tokens', String(opts.nTokens));
+    params.set('duration', String(opts.durationSec));
+    if (opts.synthModel) params.set('synth_model', opts.synthModel);
+    if (opts.dumpLatent) params.set('dump_latent', opts.dumpLatent);
+    if (opts.backend && opts.backend !== 'auto') params.set('backend', opts.backend);
+    if (opts.adapters && opts.adapters.length > 0) {
+      params.set('adapters', opts.adapters.map(a => `${a.name}:${a.scale}`).join(','));
+    }
+    if (opts.steps !== undefined) params.set('steps', String(opts.steps));
+    if (opts.sampler) params.set('sampler', opts.sampler);
+    if (opts.seed !== undefined) params.set('seed', String(opts.seed));
+    if (opts.seedB !== undefined && opts.seedB >= 0 && opts.seedBlend !== undefined && opts.seedBlend > 0) {
+      params.set('seed_b', String(Math.floor(opts.seedB)));
+      params.set('seed_blend', String(Math.min(1, opts.seedBlend)));
+    }
+    if (opts.outSr !== undefined) params.set('out_sr', String(opts.outSr));
+    if (opts.solver) params.set('solver', opts.solver);
+    if (opts.scheduler) params.set('scheduler', opts.scheduler);
+    if (opts.guidanceMode) params.set('guidance_mode', opts.guidanceMode);
+    if (opts.guidanceScale !== undefined && opts.guidanceScale > 1) {
+      params.set('guidance_scale', String(opts.guidanceScale));
+    }
+    if (opts.pluginParams && Object.keys(opts.pluginParams).length > 0) {
+      params.set('plugin_params', JSON.stringify(opts.pluginParams));
+    }
+    if (opts.postprocessPlugin) params.set('postprocess_plugin', opts.postprocessPlugin);
+    if (opts.outFmt) params.set('out_fmt', opts.outFmt);
+
+    const res = await workerPost(`${base()}/sa3-synth?${params.toString()}`, {
+      method: 'POST',
+      signal: withTimeout(opts.signal, TIMEOUT_SA3),
+    });
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => 'Unknown error');
+      throw new Error(`ace-server POST /sa3-synth failed (${res.status}): ${errBody}`);
+    }
+    const actualModel = res.headers.get('X-SA3-DiT');
+    if (actualModel) opts.onModelResolved?.(actualModel);
+    const arrayBuf = await res.arrayBuffer();
+    return Buffer.from(arrayBuf);
+  },
+
   /** POST /supersep/separate?level=N — start async stem separation.
    *  Body: WAV/MP3 audio. Returns the SuperSep job id.
    *  level: 0=BASIC (6 stems), 1=VOCAL_SPLIT, 2=FULL, 3=MAXIMUM,
    *         4=VOCALS_ONLY (BS-RoFormer 2-stem: Vocals incl. backing + complement Instrumental). */
   async submitSuperSepSeparate(audioBuffer: Buffer, level = 0): Promise<string> {
-    const res = await aceFetch(`${BASE}/supersep/separate?level=${level}`, {
+    const res = await aceFetch(`${base()}/supersep/separate?level=${level}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/octet-stream' },
       body: audioBuffer,
@@ -801,7 +1032,7 @@ export const aceClient = {
   /** GET /supersep/serve?id=...&stem=N — download one stem as a 44.1 kHz WAV. */
   async superSepStem(jobId: string, index: number, outFmt?: WavOutFormat): Promise<Buffer> {
     const fmtQs = outFmt ? `&out_fmt=${outFmt}` : '';
-    const res = await aceFetch(`${BASE}/supersep/serve?id=${jobId}&stem=${index}${fmtQs}`, {
+    const res = await aceFetch(`${base()}/supersep/serve?id=${jobId}&stem=${index}${fmtQs}`, {
       signal: AbortSignal.timeout(TIMEOUT_RESULT),
     });
     if (!res.ok) {
@@ -820,7 +1051,7 @@ export const aceClient = {
     outFmt?: WavOutFormat,
   ): Promise<Buffer> {
     const fmtQs = outFmt ? `?out_fmt=${outFmt}` : '';
-    const res = await aceFetch(`${BASE}/supersep/recombine${fmtQs}`, {
+    const res = await aceFetch(`${base()}/supersep/recombine${fmtQs}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: jobId, stems }),
@@ -862,7 +1093,7 @@ export const aceClient = {
     parts.push(Buffer.from(`--${boundary}--\r\n`));
     const body = Buffer.concat(parts);
 
-    const res = await aceFetch(`${BASE}/vae`, {
+    const res = await aceFetch(`${base()}/vae`, {
       method: 'POST',
       headers: {
         'Content-Type': `multipart/form-data; boundary=${boundary}`,
@@ -944,13 +1175,16 @@ export const aceClient = {
    *  the engine refused (CLI --keep-loaded), something was still in use, or
    *  the call failed. */
   async restoreEvictPolicy(): Promise<boolean> {
+    // The engine this call is scoped to, read before any await.
+    const engine = base();
     try {
-      const res = await aceFetch(`${BASE}/models/restore-policy`, {
+      const res = await aceFetch(`${engine}/models/restore-policy`, {
         method: 'POST',
         signal: AbortSignal.timeout(TIMEOUT_QUICK),
       });
       if (!res.ok) return false;
       const body = await res.json().catch(() => ({})) as { restored?: boolean };
+      if (body.restored === true) keepLoadedLatched.delete(engine);
       return body.restored === true;
     } catch {
       return false;
@@ -963,7 +1197,7 @@ export const aceClient = {
    *  this to make room can always proceed. */
   async listLoadedModels(): Promise<Array<{ label: string; mb: number; in_use: boolean }>> {
     try {
-      const res = await aceFetch(`${BASE}/models/loaded`, { signal: AbortSignal.timeout(TIMEOUT_QUICK) });
+      const res = await aceFetch(`${base()}/models/loaded`, { signal: AbortSignal.timeout(TIMEOUT_QUICK) });
       if (!res.ok) return [];
       const data = await res.json().catch(() => ({})) as {
         loaded?: Array<{ label: string; mb: number; in_use: boolean }>;
@@ -978,7 +1212,7 @@ export const aceClient = {
    *  'FSQ-Detok', …). Best-effort: a false/failed reply is not an error. */
   async unloadLabel(label: string): Promise<boolean> {
     try {
-      const res = await aceFetch(`${BASE}/models/unload`, {
+      const res = await aceFetch(`${base()}/models/unload`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ label }),

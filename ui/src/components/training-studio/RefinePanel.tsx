@@ -7,31 +7,44 @@
 // listening ladder: resume the finished run with the planner live (the
 // decoder rides along; it never decays), save a checkpoint every 0.1 KL up to
 // a ceiling, render a preview per rung, pick the last good one.
+import { yue2SamplerSnapshot } from '../../stores/globalParamsStore';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Loader2, Play, Sparkles, Trash2 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Loader2, Play, Sparkles, Trash2 } from 'lucide-react';
-import { StyledSelect } from '../shared/StyledSelect';
-import { ParamLabel } from '../shared/ParamLabel';
-import { Toggle } from '../settings/SettingsPrimitives';
-import { useTrainingStore } from '../../stores/trainingStore';
-import { Yue2JointRunChart } from './Yue2JointRunChart';
+import { pollWhile } from '../../queries/contract';
+import { YUE2_JOINT_LADDER_PREVIEW } from '../../../../server/src/contracts/trainingRecipes';
+import { trainingQueries } from '../../queries/training-data/queries';
+import { useJobSelection, useRunJob } from '../../queries/training-runs/hooks';
+import { runQueries, trainingWritePlan } from '../../queries/training-runs/queries';
 import {
-  cancelJob, getJob, listYue2AitkRuns, listYue2JointPreviews, startYue2JointTrain, yue2RungScoresExportUrl, deleteYue2AitkRun,
-  setYue2ReviewComplete, type TrainingJobSummary, type Yue2AitkRunRecord, type Yue2JointPreviewRecord, type Yue2JointTrainRequest,
+  cancelJob,
+  deleteYue2AitkRun,
+  setYue2ReviewComplete,
+  startYue2JointTrain,
+  yue2RungScoresExportUrl,
+  type Yue2AitkRunRecord,
+  type Yue2JointTrainRequest
 } from '../../services/trainingApi';
+import { decideReviewUse, pickFromLadder, type ReviewPick } from '../../services/trainingReviewApi';
+import { useTrainingStore } from '../../stores/trainingStore';
+import { Toggle } from '../settings/SettingsPrimitives';
+import { ParamLabel } from '../shared/ParamLabel';
+import { StyledSelect } from '../shared/StyledSelect';
 import { Yue2LadderReview, type Yue2LadderReviewHandle } from './Yue2LadderReview';
+import { Yue2SplitChart } from './Yue2SplitChart';
 
 const input = 'px-2 py-1.5 rounded-lg text-xs bg-white/70 dark:bg-black/20 border border-zinc-300/70 dark:border-white/10 text-zinc-800 dark:text-zinc-100';
 
-// rungOverall lives with the ladder component now; re-exported for callers.
-export { rungOverall } from './Yue2LadderReview';
 
 export const RefinePanel: React.FC = () => {
   const { t } = useTranslation();
   const detail = useTrainingStore(s => s.detail);
   const datasetId = useTrainingStore(s => s.selectedDatasetId);
   const datasetName = useTrainingStore(s => s.datasets.find(d => d.id === s.selectedDatasetId)?.name);
-  const [runs, setRuns] = useState<Yue2AitkRunRecord[]>([]);
+  const client = useQueryClient();
+  const runsQuery = useQuery({ ...runQueries.jointRuns(datasetId ?? ''), enabled: !!datasetId });
+  const runs = runsQuery.data?.runs ?? [];
   const [source, setSource] = useState('');
   const [ceiling, setCeiling] = useState(2.0);
   const [rung, setRung] = useState(0.1);
@@ -60,14 +73,17 @@ export const RefinePanel: React.FC = () => {
   // navigation away from this tab and back.
   const narJob = useTrainingStore(s => s.refineNarJob);
   const setNarJob = useTrainingStore(s => s.setRefineNarJob);
-  const [job, setJob] = useState<TrainingJobSummary | null>(null);
+  const trainingWorker = useTrainingStore(s => s.trainingWorker);
+  const [job, setJob] = useJobSelection(narJob ? null : trainingWorker, datasetId);
   // The review page hands over a ladder by calling setRefineLadderRun; this IS
   // the tab's selection, so it survives navigating away and back.
   const ladderRun = useTrainingStore(s => s.refineLadderRun);
   const setLadderRun = useTrainingStore(s => s.setRefineLadderRun);
-  const [previews, setPreviews] = useState<Yue2JointPreviewRecord[]>([]);
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
+  const previewsQuery = useQuery({ ...runQueries.previews(datasetId ?? '', ladderRun ?? ''), enabled: !!datasetId && !!ladderRun,
+    refetchInterval: pollWhile(() => job?.status === 'queued' || job?.status === 'running', 5000) });
+  const previews = previewsQuery.data?.previews ?? [];
+  const [commandError, setError] = useState('');
+  const error = commandError || runsQuery.error?.message || previewsQuery.error?.message || '';
   const [picked, setPicked] = useState('');
 
   // The last live run this panel auto-switched the ladder to — so a server-
@@ -75,11 +91,9 @@ export const RefinePanel: React.FC = () => {
   // follow-up) steals the selection once, even while some other run is
   // currently picked, without fighting the user's own picks afterwards.
   const lastAutoSelectedLive = useRef('');
-  const refreshRuns = async () => {
-    if (!datasetId) return;
-    try {
-      const r = await listYue2AitkRuns(datasetId);
-      setRuns(r.runs);
+  useEffect(() => {
+      const r = runsQuery.data;
+      if (!r) return;
       if (r.activeJob?.kind === 'yue2-joint-train') setJob(r.activeJob);
       const live = r.runs.find(x => x.live);
       if (live && live.jobId !== lastAutoSelectedLive.current) {
@@ -95,30 +109,9 @@ export const RefinePanel: React.FC = () => {
         if (next) setLadderRun(next);
         if (live && next === live.jobId) lastAutoSelectedLive.current = live.jobId;
       }
-    } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
-  };
-  useEffect(() => { void refreshRuns(); }, [datasetId]);
-  // A decoder follow-up may have finished while this panel was unmounted; pick
-  // its job back up so the "when it ends" effect below still fires.
-  useEffect(() => {
-    if (!narJob) return;
-    if (job && job.id === narJob.jobId) return;
-    void getJob(narJob.jobId).then(setJob).catch(() => {});
-  }, [narJob?.jobId]);
-  // Poll the refine job while it runs; refresh the ladder as rungs land.
-  useEffect(() => {
-    if (!job || (job.status !== 'running' && job.status !== 'queued')) return;
-    const id = window.setInterval(() => {
-      void getJob(job.id).then(next => { setJob(next); void refreshRuns(); }).catch(() => {});
-      // Rung previews land while the job runs: keep the ladder's players current.
-      if (datasetId && ladderRun) void listYue2JointPreviews(datasetId, ladderRun).then(r => setPreviews(r.previews)).catch(() => {});
-    }, 5000);
-    return () => window.clearInterval(id);
-  }, [job?.id, job?.status, datasetId, ladderRun]);
-  useEffect(() => {
-    if (!datasetId || !ladderRun) { setPreviews([]); return; }
-    void listYue2JointPreviews(datasetId, ladderRun).then(r => setPreviews(r.previews)).catch(() => setPreviews([]));
-  }, [datasetId, ladderRun, job?.status]);
+  }, [runsQuery.data, datasetId, trainingWorker, ladderRun]);
+  const observedNar = useRunJob(null, narJob?.jobId);
+  useEffect(() => { if (observedNar.data) setJob(observedNar.data); }, [observedNar.data]);
 
   const finished = useMemo(() => runs.filter(r => !r.live && !r.resumeError && r.checkpoints.some(c => !!c.optimizerPath)), [runs]);
   const lastOf = (r: Yue2AitkRunRecord) => r.checkpoints.filter(c => !!c.optimizerPath).sort((a, b) => b.step - a.step)[0];
@@ -128,12 +121,11 @@ export const RefinePanel: React.FC = () => {
   }, [runs, ladderRun]);
   const active = !!job && (job.status === 'running' || job.status === 'queued');
 
-  const start = async () => {
-    const run = finished.find(r => r.jobId === source);
-    const last = run ? lastOf(run) : undefined;
-    if (!datasetId || !run || !last) return;
-    setBusy(true); setError('');
-    try {
+  const startMut = useMutation({
+    mutationFn: async () => {
+      const run = finished.find(r => r.jobId === source);
+      const last = run ? lastOf(run) : undefined;
+      if (!datasetId || !run || !last) throw new Error('Pick a finished run to refine first.');
       const opts = run.options as Record<string, unknown>;
       const request = { trainingMethod: 'aitk', refinePlanner: true, resumeRunId: run.jobId, resumeStep: last.step,
         steps: last.step + 1000, stopMode: 'kl', targetKl: ceiling, klCheckpointEvery: rung, refineLrScale: lrScale,
@@ -141,56 +133,85 @@ export const RefinePanel: React.FC = () => {
         lyricTiming: (opts.alignment as { enabled?: boolean } | undefined)?.enabled === true, autoPrepare: false, checkpoint: '', output: '',
         // Rung previews: the engine pauses after each rung checkpoint and the
         // server renders `takes` previews there before resuming.
-        preview: { enabled: autoPreview, everySteps: 0, takes, seconds, seed: 424242, previewMaxFrames: seconds * 25, baseline: false, control: false, parallel, sharedSheet: true, ...draftOpts } } as unknown as Yue2JointTrainRequest;
-      const result = await startYue2JointTrain(datasetId, request);
-      setJob(await getJob(result.jobId));
-      setLadderRun(result.jobId);
-      await refreshRuns();
-    } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
-    finally { setBusy(false); }
+        preview: { enabled: autoPreview, everySteps: 0, arScale: (opts.preview as Yue2JointTrainRequest['preview'])?.arScale ?? YUE2_JOINT_LADDER_PREVIEW.arScale, takes, seconds, seed: 424242, previewMaxFrames: seconds * 25, baseline: false, control: false, parallel, sharedSheet: true, sampler: yue2SamplerSnapshot(), ...draftOpts } } as unknown as Yue2JointTrainRequest;
+      const result = await startYue2JointTrain(datasetId, request, { worker: trainingWorker });
+      return { jobId: result.jobId, job: await client.query(trainingQueries.job(trainingWorker, result.jobId)) };
+    },
+    onSuccess: r => { setJob(r.job); setLadderRun(r.jobId); void trainingWritePlan(client, trainingWorker); },
+    onError: err => setError(err instanceof Error ? err.message : String(err)),
+  });
+  const busy = startMut.isPending;
+  const start = () => {
+    const run = finished.find(r => r.jobId === source);
+    if (!datasetId || !run || !lastOf(run)) return;
+    setError('');
+    startMut.mutate();
   };
-  const remove = async (jobId: string) => {
+  const removeMut = useMutation({
+    mutationFn: async (v: { datasetId: string; jobId: string }) => {
+      await deleteYue2AitkRun(v.datasetId, v.jobId);
+      return v.jobId;
+    },
+    onSuccess: jobId => {
+      if (source === jobId) setSource('');
+      if (ladderRun === jobId) setLadderRun('');
+      void trainingWritePlan(client, null);
+    },
+    onError: err => setError(err instanceof Error ? err.message : String(err)),
+  });
+  const remove = (jobId: string) => {
     const run = runs.find(r => r.jobId === jobId);
     if (!datasetId || !run) return;
     if (!window.confirm(t('trainingStudio.refine.deleteConfirm', 'Delete this run and its {{n}} checkpoint(s) from disk? Scores you entered are kept.', { n: run.checkpoints.length }))) return;
     setError('');
-    try {
-      await deleteYue2AitkRun(datasetId, jobId);
-      if (source === jobId) setSource('');
-      if (ladderRun === jobId) setLadderRun('');
-      await refreshRuns();
-    } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
+    removeMut.mutate({ datasetId, jobId });
   };
   // Short enough to survive the picker's middle-ellipsis (about 40 chars).
   const runLabel = (r: Yue2AitkRunRecord) => {
     const last = lastOf(r); const d = new Date(r.createdAt);
     const when = `${d.toLocaleDateString(undefined, { day: '2-digit', month: '2-digit' })} ${d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`;
-    return `${when} · s${last?.step ?? '?'}${last?.kl !== undefined ? ` KL${last.kl.toFixed(2)}` : ''} · ${r.checkpoints.length}ck · ${r.live ? 'running' : r.status}`;
+    return `${when} · s${last?.step ?? '?'}${last?.kl !== undefined ? ` KL${last.kl.toFixed(2)}` : ''} · ${r.checkpoints.length}ck · ${r.live ? 'running' : r.status}${r.origin ? ` · ${r.origin.worker}` : ''}`;
   };
   // "Use this rung": with Further training for NAR on, the decoder trains on
   // from the rung first and the ladder finishes when it stops; otherwise the
   // ladder component links the rung and opens its cleanup modal itself.
   const ladderRef = useRef<Yue2LadderReviewHandle>(null);
   const [cleanupNote, setCleanupNote] = useState('');
+  const decideMut = useMutation({
+    mutationFn: (v: { pick: ReviewPick; narFurther: boolean; nar: { budget: number; lrScale: number; keepDelta: number; target: number | null; knee: boolean } }) =>
+      decideReviewUse(v.pick, v.narFurther, v.nar),
+    onSuccess: () => { void trainingWritePlan(client, null); },
+    onError: err => setError(err instanceof Error ? err.message : String(err)),
+  });
   const onUse = async (_dir: string, step: number): Promise<boolean> => {
     if (!datasetId || !ladderRun) return true;
     setError(''); setCleanupNote('');
-    // A decoder-only run (its own "further training" follow-up) never gets
-    // another decoder follow-up chained onto it — that rung finishes here.
-    const run = runs.find(r => r.jobId === ladderRun);
-    const isDecoderOnly = (run?.options as Record<string, unknown> | undefined)?.freezePlannerNow === true;
-    if (!narFurther || isDecoderOnly) return false;
+    let pick: ReviewPick;
     try {
-      // Decoder on from this rung, planner frozen; the result becomes the adapter.
-      const result = await startYue2JointTrain(datasetId, { trainingMethod: 'aitk', refine: true, resumeRunId: ladderRun, resumeStep: step,
-        steps: step + narBudget, saveEvery: 10, stopMode: 'kl', narExtraSteps: step + narBudget, freezePlannerNow: true, narLrScale,
-        reconStop: narKnee ? 0.005 : 0, reconStopWindow: 10, reconKeepDelta: narKeepDelta, ...(narTarget !== '' ? { reconTarget: narTarget } : {}), stopEngine: false,
-        lyricTiming: true, alignmentEnabled: true, autoPrepare: false, checkpoint: '', output: '',
-        preview: { enabled: false, everySteps: 0, seconds: 90, seed: 424242, previewMaxFrames: 2250, baseline: false, control: false } } as unknown as Yue2JointTrainRequest);
-      setNarJob({ jobId: result.jobId, step });
-      setJob(await getJob(result.jobId));
-      setCleanupNote(t('trainingStudio.refine.narStarted', 'Decoder training on from step {{step}}; the adapter is linked when it stops.', { step }));
-    } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
+      const ladder = await client.query({ ...runQueries.ladder(datasetId, ladderRun), staleTime: 0 });
+      pick = pickFromLadder(ladder, step);
+      if (pick.checkpointDir !== _dir) throw new Error('The selected checkpoint changed. Reload the ladder.');
+    } catch (err) { setError(err instanceof Error ? err.message : String(err)); return true; }
+    const decision = await decideMut.mutateAsync({ pick, narFurther,
+      nar: { budget: narBudget, lrScale: narLrScale, keepDelta: narKeepDelta, target: narTarget === '' ? null : narTarget, knee: narKnee } }).catch(() => null);
+    if (!decision) return true;
+    if (decision.outcome === 'skip') return false;
+    if (decision.outcome === 'reject') {
+      // Remote-origin NAR further training isn't supported yet (Reviewer/
+      // Lead, round 3 #4) — reject outright rather than silently finishing/
+      // linking/deleting instead, which would produce a different result
+      // than what the user asked for with no clear sign anything was
+      // skipped. Returning true tells the caller nothing further should run.
+      setError(t('trainingStudio.refine.narRemoteUnsupported',
+        'NAR further training on a ladder trained on {{worker}} is not supported yet. Turn off Further training for NAR to finish this rung directly, or pick a different rung.',
+        { worker: decision.worker }));
+      return true;
+    }
+    // Node admitted the captured decoder continuation after rechecking the rung.
+    if (!decision.jobId) { setError('The review server did not start decoder training.'); return true; }
+    setNarJob({ jobId: decision.jobId, step });
+    setJob(await client.query(trainingQueries.job(null, decision.jobId)));
+    setCleanupNote(t('trainingStudio.refine.narStarted', 'Decoder training on from step {{step}}; the adapter is linked when it stops.', { step }));
     return true;
   };
   // When the decoder follow-up ends, its last checkpoint is the adapter. A
@@ -201,11 +222,10 @@ export const RefinePanel: React.FC = () => {
     const pending = narJob; setNarJob(null);
     void (async () => {
       try {
-        const r = await listYue2AitkRuns(datasetId);
+        const r = await client.query({ ...runQueries.jointRuns(datasetId), staleTime: 0 });
         const run = r.runs.find(x => x.jobId === pending.jobId);
         const last = run?.checkpoints.filter(c => c.arPath && c.narPath).sort((a, b) => b.step - a.step)[0];
         if (!run || !last) { setError(t('trainingStudio.refine.narNoCheckpoint', 'The decoder run left no complete checkpoint.')); return; }
-        setRuns(r.runs);
         setLadderRun(run.jobId);
         await ladderRef.current?.finishPick(run.jobId, last.dir, last.step);
       } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
@@ -214,13 +234,27 @@ export const RefinePanel: React.FC = () => {
 
   // "Reviewing complete": the winner is found, the other rungs need no scores.
   // The Review phase then lists the ladder as scored, ready for Finish scored.
-  const toggleReviewed = async () => {
+  const reviewedMut = useMutation({
+    mutationFn: async (v: { datasetId: string; ladderRun: string; complete: boolean }) => {
+      await setYue2ReviewComplete(v.datasetId, v.ladderRun, v.complete);
+      return v.ladderRun;
+    },
+    onSuccess: () => { void trainingWritePlan(client, null); },
+    onError: err => setError(err instanceof Error ? err.message : String(err)),
+  });
+  const toggleReviewed = () => {
     if (!datasetId || !ladderRun) return;
-    try {
-      await setYue2ReviewComplete(datasetId, ladderRun, !runs.find(r => r.jobId === ladderRun)?.reviewComplete);
-      await refreshRuns();
-    } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
+    reviewedMut.mutate({ datasetId, ladderRun, complete: !runs.find(r => r.jobId === ladderRun)?.reviewComplete });
   };
+  // Not silent and no onError: a failed Stop is the global toast's to report.
+  const stopMut = useMutation({
+    mutationFn: async (v: { jobId: string; worker: string | null }) => {
+      await cancelJob(v.jobId, { worker: v.worker });
+      return client.query(trainingQueries.job(v.worker, v.jobId));
+    },
+    onSuccess: (measured, vars) => { setJob(measured); void trainingWritePlan(client, vars.worker); },
+  });
+  const stop = () => { if (job) void stopMut.mutateAsync({ jobId: job.id, worker: trainingWorker }).catch(() => null); };
 
   if (!datasetId) return <p className="text-sm text-zinc-500">{t('trainingStudio.refine.noDataset', 'Pick a dataset first.')}</p>;
   // Once a run has stopped and none of its rungs is picked yet, say plainly
@@ -249,7 +283,7 @@ export const RefinePanel: React.FC = () => {
                   placeholder={t('trainingStudio.refine.pick', 'Pick a run')}
                   options={finished.map(r => ({ value: r.jobId, label: runLabel(r), hint: `${r.checkpoints.length} checkpoints · ${r.status}` }))} />
               </div>
-              <button type="button" onClick={() => void remove(source)} disabled={!source || active || busy} title={t('trainingStudio.refine.deleteRun', 'Delete run')}
+              <button type="button" onClick={() => remove(source)} disabled={!source || active || busy || (removeMut.isPending && removeMut.variables?.jobId === source)} title={t('trainingStudio.refine.deleteRun', 'Delete run')}
                 className="p-2 rounded-lg border border-zinc-300/70 dark:border-white/10 text-zinc-500 hover:text-red-500 hover:border-red-500/40 disabled:opacity-40"><Trash2 size={14} /></button>
             </div>
           </div>
@@ -330,16 +364,19 @@ export const RefinePanel: React.FC = () => {
           </div>
         </div>
         <div className="mt-3 flex items-center gap-3">
-          <button type="button" onClick={() => void start()} disabled={!source || active || busy}
+          <button type="button" onClick={start} disabled={!source || active || busy}
             className="px-4 py-2 rounded-lg text-xs font-semibold bg-amber-500 text-black hover:bg-amber-400 disabled:opacity-40 flex items-center gap-2">
             {busy || active ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
             {active ? t('trainingStudio.refine.running', 'Refining…') : t('trainingStudio.refine.start', 'Start refinement')}
           </button>
-          {active && <button type="button" onClick={() => { if (job) void cancelJob(job.id).then(() => getJob(job.id)).then(setJob); }} className="text-xs text-red-600 dark:text-red-400 hover:underline">{t('trainingStudio.refine.stop', 'Stop')}</button>}
+          {active && <button type="button" onClick={stop} className="text-xs text-red-600 dark:text-red-400 hover:underline">{t('trainingStudio.refine.stop', 'Stop')}</button>}
           {job && <span className="text-[11px] text-zinc-600 dark:text-zinc-400">{job.status} · {job.phase || 'waiting'}{job.total ? ` · step ${job.done} / ${job.total}` : ''}</span>}
         </div>
         {error && <div className="mt-2 text-xs text-red-600 dark:text-red-400">{error}</div>}
-        {job && <div className="mt-3"><Yue2JointRunChart job={job} totalSteps={job.total || 0} klTarget={ceiling} /></div>}
+        {active && trainingWorker && !runs.some(r => r.jobId === job?.id) && <div className="mt-2 text-[11px] text-sky-700 dark:text-sky-300">
+          {t('trainingStudio.yue2.method.awaitingMirror', 'Waiting for the first sync from {{worker}}', { worker: trainingWorker })}
+        </div>}
+        {job && <div className="mt-3"><Yue2SplitChart job={job} totalSteps={job.total || 0} options={runs.find(r => r.jobId === job.id)?.options} /></div>}
       </div>
 
       <div className="rounded-xl border border-zinc-300/70 dark:border-white/10 bg-white/50 dark:bg-black/10 p-4">
@@ -352,9 +389,14 @@ export const RefinePanel: React.FC = () => {
                   placeholder={t('trainingStudio.refine.pickLadder', 'Pick a refinement run')}
                   options={runs.filter(r => r.checkpoints.some(c => c.kl !== undefined)).map(r => ({ value: r.jobId, label: runLabel(r), hint: `${r.checkpoints.filter(c => c.rung).length} rungs · ${r.checkpoints.length} checkpoints` }))} />
               </div>
-              <button type="button" onClick={() => void remove(ladderRun)} disabled={!ladderRun || !!runs.find(r => r.jobId === ladderRun)?.live} title={t('trainingStudio.refine.deleteRun', 'Delete run')}
+              <button type="button" onClick={() => remove(ladderRun)} disabled={!ladderRun || !!runs.find(r => r.jobId === ladderRun)?.live || (removeMut.isPending && removeMut.variables?.jobId === ladderRun)}
+                title={ladderRunRec?.origin
+                  ? t('trainingStudio.refine.discardOnWorker', 'Discard on {{worker}} — no rung from this ladder, free its checkpoints and previews there too', { worker: ladderRunRec.origin.worker })
+                  : t('trainingStudio.refine.deleteRun', 'Delete run')}
                 className="p-2 rounded-lg border border-zinc-300/70 dark:border-white/10 text-zinc-500 hover:text-red-500 hover:border-red-500/40 disabled:opacity-40"><Trash2 size={14} /></button>
-              {ladderRunRec && <button type="button" onClick={() => void toggleReviewed()}
+              {ladderRunRec?.origin && <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-violet-500/15 text-violet-700 dark:text-violet-300"
+                title={t('trainingStudio.review.originInfo', 'Trained on this worker and mirrored here; previews and scoring run here.') as string}>{ladderRunRec.origin.worker}</span>}
+              {ladderRunRec && <button type="button" disabled={reviewedMut.isPending} onClick={toggleReviewed}
                 title={t('trainingStudio.refine.reviewCompleteInfo', 'You have found the winner and will not score the other rungs. The Review tab then counts this ladder as scored and offers it to Finish scored, which uses the best-scored rung.')}
                 className={`px-3 py-2 rounded-lg text-xs font-semibold border ${ladderRunRec.reviewComplete ? 'border-emerald-500 text-emerald-700 dark:text-emerald-300 bg-emerald-500/10' : 'border-zinc-300/70 dark:border-white/10 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-500/10'}`}>
                 {ladderRunRec.reviewComplete ? t('trainingStudio.refine.reviewCompleteOn', 'Review complete ✓') : t('trainingStudio.refine.reviewComplete', 'Reviewing complete')}
@@ -370,8 +412,8 @@ export const RefinePanel: React.FC = () => {
         </div>}
         {cleanupNote && <div className="mt-2 text-[12px] text-emerald-700 dark:text-emerald-300">{cleanupNote}</div>}
         <Yue2LadderReview ref={ladderRef} datasetId={datasetId} datasetName={datasetName} run={ladderRunRec} previews={previews}
-          renderOpts={{ seconds, takes, draft }} onUse={onUse} onPicked={setPicked} onError={setError} idPrefix="refine-rung"
-          onChanged={() => { void refreshRuns(); if (datasetId && ladderRun) void listYue2JointPreviews(datasetId, ladderRun).then(r => setPreviews(r.previews)).catch(() => {}); }} />
+          renderOpts={{ seconds, takes, draft, arScale: (ladderRunRec?.options.preview as Yue2JointTrainRequest['preview'])?.arScale ?? YUE2_JOINT_LADDER_PREVIEW.arScale }} onUse={onUse} onPicked={setPicked} onError={setError} idPrefix="refine-rung"
+          />
       </div>
 
     </div>

@@ -17,6 +17,11 @@ export interface GenerationJob {
   stage?: string;
   progress?: number;
   aceJobId?: string;  // Current ace-server job ID (LM or synth)
+  /** Engine worker (engineWorkers.ts) the engine job ids belong to. Ids are
+   *  per process, so two workers can hand out the same one: cancel, streams and
+   *  downloads issued outside the job's own scope must go to this worker
+   *  (workerForJob). Absent means the primary. */
+  workerId?: string;
   /** Fine-grained engine phase pulled from GET /job (e.g. "adapter_precompute").
    *  Surfaces "stuck in the ~17 s adapter precompute" vs. "actually failed". */
   acePhase?: string;
@@ -57,6 +62,13 @@ export interface GenerationJob {
   coalescedInto?: string;
   /** On the lead of a coalesced batch: every member's id, itself first. */
   coalescedMembers?: string[];
+  /** ACE LM coalescing: another job planned this one in its LM pass. The
+   *  request is the one that pass used; plans resolve to this job's slice, or
+   *  null when the pass failed or was cancelled (the job then plans alone).
+   *  Taken, and cleared, by the job's own turn. */
+  aceLmShare?: { lead: string; req: AceRequest; plans: Promise<AceRequest[] | null> };
+  /** ACE jobs planned in one LM pass, lead first, on every member (queue box). */
+  aceLmBatch?: string[];
   /** MiniMax-Music3 "play while rendering": true once the engine has confirmed
    *  it will serve this job's audio on GET /mm3/stream. The ENGINE's answer,
    *  not the request's — it may decline, and the UI must then behave exactly
@@ -94,6 +106,9 @@ export interface GenerationJob {
     dropped: number;
     /** Planning rounds it took (1 on the common path). */
     rounds: number;
+    /** Take indices whose ending came from the base handoff (capped adapter
+     *  takes the base model played out). Absent when none were. */
+    rescued?: number[];
   };
 }
 

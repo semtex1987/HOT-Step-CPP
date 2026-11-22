@@ -1,8 +1,17 @@
+import { queryClient } from '../queries/client';
+import { resourceKey } from '../queries/keys';
+import { extractProgressOptions, extractResultOptions } from '../queries/studios/resources';
+import { queryManager } from '../queries/invalidation';
+import { ACTIVE_POLL_MS } from '../queries/contract';
+import { waitForQuery } from '../queries/wait';
+import { apiClient, type ReadOptions } from './httpClient';
 // stemStudioApi.ts — API client for Stem Studio extraction
 //
 // Communicates with Node server /api/stem-studio endpoints.
 
 const API_BASE = '/api/stem-studio';
+/** Path prefix for apiClient calls (the client already adds `/api`). */
+const P = '/stem-studio';
 
 // ── Types ────────────────────────────────────────────────────────────────
 
@@ -105,46 +114,24 @@ export const TRACK_LABELS: Record<string, string> = {
 
 /** Submit a new extraction job. Returns the job ID. */
 export async function submitExtraction(params: ExtractParams): Promise<string> {
-  const res = await fetch(`${API_BASE}/extract`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-    throw new Error(err.error || `Extraction failed: ${res.status}`);
-  }
-  const data = await res.json();
+  const data = await apiClient.post<{ id: string }>(`${P}/extract`, params);
   return data.id;
 }
 
 /** Submit a new SuperSep separation job. Returns the job ID. */
 export async function submitSupersep(params: SupersepParams): Promise<string> {
-  const res = await fetch(`${API_BASE}/supersep`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-    throw new Error(err.error || `Separation failed: ${res.status}`);
-  }
-  const data = await res.json();
+  const data = await apiClient.post<{ id: string }>(`${P}/supersep`, params);
   return data.id;
 }
 
 /** Poll extraction job progress. */
-export async function getExtractProgress(jobId: string): Promise<ExtractProgress> {
-  const res = await fetch(`${API_BASE}/${jobId}/progress`);
-  if (!res.ok) throw new Error(`Progress fetch failed: ${res.status}`);
-  return res.json();
+export async function getExtractProgress(jobId: string, opts?: ReadOptions): Promise<ExtractProgress> {
+  return apiClient.get<ExtractProgress>(`${P}/${jobId}/progress`, opts);
 }
 
 /** Get completed extraction result with stem metadata. */
-export async function getExtractResult(jobId: string): Promise<ExtractJobResult> {
-  const res = await fetch(`${API_BASE}/${jobId}/result`);
-  if (!res.ok) throw new Error(`Result fetch failed: ${res.status}`);
-  return res.json();
+export async function getExtractResult(jobId: string, opts?: ReadOptions): Promise<ExtractJobResult> {
+  return apiClient.get<ExtractJobResult>(`${P}/${jobId}/result`, opts);
 }
 
 /** Get the direct URL for a specific stem's audio. */
@@ -158,29 +145,25 @@ export function getDownloadAllUrl(jobId: string): string {
 }
 
 /** List all past extraction jobs (newest first). */
-export async function listJobs(): Promise<ExtractJobSummary[]> {
-  const res = await fetch(`${API_BASE}/jobs`);
-  if (!res.ok) throw new Error(`List jobs failed: ${res.status}`);
-  return res.json();
+export async function listJobs(opts?: ReadOptions): Promise<ExtractJobSummary[]> {
+  return apiClient.get<ExtractJobSummary[]>(`${P}/jobs`, opts);
 }
 
-/** Delete a single extraction job and its files. */
+/** Delete a single extraction job and its files. Silent: RecentExtractions
+ *  renders the failure inline, so the transport must not toast a second copy. */
 export async function deleteJob(jobId: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/${jobId}`, { method: 'DELETE' });
-  if (!res.ok) throw new Error(`Delete failed: ${res.status}`);
+  await apiClient.delete(`${P}/${jobId}`, { silent: true });
 }
 
-/** Delete ALL extraction jobs and stems. */
+// Silent: the settings storage row renders this failure itself (its inline
+// error line), so a transport toast would be a second copy of the same error.
 export async function deleteAllJobs(): Promise<void> {
-  const res = await fetch(`${API_BASE}/all`, { method: 'DELETE' });
-  if (!res.ok) throw new Error(`Delete all failed: ${res.status}`);
+  await apiClient.delete(`${P}/all`, { silent: true });
 }
 
 /** Get stem storage statistics for the Settings page. */
-export async function getStemStats(): Promise<StemStats> {
-  const res = await fetch(`${API_BASE}/stats`);
-  if (!res.ok) throw new Error(`Stats fetch failed: ${res.status}`);
-  return res.json();
+export async function getStemStats(opts?: ReadOptions): Promise<StemStats> {
+  return apiClient.get<StemStats>(`${P}/stats`, opts);
 }
 
 /**
@@ -190,24 +173,14 @@ export async function getStemStats(): Promise<StemStats> {
 export async function waitForExtraction(
   jobId: string,
   onProgress?: (p: ExtractProgress) => void,
-  pollMs = 1000,
+  pollMs = ACTIVE_POLL_MS,
 ): Promise<ExtractJobResult> {
-  return new Promise((resolve, reject) => {
-    const poll = async () => {
-      try {
-        const p = await getExtractProgress(jobId);
-        onProgress?.(p);
-        if (p.status === 'done') {
-          resolve(await getExtractResult(jobId));
-        } else if (p.status === 'failed' || p.status === 'cancelled') {
-          reject(new Error(p.error || `Extraction ${p.status}`));
-        } else {
-          setTimeout(poll, pollMs);
-        }
-      } catch (err) { reject(err); }
-    };
-    poll();
-  });
+  const p = await waitForQuery<ExtractProgress>(extractProgressOptions(jobId),
+    p => !['done', 'failed', 'cancelled'].includes(p.status), onProgress, { pollMs });
+  if (p.status !== 'done') throw new Error(p.error || `Extraction ${p.status}`);
+  const result = await queryClient.query(extractResultOptions(jobId));
+  await queryManager.invalidate(queryClient, resourceKey('studios/extractions'));
+  return result;
 }
 
 /** Format bytes for display */

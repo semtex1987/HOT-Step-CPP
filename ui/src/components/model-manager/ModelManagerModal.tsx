@@ -1,3 +1,5 @@
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { invalidateModels } from '../../queries/global-models/options';
 // ModelManagerModal.tsx — Full-screen model manager modal
 //
 // Entry point for browsing, downloading, and managing GGUF models.
@@ -40,16 +42,16 @@ function getStoredHfToken(): string | undefined {
 
 export const ModelManagerModal: React.FC<Props> = ({ onClose }) => {
   const { t } = useTranslation();
-  const { registry, loading, error, silentRefresh, getPackFiles, installedFiles } = useModelRegistry();
+  const client = useQueryClient();
+  const { registry, loading, error, getPackFiles, installedFiles } = useModelRegistry();
 
   // Selected family tab (ACE-Step 1.5 / MiniMax-Music3 / YuE2 / Shared) —
   // owned here (not inside ModelCatalogueTab) so the Starter Packs section
   // above the catalogue can filter to the same family.
   const [activeFamily, setActiveFamily] = usePersistedState<FamilyTab>('hs-modelManagerFamily', 'as1.5');
+  const [sa3LicenseAccepted] = usePersistedState('hs-stablestepLicenseAccepted', false);
 
-  const { jobs, hasActiveDownloads } = useDownloadStream({
-    onComplete: silentRefresh,
-  });
+  const { jobs, hasActiveDownloads } = useDownloadStream();
 
   // ── Actions ─────────────────────────────────────────────────
 
@@ -87,14 +89,12 @@ export const ModelManagerModal: React.FC<Props> = ({ onClose }) => {
     }
   }, []);
 
-  const handleDelete = useCallback(async (filename: string) => {
-    try {
-      await modelManagerApi.deleteFile(filename);
-      silentRefresh();
-    } catch (err: any) {
-      console.error('[ModelManager] Delete failed:', err);
-    }
-  }, [silentRefresh]);
+  // Deleting a model file is one command: one mutation. deleteFile is
+  // non-silent, so the global toast is the notifier (no inline error line here).
+  const deleteMut = useMutation({
+    mutationFn: (filename: string) => modelManagerApi.deleteFile(filename),
+    onSuccess: () => { void invalidateModels(client); },
+  });
 
   // ── Computed ────────────────────────────────────────────────
 
@@ -120,7 +120,7 @@ export const ModelManagerModal: React.FC<Props> = ({ onClose }) => {
   // ── Render ──────────────────────────────────────────────────
 
   return createPortal(
-    <div data-portal-layer className="fixed inset-0 z-50 flex items-start justify-center">
+    <div data-portal-layer className="fixed inset-0 z-[70] flex items-start justify-center">
       {/* Backdrop — does NOT close on click; only the X button closes the modal */}
       <div className="absolute inset-0 bg-black/20 dark:bg-black/40 dark:bg-black/70 backdrop-blur-sm" />
 
@@ -205,7 +205,10 @@ export const ModelManagerModal: React.FC<Props> = ({ onClose }) => {
                 <div>
                   <h3 className="text-sm font-semibold text-zinc-700 dark:text-zinc-300 mb-1">{t('models.starterPacks')}</h3>
                   <p className="text-xs text-zinc-600 mb-4">{t('models.starterPacksDesc')}</p>
-                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+                  {activeFamily === 'sa3' && !sa3LicenseAccepted && (
+                    <p className="text-xs text-amber-400 mb-3">{t('models.sa3.acceptPackLicense', 'Accept the Stability AI license below to enable pack downloads.')}</p>
+                  )}
+                  <fieldset disabled={activeFamily === 'sa3' && !sa3LicenseAccepted} className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
                     {visiblePacks.map(pack => (
                       <StarterPackCard
                         key={pack.id}
@@ -215,7 +218,7 @@ export const ModelManagerModal: React.FC<Props> = ({ onClose }) => {
                         onDownloadPack={handleDownloadPack}
                       />
                     ))}
-                  </div>
+                  </fieldset>
                 </div>
               )}
 
@@ -232,7 +235,7 @@ export const ModelManagerModal: React.FC<Props> = ({ onClose }) => {
                   onDownload={handleDownload}
                   onCancel={handleCancel}
                   onResume={handleResume}
-                  onDelete={handleDelete}
+                  onDelete={deleteMut.mutate}
                   activeFamily={activeFamily}
                 />
               </div>

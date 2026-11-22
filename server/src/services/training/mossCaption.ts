@@ -29,11 +29,135 @@ import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import { execFile } from 'child_process';
+import { createInterface } from 'node:readline';
+import type { Readable } from 'node:stream';
 import { config, getFFmpegPath } from '../../config.js';
 import { CAPTION_INSTRUCTIONS } from './captionPrompt.js';
+import { normalizeYue2Caption } from '../lireek/prompts.js';
+import { normaliseLyricTags } from './lyricTags.js';
 
 /** Modes `ace-caption` can decode off a single encode. */
-export type MossMode = 'prose' | 'mm3' | 'lyrics';
+export type MossMode = 'prose' | 'mm3' | 'lyrics' | 'yue2';
+
+/**
+ * The local audio models `ace-caption` runs. Both take the same modes, prompts and
+ * batching; the binary picks the family from the models folder. Music Flamingo is
+ * the stronger lyric transcriber by a wide margin (median WER 24% vs MOSS's 59% on
+ * a 17-track album test, with section tags on every track).
+ */
+export type LocalCaptioner = 'moss' | 'flamingo';
+
+export const LOCAL_CAPTIONER_NAMES: Record<LocalCaptioner, string> = {
+  moss: 'MOSS-Music-8B',
+  flamingo: 'Music Flamingo',
+};
+
+export function isLocalCaptioner(provider: string | undefined | null): provider is LocalCaptioner {
+  return provider === 'moss' || provider === 'flamingo';
+}
+
+/**
+ * Lyric transcription prompt for the local models. The exact wording the lyric
+ * bake-off measured (Music Flamingo, median WER 24% with section tags on every
+ * track); passed via `--prompt-file lyrics=` like the other modes.
+ */
+export const LYRICS_INSTRUCTIONS: string =
+  'Transcribe the complete lyrics of this song.\n\n'
+  + 'Format the output exactly like this:\n'
+  + '- Mark every section with a bracketed tag on its own line: [Intro], [Verse], [Pre-Chorus], '
+  + '[Chorus], [Bridge], [Breakdown], [Instrumental], [Outro].\n'
+  + '- Put the sung words underneath each tag, one line per sung line.\n'
+  + '- Use [Instrumental] for passages with no vocals.\n'
+  + '- Transcribe only what is actually sung. Do not invent lines, do not translate, and do not '
+  + 'add commentary, timestamps or explanations.\n\n'
+  + 'If the track has no vocals at all, reply with exactly: [Instrumental]';
+
+/**
+ * The YuE2 planner caption, from the local model's ears and no chat provider.
+ *
+ * Neither local model can hold the one-sentence, fixed-order format: given the
+ * chat prompt (YUE2_CAPTION_SYSTEM_PROMPT) both wrote 150-300 word paragraphs.
+ * Both fill short labelled fields reliably, so they answer six fields and
+ * `assembleYue2FromFields` builds the sentence in that order; BPM comes from
+ * local analysis via normalizeYue2Caption, as it does on the chat path.
+ */
+export const YUE2_LOCAL_INSTRUCTIONS: string =
+  'Listen to this track and fill in these six fields, one per line, each a short phrase of a few words:\n\n'
+  + 'language: <the language the vocal is sung in, or "instrumental">\n'
+  + 'genre: <the specific style you hear, with era words if they help; never a bare umbrella like "rock" or "pop">\n'
+  + 'vocal: <register, gender and delivery of the lead voice, or what carries the lead line if instrumental>\n'
+  + 'instruments: <the instruments actually present, named concretely>\n'
+  + 'mood: <two to four plain words>\n'
+  + 'production: <the mix and era character>\n\n'
+  + 'Write only those six lines. Do not name the artist, the band or the song, and do not quote the lyrics.';
+
+const YUE2_FIELDS = ['language', 'genre', 'vocal', 'instruments', 'mood', 'production'] as const;
+
+/**
+ * Six field answers -> the YuE2 sentence body (no BPM; normalizeYue2Caption adds
+ * it). Accepts `key: value` lines (Flamingo) or six bare lines in order (MOSS).
+ * Each answer is cut to its first clause and parentheticals are dropped — that is
+ * where a model names the original song ("(as a cover of ...)").
+ */
+export function assembleYue2FromFields(raw: string): string {
+  const lines = String(raw ?? '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  const labelled = new Map<string, string>();
+  for (const l of lines) {
+    const m = /^(language|genre|vocal|instruments|mood|production)\s*:\s*(.*)$/i.exec(l);
+    if (m) labelled.set(m[1].toLowerCase(), m[2]);
+  }
+  const values = labelled.size >= 4
+    ? YUE2_FIELDS.map(f => labelled.get(f) ?? '')
+    : lines.slice(0, YUE2_FIELDS.length);
+  const clean = (v: string, maxWords: number) => {
+    let s = v.replace(/\([^)]*\)/g, ' ').replace(/[“”"]/g, '')
+      .split(/\.\s|\s[–—-]\s|\.$/)[0]
+      .replace(/;/g, ' /').replace(/\s+/g, ' ').replace(/[\s,.;:]+$/, '').trim();
+    const words = s.split(' ');
+    if (words.length > maxWords) {
+      // Over the cap: back off to the last comma or slash in range, else to the
+      // cap, and never end on a dangling "with" / "for a".
+      s = words.slice(0, maxWords).join(' ');
+      const cut = Math.max(s.lastIndexOf(','), s.lastIndexOf(' /'));
+      if (cut > s.length / 3) s = s.slice(0, cut);
+      s = s.replace(/(?:\s+(?:a|an|the|and|or|with|for|of|to|in|on|at|by|that|which|is|are))+\s*$/i, '')
+        .replace(/[\s,.;:/]+$/, '');
+    }
+    return s;
+  };
+  const caps = [3, 10, 16, 18, 6, 14];
+  return values.map((v, i) => clean(v, caps[i])).filter(Boolean).join(', ');
+}
+
+/**
+ * The per-track hint for the local models: the file's own genre tag. Without it
+ * both models recognise a cover from its lyrics and describe the ORIGINAL song's
+ * genre — on a dataset of lounge covers of rock songs they wrote "garage punk",
+ * "synth-pop" and "hip-hop"; with it they describe the piano, brushed drums and
+ * crooned vocal actually on the recording (measured 2026-10-24, both models).
+ *
+ * The hint used to add "which may be a cover in a different style from the
+ * song's original". Music Flamingo took that as fact on an album of originals
+ * and called 13 of 20 tracks "a cover ... capturing the spirit of the original"
+ * (HOTSTEP-1241), so the tag alone carries the steer now.
+ */
+export function genreHint(genre: string | undefined | null): string {
+  const g = (genre ?? '').replace(/[\t\r\n]+/g, ' ').trim();
+  return g ? `The file is tagged with the genre "${g}". Describe the arrangement you actually hear.` : '';
+}
+
+/**
+ * The singer the YuE2 `vocal:` field names, when the prose caption from the same
+ * encode calls the track instrumental and never mentions a voice; else null.
+ * Music Flamingo did exactly this on 16 of 20 sung tracks (HOTSTEP-1241).
+ */
+export function instrumentalContradiction(prose: string | undefined, yue2Raw: string | undefined): string | null {
+  const vocal = (/^\s*vocal\s*:\s*(.+)$/im.exec(yue2Raw ?? '')?.[1] ?? '').replace(/[\s.]+$/, '').trim();
+  if (!vocal || /^(?:n\/a|none|no vocals?|instrumental)\b/i.test(vocal)) return null;
+  const text = (prose ?? '').replace(/\b(?:no|without)\s+(?:lead\s+)?vocals?\b|\bvocal-?less\b/gi, ' ');
+  if (!/\binstrumental\b/i.test(text)) return null;
+  return /\b(?:vocals?|vocalist|singer|singing|sung|voice)\b/i.test(text) ? null : vocal;
+}
 
 /**
  * The MM3 Structured Caption prompt.
@@ -47,13 +171,19 @@ export type MossMode = 'prose' | 'mm3' | 'lyrics';
  * instead of Primary:/Secondary: sub-lines on 5/9 americanfootball tracks
  * (999/1000 templates split them), and once appended a 12-line run of bare
  * "Chorus:"/"Verse N:" labels after the final field.
+ *
+ * A third rule (copy labels exactly) and the `<Specific Genre>` placeholder
+ * came from Music Flamingo on a lounge-covers dataset: it echoed the old
+ * `<Genre / Subgenre>` back as a literal label, and with the genre hint
+ * appended it dropped whole fields on 56/130 tracks. The rule brought that to
+ * 11/56 on a greedy re-run; moving the hint before the template made it worse.
  */
 export const MM3_INSTRUCTIONS: string =
   'Listen to this track and write a Structured Caption in exactly the format below.\n\n'
   + "Use these three section labels on their own lines, with no markdown, no '#', and no "
   + 'extra sections:\n\n'
   + 'Global Metadata\n'
-  + 'Basic Attributes: bpm is <N>. key is <X>, and scale is <major|minor>. <Genre / Subgenre>.\n'
+  + 'Basic Attributes: bpm is <N>. key is <X>, and scale is <major|minor>. <Specific Genre>.\n'
   + 'Global Emotional Progression: <how the emotional arc moves across the song>\n'
   + 'Application Scenarios & Imagery: <where this music would be used; concrete visual imagery>\n'
   + 'Sonics & Production Profile: <soundstage, density, frequency balance, dynamics, mix character>\n'
@@ -69,6 +199,8 @@ export const MM3_INSTRUCTIONS: string =
   + 'Groove & Foundation Progression: <rhythm section, feel changes, section by section>\n'
   + 'Embellishments, Textures & Spatial FX: <risers, sweeps, reverse reverb, glitches, ambience>\n\n'
   + 'Rules:\n'
+  + '- Copy every section and field label exactly as written above, each one once; do not '
+  + 'rename, merge or skip any.\n'
   + '- Describe only what you actually hear. Do not invent an exact BPM or key if unsure.\n'
   + '- If the track is instrumental, say so under Vocal Details and name the lead instrument.\n'
   + '- Do NOT quote or summarise the lyrics anywhere.\n'
@@ -96,29 +228,95 @@ const BIN = process.platform === 'win32' ? '.exe' : '';
  * both should get the small one, and the resolution order here must not disagree
  * with the engine's or the UI would advertise a model the engine won't load.
  */
-export function resolveMossPaths(): { paths: MossPaths } | { missing: string } {
+export function resolveMossPaths(model: LocalCaptioner = 'moss'): { paths: MossPaths } | { missing: string } {
   const exe = path.join(path.dirname(config.aceServer.exe), `ace-caption${BIN}`);
   if (!fs.existsSync(exe)) return { missing: `ace-caption${BIN} not built` };
 
-  const modelsDir = path.join(config.aceServer.models, 'moss');
-  const lm = ['moss-lm-q8_0.gguf', 'moss-lm-f16.gguf']
+  // models/moss holds moss-*.gguf, models/flamingo holds flamingo-*.gguf.
+  const modelsDir = path.join(config.aceServer.models, model);
+  const lm = [`${model}-lm-q8_0.gguf`, `${model}-lm-f16.gguf`]
     .map(n => path.join(modelsDir, n))
     .find(p => fs.existsSync(p));
-  const audio = path.join(modelsDir, 'moss-aud-f16.gguf');
+  const audio = path.join(modelsDir, `${model}-aud-f16.gguf`);
 
-  if (!lm) return { missing: `no moss-lm-*.gguf in ${modelsDir}` };
-  if (!fs.existsSync(audio)) return { missing: `moss-aud-f16.gguf missing from ${modelsDir}` };
+  const get = 'download it in Model Manager > Shared > Captioning';
+  if (!lm) return { missing: `no ${model}-lm-*.gguf in ${modelsDir}; ${get}` };
+  if (!fs.existsSync(audio)) return { missing: `${model}-aud-f16.gguf missing from ${modelsDir}; ${get}` };
   return { paths: { exe, modelsDir, lm, audio } };
 }
 
-export function mossCaptionAvailable(): boolean {
-  return 'paths' in resolveMossPaths();
+export function mossCaptionAvailable(model: LocalCaptioner = 'moss'): boolean {
+  return 'paths' in resolveMossPaths(model);
 }
 
 // ── Running the model ────────────────────────────────────────────────────
 
+/**
+ * Repetition penalty for redoing a lyric transcript that looped. Decoding runs with
+ * none (MOSS_REP_PENALTY, 1.0): on the 17-track album test that scored median WER
+ * 19.6% against 24.0% at 1.05, but looped on 3 tracks (one at 136% WER). ace-caption
+ * redoes just those, in-process and off the same prefill (--retry-loops), giving
+ * median 20.0% / mean 22.5% against 19.6% / 29.4% for one pass. Quantisation (q8_0
+ * vs f16), sampling (temperature 0.4/0.7) and penalty 1.02 were measured and did
+ * not help.
+ *
+ * In-process on purpose: a redo as a second ace-caption run queued behind the
+ * dataset's batch (one Flamingo process at a time, for VRAM), so four looped tracks
+ * stalled a label job's whole worker pool until the batch finished.
+ */
+const LYRICS_RETRY_REP_PENALTY = 1.05;
+
+function retryLoopArgs(model: LocalCaptioner, modes: MossMode[]): string[] {
+  return model === 'flamingo' && modes.includes('lyrics')
+    ? ['--retry-loops', String(LYRICS_RETRY_REP_PENALTY)] : [];
+}
+
+export type MossPhase = 'caption-loading' | 'caption-encoding' | 'caption-writing';
+export type MossProgress = (phase: MossPhase, audioPath?: string) => void;
+
+/** Only ace-caption status lines; GGML diagnostics and failed writes are ignored. */
+export function parseMossProgressLine(line: string): {
+  phase: MossPhase; audioPath?: string; outputPath?: string; mode?: string;
+} | undefined {
+  const track = /^\[(?:MOSS|Flamingo)\] \(\d+\/\d+\) (.+?)\s*$/.exec(line);
+  if (track) return { phase: 'caption-encoding', audioPath: track[1] };
+  if (/^\[Flamingo\] loaded in \d+(?:\.\d+)?s:/.test(line)) return { phase: 'caption-encoding' };
+  if (/^\[MOSS\] \d+(?:\.\d+)? s audio -> \d+ mel frames -> \d+ audio tokens/.test(line)
+    || /^\[Flamingo\] \d+(?:\.\d+)? s audio -> \d+ audio tokens, encoded in /.test(line)) {
+    return { phase: 'caption-writing' };
+  }
+  const written = /^\[(?:MOSS|Flamingo)\] (prose|mm3|lyrics|yue2)\s+-> (.+?) \(\d+(?:\.\d+)?s\)\s*$/.exec(line);
+  if (written) return { phase: 'caption-writing', mode: written[1], outputPath: written[2] };
+  return undefined;
+}
+
+/** Shared by single-file and batch runs; readline preserves chunk boundaries and the final line. */
+export function watchMossProgress(
+  stderr: Readable,
+  opts: Pick<MossRunOptions, 'onProgress' | 'log'>,
+  audioPath?: string,
+  onWritten?: (outputPath: string, mode: string) => void,
+): void {
+  let currentPath = audioPath;
+  createInterface({ input: stderr, crlfDelay: Infinity }).on('line', line => {
+    const event = parseMossProgressLine(line);
+    if (!event) return;
+    if (event.audioPath) currentPath = event.audioPath;
+    opts.onProgress?.(event.phase, currentPath);
+    opts.log?.('info', line.trim());
+    if (event.outputPath && event.mode) onWritten?.(event.outputPath, event.mode);
+  });
+}
+
 export interface MossRunOptions {
+  onProgress?: MossProgress;
+  /** Which local model; default MOSS. */
+  model?: LocalCaptioner;
   modes: MossMode[];
+  /** Single-track runs: appended to every non-lyrics prompt (`--hint`). */
+  hint?: string;
+  /** Batch runs: audio path -> hint (the list file's third column). */
+  hints?: Map<string, string>;
   /** Per-mode prompt overrides. `prose` normally carries CAPTION_INSTRUCTIONS. */
   prompts?: Partial<Record<MossMode, string>>;
   maxTokens?: number;
@@ -191,15 +389,18 @@ async function runMossCaptionInner(
   audioPath: string,
   opts: MossRunOptions,
 ): Promise<Partial<Record<MossMode, string>>> {
-  const resolved = resolveMossPaths();
-  if ('missing' in resolved) throw new Error(`MOSS captioning unavailable: ${resolved.missing}`);
+  const model = opts.model ?? 'moss';
+  const resolved = resolveMossPaths(model);
+  if ('missing' in resolved) throw new Error(`${LOCAL_CAPTIONER_NAMES[model]} unavailable: ${resolved.missing}`);
   const { exe, modelsDir } = resolved.paths;
 
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'hs_moss_'));
   const outBase = path.join(work, 'out.txt');
   const args: string[] = [
     '--models', modelsDir,
+    '--family', model,
     '--src-audio', audioPath,
+    ...(opts.hint ? ['--hint', opts.hint] : []),
     '--mode', opts.modes.join(','),
     '-o', outBase,
     '--temperature', String(opts.temperature ?? MOSS_TEMPERATURE),
@@ -208,6 +409,7 @@ async function runMossCaptionInner(
   ];
   if (opts.maxTokens) args.push('--max-tokens', String(opts.maxTokens));
   if (opts.maxSeconds) args.push('--max-seconds', String(opts.maxSeconds));
+  args.push(...retryLoopArgs(model, opts.modes));
 
   // ffmpeg is only consulted for non-WAV/MP3 input, but passing our resolved
   // path means a portable release doesn't depend on ffmpeg being on PATH.
@@ -225,16 +427,18 @@ async function runMossCaptionInner(
   }
 
   try {
+    opts.onProgress?.('caption-loading', audioPath);
     const stderr = await new Promise<string>((resolve, reject) => {
-      execFile(exe, args,
+      const child = execFile(exe, args,
         { timeout: 30 * 60_000, maxBuffer: 32 * 1024 * 1024, signal: opts.signal },
         (error, _stdout, errText) => {
           if (error) { reject(new Error(`ace-caption failed: ${String(errText || error).slice(0, 400)}`)); return; }
           resolve(errText || '');
         });
+      if (child.stderr) watchMossProgress(child.stderr, opts, audioPath);
     });
     const timing = /encode[^\n]*|\b\d+\.\d+\s*s\b/.exec(stderr);
-    if (timing) opts.log?.('info', `MOSS: ${timing[0].trim()}`);
+    if (timing) opts.log?.('info', `${LOCAL_CAPTIONER_NAMES[model]}: ${timing[0].trim()}`);
 
     const out: Partial<Record<MossMode, string>> = {};
     for (const mode of opts.modes) {
@@ -252,7 +456,7 @@ async function runMossCaptionInner(
     if (Object.keys(out).length === 0) {
       // Never fail silently. A zero-output run means the CLI contract moved, and
       // the caller must not mistake it for "the model had nothing to say".
-      opts.log?.('warn', `MOSS produced no output for modes: ${opts.modes.join(',')}`);
+      opts.log?.('warn', `${LOCAL_CAPTIONER_NAMES[model]} produced no output for modes: ${opts.modes.join(',')}`);
     }
     return out;
   } finally {
@@ -292,6 +496,16 @@ async function runMossCaptionInner(
  * description before adding it bare.
  */
 export const GENRE_HINTS: ReadonlyArray<readonly [RegExp, string]> = [
+  // — lounge / swing (2026-10-24) — PREPENDED above everything: a lounge cover
+  // of a rock song is described as "a lounge cover ... of a punk anthem", and
+  // the arrangement, not the source song, is the genre. Before these existed a
+  // whole dataset of lounge covers labelled as House, Pop and Hip-Hop.
+  [/\bbig[-\s]?band\b/i, 'Big Band'],
+  [/\bbossa[-\s]?nova\b/i, 'Bossa Nova'],
+  [/\beasy[-\s]?listening\b/i, 'Easy Listening'],
+  [/\bexotica\b/i, 'Exotica'],
+  [/\blounge\b/i, 'Lounge'],
+  [/\bswing\b(?!\s+(?:feel|rhythm|groove|eighths?|note)s?\b)/i, 'Swing'],
   // — rock family (validated ordering, do not reorder) —
   // The 2026-08-18 block below is PREPENDED, not reordered: each term contains
   // an umbrella lower in the family (post-rock ⊃ rock, midwest emo ⊃ emo …),
@@ -329,7 +543,8 @@ export const GENRE_HINTS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bfrench house\b/i, 'French House'],
   [/\btrance\b/i, 'Trance'],
   [/\btechno\b/i, 'Techno'],
-  [/\bhouse\b/i, 'House'],
+  // Not "coffee-house atmosphere" or "in-house"; Flamingo writes U+2011 hyphens.
+  [/(?<!coffee[\s\-‐‑]?|in[\-‐‑])\bhouse\b/i, 'House'],
   // "ambient <production noun>" is mix vocabulary, not a genre claim.
   [/\bambient\b(?!\s+(?:space|texture|pad|tail|wash|noise|bed|layer|reverb|atmosphere)s?\b)/i, 'Ambient'],
   // — hip-hop / r&b —
@@ -477,6 +692,22 @@ const MM3_LABELS: readonly string[] = [
   'Embellishments, Textures & Spatial FX:',
 ];
 
+/** Near-miss label -> official label, applied anywhere in a line. */
+const MM3_LABEL_ALIASES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\bBasic (?:Elements|Metadata):/g, 'Basic Attributes:'],
+  [/\b(?:Instrumentation & Production )?Instrument(?:al)? Scenarios & Imagery:/g, 'Application Scenarios & Imagery:'],
+  [/\bInstrument(?:al|ation)? (?:Description|Overview|Arrangement) \(Primary\/Secondary Layering\):/g,
+    'Instrument Lifecycle Description (Primary/Secondary Layering):'],
+  [/\bEmbellishments & Textures & Spatial FX:/g, 'Embellishments, Textures & Spatial FX:'],
+  [/\bSonics & Production Profile [A-Z][A-Za-z &]*:/g, 'Sonics & Production Profile:'],
+];
+
+const reEscape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+const MM3_SECTION_ALT = [...MM3_SECTIONS].join('|');
+/** The space before a label (optionally led by its section header) that ends a sentence or a bare header. */
+const MM3_INLINE_LABEL_SPLIT = new RegExp(
+  `(?<=[.!?"”)]|^(?:${MM3_SECTION_ALT})) (?=(?:(?:${MM3_SECTION_ALT}) )?(?:${MM3_LABELS.map(reEscape).join('|')}))`);
+
 /**
  * Reshape MOSS's raw MM3 output into the official template shape — measured
  * over all 1000 upstream files, not assumed: zero blank lines, zero
@@ -493,6 +724,15 @@ const MM3_LABELS: readonly string[] = [
  */
 export function normalizeMm3Shape(mm3: string): string {
   let lines = mm3.split('\n').map(l => l.trim()).filter(l => l !== '');
+
+  // Canonicalise near-miss labels, then give every label welded mid-line its
+  // own line. Music Flamingo, with the genre hint after the template, wrote
+  // "Basic Elements:", "Instrumental Description (…)" and an inline
+  // ". Instrumental Scenarios & Imagery:"; left alone, the first gained a
+  // second Basic Attributes line above it and the rest folded into the
+  // previous field.
+  lines = lines.map(l => MM3_LABEL_ALIASES.reduce((s, [re, to]) => s.replace(re, to), l));
+  lines = lines.flatMap(l => l.split(MM3_INLINE_LABEL_SPLIT));
 
   // Split anything welded onto the ILD header — upstream keeps it bare.
   const ild = 'Instrument Lifecycle Description (Primary/Secondary Layering):';
@@ -554,6 +794,8 @@ export function applyFactSubstitution(mm3: string, facts: LocalFacts): string {
   const built = buildBasicAttributes(facts, mm3);
   if (bi >= 0) {
     lines[bi] = built;
+    // A drifted duplicate ("Basic Elements:", canonicalised) would contradict it.
+    for (let i = lines.length - 1; i > bi; i--) if (lines[i].startsWith('Basic Attributes:')) lines.splice(i, 1);
   } else {
     const gi = lines.findIndex(l => l === 'Global Metadata');
     lines.splice(gi + 1, 0, built);
@@ -641,6 +883,7 @@ const batchPending = new Map<string, Promise<Partial<Record<MossMode, string>> |
 /** Drop anything left over. Call when a job ends, however it ends. */
 export function clearMossBatch(): void {
   batchPending.clear();
+  lyricsPending.clear();
 }
 
 /**
@@ -654,7 +897,11 @@ export function clearMossBatch(): void {
 export async function prepareMossBatch(
   audioPaths: string[],
   opts: {
-    wantMm3?: boolean; wantLyrics?: boolean; maxSeconds?: number;
+    model?: LocalCaptioner;
+    onProgress?: MossProgress;
+    wantMm3?: boolean; wantLyrics?: boolean; wantYue2?: boolean; maxSeconds?: number;
+    /** audio path -> per-track hint (genreHint), appended to non-lyrics prompts. */
+    hints?: Map<string, string>;
     signal?: AbortSignal; log?: (level: 'info' | 'warn', message: string) => void;
   } = {},
 ): Promise<void> {
@@ -663,12 +910,75 @@ export async function prepareMossBatch(
 
   const modes: MossMode[] = ['prose'];
   if (opts.wantMm3) modes.push('mm3');
+  if (opts.wantYue2) modes.push('yue2');
   if (opts.wantLyrics) modes.push('lyrics');
 
-  runMossBatch(audioPaths, {
-    modes, prompts: { prose: CAPTION_INSTRUCTIONS, mm3: MM3_INSTRUCTIONS },
-    maxSeconds: opts.maxSeconds, signal: opts.signal, log: opts.log,
+  void runMossBatch(audioPaths, {
+    model: opts.model, modes, hints: opts.hints,
+    prompts: {
+      prose: CAPTION_INSTRUCTIONS, mm3: MM3_INSTRUCTIONS,
+      lyrics: LYRICS_INSTRUCTIONS, yue2: YUE2_LOCAL_INSTRUCTIONS,
+    },
+    maxSeconds: opts.maxSeconds, signal: opts.signal, log: opts.log, onProgress: opts.onProgress,
   });
+  // Lyrics that ride the caption batch are claimed separately (takeLocalLyrics),
+  // so the label job can use them per track whether or not it captions.
+  if (opts.wantLyrics) {
+    for (const p of audioPaths) {
+      const entry = batchPending.get(p);
+      if (entry) lyricsPending.set(p, entry.then(r => r?.lyrics?.trim() || undefined));
+    }
+  }
+}
+
+// ── Local lyrics, per track ─────────────────────────────────────────────
+
+/** audio path -> lyrics promise, from prepareMossBatch(wantLyrics) or
+ *  prepareLocalLyrics. Consumed once by takeLocalLyrics. */
+const lyricsPending = new Map<string, Promise<string | undefined>>();
+
+/**
+ * Start Music Flamingo lyric transcription for every path that is not already
+ * covered (by a Flamingo caption batch that includes lyrics), in ONE process.
+ * Returns at once; each track's lyrics resolve as that track finishes, so a label
+ * job writes them per track instead of after the whole dataset.
+ */
+export function prepareLocalLyrics(
+  audioPaths: string[],
+  opts: { maxSeconds?: number; signal?: AbortSignal; log?: (level: 'info' | 'warn', message: string) => void } = {},
+): void {
+  const todo = audioPaths.filter(p => !lyricsPending.has(p));
+  if (todo.length === 0) return;
+  const pending = new Map<string, Promise<Partial<Record<MossMode, string>> | undefined>>();
+  void runMossBatch(todo, {
+    model: 'flamingo', modes: ['lyrics'], prompts: { lyrics: LYRICS_INSTRUCTIONS },
+    maxSeconds: opts.maxSeconds, signal: opts.signal, log: opts.log,
+  }, pending);
+  for (const p of todo) {
+    lyricsPending.set(p, pending.get(p)!.then(r => r?.lyrics?.trim() || undefined));
+  }
+}
+
+/** This track's local lyrics: from the prepared batch when there is one, else a
+ *  single-track run. `undefined` when the model returned nothing. A looped
+ *  transcript is already redone inside ace-caption (--retry-loops). */
+export async function takeLocalLyrics(
+  audioPath: string,
+  opts: { signal?: AbortSignal; log?: (level: 'info' | 'warn', message: string) => void } = {},
+): Promise<string | undefined> {
+  const pending = lyricsPending.get(audioPath);
+  if (pending) lyricsPending.delete(audioPath);
+  const raw = (pending ? await pending : undefined) ?? (await runMossCaption(audioPath, {
+    model: 'flamingo', modes: ['lyrics'], prompts: { lyrics: LYRICS_INSTRUCTIONS },
+    signal: opts.signal, log: opts.log,
+  })).lyrics?.trim();
+  return raw ? normaliseLyricTags(raw) : undefined;
+}
+
+/** A track that no longer needs local lyrics (Genius found them). The batch
+ *  still produces them; this just stops the entry being kept. */
+export function dropLocalLyrics(audioPath: string): void {
+  lyricsPending.delete(audioPath);
 }
 
 /**
@@ -687,15 +997,21 @@ export async function prepareMossBatch(
  * dataset filenames collide across albums, and two tracks resolving to the same
  * base would silently overwrite one caption with another's.
  */
-function runMossBatch(audioPaths: string[], opts: MossRunOptions): void {
+function runMossBatch(
+  audioPaths: string[],
+  opts: MossRunOptions,
+  pending: Map<string, Promise<Partial<Record<MossMode, string>> | undefined>> = batchPending,
+): Promise<void> {
   const settlers = new Map<string, (v: Partial<Record<MossMode, string>> | undefined) => void>();
   for (const audioPath of audioPaths) {
-    batchPending.set(audioPath, new Promise(resolve => { settlers.set(audioPath, resolve); }));
+    pending.set(audioPath, new Promise(resolve => { settlers.set(audioPath, resolve); }));
   }
+  const model = opts.model ?? 'moss';
+  const name = LOCAL_CAPTIONER_NAMES[model];
 
   const done = serialised(async () => {
-    const resolved = resolveMossPaths();
-    if ('missing' in resolved) throw new Error(`MOSS captioning unavailable: ${resolved.missing}`);
+    const resolved = resolveMossPaths(model);
+    if ('missing' in resolved) throw new Error(`${name} unavailable: ${resolved.missing}`);
     const { exe, modelsDir } = resolved.paths;
 
     const work = fs.mkdtempSync(path.join(os.tmpdir(), 'hs_mossb_'));
@@ -703,12 +1019,16 @@ function runMossBatch(audioPaths: string[], opts: MossRunOptions): void {
     try {
       fs.writeFileSync(
         path.join(work, 'list.txt'),
-        audioPaths.map((p, i) => `${p}\t${bases[i]}`).join('\n'),
+        audioPaths.map((p, i) => {
+          const hint = (opts.hints?.get(p) ?? '').replace(/[\t\r\n]+/g, ' ').trim();
+          return hint ? `${p}\t${bases[i]}\t${hint}` : `${p}\t${bases[i]}`;
+        }).join('\n'),
         'utf8',
       );
 
       const args: string[] = [
         '--models', modelsDir,
+        '--family', model,
         '--src-list', path.join(work, 'list.txt'),
         '--mode', opts.modes.join(','),
         '--temperature', String(opts.temperature ?? MOSS_TEMPERATURE),
@@ -717,6 +1037,7 @@ function runMossBatch(audioPaths: string[], opts: MossRunOptions): void {
       ];
       if (opts.maxTokens) args.push('--max-tokens', String(opts.maxTokens));
       if (opts.maxSeconds) args.push('--max-seconds', String(opts.maxSeconds));
+      args.push(...retryLoopArgs(model, opts.modes));
       const ffmpeg = getFFmpegPath();
       if (ffmpeg) args.push('--ffmpeg', ffmpeg);
       for (const [mode, text] of Object.entries(opts.prompts ?? {})) {
@@ -745,6 +1066,7 @@ function runMossBatch(audioPaths: string[], opts: MossRunOptions): void {
         resolve(Object.keys(modeText).length > 0 ? modeText : undefined);
       };
 
+      opts.onProgress?.('caption-loading', audioPaths[0]);
       await new Promise<void>((resolve, reject) => {
         // A non-zero exit means SOME file failed, not that all did — the CLI
         // captions every readable track first. So resolve either way; per-file
@@ -756,30 +1078,22 @@ function runMossBatch(audioPaths: string[], opts: MossRunOptions): void {
             resolve();
           });
 
-        // `[MOSS] <mode>   -> <base> (N.Ns)`, one line per written file. A
-        // track is complete when all its requested modes have reported.
+        // `[MOSS] <mode>   -> <base> (N.Ns)` (or `[Flamingo] ...`), one line
+        // per written file. A track is complete when all its requested modes
+        // have reported.
         const reported = new Map<number, number>();
-        let buffer = '';
-        child.stderr?.setEncoding('utf8');
-        child.stderr?.on('data', (chunk: string) => {
-          buffer += chunk;
-          let nl: number;
-          while ((nl = buffer.indexOf('\n')) >= 0) {
-            const line = buffer.slice(0, nl); buffer = buffer.slice(nl + 1);
-            const m = /^\[MOSS\] \S+\s+-> (.+?) \(\d+(?:\.\d+)?s\)\s*$/.exec(line);
-            if (!m) continue;
-            const base = m[1].replace(/\.(?:prose|mm3|lyrics)\.txt$/, '').replace(/\.txt$/, '');
-            const i = bases.indexOf(base);
-            if (i < 0) continue;
-            const n = (reported.get(i) ?? 0) + 1;
-            reported.set(i, n);
-            if (n >= opts.modes.length) settle(i);
-          }
+        if (child.stderr) watchMossProgress(child.stderr, opts, audioPaths[0], outputPath => {
+          const base = outputPath.replace(/\.(?:prose|mm3|lyrics|yue2)\.txt$/, '').replace(/\.txt$/, '');
+          const i = bases.indexOf(base);
+          if (i < 0) return;
+          const n = (reported.get(i) ?? 0) + 1;
+          reported.set(i, n);
+          if (n >= opts.modes.length) settle(i);
         });
       });
 
       audioPaths.forEach((_, i) => settle(i));   // stragglers: read what exists
-      opts.log?.('info', `MOSS: batch of ${audioPaths.length} tracks complete`);
+      opts.log?.('info', `${name}: batch of ${audioPaths.length} tracks complete`);
     } finally {
       // Everything unsettled — spawn failure, abort, missing weights — falls
       // back to a per-track run rather than hanging its consumer.
@@ -788,9 +1102,9 @@ function runMossBatch(audioPaths: string[], opts: MossRunOptions): void {
       try { fs.rmSync(work, { recursive: true, force: true }); } catch { /* tmp */ }
     }
   });
-  done.catch((err: any) => {
+  return done.catch((err: any) => {
     if ((err as NodeJS.ErrnoException)?.name === 'AbortError') return;
-    opts.log?.('warn', `MOSS batch failed (${String(err?.message || err).slice(0, 160)}) — falling back to per-track runs`);
+    opts.log?.('warn', `${name} batch failed (${String(err?.message || err).slice(0, 160)}) — falling back to per-track runs`);
   });
 }
 
@@ -800,6 +1114,8 @@ export interface MossCaptionResult {
   /** MM3 Structured Caption, already fact-substituted. */
   mm3?: string;
   lyrics?: string;
+  /** The YuE2 planner caption, normalised (BPM from local facts). */
+  yue2?: string;
 }
 
 /**
@@ -813,8 +1129,13 @@ export async function captionWithMoss(
   audioPath: string,
   facts: LocalFacts,
   opts: {
+    model?: LocalCaptioner;
+    onProgress?: MossProgress;
     wantMm3?: boolean;
     wantLyrics?: boolean;
+    wantYue2?: boolean;
+    /** genreHint() of the file's tag; only used when no batch result is waiting. */
+    hint?: string;
     maxSeconds?: number;
     signal?: AbortSignal;
     log?: (level: 'info' | 'warn', message: string) => void;
@@ -822,6 +1143,7 @@ export async function captionWithMoss(
 ): Promise<MossCaptionResult> {
   const modes: MossMode[] = ['prose'];
   if (opts.wantMm3) modes.push('mm3');
+  if (opts.wantYue2) modes.push('yue2');
   if (opts.wantLyrics) modes.push('lyrics');
 
   // Prefetched by prepareMossBatch, if the caller ran one. The entry is a
@@ -835,16 +1157,42 @@ export async function captionWithMoss(
   const prefetched = pending ? await pending : undefined;
 
   const raw = prefetched ?? await runMossCaption(audioPath, {
+    model: opts.model,
     modes,
+    hint: opts.hint,
     // The AS1.5 prompt is passed by file rather than restated in C++ so the two
     // can't drift; it is the same string the cloud providers get.
-    prompts: { prose: CAPTION_INSTRUCTIONS, mm3: MM3_INSTRUCTIONS },
+    prompts: {
+      prose: CAPTION_INSTRUCTIONS, mm3: MM3_INSTRUCTIONS,
+      lyrics: LYRICS_INSTRUCTIONS, yue2: YUE2_LOCAL_INSTRUCTIONS,
+    },
     maxSeconds: opts.maxSeconds,
     signal: opts.signal,
     log: opts.log,
+    onProgress: opts.onProgress,
   });
 
   const out: MossCaptionResult = { prose: raw.prose, lyrics: raw.lyrics };
+  // A sung track captioned "instrumental": decode the prose again, told which
+  // voice the YuE2 answer heard. ponytail: one extra encode per flagged track,
+  // queued behind any running batch; batch it if a dataset flags many.
+  const singer = instrumentalContradiction(raw.prose, raw.yue2);
+  if (singer) {
+    const name = LOCAL_CAPTIONER_NAMES[opts.model ?? 'moss'];
+    opts.log?.('warn', `${name} called a sung track instrumental (vocal: ${singer}); captioning it again`);
+    const redo = await runMossCaption(audioPath, {
+      model: opts.model, modes: ['prose'],
+      hint: [opts.hint, `The track has a lead vocal: ${singer}.`].filter(Boolean).join(' '),
+      prompts: { prose: CAPTION_INSTRUCTIONS },
+      maxSeconds: opts.maxSeconds, signal: opts.signal, log: opts.log,
+    }).catch(() => ({} as Partial<Record<MossMode, string>>));
+    if (redo.prose && !instrumentalContradiction(redo.prose, raw.yue2)) out.prose = redo.prose;
+  }
+  if (raw.yue2?.trim()) {
+    const bpm = Number(facts.bpm);
+    const body = assembleYue2FromFields(raw.yue2);
+    if (body) out.yue2 = normalizeYue2Caption(body, { bpm: bpm > 0 ? bpm : undefined });
+  }
   if (raw.mm3) {
     // The freshest audio-observed evidence for the Basic Attributes genre is
     // the prose MOSS wrote seconds ago FROM THIS SAME ENCODE — its line-1
@@ -853,7 +1201,7 @@ export async function captionWithMoss(
     // answer sat in raw.prose: on ABR's The Blinding Light the new prose said
     // "thrash and groove metal" (sidecar genre: Metal) while the MM3 line
     // scanned only its own body ("rock beat") and landed Rock (2026-08-19).
-    const observed = [raw.prose, facts.observedCaption]
+    const observed = [out.prose, facts.observedCaption]
       .filter(v => (v ?? '').trim()).join('\n');
     out.mm3 = applyFactSubstitution(raw.mm3, { ...facts, observedCaption: observed });
   }

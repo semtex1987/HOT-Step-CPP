@@ -8,6 +8,8 @@
 //   yue2-probe --tokenize <utf8-text-file> [--models <dir>] [--tokenizer-dir <dir>]
 //   yue2-probe --tokenizer-check <expected-ids.json> [--models <dir>] [--tokenizer-dir <dir>]
 //   yue2-probe --prefix-check <fixture-root-dir> [--models <dir>] [--tokenizer-dir <dir>]
+//   yue2-probe --schedule-check <request.json> [--models <dir>] [--tokenizer-dir <dir>]
+//   yue2-probe --continue-check <request.json> --models <dir> [--frames <n>]
 //   yue2-probe --ar-parity <fixture-root-dir> --stage plan|semantic --models <dir> [--dump-dir <dir>]
 //   yue2-probe --sampler-parity <fixture-root-dir> --stage plan|semantic --models <dir>
 //   yue2-probe --decode-parity <fixture-root-dir> --stage plan|semantic --models <dir>
@@ -65,9 +67,13 @@
 #include "yue2/sheetsage-decoder.h"
 #include "yue2/sheetsage-encoder.h"
 #include "yue2/sheetsage-events.h"
+#include "yue2/sheetsage-heads.h"
+#include "yue2/sheetsage-refined.h"
 #include "yue2/sheetsage-model.h"
 #include "yue2/sheetsage-pipeline.h"
 #include "yue2/yue2-lm-graph.h"
+#include "yue2/yue2-lyric-schedule.h"
+#include "yue2/yue2-pipeline.h"
 #include "yue2/yue2-mert.h"
 #include "yue2/yue2-mmsfa.h"
 #include "yue2/yue2-model.h"
@@ -105,6 +111,8 @@ static void usage() {
             "       (--lm-type pins yue2-lm-<token>.gguf instead of best-first discovery, e.g. Q4_K_M)\n"
             "       yue2-probe --tokenize <text-file> [--models <dir>] [--tokenizer-dir <dir>]\n"
             "       yue2-probe --tokenizer-check <expected-ids.json> [--models <dir>] [--tokenizer-dir <dir>]\n"
+            "       yue2-probe --schedule-check <request.json> [--models <dir>] [--tokenizer-dir <dir>]\n"
+            "       yue2-probe --continue-check <request.json> --models <dir> [--frames <n>]\n"
             "       yue2-probe --prefix-check <fixture-root-dir> [--models <dir>] [--tokenizer-dir <dir>]\n"
             "       yue2-probe --ar-parity <fixture-root-dir> --stage plan|semantic --models <dir>\n"
             "       yue2-probe --sampler-parity <fixture-root-dir> --stage plan|semantic --models <dir>\n"
@@ -112,6 +120,7 @@ static void usage() {
             "       yue2-probe --nar-parity <fixture-root-dir> --models <dir>\n"
             "       yue2-probe --vae-parity <fixture-root-dir> --models <dir> [--variant standard|legacy]\n"
             "       yue2-probe --encode-parity <fixture-dir> --models <dir> [--vae standard|legacy]\n"
+            "       yue2-probe --vae-roundtrip <in.f32> <out.f32> --models <dir> [--vae standard|legacy]\n"
             "       yue2-probe --tok-head-parity <stages-30s-dir> --models <dir> [--tok-gguf <file>] [--tf32]\n"
             "       (--tok-gguf pins one yue2-tok-*.gguf; discovery ranks f16 above f32, so name the\n"
             "        f32 file explicitly to bisect without storage rounding in the way)\n"
@@ -130,6 +139,11 @@ static void usage() {
             "        the cost); exit 0 iff 06_memory rel-L2 < 1e-2 on every window; --exact forces every\n"
             "        weight-bearing matmul in the encoder to F32 at load time (doc 23's precision fix, not\n"
             "        an attention-path change -- this encoder never used flash attention))\n"
+            "       yue2-probe --sheetsage-refined-heads <oracle_dir> [--model <sheetsage2-*.gguf>] "
+            "[--refined <sheetsage2-refined-*.gguf>]\n"
+            "       (SheetSage2-Refined frame heads vs engine/tools/sheetsage2-refined-oracle.py dumps)\n"
+            "       yue2-probe --sheetsage-refined-transcribe <dir> [--model ..] [--refined ..] [--key-mode]\n"
+            "       (SheetSage2-Refined decode of <dir>/00_song_mono24.f32, one window; writes the token ids)\n"
             "       yue2-probe --sheetsage-decoder-parity <fixture_dir> [--model <sheetsage2-*.gguf>]\n"
             "       (SheetSage2's decoder: teacher-forced replay of every window-XXXX/ under <fixture_dir>\n"
             "        against 07_prompt_prefix_ids+08_generated_ids, gated on the oracle's own\n"
@@ -469,6 +483,218 @@ static int run_tokenize(const std::string & models_dir, const std::string & toke
     }
     printf("\n");
     return 0;
+}
+
+// --schedule-check: C6 lyric schedule of a real /yue2 request body. Maps every
+// section onto the semantic prefix, checks that its rows decode to text that
+// covers the section's lyric (and ABC) span, and that the section is hidden one
+// frame before start_sec - lead_sec and visible from then on.
+// --continue-check: sample-after-codec-prefix on a real /yue2 request body
+// with continue_codec_ids. Composes `extra` frames past the prefix (semantic
+// stage only) and checks the stream starts with the exact prefix and grew;
+// then that a preset cancel stops the stage and an over-long prefix is refused.
+static int run_continue_check(const std::string & models_dir, const std::string & tokenizer_dir_arg,
+                              const std::string & request_path, int extra) {
+    BPETokenizer tok;
+    std::string  source, err, body;
+    if (!yue2_probe_load_tokenizer(models_dir, tokenizer_dir_arg, &tok, &source)) {
+        fprintf(stderr, "FATAL: could not load a tokenizer (tried --tokenizer-dir / --models)\n");
+        return 1;
+    }
+    if (FILE * f = fopen(request_path.c_str(), "rb")) {
+        char   buf[65536];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) body.append(buf, n);
+        fclose(f);
+    }
+    Yue2Request base;
+    if (!yue2_parse_request(body, &base, &err) || !base.continue_codec_ids) {
+        fprintf(stderr, "FATAL: request needs continue_codec_ids and codec_ids (%s)\n", err.c_str());
+        return 1;
+    }
+    // The semantic stage's END trace (p of MUSIC_END before the sampler, per
+    // step) is the logits witness for the C6 replay check below. Its path is
+    // read once per process, so it is set before the first stage runs.
+    const std::string trace_path = request_path + ".trace.tsv";
+#ifdef _WIN32
+    _putenv_s("YUE2_END_TRACE", trace_path.c_str());
+#else
+    setenv("YUE2_END_TRACE", trace_path.c_str(), 1);
+#endif
+    Yue2Model m;
+    yue2_discover(&m, models_dir.c_str(), g_yue2_lm_type.empty() ? nullptr : g_yue2_lm_type.c_str());
+    if (!yue2_available(m) ||
+        !yue2_load_parts(&m, /*want_lm=*/true, /*want_vae=*/false, YUE2_VAE_STANDARD, /*want_encoder=*/false, &err)) {
+        fprintf(stderr, "FATAL: LM load failed: %s\n", err.c_str());
+        return 1;
+    }
+    const size_t n_prefix = base.codec_ids.size();
+    int fails = 0;
+    auto run = [&](Yue2Request req, bool cancelled, Yue2PipelineResult * res, std::string * why) {
+        req.semantic_only      = true;
+        req.preview_max_frames = (int) n_prefix + extra;
+        std::atomic<bool> cancel(cancelled);
+        return yue2_pipeline_run(m, tok, req, {}, &cancel, res, why);
+    };
+    {
+        Yue2PipelineResult res;
+        std::string        why;
+        const auto         t0 = std::chrono::steady_clock::now();
+        const bool         ok = run(base, false, &res, &why);
+        const std::vector<int32_t> & ids = ok && !res.tracks.empty() ? res.tracks[0].semantic_ids : std::vector<int32_t>{};
+        const bool same = ids.size() > n_prefix && std::equal(base.codec_ids.begin(), base.codec_ids.end(), ids.begin());
+        fails += same ? 0 : 1;
+        printf("%s prefix identity: %zu supplied, %zu out, %s, %.1fs%s%s\n", same ? "PASS" : "FAIL", n_prefix, ids.size(),
+               ok ? res.tracks[0].stage_end_reason[YUE2_STAGE_SEMANTIC].c_str() : "failed",
+               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), ok ? "" : ": ", why.c_str());
+    }
+    {
+        Yue2PipelineResult res;
+        std::string        why;
+        const bool         stopped = !run(base, true, &res, &why) && why == "cancelled";
+        fails += stopped ? 0 : 1;
+        printf("%s preset cancel: %s\n", stopped ? "PASS" : "FAIL", why.empty() ? "(ran to completion)" : why.c_str());
+    }
+    {
+        Yue2Request long_req = base;
+        long_req.codec_ids.assign((size_t) m.lm_cfg.context_length, base.codec_ids[0]);
+        Yue2PipelineResult res;
+        std::string        why;
+        const bool         refused = !run(long_req, false, &res, &why) && why.find("too long") != std::string::npos;
+        fails += refused ? 0 : 1;
+        printf("%s context cap: %s\n", refused ? "PASS" : "FAIL", why.c_str());
+    }
+    if (base.lyric_schedule.on) {
+        // Resuming under a C6 schedule must rebuild the prefix exactly as
+        // scheduled sampling did. Compose K frames freely, resume from those
+        // same K frames, and compare the first resumed step's pre-sampler
+        // p(MUSIC_END) with the free run's at step K (same rows, same masks).
+        // Resuming the same prefix without the schedule must differ, or the
+        // witness cannot see the masks at all.
+        auto p_end_at = [&](int64_t step) {
+            double p = -1.0;
+            if (FILE * f = fopen(trace_path.c_str(), "rb")) {
+                char line[512];
+                while (fgets(line, sizeof(line), f)) {
+                    long long s = -1;
+                    double    sec = 0.0, pe = 0.0;
+                    if (line[0] != '#' && sscanf(line, "%lld\t%lf\t%lf", &s, &sec, &pe) == 3 && s == step) p = pe;
+                }
+                fclose(f);
+            }
+            return p;
+        };
+        auto traced = [&](const Yue2Request & req, std::vector<int32_t> * ids) {
+            remove(trace_path.c_str());
+            Yue2PipelineResult res;
+            std::string        why;
+            const bool         ok = run(req, false, &res, &why);
+            if (ok && ids) *ids = res.tracks[0].semantic_ids;
+            if (!ok) printf("  run failed: %s\n", why.c_str());
+            return ok ? p_end_at((int64_t) n_prefix) : -1.0;
+        };
+        Yue2Request free_req = base;
+        free_req.codec_ids.clear();
+        free_req.continue_codec_ids = false;
+        std::vector<int32_t> free_ids;
+        const double p_free = traced(free_req, &free_ids);
+        Yue2Request resumed = base;
+        if (free_ids.size() > n_prefix) resumed.codec_ids.assign(free_ids.begin(), free_ids.begin() + (long) n_prefix);
+        const double p_resumed = traced(resumed, nullptr);
+        Yue2Request unscheduled = resumed;
+        unscheduled.lyric_schedule = Yue2LyricSchedule{};
+        const double p_plain = traced(unscheduled, nullptr);
+        const auto rel = [](double a, double b) { return std::fabs(a - b) / std::max(1e-30, std::max(std::fabs(a), std::fabs(b))); };
+        const bool same = p_free > 0.0 && p_resumed > 0.0 && rel(p_free, p_resumed) < 1e-3;
+        const bool seen = p_plain > 0.0 && rel(p_free, p_plain) > 1e-2;
+        fails += same && seen ? 0 : 1;
+        printf("%s scheduled replay at frame %zu: p_end free %.6g, resumed %.6g, resumed without schedule %.6g\n",
+               same && seen ? "PASS" : "FAIL", n_prefix, p_free, p_resumed, p_plain);
+    }
+    yue2_unload(&m);
+    printf("%s: %d failure(s)\n", fails ? "FAIL" : "PASS", fails);
+    return fails ? 1 : 0;
+}
+
+static int run_schedule_check(const std::string & models_dir, const std::string & tokenizer_dir_arg,
+                              const std::string & request_path) {
+    BPETokenizer tok;
+    std::string  source;
+    if (!yue2_probe_load_tokenizer(models_dir, tokenizer_dir_arg, &tok, &source)) {
+        fprintf(stderr, "FATAL: could not load a tokenizer (tried --tokenizer-dir / --models)\n");
+        return 1;
+    }
+    std::string body;
+    if (FILE * f = fopen(request_path.c_str(), "rb")) {
+        char   buf[65536];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) body.append(buf, n);
+        fclose(f);
+    } else {
+        fprintf(stderr, "FATAL: cannot open %s\n", request_path.c_str());
+        return 1;
+    }
+    Yue2Request req;
+    std::string err;
+    if (!yue2_parse_request(body, &req, &err)) {
+        fprintf(stderr, "FATAL: request: %s\n", err.c_str());
+        return 1;
+    }
+    if (!req.lyric_schedule.on || !req.abc_provided || req.cot == YUE2_COT_OFF) {
+        fprintf(stderr, "FATAL: request needs lyric_schedule, abc and cot melody/full\n");
+        return 1;
+    }
+    const Yue2LyricSchedule & sc = req.lyric_schedule;
+    const std::vector<int> abc_ids = yue2_bpe_encode(&tok, req.abc);
+    const std::vector<int> prefix  = yue2_token_prefixes(&tok, req.style, req.lyrics, req.cot, &abc_ids);
+    Yue2ScheduleRows rows;
+    if (!yue2_schedule_rows(&tok, sc, req.style, req.lyrics, req.cot, req.abc, abc_ids, &rows, &err)) {
+        fprintf(stderr, "FATAL: %s\n", err.c_str());
+        return 1;
+    }
+    printf("tokenizer source: %s, prefix %zu ids, %zu sections\n", source.c_str(), prefix.size(), sc.sections.size());
+    int fails = 0;
+    auto slice = [](const std::string & s, int64_t c0, int64_t c1) {
+        const int64_t b0 = yue2_cp_to_byte(s, c0), b1 = yue2_cp_to_byte(s, c1);
+        return s.substr((size_t) b0, (size_t) (b1 - b0));
+    };
+    for (size_t k = 0; k < sc.sections.size(); k++) {
+        const Yue2LyricSection & sec = sc.sections[k];
+        std::vector<std::string> want = { slice(req.lyrics, sec.lyric_c0, sec.lyric_c1) };
+        for (const auto & a : sec.abc) want.push_back(slice(req.abc, a.first, a.second));
+        if (rows.rows[k].size() != (sc.abc ? want.size() : 1)) {
+            fails++;
+            printf("FAIL section %zu: %zu row ranges for %zu spans\n", k, rows.rows[k].size(), want.size());
+            continue;
+        }
+        for (size_t j = 0; j < rows.rows[k].size(); j++) {
+            const auto & r = rows.rows[k][j];
+            std::vector<int32_t> ids(prefix.begin() + r.first, prefix.begin() + r.second);
+            const std::string got = yue2_bpe_decode(&tok, ids);
+            // Lyric rows cover their span (boundary tokens included); score
+            // rows lie wholly inside theirs, so field lines stay visible.
+            const bool ok = j == 0 ? got.find(want[j]) != std::string::npos && got.size() < want[j].size() + 32
+                                   : want[j].find(got) != std::string::npos && got.size() + 16 >= want[j].size();
+            fails += ok ? 0 : 1;
+            printf("%s section %zu %s rows [%lld,%lld) %zu bytes for a %zu-byte span\n", ok ? "PASS" : "FAIL", k,
+                   j ? "abc" : "lyric", (long long) r.first, (long long) r.second, got.size(), want[j].size());
+        }
+        // Hidden one frame before its reveal time, visible from the reveal on.
+        const double reveal = sec.start_sec - sc.lead_sec;
+        std::vector<Yue2MaskSpan> spans;
+        auto hidden = [&](double t) {
+            yue2_schedule_spans(sc, rows, t, &spans);
+            for (const auto & sp : spans)
+                if (sp.a == rows.rows[k][0].first && sp.b == rows.rows[k][0].second) return true;
+            return false;
+        };
+        const bool before = reveal < 0.04 || hidden(reveal - 0.04), at = !hidden(std::max(0.0, reveal));
+        fails += before && at ? 0 : 1;
+        printf("%s section %zu first note %.3fs: hidden before %.3fs, shown from it\n", before && at ? "PASS" : "FAIL", k,
+               sec.start_sec, reveal);
+    }
+    printf("%s: %d failure(s)\n", fails ? "FAIL" : "PASS", fails);
+    return fails ? 1 : 0;
 }
 
 static void print_first_diff(const std::vector<int> & got, const std::vector<int> & expected) {
@@ -2135,10 +2361,10 @@ static int run_vae_parity(const std::string & models_dir, const std::string & fi
     // ("iterate until standard passes ... run legacy once") — legacy is
     // opt-in via --variant legacy, not run automatically alongside it.
     std::vector<Yue2VaeVariant> variants;
-    if (variant_arg == "legacy") {
-        variants.push_back(YUE2_VAE_LEGACY);
-    } else {
-        variants.push_back(YUE2_VAE_STANDARD);
+    {
+        Yue2VaeVariant v = YUE2_VAE_STANDARD;
+        yue2_vae_variant_from_name(variant_arg, &v);  // main() already rejected an unknown name
+        variants.push_back(v);
     }
 
     int rc = 0;
@@ -4038,6 +4264,277 @@ static int run_sheetsage_encoder_parity(const std::string & fixture_dir, const s
     return (n_memory_pass == n_windows) ? 0 : 1;
 }
 
+// ── --sheetsage-refined-heads: SheetSage2-Refined frame heads ───────────────
+//
+// Oracle: engine/tools/sheetsage2-refined-oracle.py (fp32, TF32 off, one clip
+// encoded at its own length). Two stages:
+//   A. isolated: the oracle's own layer mixes -> our heads. Decisive gate,
+//      rel-L2 <= 1e-4 on every output, the bar facts and memory + bar features.
+//   B. end to end: the oracle's clip -> our encoder (unpadded, extra mixes in
+//      graph) -> our heads. Our base GGUF's encoder is the bf16 repack of the
+//      reference's fp32 weights, so this stage is reported, not gated; argmax
+//      agreement on the softmax outputs is the number that matters.
+
+static double ss2r_argmax_agree(const std::vector<float> & a, const std::vector<float> & b, int n) {
+    const size_t T    = a.size() / (size_t) n;
+    size_t       same = 0;
+    for (size_t t = 0; t < T; t++) {
+        const float * x = a.data() + t * n;
+        const float * y = b.data() + t * n;
+        same += (std::max_element(x, x + n) - x) == (std::max_element(y, y + n) - y);
+    }
+    return T ? 100.0 * (double) same / (double) T : 0.0;
+}
+
+static int run_sheetsage_refined_heads(const std::string & dir, const std::string & model_path,
+                                       const std::string & refined_path) {
+    std::string           err;
+    SheetSageRefinedHeads rh;
+    if (!sheetsage_refined_heads_load(refined_path, &rh, &err)) {
+        fprintf(stderr, "FATAL: %s\n", err.c_str());
+        return 1;
+    }
+    std::vector<float> mem_base, mem_want, facts_want;
+    if (!yue2_read_f32_bin(dir + "/memory_base.f32", &mem_base) || !yue2_read_f32_bin(dir + "/memory.f32", &mem_want) ||
+        !yue2_read_f32_bin(dir + "/bar_facts.f32", &facts_want)) {
+        fprintf(stderr, "FATAL: %s lacks memory_base/memory/bar_facts.f32\n", dir.c_str());
+        return 1;
+    }
+    const int64_t T = (int64_t) mem_base.size() / 512;
+    printf("=== SheetSage2-Refined heads: %s (T=%lld, %d threads) ===\n", dir.c_str(), (long long) T, ss2r_threads());
+
+    static const char * const softmax_outs[] = { "root", "bass", "key", "detail", "bar_beats", "beats_left", "bar_groups" };
+    auto compare = [&](const SheetSageRefinedHeadOutputs & got, const char * stage, bool gated) {
+        const double gate  = 1e-4;
+        int          fails = 0;
+        double       worst = 0.0;
+        for (int pass = 0; pass < 2; pass++) {
+            for (const auto & hk : pass ? got.chunked : got.full) {
+                for (const auto & o : hk.second) {
+                    std::vector<float> want;
+                    const std::string  f = dir + "/" + (pass ? "outc_" : "out_") + hk.first + "_" + o.first + ".f32";
+                    if (!yue2_read_f32_bin(f, &want) || want.size() != o.second.size()) {
+                        printf("FAIL %s %s missing or wrong size\n", stage, f.c_str());
+                        fails++;
+                        continue;
+                    }
+                    const double rl = yue2_rel_l2(o.second.data(), want.data(), (int64_t) want.size());
+                    worst           = std::max(worst, rl);
+                    char agree[48]  = "";
+                    for (const char * sm : softmax_outs) {
+                        if (o.first == sm) {
+                            snprintf(agree, sizeof(agree), "  argmax %.1f%%",
+                                     ss2r_argmax_agree(o.second, want, (int) (want.size() / (size_t) T)));
+                        }
+                    }
+                    const bool ok = !gated || rl <= gate;
+                    fails += !ok;
+                    printf("%s %s %-6s %-16s%s rel_l2=%.3e%s\n", ok ? (gated ? "PASS" : "INFO") : "FAIL", stage,
+                           hk.first.c_str(), o.first.c_str(), pass ? " (chunked)" : "", rl, agree);
+                }
+            }
+        }
+        const double       rf  = yue2_rel_l2(got.bar_facts.data(), facts_want.data(), (int64_t) facts_want.size());
+        std::vector<float> mem = mem_base;
+        sheetsage_refined_add_bar_features(rh, got.bar_facts, T, mem.data(), T);
+        const double rm  = yue2_rel_l2(mem.data(), mem_want.data(), (int64_t) mem_want.size());
+        const bool   okf = !gated || rf <= gate;
+        const bool   okm = !gated || rm <= gate;
+        fails += !okf + !okm;
+        printf("%s %s bar_facts rel_l2=%.3e\n", okf ? (gated ? "PASS" : "INFO") : "FAIL", stage, rf);
+        printf("%s %s memory+bar (oracle base memory) rel_l2=%.3e\n", okm ? (gated ? "PASS" : "INFO") : "FAIL", stage, rm);
+        printf("%s worst head rel_l2=%.3e\n", stage, worst);
+        return fails;
+    };
+
+    // Stage A: the oracle's mixes.
+    std::vector<std::vector<float>> mix_store;
+    for (const SheetSageHead & h : rh.heads) {
+        for (int j = 0; j < h.mixes; j++) {
+            mix_store.emplace_back();
+            if (!yue2_read_f32_bin(dir + "/mix_" + h.key + "_" + std::to_string(j) + ".f32", &mix_store.back()) ||
+                (int64_t) mix_store.back().size() != T * 1024) {
+                fprintf(stderr, "FATAL: mix_%s_%d.f32 missing or wrong size\n", h.key.c_str(), j);
+                return 1;
+            }
+        }
+    }
+    std::vector<const float *> mixes;
+    for (const auto & v : mix_store) {
+        mixes.push_back(v.data());
+    }
+    SheetSageRefinedHeadOutputs got;
+    auto                        t0 = std::chrono::steady_clock::now();
+    sheetsage_refined_run_heads(rh, mixes, T, &got);
+    const double heads_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    printf("\n-- A: oracle mixes -> heads (%.0f ms) --\n", heads_ms);
+    const int fails_a = compare(got, "A", true);
+
+    // Stage B: our encoder, end to end.
+    yue2_tok_disable_tf32();
+    SheetSageModel m;
+    if (!sheetsage_model_load(&m, model_path, &err)) {
+        fprintf(stderr, "FATAL: %s\n", err.c_str());
+        return 1;
+    }
+    std::vector<float> wave;
+    if (!yue2_read_f32_bin(dir + "/wave.f32", &wave)) {
+        fprintf(stderr, "FATAL: wave.f32 missing\n");
+        return 1;
+    }
+    SheetSageEncoderGraph  g;
+    SheetSageEncodeOptions opt;
+    opt.pad_to_window     = false;
+    opt.extra_mix_weights = sheetsage_refined_mix_weights(rh);
+    SheetSageEncodeResult res;
+    if (!sheetsage_encode_window(m, &g, wave.data(), (int64_t) wave.size(), opt, &res, &err)) {
+        fprintf(stderr, "FATAL: encode: %s\n", err.c_str());
+        return 1;
+    }
+    printf("\n-- B: wave -> our encoder (T_sub=%lld, unpadded) -> heads --\n", (long long) res.T_sub);
+    int fails_b = 0;
+    std::vector<float> mem_pad;
+    if (yue2_read_f32_bin(dir + "/memory_base_pad.f32", &mem_pad)) {  // optional: padded 300 s reference
+        SheetSageEncodeOptions popt;
+        SheetSageEncodeResult  pres;
+        if (sheetsage_encode_window(m, &g, wave.data(), (int64_t) wave.size(), popt, &pres, &err) &&
+            pres.memory.size() == mem_pad.size()) {
+            printf("INFO B memory_base padded-to-window rel_l2=%.3e\n",
+                   yue2_rel_l2(pres.memory.data(), mem_pad.data(), (int64_t) mem_pad.size()));
+        }
+        if (!sheetsage_encode_window(m, &g, wave.data(), (int64_t) wave.size(), opt, &res, &err)) {
+            fprintf(stderr, "FATAL: encode: %s\n", err.c_str());
+            return 1;
+        }
+    }
+    if (res.T_sub != T) {
+        printf("FAIL B T_sub %lld != oracle %lld\n", (long long) res.T_sub, (long long) T);
+        fails_b++;
+    } else {
+        printf("INFO B memory_base rel_l2=%.3e\n", yue2_rel_l2(res.memory.data(), mem_base.data(), (int64_t) mem_base.size()));
+        if (!g_yue2_dump_dir.empty()) {
+            FILE * f = fopen((g_yue2_dump_dir + "/ours_memory_base.f32").c_str(), "wb");
+            if (f) {
+                fwrite(res.memory.data(), sizeof(float), res.memory.size(), f);
+                fclose(f);
+            }
+        }
+        for (size_t i = 0; i < res.extra_mixes.size(); i++) {
+            printf("INFO B mix %zu rel_l2=%.3e\n", i,
+                   yue2_rel_l2(res.extra_mixes[i].data(), mix_store[i].data(), (int64_t) mix_store[i].size()));
+        }
+        mixes.clear();
+        for (const auto & v : res.extra_mixes) {
+            mixes.push_back(v.data());
+        }
+        sheetsage_refined_run_heads(rh, mixes, T, &got);
+        compare(got, "B", false);
+    }
+    sheetsage_enc_graph_free(&g);
+    sheetsage_model_free(&m);
+    printf("\nRESULT (sheetsage-refined-heads): stage A %s (%d failures), stage B %s\n", fails_a ? "FAIL" : "PASS",
+           fails_a, fails_b ? "FAIL" : "reported");
+    return (fails_a || fails_b) ? 1 : 0;
+}
+
+// ── --sheetsage-refined-transcribe: SheetSage2-Refined, one window ─────────
+//
+// Decodes <dir>/00_song_mono24.f32 (at most one 300 s window) with the
+// refined decoder, heads and rescoring, and writes the token ids to
+// <dir>/ours_refined_<default|keymode>_window-0000_ids.i32 for comparison
+// with a reference decode of the same audio.
+
+static int run_sheetsage_refined_transcribe(const std::string & dir, const std::string & model_path,
+                                            const std::string & refined_path, bool key_mode) {
+    yue2_tok_disable_tf32();
+    std::string               err;
+    SheetSageModel            m;
+    SheetSageModelLoadOptions lo;
+    lo.refined_path = refined_path;
+    if (!sheetsage_model_load(&m, model_path, &err, lo)) {
+        fprintf(stderr, "FATAL: %s\n", err.c_str());
+        return 1;
+    }
+    std::vector<float> song;
+    if (!yue2_read_f32_bin(dir + "/00_song_mono24.f32", &song)) {
+        fprintf(stderr, "FATAL: %s/00_song_mono24.f32 not found\n", dir.c_str());
+        return 1;
+    }
+    const double  sr  = (double) m.mert.cfg.sample_rate;
+    const int64_t win = sheetsage_window_samples(m);
+    if ((int64_t) song.size() > win) {
+        fprintf(stderr, "FATAL: song is longer than one window (multi-window stitching is not in this mode)\n");
+        return 1;
+    }
+    SheetSageEncoderGraph        g;
+    SheetSageRefinedWindowResult r;
+    const double                 stop = std::min((double) song.size() / sr, (double) m.cfg.window_seconds);
+    const bool ok = sheetsage_refined_decode_window(m, &g, song.data(), (int64_t) song.size(),
+                                                    sheetsage_refined_prompt_prefix(key_mode), stop, key_mode, &r, &err);
+    sheetsage_enc_graph_free(&g);
+    sheetsage_model_free(&m);
+    if (!ok) {
+        fprintf(stderr, "FATAL: %s\n", err.c_str());
+        return 1;
+    }
+    const std::string tag  = key_mode ? "keymode" : "default";
+    const std::string path = dir + "/ours_refined_" + tag + "_window-0000_ids.i32";
+    FILE *            f    = fopen(path.c_str(), "wb");
+    if (f) {
+        fwrite(r.tokens.data(), sizeof(int32_t), r.tokens.size(), f);
+        fclose(f);
+    }
+    printf("refined %s: frames=%lld tokens=%zu ended=%s encode=%.0f ms heads=%.0f ms decode=%.0f ms -> %s\n",
+           tag.c_str(), (long long) r.frames, r.tokens.size(), r.ended, r.ms_encode, r.ms_heads, r.ms_decode,
+           path.c_str());
+    return 0;
+}
+
+// ── --sheetsage-refined-labels: every refined chord/key through the ABC path ─
+//
+// All 745 chord_detail offsets x 12 bass notes and all 109 key_mode offsets:
+// label (events.h) -> chord/key spelling under a key (correct_chord) -> ABC
+// chord symbol / key signature (notation.h). Exit 0 iff nothing is rejected.
+
+static int run_sheetsage_refined_labels() {
+    int         fails = 0, chords = 0, keys = 0;
+    std::string err;
+    for (int32_t k = 0; k <= 108; k++) {
+        const std::string key = yue2_sheet_key_mode_label(k);
+        if (key == "N") continue;
+        std::string abc;
+        std::array<int, 7> acc;
+        err.clear();
+        if (!yue2_sheet_notation_detail::key_symbol_to_abc(key, abc, &err) ||
+            !yue2_sheet_notation_detail::get_key_accidentals(abc, acc, &err)) {
+            printf("FAIL key %s: %s\n", key.c_str(), err.c_str());
+            fails++;
+        } else if (k % 12 == 2) {
+            printf("key %-22s -> K:%s\n", key.c_str(), abc.c_str());
+        }
+        keys++;
+        for (int32_t d = 0; d < 744; d += 1) {
+            for (int32_t b = -1; b < 12; b++) {
+                if (k % 12 != 0 && b != -1) continue;  // bass sweep under C-tonic modes only
+                const std::string label = yue2_sheet_detail_chord_label(d, b);
+                const std::string spelled = yue2_sheet_spelling::correct_chord(label, key);
+                bool has = false;
+                std::string text;
+                err.clear();
+                if (!yue2_sheet_notation_detail::chord_symbol_to_abc(spelled, has, text, &err) || !has) {
+                    if (fails < 40) printf("FAIL chord %s (%s under %s): %s\n", spelled.c_str(), label.c_str(), key.c_str(), err.c_str());
+                    fails++;
+                } else if (k == 0 && b == 4 && d % 12 == 0) {
+                    printf("chord %-22s -> \"%s\"\n", label.c_str(), text.c_str());
+                }
+                chords++;
+            }
+        }
+    }
+    printf("RESULT (sheetsage-refined-labels): %d keys, %d chord spellings, %d failures\n", keys, chords, fails);
+    return fails ? 1 : 0;
+}
+
 // ── --sheetsage-decoder-parity: SheetSage2's decoder, teacher-forced ───────
 //
 // AUTHORITY: docs/plans/yue2/20-sheetsage2-model-pin.md §3 (decoder math),
@@ -4308,11 +4805,13 @@ static int run_sheetsage_decoder_parity(const std::string & fixture_dir, const s
 // pass/fail is the final ABC/error match, per doc 19's own G4/G5/G6 rows
 // ("ABC byte-identical" / "matching abc_error").
 static int run_sheetsage_transcribe(const std::string & fixture_dir, const std::string & model_path, bool exact,
-                                     int threads, bool repair) {
+                                     int threads, bool repair, bool exact_rope, const std::string & refined_path,
+                                     bool key_mode) {
     SheetSageModel            m;
     std::string               err;
     SheetSageModelLoadOptions load_opt;
-    load_opt.exact = exact;
+    load_opt.exact        = exact;
+    load_opt.refined_path = refined_path;  // empty: SheetSage2; set: SheetSage2-Refined
     if (!sheetsage_model_load(&m, model_path, &err, load_opt)) {
         fprintf(stderr, "FATAL: SheetSage2 load failed (%s): %s\n", model_path.c_str(), err.c_str());
         return 1;
@@ -4338,7 +4837,9 @@ static int run_sheetsage_transcribe(const std::string & fixture_dir, const std::
     // against the ORACLE fixtures (doc 19 G4/G5/G6), which never repaired
     // anything — pass --repair explicitly to exercise sheetsage-repair.h
     // against a fixture instead.
-    opt.repair  = repair;
+    opt.repair     = repair;
+    opt.exact_rope = exact_rope;
+    opt.key_mode   = key_mode;
     SheetSageTranscribeResult res;
     const auto t0   = std::chrono::steady_clock::now();
     const bool call_ok = sheetsage_transcribe(m, song.data(), (int64_t) song.size(), opt, &res, &err);
@@ -4351,6 +4852,23 @@ static int run_sheetsage_transcribe(const std::string & fixture_dir, const std::
     }
     printf("windows=%d  ms_encode=%.0f ms_decode=%.0f ms_notation=%.0f wall=%.0f\n", res.windows, res.ms_encode,
            res.ms_decode, res.ms_notation, wall_ms);
+    if (!g_yue2_dump_dir.empty()) {  // full token ids per window and the ABC, for A/B against a reference decode
+        if (FILE * af = fopen((g_yue2_dump_dir + "/song.abc").c_str(), "wb")) {
+            fwrite(res.abc.data(), 1, res.abc.size(), af);
+            fclose(af);
+        }
+        printf("abc: ok=%d %zu bytes%s%s\n", (int) res.ok, res.abc.size(), res.error.empty() ? "" : " error: ",
+               res.error.c_str());
+        for (size_t wi = 0; wi < res.window_ids.size(); wi++) {
+            char nm[64];
+            snprintf(nm, sizeof(nm), "/window-%04d_ids.i32", (int) wi);
+            FILE * f = fopen((g_yue2_dump_dir + nm).c_str(), "wb");
+            if (f) {
+                fwrite(res.window_ids[wi].data(), sizeof(int32_t), res.window_ids[wi].size(), f);
+                fclose(f);
+            }
+        }
+    }
 
     // ── per-window generated-id agreement vs 08_generated_ids.i32 (informational: free-running) ──
     for (int wi = 0; wi < res.windows; wi++) {
@@ -5101,6 +5619,55 @@ static int run_mmsfa_emit(const std::string & gguf_path, const std::string & inp
     return ok ? 0 : 1;
 }
 
+// --vae-roundtrip <in.f32> <out.f32>: planar [2, S] 48 kHz audio -> VAE
+// encode (posterior mean) -> VAE decode, with the same tiling generation
+// uses. Separates what the VAE loses from what the LM/NAR never produce:
+// listen to (or diff the spectrum of) <out.f32> against <in.f32>.
+static int run_vae_roundtrip(const std::string & models_dir, const std::string & in_path,
+                             const std::string & out_path, Yue2VaeVariant variant) {
+    Yue2Model m;
+    yue2_discover(&m, models_dir.c_str(), nullptr);
+    std::string err;
+    if (!m.vae_file[variant].found ||
+        !yue2_load_parts(&m, /*want_lm=*/false, /*want_vae=*/true, variant, /*want_encoder=*/true, &err)) {
+        fprintf(stderr, "FATAL: VAE (%s) load failed: %s\n", YUE2_VAE_VARIANT_NAME[variant], err.c_str());
+        yue2_unload(&m);
+        return 1;
+    }
+    const int64_t      AC = m.vae_cfg.audio_channels;
+    std::vector<float> audio;
+    if (!yue2_read_f32_bin(in_path, &audio) || audio.size() % (size_t) AC != 0) {
+        fprintf(stderr, "FATAL: cannot read planar [%lld, S] f32 from %s\n", (long long) AC, in_path.c_str());
+        yue2_unload(&m);
+        return 1;
+    }
+    const int64_t      S = (int64_t) audio.size() / AC;
+    std::vector<float> lat, out;
+    int64_t            T = 0, samples = 0;
+    const int64_t      core = std::min<int64_t>((int64_t) m.vae_cfg.decode_core_frames, 512);
+    if (!yue2_vae_encode_tiled(m, audio.data(), S, YUE2_VAE_ENC_DEFAULT_CORE_SAMPLES,
+                               YUE2_VAE_ENC_DEFAULT_HALO_SAMPLES, &lat, &T, nullptr, &err) ||
+        !yue2_vae_decode_tiled(m, lat.data(), T, core, (int64_t) m.vae_cfg.decode_halo_frames, &out, &samples,
+                               nullptr, &err)) {
+        fprintf(stderr, "FATAL: round-trip failed: %s\n", err.c_str());
+        yue2_unload(&m);
+        return 1;
+    }
+    yue2_unload(&m);
+    FILE * f = fopen(out_path.c_str(), "wb");
+    if (!f || fwrite(out.data(), sizeof(float), out.size(), f) != out.size()) {
+        fprintf(stderr, "FATAL: cannot write %s\n", out_path.c_str());
+        if (f) {
+            fclose(f);
+        }
+        return 1;
+    }
+    fclose(f);
+    printf("vae-roundtrip (%s): S=%lld -> T=%lld -> %lld samples/ch, TF32 %s\n", YUE2_VAE_VARIANT_NAME[variant],
+           (long long) S, (long long) T, (long long) samples, yue2_vae_enc_tf32_disabled() ? "off" : "on");
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     // ── mmsfa-*: positional subcommands, dispatched ahead of the flag parser ─
     //
@@ -5165,6 +5732,9 @@ int main(int argc, char ** argv) {
     bool            do_info       = false;
     bool            do_load       = false;
     std::string     tokenize_path;
+    std::string     schedule_check_path;
+    std::string     continue_check_path;
+    int             continue_frames = 25;
     std::string     tokenizer_check_path;
     std::string     prefix_check_dir;
     std::string     ar_parity_dir;
@@ -5175,6 +5745,7 @@ int main(int argc, char ** argv) {
     std::string     vae_parity_dir;
     std::string     vae_parity_variant;
     std::string     encode_parity_dir;
+    std::string     roundtrip_in, roundtrip_out;
     std::string     tok_head_parity_dir;
     std::string     tok_head_gguf;
     bool            tok_head_keep_tf32 = false;
@@ -5182,11 +5753,16 @@ int main(int argc, char ** argv) {
     std::string     mert_block_parity_dir;
     std::string     mert_gelu_mode = "both";
     std::string     sheetsage_encoder_parity_dir;
+    std::string     sheetsage_refined_heads_dir;
+    std::string     sheetsage_refined_path;
+    std::string     sheetsage_refined_transcribe_dir;
+    bool            sheetsage_key_mode = false;
     std::string     sheetsage_decoder_parity_dir;
     std::string     sheetsage_transcribe_dir;
     std::string     sheetsage_model_path;
     bool            sheetsage_encoder_exact = false;  // doc 23: --exact, encoder matmul weights forced F32
     int             sheetsage_threads       = 0;      // --threads, sheetsage-pipeline.h's SheetSageTranscribeOptions
+    bool            sheetsage_exact_rope        = false;  // --exact-rope: A/B only (sheetsage-encoder.h)
     bool            sheetsage_transcribe_repair = false;  // --repair, opt-in (see run_sheetsage_transcribe's note)
     bool            do_generate      = false;
     bool            do_batch_parity  = false;  // --batch-parity [--steps n]: multi-set decode vs single-set logits
@@ -5210,6 +5786,12 @@ int main(int argc, char ** argv) {
             tokenize_path = argv[++i];
         } else if (!strcmp(argv[i], "--tokenizer-check") && i + 1 < argc) {
             tokenizer_check_path = argv[++i];
+        } else if (!strcmp(argv[i], "--continue-check") && i + 1 < argc) {
+            continue_check_path = argv[++i];
+        } else if (!strcmp(argv[i], "--frames") && i + 1 < argc) {
+            continue_frames = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--schedule-check") && i + 1 < argc) {
+            schedule_check_path = argv[++i];
         } else if (!strcmp(argv[i], "--prefix-check") && i + 1 < argc) {
             prefix_check_dir = argv[++i];
         } else if (!strcmp(argv[i], "--ar-parity") && i + 1 < argc) {
@@ -5228,6 +5810,9 @@ int main(int argc, char ** argv) {
             nar_parity_dir = argv[++i];
         } else if (!strcmp(argv[i], "--vae-parity") && i + 1 < argc) {
             vae_parity_dir = argv[++i];
+        } else if (!strcmp(argv[i], "--vae-roundtrip") && i + 2 < argc) {
+            roundtrip_in  = argv[++i];
+            roundtrip_out = argv[++i];
         } else if (!strcmp(argv[i], "--encode-parity") && i + 1 < argc) {
             encode_parity_dir = argv[++i];
         } else if (!strcmp(argv[i], "--tok-head-parity") && i + 1 < argc) {
@@ -5242,6 +5827,16 @@ int main(int argc, char ** argv) {
             mert_block_parity_dir = argv[++i];
         } else if (!strcmp(argv[i], "--sheetsage-encoder-parity") && i + 1 < argc) {
             sheetsage_encoder_parity_dir = argv[++i];
+        } else if (!strcmp(argv[i], "--sheetsage-refined-heads") && i + 1 < argc) {
+            sheetsage_refined_heads_dir = argv[++i];
+        } else if (!strcmp(argv[i], "--sheetsage-refined-transcribe") && i + 1 < argc) {
+            sheetsage_refined_transcribe_dir = argv[++i];
+        } else if (!strcmp(argv[i], "--sheetsage-refined-labels")) {
+            return run_sheetsage_refined_labels();
+        } else if (!strcmp(argv[i], "--key-mode")) {
+            sheetsage_key_mode = true;
+        } else if (!strcmp(argv[i], "--refined") && i + 1 < argc) {
+            sheetsage_refined_path = argv[++i];
         } else if (!strcmp(argv[i], "--sheetsage-decoder-parity") && i + 1 < argc) {
             sheetsage_decoder_parity_dir = argv[++i];
         } else if (!strcmp(argv[i], "--sheetsage-transcribe") && i + 1 < argc) {
@@ -5256,6 +5851,8 @@ int main(int argc, char ** argv) {
             sheetsage_encoder_exact = true;
         } else if (!strcmp(argv[i], "--repair")) {
             sheetsage_transcribe_repair = true;
+        } else if (!strcmp(argv[i], "--exact-rope")) {
+            sheetsage_exact_rope = true;
         } else if (!strcmp(argv[i], "--threads") && i + 1 < argc) {
             sheetsage_threads = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--variant") && i + 1 < argc) {
@@ -5278,18 +5875,14 @@ int main(int argc, char ** argv) {
             gen_seed = strtoull(argv[++i], nullptr, 10);
         } else if (!strcmp(argv[i], "--vae") && i + 1 < argc) {
             const std::string v = argv[++i];
-            if (v == "standard") {
-                variant = YUE2_VAE_STANDARD;
-            } else if (v == "legacy") {
-                variant = YUE2_VAE_LEGACY;
-            } else {
-                fprintf(stderr, "--vae must be 'standard' or 'legacy', got '%s'\n", v.c_str());
+            if (!yue2_vae_variant_from_name(v, &variant)) {
+                fprintf(stderr, "--vae must be 'standard', 'legacy', 'dec2x' or 'rs-x3', got '%s'\n", v.c_str());
                 return 2;
             }
         } else if (!strcmp(argv[i], "--adapter") && i + 1 < argc) {
             // "<path>", "<path>@<scale>", or the full
-            // "<path>@<scale>,a<attn>,m<mlp>,e<early>,i<mid>,l<late>" that
-            // yue2_adapter_key() renders — so a /yue2/props string pastes
+            // "<path>@<scale>,a<attn>,m<mlp>,e<early>,i<mid>,l<late>[,r<rebase>]"
+            // that yue2_adapter_key() renders — so a /yue2/props string pastes
             // straight back in, dials and all. Every dial is optional and
             // defaults to 1.0; an unparseable tail leaves the path alone
             // (a real filename may contain '@').
@@ -5319,6 +5912,7 @@ int main(int argc, char ** argv) {
                             case 'e': dst = &sc.early; break;
                             case 'i': dst = &sc.mid;   break;
                             case 'l': dst = &sc.late;  break;
+                            case 'r': dst = &sc.rebase; break;
                             default:  ok  = false;     break;
                         }
                         part = part.substr(1);
@@ -5349,6 +5943,12 @@ int main(int argc, char ** argv) {
         }
     }
 
+    if (!continue_check_path.empty()) {
+        return run_continue_check(models_dir, tokenizer_dir_arg, continue_check_path, std::max(1, continue_frames));
+    }
+    if (!schedule_check_path.empty()) {
+        return run_schedule_check(models_dir, tokenizer_dir_arg, schedule_check_path);
+    }
     if (!tokenize_path.empty()) {
         return run_tokenize(models_dir, tokenizer_dir_arg, tokenize_path);
     }
@@ -5403,11 +6003,19 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "--vae-parity requires --models <dir>\n");
             return 2;
         }
-        if (!vae_parity_variant.empty() && vae_parity_variant != "standard" && vae_parity_variant != "legacy") {
-            fprintf(stderr, "--variant must be 'standard' or 'legacy', got '%s'\n", vae_parity_variant.c_str());
+        Yue2VaeVariant pv = YUE2_VAE_STANDARD;
+        if (!vae_parity_variant.empty() && !yue2_vae_variant_from_name(vae_parity_variant, &pv)) {
+            fprintf(stderr, "--variant: %s, got '%s'\n", YUE2_VAE_VARIANT_ERROR, vae_parity_variant.c_str());
             return 2;
         }
         return run_vae_parity(models_dir, vae_parity_dir, vae_parity_variant);
+    }
+    if (!roundtrip_in.empty()) {
+        if (models_dir.empty()) {
+            fprintf(stderr, "--vae-roundtrip requires --models <dir>\n");
+            return 2;
+        }
+        return run_vae_roundtrip(models_dir, roundtrip_in, roundtrip_out, variant);
     }
     if (!encode_parity_dir.empty()) {
         if (models_dir.empty()) {
@@ -5481,6 +6089,19 @@ int main(int argc, char ** argv) {
         }
         return run_mert_block_parity(models_dir, mert_block_parity_dir, tok_head_gguf, mert_gelu_mode);
     }
+    if (!sheetsage_refined_transcribe_dir.empty()) {
+        return run_sheetsage_refined_transcribe(
+            sheetsage_refined_transcribe_dir,
+            sheetsage_model_path.empty() ? "models/yue2/sheetsage2-f16.gguf" : sheetsage_model_path,
+            sheetsage_refined_path.empty() ? "models/yue2/sheetsage2-refined-f16.gguf" : sheetsage_refined_path,
+            sheetsage_key_mode);
+    }
+    if (!sheetsage_refined_heads_dir.empty()) {
+        return run_sheetsage_refined_heads(
+            sheetsage_refined_heads_dir,
+            sheetsage_model_path.empty() ? "models/yue2/sheetsage2-f16.gguf" : sheetsage_model_path,
+            sheetsage_refined_path.empty() ? "models/yue2/sheetsage2-refined-f16.gguf" : sheetsage_refined_path);
+    }
     if (!sheetsage_encoder_parity_dir.empty()) {
         // TF32 OFF before the first CUDA context, same reasoning and the same
         // hard ordering constraint as --mert-block-parity above: SheetSage2's
@@ -5515,7 +6136,8 @@ int main(int argc, char ** argv) {
         const std::string model_path =
             sheetsage_model_path.empty() ? "models/yue2/sheetsage2-f16.gguf" : sheetsage_model_path;
         return run_sheetsage_transcribe(sheetsage_transcribe_dir, model_path, sheetsage_encoder_exact,
-                                        sheetsage_threads, sheetsage_transcribe_repair);
+                                        sheetsage_threads, sheetsage_transcribe_repair, sheetsage_exact_rope,
+                                        sheetsage_refined_path, sheetsage_key_mode);
     }
     if (do_generate) {
         if (models_dir.empty()) {

@@ -3,8 +3,13 @@
 // Port of Python genius_service.py.
 // Uses fetch() for the Genius REST API and cheerio for HTML parsing.
 
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import * as cheerio from 'cheerio';
 import { config } from '../../config.js';
+import { lookupFallbackLyrics, type LyricSource, type SourcedLyrics } from './lyricFallbacks.js';
+
+const execFileP = promisify(execFile);
 
 const API_ROOT = 'https://api.genius.com';
 
@@ -18,6 +23,8 @@ export interface SongLyrics {
   title: string;
   album: string | null;
   lyrics: string;
+  source: LyricSource;
+  url: string;
 }
 
 export interface LyricsSearchResponse {
@@ -53,19 +60,67 @@ function cleanLyrics(raw: string): string {
   return text.trim();
 }
 
+/** genius.com pages are behind a Cloudflare bot check that Node can't pass. */
+export class GeniusBlockedError extends Error {
+  constructor() {
+    super('Genius is blocking lyric page downloads (Cloudflare bot check). The API key works; '
+      + 'the lyrics pages are refused. Make sure curl is installed and on PATH.');
+  }
+}
+
+type Page = { ok: boolean; status: number; text: string; blocked: boolean };
+
+const isChallenge = (status: number, text: string) => status === 403 && text.includes('challenge-platform');
+
+/** Set once Node's own fetch has been challenged, so later pages go straight to curl. */
+let nodeChallenged = false;
+
+/** GET a page with the system curl. Null when curl is missing or fails. */
+async function curlPage(url: string): Promise<Page | null> {
+  const args = ['-sSL', '--max-time', '30', '-w', '\n%{http_code}'];
+  for (const [k, v] of Object.entries(BROWSER_HEADERS)) args.push('-H', `${k}: ${v}`);
+  try {
+    const { stdout } = await execFileP('curl', [...args, url], { maxBuffer: 32 << 20, windowsHide: true });
+    const cut = stdout.lastIndexOf('\n');
+    const status = Number(stdout.slice(cut + 1));
+    const text = stdout.slice(0, cut);
+    return { ok: status >= 200 && status < 300, status, text, blocked: isChallenge(status, text) };
+  } catch (err) {
+    console.warn(`[Genius] curl fallback failed for ${url}:`, (err as Error).message);
+    return null;
+  }
+}
+
+/**
+ * GET a genius.com HTML page (lyrics, album, artist).
+ *
+ * Since 2026-11 Cloudflare answers Node's TLS client on genius.com with a 403
+ * JS challenge whatever the headers; api.genius.com is unaffected. Windows
+ * curl (Schannel) still gets the page with a browser User-Agent, so a
+ * challenged page is retried through the system curl. An OpenSSL curl on Linux
+ * was still challenged when this was written, so `blocked` can stay true.
+ */
+async function fetchPage(url: string): Promise<Page> {
+  if (!nodeChallenged) {
+    const resp = await fetch(url, { headers: BROWSER_HEADERS, redirect: 'follow' });
+    const text = await resp.text();
+    if (!isChallenge(resp.status, text)) return { ok: resp.ok, status: resp.status, text, blocked: false };
+    nodeChallenged = true;
+    console.warn('[Genius] Node fetch is being challenged by Cloudflare; using curl for genius.com pages');
+  }
+  return await curlPage(url) ?? { ok: false, status: 403, text: '', blocked: true };
+}
+
 async function scrapeLyrics(songUrl: string): Promise<string | null> {
   try {
-    const resp = await fetch(songUrl, {
-      headers: BROWSER_HEADERS,
-      redirect: 'follow',
-    });
+    const resp = await fetchPage(songUrl);
+    if (resp.blocked) throw new GeniusBlockedError();
     if (!resp.ok) {
       console.warn(`[Genius] Failed to scrape ${songUrl}: ${resp.status}`);
       return null;
     }
 
-    const html = await resp.text();
-    const $ = cheerio.load(html.replace(/<br\/?>/gi, '\n'));
+    const $ = cheerio.load(resp.text.replace(/<br\/?>/gi, '\n'));
 
     // Modern Genius layout: data-lyrics-container divs
     const containers = $('div[data-lyrics-container="true"]');
@@ -82,9 +137,27 @@ async function scrapeLyrics(songUrl: string): Promise<string | null> {
     console.warn(`[Genius] No lyrics div found on: ${songUrl}`);
     return null;
   } catch (err) {
+    if (err instanceof GeniusBlockedError) throw err;
     console.warn(`[Genius] Scrape error for ${songUrl}:`, err);
     return null;
   }
+}
+
+async function acquireLyrics(
+  artist: string, title: string, url: string, session: { blocked: boolean },
+): Promise<SourcedLyrics | null> {
+  if (!session.blocked) {
+    try {
+      await sleep(300);
+      const raw = await scrapeLyrics(url);
+      const lyrics = raw ? cleanLyrics(raw) : '';
+      if (lyrics) return { title, lyrics, url, source: 'genius' };
+    } catch (error) {
+      if (error instanceof GeniusBlockedError) session.blocked = true;
+      console.warn('[Lyrics] Genius unavailable; trying other sources:', (error as Error).message);
+    }
+  }
+  return lookupFallbackLyrics(artist, title);
 }
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
@@ -169,9 +242,9 @@ async function apiGetArtistDetails(artistId: number): Promise<any> {
 
 async function getArtistIdFromUrl(url: string): Promise<number | null> {
   try {
-    const resp = await fetch(url, { headers: BROWSER_HEADERS, redirect: 'follow' });
+    const resp = await fetchPage(url);
     if (!resp.ok) return null;
-    const html = await resp.text();
+    const html = resp.text;
     const match = html.match(/\\?"artist_id\\?":\s*(\d+)/) ?? html.match(/content="genius:\/\/artists\/(\d+)"/);
     return match ? parseInt(match[1], 10) : null;
   } catch { return null; }
@@ -203,10 +276,9 @@ async function findAlbumIdByPage(albumName: string, artistName: string): Promise
   const artistLower = artistName.toLowerCase();
 
   try {
-    const resp = await fetch(url, { headers: BROWSER_HEADERS, redirect: 'follow' });
+    const resp = await fetchPage(url);
     if (!resp.ok) return null;
-    const html = await resp.text();
-    const $ = cheerio.load(html);
+    const $ = cheerio.load(resp.text);
     const links = $('div.chart_row a.u-display_block').toArray();
     if (!links.length) return null;
 
@@ -292,10 +364,10 @@ async function scrapeAlbumPageTracks(
     url = `https://genius.com/albums/${slug}`;
   }
   try {
-    const resp = await fetch(url, { headers: BROWSER_HEADERS, redirect: 'follow' });
+    const resp = await fetchPage(url);
+    if (resp.blocked) throw new GeniusBlockedError();
     if (!resp.ok) return [];
-    const html = await resp.text();
-    const $ = cheerio.load(html);
+    const $ = cheerio.load(resp.text);
 
     const tracks: { title: string; url: string }[] = [];
     $('div.chart_row a.u-display_block').each((_, el) => {
@@ -308,7 +380,10 @@ async function scrapeAlbumPageTracks(
       if (title) tracks.push({ title, url: href });
     });
     return tracks;
-  } catch { return []; }
+  } catch (err) {
+    if (err instanceof GeniusBlockedError) throw err;
+    return [];
+  }
 }
 
 
@@ -319,7 +394,7 @@ export async function fetchLyrics(
   albumName?: string | null,
   maxSongs = 10,
 ): Promise<LyricsSearchResponse> {
-  const scrapeDelay = 300;
+  const scrapeSession = { blocked: false };
   const songs: SongLyrics[] = [];
   let artistId: number | null = null;
 
@@ -368,16 +443,15 @@ export async function fetchLyrics(
         const songInfo = track.song ?? {};
         const url = songInfo.url;
         const title = songInfo.title ?? 'Unknown';
-        if (!url || songInfo.lyrics_state !== 'complete' || songInfo.instrumental) continue;
+        if (!url || songInfo.instrumental) continue;
         if (isBonusTrack(title)) continue;
         const baseTitle = title.replace(/\s*\(.*\)/, '').trim().toLowerCase();
         if (seenTitles.has(baseTitle)) continue;
         seenTitles.add(baseTitle);
 
         try {
-          await sleep(scrapeDelay);
-          const raw = await scrapeLyrics(url);
-          if (raw) songs.push({ title, album: albumName, lyrics: cleanLyrics(raw) });
+          const lyric = await acquireLyrics(songInfo.primary_artist?.name ?? artistName, title, url, scrapeSession);
+          if (lyric) songs.push({ ...lyric, title, album: albumName });
         } catch (err) {
           console.warn(`[Genius] Failed to scrape '${title}':`, err);
         }
@@ -388,9 +462,8 @@ export async function fetchLyrics(
       for (const pt of pageTracks) {
         if (isBonusTrack(pt.title)) continue;
         try {
-          await sleep(scrapeDelay);
-          const raw = await scrapeLyrics(pt.url);
-          if (raw) songs.push({ title: pt.title, album: albumName, lyrics: cleanLyrics(raw) });
+          const lyric = await acquireLyrics(artistName, pt.title, pt.url, scrapeSession);
+          if (lyric) songs.push({ ...lyric, title: pt.title, album: albumName });
         } catch (err) {
           console.warn(`[Genius] Failed to scrape '${pt.title}':`, err);
         }
@@ -412,9 +485,8 @@ export async function fetchLyrics(
       if (!url) continue;
 
       try {
-        await sleep(scrapeDelay);
-        const raw = await scrapeLyrics(url);
-        if (raw) songs.push({ title, album: songAlbum, lyrics: cleanLyrics(raw) });
+        const lyric = await acquireLyrics(songInfo.primary_artist?.name ?? artistName, title, url, scrapeSession);
+        if (lyric) songs.push({ ...lyric, title, album: songAlbum });
       } catch (err) {
         console.warn(`[Genius] Failed to scrape '${title}':`, err);
       }
@@ -425,7 +497,7 @@ export async function fetchLyrics(
     throw new Error(
       `No lyrics found for '${artistName}'` +
       (albumName ? ` – album '${albumName}'` : '') +
-      '. Please check the spelling and try again.',
+      '. Genius, the HF index and LRCLIB could not supply lyrics. Check spelling or try again later.',
     );
   }
 
@@ -512,10 +584,10 @@ function artistTokensAgree(a: string, b: string): boolean {
   return short.every(t => set.has(t));
 }
 
-export async function searchSongLyrics(
+async function searchGeniusSongLyrics(
   artist: string, title: string,
   opts?: { relaxed?: boolean },
-): Promise<{ title: string; lyrics: string; url: string } | null> {
+): Promise<SourcedLyrics | null> {
   const hits = await apiSearch(`${title} ${artist}`, 5);
   const artistNorm = normalizeArtist(artist);
   const titleNorm = normalizeTitle(title);
@@ -543,9 +615,25 @@ export async function searchSongLyrics(
 
     const raw = await scrapeLyrics(songUrl);
     if (raw) {
-      return { title: result.title ?? title, lyrics: cleanLyrics(raw), url: songUrl };
+      return { title: result.title ?? title, lyrics: cleanLyrics(raw), url: songUrl, source: 'genius' };
     }
   }
+  return null;
+}
+
+export async function searchSongLyrics(
+  artist: string, title: string, opts?: { relaxed?: boolean },
+): Promise<SourcedLyrics | null> {
+  let geniusError: unknown;
+  try {
+    const hit = await searchGeniusSongLyrics(artist, title, opts);
+    if (hit?.lyrics.trim()) return hit;
+  } catch (error) {
+    geniusError = error;
+  }
+  const fallback = await lookupFallbackLyrics(artist, title);
+  if (fallback) return fallback;
+  if (geniusError) throw geniusError;
   return null;
 }
 

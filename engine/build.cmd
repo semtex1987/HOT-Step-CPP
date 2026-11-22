@@ -18,7 +18,7 @@ if not exist "%VSWHERE%" (
 )
 
 set "VCVARS_TMP=%TEMP%\vcvars_path.txt"
-"%VSWHERE%" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find "VC\Auxiliary\Build\vcvars64.bat" > "%VCVARS_TMP%" 2>nul
+"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find "VC\Auxiliary\Build\vcvars64.bat" > "%VCVARS_TMP%" 2>nul
 
 set "VCVARS="
 for /f "usebackq tokens=*" %%i in ("%VCVARS_TMP%") do set "VCVARS=%%i"
@@ -34,8 +34,7 @@ REM Skip vcvars if already sourced (prevents PATH overflow on repeated runs)
 if defined VSCMD_VER (
     echo Using cached VS environment ^(VSCMD_VER=%VSCMD_VER%^)
 ) else (
-    echo Using: %VCVARS%
-    call "%VCVARS%"
+    call :source_vcvars
 )
 
 REM ── cuDNN 9 for CUDA stem separation ───────────────────────────────
@@ -92,25 +91,19 @@ if not exist "CMakeCache.txt" (
     )
 )
 
-REM Gate the compile on the integration hooks and the ggml patch stack being
-REM intact. CMake's own "already applied" test (git apply --reverse --check)
-REM CANNOT be trusted: patches that touch the same lines -- flash-attn-train
-REM and zz-yue2-convrot8 both add to one enum in ggml.h -- stop reversing in
-REM isolation once both are applied, so CMake warns on a perfectly healthy
-REM tree and stays silent in some broken ones. verify-hooks.ps1 greps for the
-REM symbols themselves, which is the only answer that holds.
-REM Worth the ten seconds: a `git reset --hard` (submodule.recurse=true resets
-REM engine/ggml too) silently unpatches ggml, and without this gate you find
-REM out twenty minutes into a CUDA compile, via hundreds of errors about an
+REM Gate the compile on the integration hooks and on engine/ggml being the
+REM HOT-ggml fork at its pinned commit. verify-hooks.ps1 greps for the symbols
+REM themselves. Worth the ten seconds: a stock ggml checkout (a submodule URL
+REM cached from before the fork) or a dirty engine/ggml otherwise shows up
+REM twenty minutes into a CUDA compile, as hundreds of errors about an
 REM undefined GGML_OP_CONVROT8 that look like a broken engine change.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0verify-hooks.ps1"
 if errorlevel 1 (
     echo.
-    echo [build] ABORTED: engine hooks or ggml patches are missing ^(see above^).
-    echo [build] If you ran `git reset --hard`, that reset engine/ggml too. Recover with:
-    echo [build]   del engine\ggml\src\ggml-cuda\convrot8.* engine\ggml\src\ggml-cuda\fattn-train.*
-    echo [build]   git apply --ignore-whitespace engine\patches\flash-attn-train.patch
-    echo [build]   git apply --ignore-whitespace engine\patches\zz-yue2-convrot8.patch
+    echo [build] ABORTED: engine hooks or the ggml fork are missing ^(see above^).
+    echo [build] engine/ggml must be HOT-ggml at the commit this repo pins. Recover with:
+    echo [build]   git submodule sync -- engine/ggml
+    echo [build]   git submodule update --init engine/ggml
     cd ..
     exit /b 1
 )
@@ -120,3 +113,11 @@ set BUILD_RC=%ERRORLEVEL%
 
 cd ..
 exit /b %BUILD_RC%
+
+goto :eof
+
+REM Kept outside any parenthesized block: "(x86)" in the path would close it.
+:source_vcvars
+echo Using: "%VCVARS%"
+call "%VCVARS%"
+goto :eof

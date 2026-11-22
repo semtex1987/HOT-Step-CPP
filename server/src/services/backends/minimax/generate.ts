@@ -41,16 +41,20 @@ import path from 'path';
 import { performance } from 'perf_hooks';
 import { v4 as uuidv4 } from 'uuid';
 
-import { config } from '../../../config.js';
+import { config, PORTABLE_MODE, PROJECT_ROOT } from '../../../config.js';
 import { getDb } from '../../../db/database.js';
 import { aceClient } from '../../aceClient.js';
 import { wavDurationSec } from '../../audioCrop.js';
-import { MM3_PLANK_EXT, mm3PlankDir, readMm3Plank } from './plank.js';
+import { engineFormatPath } from '../../audioConvert.js';
+import { resolveSourceAudioPath } from '../../generation/sourceAudio.js';
+import { MM3_PLANK_EXT, mm3PlankDir, readMm3Plank, resolveMm3PlankPath } from './plank.js';
+import { applyMm3ForcePattern, parseMm3ForcePattern, trimMm3Codes } from './coverPattern.js';
 import {
   MM3_HIDDENS_EXT, ensureMm3HiddensDir, resolveMm3HiddensPath, sanitiseMm3HiddensName,
 } from './hiddens.js';
 import { MM3_LM_ADAPTER_DEFAULT_SCALES, resolveMm3LmAdapterPath } from './lmAdapter.js';
 import { applyMm3Trigger, readMm3AdapterTrigger } from './trigger.js';
+import { classifyHeader } from '../../training/lyricTags.js';
 import { runPostProcessingChain } from '../../generation/postProcessing.js';
 import type { PostProcessParams } from '../../generation/postProcessing.js';
 import {
@@ -120,14 +124,37 @@ const MM3_MIN_FLOOR_SEC = 15;
  *  round on arithmetic rather than on quality. */
 const MM3_MIN_CEILING_SHARE = 0.5;
 
-/** Shortest plausible length for these lyrics, in seconds. */
-function mm3MinDurationSec(lyrics: string): number {
-  const words = (lyrics || '')
-    // Section markers ([Verse], [Chorus]) are not sung.
+/** Words that get sung: section markers ([Verse], [Chorus]) are not. */
+function mm3SungWords(lyrics: string): number {
+  return (lyrics || '')
     .replace(/\[[^\]]*\]/g, ' ')
     .split(/\s+/)
     .filter(w => /[\p{L}\p{N}]/u.test(w))
     .length;
+}
+
+/**
+ * "[Chorus - High Energy]" -> "[Chorus]". MM3 sings a descriptor inside a
+ * section tag as a lyric line ("High Energy!"), so it steers nothing. Only a
+ * tag whose head (before " - ", ":", "(", "," or "|") is a section is cut, and
+ * the head is kept verbatim ("[Verse 1: soft]" -> "[Verse 1]"). The descriptor
+ * still reaches the music through the caption: Lyric Studio's Arrangement
+ * timeline is built from the full tags (lireek/prompts.ts extractSectionTags).
+ */
+export function mm3StripTagDescriptors(lyrics: string): { lyrics: string; stripped: string[] } {
+  const stripped: string[] = [];
+  const out = lyrics.replace(/\[([^\]\n]+)\]/g, (tag, body: string) => {
+    const head = body.split(/\s+[-–—]\s+|\s*[:(,|]/)[0].trim();
+    if (head === body.trim() || !head || !classifyHeader(head)) return tag;
+    stripped.push(tag);
+    return `[${head}]`;
+  });
+  return { lyrics: out, stripped };
+}
+
+/** Shortest plausible length for these lyrics, in seconds. */
+function mm3MinDurationSec(lyrics: string): number {
+  const words = mm3SungWords(lyrics);
   const sung = words > 0 ? words / MM3_MAX_WORDS_PER_SEC : 0;
   return Math.min(
     Math.max(MM3_MIN_FLOOR_SEC, Math.ceil(sung)),
@@ -178,6 +205,11 @@ const MM3_MAX_TAKES = 8;
 const MM3_REFERENCE_STEPS = 30;
 const MM3_MIN_STEPS = 2;
 const MM3_MAX_STEPS = 60;
+/** App defaults for an untouched control (ear-tested 2026-11-06, no audible
+ *  loss against 30 steps / hop 100 / BF16). Exported so index.ts declares the
+ *  same numbers in the manifest. */
+export const MM3_DEFAULT_STEPS = 20;
+export const MM3_DEFAULT_FLOW_HOP = 150;
 const MM3_FLOW_SHIFT_MAX = 20;  // engine-side ceiling, mm3-request.h:986
 
 /** Schedule shift that gives `steps` the same high-noise resolution as 30 steps. */
@@ -317,6 +349,12 @@ export interface MinimaxParamMapping {
  * those three fields DO travel — but only on explicit opt-in. See
  * mapMinimaxSamplerPlugins below for why that gate exists.
  */
+/** FP8 activation calibration for the TensorRT FP8 MLP engine, shipped with the
+ *  app (release.yml copies server/src/data to server/data). Sent as
+ *  dit_fp8_calib with dit_precision 'fp8'; see mm3-dit-trt.h. */
+export const MM3_FP8_CALIB_PATH = path.join(
+  PROJECT_ROOT, 'server', PORTABLE_MODE ? 'data' : path.join('src', 'data'), 'mm3-dit-trt.fp8.json');
+
 export function mapMinimaxParams(params: any): MinimaxParamMapping {
   const notes: string[] = [];
   // Unset means "TensorRT when this machine can, else GGML": resolved in
@@ -325,6 +363,12 @@ export function mapMinimaxParams(params: any): MinimaxParamMapping {
   const requestedDitBackend = params.mm3DitBackend ?? 'auto';
   if (requestedDitBackend !== 'ggml' && requestedDitBackend !== 'tensorrt' && requestedDitBackend !== 'auto') {
     throw new Error(`Invalid MM3 renderer: ${String(requestedDitBackend)}`);
+  }
+  // TensorRT precision: 'fp8' (default since 2026-11-06, ear-tested) or 'bf16'
+  // (omitted from the wire). The engine ignores it on the GGML renderer.
+  const ditPrecision = params.mm3DitPrecision ?? 'fp8';
+  if (ditPrecision !== 'bf16' && ditPrecision !== 'fp8') {
+    throw new Error(`Invalid MM3 DiT precision: ${String(ditPrecision)}`);
   }
 
   // Resolved up here rather than where the request's adapter fields are built,
@@ -382,7 +426,11 @@ export function mapMinimaxParams(params: any): MinimaxParamMapping {
   // Instrumental: MM3's contract is blank lyrics → the engine substitutes its
   // own instrumental token. Do NOT send ACE's '[Instrumental]' sentinel; that
   // would be tokenized as literal lyric text.
-  const lyrics: string = params.instrumental ? '' : (params.lyrics || '');
+  const tagged = mm3StripTagDescriptors(params.instrumental ? '' : String(params.lyrics || ''));
+  const lyrics = tagged.lyrics;
+  if (tagged.stripped.length) {
+    notes.push(`section-tag descriptors removed from the lyrics (MM3 sings them): ${tagged.stripped.join(', ')}`);
+  }
 
   // ── Duration: ALWAYS auto on this backend ──────────────────────────────────
   //
@@ -454,7 +502,7 @@ export function mapMinimaxParams(params: any): MinimaxParamMapping {
   const resolvedSteps =
     Number.isFinite(rawSteps) && rawSteps >= MM3_MIN_STEPS && rawSteps <= MM3_MAX_STEPS
       ? Math.round(rawSteps)
-      : undefined;
+      : MM3_DEFAULT_STEPS;
 
   const samplerPlugins = mapMinimaxSamplerPlugins(params, resolvedSteps, notes);
 
@@ -464,14 +512,60 @@ export function mapMinimaxParams(params: any): MinimaxParamMapping {
   // nothing for a control the user has never touched (see the mm3ReuseAr note
   // below). An absent value therefore has to resolve to the declared default or
   // the toggle would lie about its own state.
-  const requireEnding = params.mm3RequireEnding !== false;
-  const askedTakes = Number(params.mm3Takes) > 1
+  // A plank replay is a single-take path in the engine (mm3-ar-loop.h), and
+  // EOS is masked across the forced span, so endings, takes and the length
+  // floor all stand down while one is loaded. Read once, here, so the plank
+  // block below and these switches agree on whether it loaded.
+  const plankCodes = params.mm3PlankPath ? readMm3Plank(String(params.mm3PlankPath)) : null;
+  // Audio to audio (engine Route B): the source's DAV latents steer the flow.
+  // On when a strength above 0 arrives with a source. Without a plank the
+  // engine caps the length to the source, so endings and the length floor
+  // stand down here as they do for a plank.
+  const a2aStrength = Math.min(1, Number(params.mm3A2aStrength));
+  let a2aSource = '';
+  if (a2aStrength > 0 && params.sourceAudioUrl) {
+    const src = resolveSourceAudioPath(String(params.sourceAudioUrl));
+    if (!fs.existsSync(src)) throw new Error(`Source audio file is missing (${path.basename(src)}); re-upload the track.`);
+    a2aSource = engineFormatPath(src);
+  }
+  const a2aHold = Math.min(1, Math.max(0, Number(params.mm3A2aHold) || 0));
+  const a2aSeconds = Number(params.mm3A2aSourceSeconds) > 0 ? Number(params.mm3A2aSourceSeconds) : 0;
+  if (a2aSource) {
+    notes.push(`audio to audio: source sound at strength ${a2aStrength}${a2aHold > 0 ? `, hold ${a2aHold}` : ''}`
+      + (a2aSeconds ? `, first ${a2aSeconds} s` : '') + (plankCodes ? '' : ' (length follows the source)'));
+  }
+  // Source guide (engine lm_guide_file, API only): the LM picks among the
+  // encoder's top-K codes per frame. Files live in the plank folder, and the
+  // song is as long as the guide, so endings, takes and the length floor stand
+  // down as they do for a plank. A plank wins: the engine takes one or the other.
+  const guidePath = params.mm3GuidePath && !plankCodes ? resolveMm3PlankPath(String(params.mm3GuidePath)) : null;
+  if (params.mm3GuidePath && !guidePath) {
+    notes.push(plankCodes ? 'Source guide ignored: a plank is loaded and the engine takes one or the other'
+      : `Source guide ignored: ${params.mm3GuidePath} is not inside the plank folder`);
+  }
+  const requireEnding = !plankCodes && !guidePath && !a2aSource && params.mm3RequireEnding !== false;
+  const askedTakes = !plankCodes && !guidePath && Number(params.mm3Takes) > 1
     ? Math.min(MM3_MAX_TAKES, Math.max(1, Math.round(Number(params.mm3Takes))))
     : 1;
   // Variations and natural endings want the same batched AR pass, so they share
   // it rather than fighting: asking for more variations than the ending check
   // needs simply raises the candidate count.
-  const takes = requireEnding ? Math.max(MM3_ENDING_TAKES, askedTakes) : askedTakes;
+  //
+  // The plan dial below 1 doubles the planner's rows. Compact Planner Cache
+  // (mm3KvQ8, default on) uses q8_0 for every such render to leave VRAM headroom.
+  // One or two requested songs still use at most two candidates, even at q8;
+  // more variations can use the 16-row LM budget only while compact is on.
+  const planRaw = Number(params.mm3LmAdapterScalePlan);
+  const planRows = !!lmAdapterPath && fs.existsSync(lmAdapterPath)
+    && Number.isFinite(planRaw) && planRaw >= 0 && planRaw < 1;
+  const kvQ8 = planRows && params.mm3KvQ8 !== false;
+  const wantTakes = requireEnding ? Math.max(MM3_ENDING_TAKES, askedTakes) : askedTakes;
+  const takes = planRows && (askedTakes <= 2 || !kvQ8) ? Math.min(2, wantTakes) : wantTakes;
+  if (planRows && wantTakes > takes) {
+    notes.push(`LM adapter plan dial below 1: ${takes} takes per planning round`
+      + (askedTakes > 2 ? ' (Compact Planner Cache is off)' : ''));
+  }
+  if (kvQ8) notes.push(`planner KV cache at q8_0 for ${takes} takes with the plan dial's base rows`);
   if (requireEnding) {
     notes.push(
       `natural ending required: ${takes} candidate plans per round, up to ${MM3_ENDING_ROUNDS} rounds. `
@@ -479,7 +573,12 @@ export function mapMinimaxParams(params: any): MinimaxParamMapping {
       + `stage. `
       + (askedTakes === 1
         ? 'The batch stops at the first natural ending and renders that one song. '
-        : `This produces 1..${takes} songs, depending on which candidates ended. `)
+        : 'The first round that has an ending wins: the candidates that ended in it are rendered and the rest '
+          + 'are dropped, not re-planned. '
+          + (lmAdapterPath && fs.existsSync(lmAdapterPath) && params.mm3BaseHandoff !== false
+            ? 'With Base Model Ending, a round where none ended rescues its capped candidates in order until '
+              + 'the first one ends, and renders that one. '
+            : ''))
       + `Turn "Require Natural Ending" off to render whatever the planner produced.`,
     );
   }
@@ -489,7 +588,7 @@ export function mapMinimaxParams(params: any): MinimaxParamMapping {
   // Rides the ending machinery: a plan under the floor is dropped and re-planned
   // exactly like one that never ended, because the remedy is the same. Works
   // with endings off too — the engine then accepts any plan that is long enough.
-  const minLengthOn = params.mm3MinLength !== false;
+  const minLengthOn = !plankCodes && !guidePath && !a2aSource && params.mm3MinLength !== false;
   const minDurationSec = minLengthOn ? mm3MinDurationSec(lyrics) : 0;
   const minFrames = minDurationSec > 0 ? Math.round(minDurationSec * MM3_FPS) : 0;
   if (minFrames > 0) {
@@ -503,6 +602,7 @@ export function mapMinimaxParams(params: any): MinimaxParamMapping {
   return {
     req: {
       dit_backend: requestedDitBackend,
+      ...(ditPrecision === 'fp8' ? { dit_precision: 'fp8' as const, dit_fp8_calib: MM3_FP8_CALIB_PATH } : {}),
       depth_fused: params.mm3DepthFused === undefined ? true : Boolean(params.mm3DepthFused),
       caption,
       lyrics,
@@ -510,11 +610,12 @@ export function mapMinimaxParams(params: any): MinimaxParamMapping {
       seed,
       // Surfaced as capability `extensions` (backends/minimax/index.ts) rather
       // than left checkpoint-fixed: the flow stage is the majority of wall time
-      // on a full-length render and `steps` is a linear dial on it. Both are
-      // omitted from the wire when unset so the engine keeps applying the
-      // checkpoint defaults (30 / 1.7) — an out-of-range value is dropped here
-      // rather than sent for the engine to reject mid-job.
-      ...(resolvedSteps !== undefined ? { steps: resolvedSteps } : {}),
+      // on a full-length render and `steps` is a linear dial on it. Steps
+      // always travel (the app default 20 is not the checkpoint's 30); cfg is
+      // omitted when unset so the engine keeps the checkpoint's 1.7. An
+      // out-of-range value falls back here rather than being sent for the
+      // engine to reject mid-job.
+      steps: resolvedSteps,
       ...(Number.isFinite(Number(params.mm3CfgFlow)) && Number(params.mm3CfgFlow) >= 1.0 &&
           Number(params.mm3CfgFlow) <= 5.0
             ? { cfg_flow: Number(params.mm3CfgFlow) }
@@ -525,6 +626,13 @@ export function mapMinimaxParams(params: any): MinimaxParamMapping {
           Number(params.mm3FlowUncondInterval) >= 2 && Number(params.mm3FlowUncondInterval) <= 16
             ? { flow_uncond_interval: Math.round(Number(params.mm3FlowUncondInterval)) }
             : {}),
+      // Flow window hop, always sent: the app default (150) is not the
+      // checkpoint's 100, and an explicit 100 takes the same reference path.
+      // 100..160 is the engine's accepted range; anything else is the default.
+      flow_hop_frames: Number.isFinite(Number(params.mm3FlowHop)) &&
+          Math.round(Number(params.mm3FlowHop)) >= 100 && Math.round(Number(params.mm3FlowHop)) <= 160
+            ? Math.round(Number(params.mm3FlowHop))
+            : MM3_DEFAULT_FLOW_HOP,
       // ── LM sampling knobs. Omitted from the wire at their defaults so the
       // engine's reference recipe stays authoritative (and bit-identical). ──
       ...(Number.isFinite(Number(params.mm3LmTemperature)) && Number(params.mm3LmTemperature) !== 1.0
@@ -542,6 +650,7 @@ export function mapMinimaxParams(params: any): MinimaxParamMapping {
               }
             : {}),
       get_wav_bits: 16,
+      ...(params.adapterRuntimeDora === true ? { adapter_runtime_dora: true } : {}),
       // LRC timestamps ride the same toggle ACE uses (skipLrc inverted).
       // Instrumentals are filtered engine-side, so no check is needed here.
       get_lrc: params.skipLrc !== true,
@@ -570,6 +679,7 @@ export function mapMinimaxParams(params: any): MinimaxParamMapping {
       // batched AR pass. Omitted at 1 so an ordinary render's wire request is
       // byte-for-byte what it always was.
       ...(takes > 1 ? { takes } : {}),
+      ...(kvQ8 ? { lm_kv_q8: true } : {}),
       // Natural endings. Omitted entirely when off, so turning the toggle off
       // gives back exactly the request this backend sent before the feature
       // existed.
@@ -577,6 +687,12 @@ export function mapMinimaxParams(params: any): MinimaxParamMapping {
         require_eos: true,
         eos_rounds: MM3_ENDING_ROUNDS,
         ...(askedTakes === 1 ? { stop_after_first_eos: true } : {}),
+        // Base handoff: the engine rescues capped adapter takes of a round where
+        // none ended, until the first rescue ends (base renders are untouched).
+        // Omitted when off or without an
+        // adapter, so those requests are what they were.
+        ...(params.mm3BaseHandoff !== false && lmAdapterPath && fs.existsSync(lmAdapterPath)
+          ? { eos_handoff: true } : {}),
       } : {}),
       // Minimum length. Omitted at 0 so turning the toggle off gives back
       // exactly the request this backend sent before the check existed. With
@@ -586,26 +702,79 @@ export function mapMinimaxParams(params: any): MinimaxParamMapping {
         min_frames: minFrames,
         ...(requireEnding ? {} : { eos_rounds: MM3_ENDING_ROUNDS }),
       } : {}),
+      ...(a2aSource ? {
+        a2a_source: a2aSource,
+        a2a_strength: a2aStrength,
+        ...(a2aHold > 0 ? { a2a_hold: a2aHold } : {}),
+        ...(a2aSeconds ? { a2a_source_seconds: a2aSeconds } : {}),
+      } : {}),
       // MM3 Plank replay. A plank that will not load is a note, not a failure:
       // the render proceeds with a normal AR pass.
       ...(params.mm3PlankPath ? (() => {
-        const codes = readMm3Plank(String(params.mm3PlankPath));
-        if (!codes) {
+        if (!plankCodes) {
           notes.push(`AR plank not found or unreadable (${params.mm3PlankPath}) — running a normal AR pass`);
           return {};
         }
+        // Cover Studio levers (coverPattern.ts). Trim first, then the pattern,
+        // so pattern seconds count from the start of what is kept.
+        let sem = plankCodes.forced_semantic, ac = plankCodes.forced_acoustic;
+        const trim = Number(params.mm3PlankTrimSeconds);
+        if (Number.isFinite(trim) && trim > 0) ({ sem, ac } = trimMm3Codes(sem, ac, trim));
+        const semanticOnly = params.mm3PlankSemanticOnly === true;
+        const pattern = parseMm3ForcePattern(params.mm3ForcePattern);
+        const biasRaw = String(params.mm3ForceBias ?? '').trim();
+        const bias = biasRaw === '' ? NaN : Number(biasRaw);
+        const biasSet = Number.isFinite(bias) && bias >= 0;
+        // The engine 400s on either with forced_acoustic; drop them with a note
+        // rather than fail the render.
+        if (!semanticOnly && (pattern || biasSet)) {
+          notes.push('Force bias and free-frame patterns need semantic-only forcing — ignored for this full replay');
+        }
+        if (semanticOnly && pattern) sem = applyMm3ForcePattern(sem, pattern);
         // Entry 0 is the un-emitted iteration, so I codes render I-1 frames.
         // The engine derives max_frames/duration from the array itself
         // (mm3-request.h), so nothing needs overriding here.
         notes.push(
           `AR replay from ${path.basename(String(params.mm3PlankPath))} `
-          + `(${codes.forced_semantic.length - 1} frames — codes pinned, AR compute still runs)`,
+          + `(${sem.length - 1} frames — codes pinned, AR compute still runs`
+          + (semanticOnly ? `; semantic only${biasSet ? `, force bias ${bias}` : ', hard pin'}`
+              + (pattern ? `, ${sem.filter(c => c === -1).length} free frames` : '') : '')
+          + ')',
         );
+        return semanticOnly
+          ? { forced_semantic: sem, ...(biasSet ? { lm_force_bias: bias } : {}) }
+          : { forced_semantic: sem, forced_acoustic: ac };
+      })() : {}),
+      ...(guidePath ? (() => {
+        const num = (v: unknown) => (String(v ?? '').trim() === '' ? NaN : Number(v));
+        const scale = num(params.mm3GuideScale), k = num(params.mm3GuideK), outside = num(params.mm3GuideOutside);
+        const gate = params.mm3GuideGatePath ? resolveMm3PlankPath(String(params.mm3GuideGatePath)) : null;
+        const fix = num(params.mm3GuideStateFix), product = num(params.mm3GuideProduct), seconds = num(params.mm3GuideSeconds);
+        notes.push(`source guide ${path.basename(guidePath)}`
+          + (Number.isFinite(scale) ? `, scale ${scale}` : '') + (Number.isFinite(k) ? `, ${k} candidates` : '')
+          + (gate ? ', vocal gate' : '') + (fix > 0 ? `, state fix ${fix}` : '')
+          + (product >= 0 ? `, product rule ${product}` : '') + (seconds > 0 ? `, first ${seconds} s` : '')
+          + (params.mm3HiddensPath ? '; saved plan ignored' : ''));
         return {
-          forced_semantic: codes.forced_semantic,
-          forced_acoustic: codes.forced_acoustic,
+          lm_guide_file: guidePath,
+          ...(Number.isFinite(scale) ? { lm_guide_scale: scale } : {}),
+          ...(Number.isFinite(k) ? { lm_guide_k: k } : {}),
+          ...(Number.isFinite(outside) ? { lm_guide_outside: outside } : {}),
+          ...(gate ? { lm_guide_gate_file: gate } : {}),
+          ...([1, 2, 3].includes(fix) ? { lm_state_fix: fix } : {}),
+          ...(product >= 0 ? { lm_guide_product: Math.min(4, product) } : {}),
+          ...(seconds > 0 ? { lm_guide_seconds: seconds } : {}),
         };
       })() : {}),
+      // State blend (engine lm_blend_*): the planner's hiddens move toward a
+      // saved block, for a cover its launder's, before the flow. Plank folder only.
+      ...(() => {
+        const amount = Number(params.mm3BlendAmount);
+        const blend = params.mm3BlendPath && amount > 0 ? resolveMm3PlankPath(String(params.mm3BlendPath)) : null;
+        if (!blend) return {};
+        notes.push(`state blend ${Math.round(Math.min(1, amount) * 100)}% toward ${path.basename(blend)}`);
+        return { lm_blend_file: blend, lm_blend_amount: Math.min(1, amount) };
+      })(),
       // ── Saved plans (engine mm3-hiddens-file.h) ──
       //
       // Replay. Unlike the plank above this IS a speedup — the hiddens are what
@@ -618,7 +787,7 @@ export function mapMinimaxParams(params: any): MinimaxParamMapping {
       // A plank and a plan together is a 400 from the engine, so the plank wins
       // here and says so — the two pin the same thing and the engine would
       // otherwise reject the whole render over a UI state the user can reach.
-      ...(params.mm3HiddensPath && !params.mm3PlankPath ? (() => {
+      ...(params.mm3HiddensPath && !params.mm3PlankPath && !guidePath ? (() => {
         const resolved = resolveMm3HiddensPath(String(params.mm3HiddensPath));
         if (!resolved || !fs.existsSync(resolved)) {
           notes.push(`Saved plan not found (${params.mm3HiddensPath}) — planning fresh`);
@@ -668,7 +837,22 @@ export function mapMinimaxParams(params: any): MinimaxParamMapping {
         // Application mode: "runtime" (default; low-rank deltas in-graph, live
         // dials, ~+28%/step at r256) or "merge" (folded into the resident
         // weights once — zero per-step cost; scale changes re-merge).
-        const mode = params.mm3LmAdapterMode === 'merge' ? 'merge' : 'runtime';
+        // The engine's lm_adapter_fade_* fields stay a diagnostic with no user
+        // path: the Adapter Tail Fade ran the base on the adapter's cache and
+        // turned capped takes to static (HOTSTEP-1179). Saved presets that
+        // still carry mm3AdapterTailFade or mm3LmAdapterFade* are ignored.
+        // Plan dial (engine lm_adapter_plan): below 1 the engine adds base rows
+        // with the adapter delta masked off, which a merged LM has no base
+        // weights for. Sent only when it does something.
+        const planRaw = Number((params as Record<string, unknown>).mm3LmAdapterScalePlan);
+        const plan = Number.isFinite(planRaw) && planRaw >= 0 && planRaw < 1 ? planRaw : undefined;
+        if (plan !== undefined && params.mm3LmAdapterMode === 'merge') {
+          notes.push('LM adapter plan dial below 1: rendering in runtime mode, since a merged adapter has no base weights to plan with');
+        }
+        // The base rows double the planner's batch; the take count is settled
+        // with the q8 cache above (planRows).
+        if (plan !== undefined) notes.push(`LM adapter plan dial: ${plan}`);
+        const mode = params.mm3LmAdapterMode === 'merge' && plan === undefined ? 'merge' : 'runtime';
         notes.push(`LM adapter: ${path.basename(resolved)} (${mode})`);
         const mergeGpu = params.mm3LmMergeGpu !== false;
         if (mode === 'merge') notes.push(`LM adapter merging: ${mergeGpu ? 'GPU preferred' : 'CPU-assisted'}`);
@@ -682,6 +866,7 @@ export function mapMinimaxParams(params: any): MinimaxParamMapping {
           lm_adapter_scale_early: dial('mm3LmAdapterScaleEarly', d.scaleEarly),
           lm_adapter_scale_mid: dial('mm3LmAdapterScaleMid', d.scaleMid),
           lm_adapter_scale_late: dial('mm3LmAdapterScaleLate', d.scaleLate),
+          ...(plan !== undefined ? { lm_adapter_plan: plan } : {}),
         };
       })() : {}),
     },
@@ -793,6 +978,16 @@ function mapMinimaxSamplerPlugins(
 
 // ── Progress ─────────────────────────────────────────────────────────────────
 
+/** The engine's VRAM fit may plan with a Q8_0 cache, or fewer ending candidates
+ *  for one song, than the request asked for. Write what ran back onto the
+ *  request before it is stored, so a reproduce does not depend on how much
+ *  VRAM happened to be free. */
+export function applyMm3VramFit(req: Mm3SynthRequest, d: Mm3JobDetail | null | undefined): void {
+  if (d?.lm_kv_type === 'q8_0') req.lm_kv_q8 = true;
+  const fit = Number(d?.fit_takes ?? 0);
+  if (fit > 0 && fit < (req.takes ?? 1)) req.takes = fit;
+}
+
 /** MM3 stage → user-facing text + progress %.
  *
  *  `elapsedSec` is appended ONLY for stages the engine cannot report progress
@@ -830,6 +1025,13 @@ export function minimaxStageText(d: Mm3JobDetail, elapsedSec: number): { stage: 
         progress: 10 + Math.round(frac(d.step, d.n_steps) * 25),
       };
     }
+    case 'handoff':
+      // Base Model Ending: the base plays out capped take `window` of `n_windows`.
+      // Not a new planning round, so it does not reuse the 'ar' wording.
+      return {
+        stage: `MiniMax-Music3: base model ending take ${d.window + 1} of ${d.n_windows} (frame ${d.step}/${d.n_steps})`,
+        progress: 35,
+      };
     case 'cond':
       return { stage: `MiniMax-Music3: conditioning (window ${d.window + 1}/${d.n_windows})`, progress: 36 + Math.round(frac(d.window + 1, d.n_windows) * 4) };
     case 'flow': {
@@ -1044,10 +1246,18 @@ export async function runMinimaxGeneration(job: GenerationJob, deps: MinimaxGene
     // GET /job (polled by pollUntilDone) gives the ACE-phase mapping; this adds
     // MM3's own vocabulary and keeps the stall watchdog fed.
     const runStart = Date.now();
+    // The engine's VRAM fit note joins the job notes once, as soon as it shows.
+    let vramNoted = false;
+    const noteVramFit = (d: Mm3JobDetail | null | undefined) => {
+      if (vramNoted || !d?.vram_note) return;
+      vramNoted = true;
+      log('WARNING', `[MM3] ${d.vram_note}`);
+    };
     detailTimer = setInterval(() => {
       void (async () => {
         const d = await mm3JobDetail(sub.job_id);
         if (!d || job.status === 'cancelled') return;
+        noteVramFit(d);
         const elapsed = Math.round((Date.now() - runStart) / 1000);
         const { stage, progress } = minimaxStageText(d, elapsed);
         job.stage = stage;
@@ -1083,7 +1293,15 @@ export async function runMinimaxGeneration(job: GenerationJob, deps: MinimaxGene
     }, DETAIL_POLL_MS);
     detailTimer.unref?.();
 
-    await deps.pollUntilDone(sub.job_id, job, deps.signal, timeoutMinutes);
+    try {
+      await deps.pollUntilDone(sub.job_id, job, deps.signal, timeoutMinutes);
+    } catch (err) {
+      if (!deps.signal.aborted) {
+        const detail = await mm3JobDetail(sub.job_id).catch(() => undefined);
+        if (detail?.status === 'failed' && detail.error) throw new Error(detail.error);
+      }
+      throw err;
+    }
     clearInterval(detailTimer);
     detailTimer = undefined;
     timing.push({ name: 'MM3 Generate', ms: Math.round(performance.now() - submitStart) });
@@ -1094,6 +1312,8 @@ export async function runMinimaxGeneration(job: GenerationJob, deps: MinimaxGene
     const saveStart = performance.now();
     // Final MM3 detail: shape + per-stage timings, straight from the engine.
     const finalDetail = await mm3JobDetail(sub.job_id);
+    noteVramFit(finalDetail);
+    applyMm3VramFit(req, finalDetail);
     if (finalDetail?.result) {
       const r = finalDetail.result;
       log('INFO',
@@ -1234,7 +1454,8 @@ export async function runMinimaxGeneration(job: GenerationJob, deps: MinimaxGene
         .filter(s => s.length > 0);
       job.mm3Takes = nTakes;
       if (seeds.length) job.mm3TakeSeeds = seeds;
-      job.mm3Ending = { planned, rendered: nTakes, dropped, rounds };
+      const rescued = takeDetail.flatMap((d, i) => (d?.rescued === true ? [i] : []));
+      job.mm3Ending = { planned, rendered: nTakes, dropped, rounds, ...(rescued.length ? { rescued } : {}) };
       const plural = (n: number, one: string, many: string) => (n === 1 ? one : many);
       log('INFO',
         `[MM3] Candidates: ${planned} ${plural(planned, 'plan', 'plans')} in `
@@ -1243,6 +1464,20 @@ export async function runMinimaxGeneration(job: GenerationJob, deps: MinimaxGene
         + `${tooShort} too short, `
         + `${Math.max(0, dropped - capped - tooShort)} other candidates not selected`
         + (seeds.length ? ` (seeds ${seeds.join(', ')})` : ''));
+      // The first round with an ending wins, so a render can come back with
+      // fewer songs than were planned per round.
+      const wanted = req.stop_after_first_eos ? 1 : Number(req.takes ?? 1);
+      if (req.require_eos && !finalDetail?.eos_fallback && nTakes < wanted) {
+        log('INFO', `[MM3] ${wanted - nTakes} of ${wanted} ${plural(wanted, 'song', 'songs')} dropped for want of an `
+          + `ending: rendering the ${nTakes} that ended in round ${rounds}, the first round with an ending`);
+      }
+      if (rescued.length) {
+        log('INFO', `[MM3] Base handoff: ${rescued.length} capped ${plural(rescued.length, 'take', 'takes')} ended by `
+          + 'the base model ('
+          + rescued.map(i => `take ${i + 1}: switched at ${Number(takeDetail[i].handoff_cue_s).toFixed(1)}s, `
+            + `ended ${Number(takeDetail[i].handoff_eos_s).toFixed(1)}s later`).join('; ')
+          + ')');
+      }
       if (finalDetail?.eos_fallback) {
         // Every plan hit the cap. The engine rendered the longest one instead
         // of failing, so the user gets audio — but it does not end, and the two
@@ -1386,6 +1621,7 @@ export async function runMinimaxGeneration(job: GenerationJob, deps: MinimaxGene
       // ACE VAE — wrong model and rate) and Spectral Lifter (tuned for the ACE
       // 48 kHz output). Those are model-coupled, not merely rate-coupled.
       let masteredUrl = '';
+      let ppQuality: { unmastered?: unknown; mastered?: unknown } | undefined;
       try {
         const ppParams: PostProcessParams = {
           ...job.params,
@@ -1416,6 +1652,7 @@ export async function runMinimaxGeneration(job: GenerationJob, deps: MinimaxGene
             log, (stage) => { job.stage = stage; },
           );
           masteredUrl = ppResult.masteredUrls?.[0] || '';
+          ppQuality = ppResult.qualityScores?.[0];
           const ppMs = Math.round(performance.now() - ppStart);
           if (masteredUrl) {
             log('INFO', `[MM3] Post-processing produced ${masteredUrl} in ${ppMs} ms`);
@@ -1444,8 +1681,9 @@ export async function runMinimaxGeneration(job: GenerationJob, deps: MinimaxGene
             await import('../../whisperTranscribe.js');
           const { reconcileLyrics } = await import('../../lyricsReconcile.js');
 
-          if (!(await ensureWhisperCli())) {
-            log('WARNING', '[Whisper] whisper-cli unavailable — skipping');
+          const whisperCli = await ensureWhisperCli();
+          if (!whisperCli.ok) {
+            log('WARNING', `[Whisper] whisper-cli unavailable — skipping: ${whisperCli.reason}`);
           } else if (!findWhisperModel(job.params.whisperModel)) {
             log('WARNING', '[Whisper] no Whisper model installed — skipping');
           } else {
@@ -1486,7 +1724,7 @@ export async function runMinimaxGeneration(job: GenerationJob, deps: MinimaxGene
         songId, job.userId, title, req.lyrics || '', style, req.caption,
         audioUrl, duration, 0, '', '',
         JSON.stringify([]), 'mm3', JSON.stringify(trackParams),
-        masteredUrl, '', '',
+        masteredUrl, '', (q => (q?.unmastered || q?.mastered) ? JSON.stringify(q) : '')(ppQuality),
         '', 'minimax-m3',
       );
 

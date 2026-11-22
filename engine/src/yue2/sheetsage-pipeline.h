@@ -52,6 +52,7 @@
 #include "sheetsage-grammar.h"
 #include "sheetsage-model.h"
 #include "sheetsage-notation.h"
+#include "sheetsage-refined.h"
 #include "sheetsage-repair.h"
 #include "sheetsage-stitch.h"
 #include "sheetsage-tokens.h"
@@ -102,6 +103,15 @@ struct SheetSageTranscribeOptions {
     // (SheetSageTranscribeResult::window_ids/stitched/timings) already cover
     // everything the yue2-probe --sheetsage-transcribe mode needs without it.
     bool want_hidden_states = false;
+
+    // SheetSageEncodeOptions::exact_rope: exact RoPE angles instead of the
+    // bf16-rounded ones SheetSage2 was trained with. A/B and parity only.
+    bool exact_rope = false;
+
+    // SheetSage2-Refined (model loaded with SheetSageModelLoadOptions::
+    // refined_path): keys with modes (dorian, mixolydian, ...) instead of
+    // major/minor.
+    bool key_mode = false;
 
     // Apply sheetsage-repair.h's deterministic repair pass when the FIRST
     // notation render fails (doc 23's "Repair" note, task 2026-09-16). On by
@@ -316,7 +326,30 @@ inline bool sheetsage_transcribe(const SheetSageModel & m, const float * mono24,
     const int64_t               window_samples = sheetsage_window_samples(m);
     bool                         hard_failed    = false;
 
-    for (size_t wi = 0; wi < windows.size() && !hard_failed; wi++) {
+    if (m.refined) {  // SheetSage2-Refined: its own window loop (sheetsage-refined.h)
+        SheetSageRefinedSongResult rr;
+        if (!sheetsage_refined_transcribe_song(m, &enc_graph, mono24, n, opt.key_mode, &rr, &terr)) {
+            out->ok     = false;
+            out->error  = "sheetsage2-refined: " + terr;
+            hard_failed = true;
+        }
+        stitched_so_far = std::move(rr.stitched);
+        // Refined writes the sung line (track 0) at sounding pitch, one octave
+        // below SheetSage2's lead-sheet register that YuE2 and the notation
+        // expect (measured on four songs, male and female: -12 throughout;
+        // the played line already matches). Shifted after the song loop so
+        // each window's overlap prefix keeps the model's own octave.
+        for (Yue2SheetEvent & e : stitched_so_far) {
+            for (Yue2SheetMelodyNote & note : e.melody) {
+                if (note.track == 0 && note.pitch + 12 <= 127) note.pitch += 12;
+            }
+        }
+        out->windows    = rr.windows;
+        out->window_ids = std::move(rr.window_ids);
+        out->ms_encode  = rr.ms_encode;
+        out->ms_decode  = rr.ms_heads + rr.ms_decode;
+    }
+    for (size_t wi = 0; !m.refined && wi < windows.size() && !hard_failed; wi++) {
         const Yue2SheetWindow & w = windows[wi];
 
         // ── slice + encode ──
@@ -327,6 +360,7 @@ inline bool sheetsage_transcribe(const SheetSageModel & m, const float * mono24,
         auto t0 = std::chrono::steady_clock::now();
         SheetSageEncodeOptions enc_opt;
         enc_opt.want_hidden_states = opt.want_hidden_states;
+        enc_opt.exact_rope         = opt.exact_rope;
         SheetSageEncodeResult enc_res;
         if (!sheetsage_encode_window(m, &enc_graph, win_pcm, avail, enc_opt, &enc_res, &terr)) {
             out->ok    = false;
