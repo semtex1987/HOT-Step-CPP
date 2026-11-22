@@ -12,13 +12,16 @@ release builds take ~10–15 min instead of ~1.5h for the CUDA jobs.
 The separate `RunPod image` workflow (`.github/workflows/runpod-image.yml`) runs
 when you **publish** the GitHub Release
 (not on tag push, so the draft stays private) and publishes
-`ghcr.io/scragnog/hot-step-cpp:<release-tag>`, plus `:latest` unless the release is
+`ghcr.io/<owner>/hot-step-cpp:<release-tag>` for the repository that runs it, plus `:latest` unless the release is
 a prerelease or the tag is hyphenated (`-CI-Test`). It uses `GITHUB_TOKEN`
 with `packages: write`, builds the `runpod` Docker target for Linux x86_64 and
 has its own cache and concurrency group. It runs independently of the portable
 release jobs, so inspect its result separately; neither workflow gates the other.
 Ordinary `master` pushes do not build images. See the [RunPod guide](runpod.md)
 for pulling the image or building your own.
+The [RunPod release image workflow](../../.github/workflows/runpod-release-image.yml)
+wraps the published Linux CUDA 12.8 archive. It does not compile this tree.
+Update its version pin and SHA256 together. The guide covers that image too.
 
 Manual `RunPod image` dispatch must select an existing `v*` release tag; branch
 dispatches fail before checkout or publishing, and the same `:latest` rule applies

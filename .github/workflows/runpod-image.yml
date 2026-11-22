@@ -30,9 +30,10 @@ jobs:
           fi
           # Under the release event GITHUB_REF is refs/tags/<release tag>, same as a tag push.
           # Prereleases and hyphenated tags (-CI-Test) get their own tag but never move :latest.
-          images="ghcr.io/scragnog/hot-step-cpp:$GITHUB_REF_NAME"
+          repo="${GITHUB_REPOSITORY,,}"
+          images="ghcr.io/${repo}:$GITHUB_REF_NAME"
           if [[ "$RELEASE_PRERELEASE" != true && "$GITHUB_REF_NAME" != *-* ]]; then
-            images+=$'\n'"ghcr.io/scragnog/hot-step-cpp:latest"
+            images+=$'\n'"ghcr.io/${repo}:latest"
           fi
           echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
           { echo "images<<EOF"; echo "$images"; echo "EOF"; } >> "$GITHUB_OUTPUT"
@@ -73,7 +74,7 @@ jobs:
           push: true
           tags: ${{ steps.version.outputs.images }}
           labels: |
-            org.opencontainers.image.source=https://github.com/scragnog/HOT-Step-CPP
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.version.outputs.tag }}
             org.opencontainers.image.revision=${{ github.sha }}
           build-args: |

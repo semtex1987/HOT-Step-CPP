@@ -10,6 +10,8 @@ package a portable release.
 
 For a GPU Pod deployment, see the [RunPod template guide](runpod.md). It covers
 building the `runpod` Docker target and publishing it to your own registry.
+`.github/workflows/runpod-release-image.yml` is the other image: it wraps a
+pinned portable Linux CUDA 12.8 archive instead of compiling this tree.
 
 ## Prerequisites
 
@@ -354,6 +356,7 @@ others). [ggml-fork.md](ggml-fork.md) lists each one and explains why it exists.
 | `essentia.yml` | Called by `release.yml`, or manual | Builds the Essentia bundle for Linux and macOS |
 | `docs.yml` | Push to `master`, or any PR | Runs `node tools/docs/check-docs.mjs` on Node 24 |
 | `runpod-image.yml` | A published GitHub release, or manual on a `v*` tag | Builds the `runpod` Docker target and pushes it to GHCR. See the [RunPod guide](runpod.md) |
+| `runpod-release-image.yml` | Manual, or a push that changes `docker/runpod-release/` | Wraps the pinned upstream Linux CUDA 12.8 archive and pushes that image to GHCR |
 
 `release.yml` build matrix:
 

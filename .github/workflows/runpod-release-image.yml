@@ -38,7 +38,7 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=raw,value=runpod-release-v1.3.6-cuda12.8
+            type=raw,value=runpod-release-v1.5.2-cuda12.8
             type=sha,format=long,prefix=runpod-release-sha-
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}

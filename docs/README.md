@@ -6,8 +6,6 @@ link to the page that explains it.
 
 ## For users
 
-RunPod deployment: [Pod template](dev/runpod.md).
-
 | Page | What it covers |
 |---|---|
 | [Getting started](user/getting-started.md) | Download, first launch, first model pack, first song, where files live |
@@ -80,7 +78,7 @@ In sidebar order. The sidebar lists only the studios the active backend can run.
 | [Plugin authoring](dev/plugins-authoring.md) | Writing a Lua solver, scheduler, guidance or postprocess plugin |
 | [Training internals](dev/training-internals.md) | Trainer architecture, measured numbers, open decisions |
 | [Releasing](dev/releasing.md) | Cutting and publishing a release, CI caching, gotchas |
-| [RunPod Pod template](dev/runpod.md) | The `runpod` Docker target on a RunPod GPU Pod, its HTTP proxy and the missing login; the published image arrives with the next release |
+| [RunPod Pod template](dev/runpod.md) | The source-built `runpod` image and the portable release wrapper, the HTTP proxy, and the missing login |
 | [Writing and maintaining the docs](dev/docs-contributing.md) | Layout, page template, generated tables, the checker |
 | [Testing synced lyrics export](dev/testing-synced-lyrics.md) | Step by step checks for the `.lrc` export: track menu, endpoints, save folder, retranscribe, crop, delete |
 | [Lyric editor workflow audit](dev/lyric-editor-audit.md) | The editor walked stage by stage, with the issues a user hits, which are fixes and which are features, and the recommended order |

@@ -14,15 +14,19 @@ are downloaded after deployment. This guide covers GPU Pods, not Serverless work
 ## Pull the published image
 
 The separate `RunPod image` workflow (`.github/workflows/runpod-image.yml`)
-publishes `ghcr.io/scragnog/hot-step-cpp:vX.Y.Z` when a GitHub release is
+publishes `ghcr.io/<owner>/hot-step-cpp:vX.Y.Z` for the repository that runs it
+when a GitHub release is
 published (a tag push alone does not), or when it is run by hand on a `v*` tag.
 `:latest` moves only for a non-prerelease tag without a hyphen. A failed run
 publishes nothing for that tag, so wait for the workflow to succeed before
 pulling. Replace `vX.Y.Z` with the release tag you want:
 
 ```sh
-docker pull ghcr.io/scragnog/hot-step-cpp:vX.Y.Z
+docker pull ghcr.io/<owner>/hot-step-cpp:vX.Y.Z
 ```
+
+Upstream publishes that tag as `ghcr.io/scragnog/hot-step-cpp:vX.Y.Z`. A fork's
+workflow publishes the same tag under its own GHCR package.
 
 Use that image in the RunPod template below, or `:latest` for the most recent
 stable release image. Prefer a version tag for repeatable deployments. The
@@ -156,3 +160,43 @@ longer be `disconnected` and `engine.ready` should be true. Inspect
 prove the engine started. The image's Docker `HEALTHCHECK` requests `/api/health`
 every 30 seconds after a 120-second start period, so it reports healthy whenever the
 Node server answers, with or without a running engine.
+
+## Portable release image
+
+This repository also publishes an image that wraps upstream's portable Linux
+CUDA 12.8 archive. The workflow is
+[`.github/workflows/runpod-release-image.yml`](../../.github/workflows/runpod-release-image.yml).
+It downloads the pinned release, checks the SHA256 in
+`docker/runpod-release/Dockerfile`, and does not compile the engine or install
+npm packages. The current pin is v1.5.2, published as
+`ghcr.io/<owner>/hot-step-cpp:runpod-release-v1.5.2-cuda12.8`.
+
+The source-built target above must leave `HOT_STEP_ROOT` unset. This image sets
+`HOT_STEP_ROOT=/app` because the archive is a portable release, and its
+entrypoint is `docker/runpod-release/entrypoint.sh`. It also sets
+`HOT_STEP_DATA_ROOT=/workspace` and `HOT_STEP_PROFILE_DIR=/workspace/profile`.
+The server then uses the release data folder:
+
+| Volume path | Content |
+|---|---|
+| `/workspace/models` | GGUF and optional ONNX models |
+| `/workspace/adapters` | LoRA and LoKr adapters |
+| `/workspace/library` | SQLite database, generated audio, training data |
+| `/workspace/logs` | Per-session logs |
+| `/workspace/settings/.env` | Settings written by the app |
+| `/workspace/plugins` | User Lua plugins, loaded after the plugins shipped in the archive |
+| `/workspace/profile` | Data-folder pointer and the restart marker |
+
+A volume created by the older wrapper stored its library at `/workspace/data`
+and its env file at `/workspace/config/.env`. On startup, if
+`/workspace/data/hotstep.db` exists and `/workspace/library/hotstep.db` does
+not, the entrypoint keeps `DATA_DIR` on the old library and copies
+`config/.env` to `settings/.env` once.
+
+`SERVER_HOST=0.0.0.0` is set in the image. When RunPod provides `RUNPOD_POD_ID`
+and `CORS_ORIGINS` is empty, the entrypoint sets
+`CORS_ORIGINS=https://<pod-id>-<port>.proxy.runpod.net` so the proxy Host
+header and browser writes are allowed. A template value for `CORS_ORIGINS`
+wins. The engine stays on `127.0.0.1:8085`. UI restart writes the marker under
+`/workspace/profile`, and the entrypoint starts the bundled server again.
+Packaged catalogues stay in `/app/server/data`. The volume mount is `/workspace`.

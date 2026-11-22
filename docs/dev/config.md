@@ -429,6 +429,10 @@ release-only data-root selection described above is a separate server mechanism.
 Keep `ACESTEPCPP_MODELS`, `ACESTEPCPP_ADAPTERS` and `DATA_DIR` aligned if you
 override the volume path. See the [RunPod guide](runpod.md) for the layout and
 the unauthenticated HTTP proxy warning.
+The portable release image (`docker/runpod-release/`) does set `HOT_STEP_ROOT`,
+because it runs the published archive. Its data folder is the same `/workspace`
+volume, chosen by the release data-root path, and it leaves `/app/server/data`
+in the image.
 
 ## Adding a variable
 
