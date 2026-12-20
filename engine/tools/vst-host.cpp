@@ -183,7 +183,13 @@ public:
         return kResultOk;
     }
     tresult PLUGIN_API endEdit(ParamID) override { return kResultOk; }
-    tresult PLUGIN_API restartComponent(int32) override { return kResultOk; }
+    // kLatencyChanged may arrive on any thread; the monitor loop picks it up at
+    // the next block boundary (monitor_check_latency).
+    tresult PLUGIN_API restartComponent(int32 flags) override {
+        if (flags & kLatencyChanged) latency_changed = true;
+        return kResultOk;
+    }
+    std::atomic<bool> latency_changed { false };
 
     tresult PLUGIN_API queryInterface(const TUID _iid, void** obj) override {
         if (FUnknownPrivate::iidEqual(_iid, IComponentHandler::iid) ||
@@ -323,7 +329,8 @@ static bool save_state(PluginInstance & inst, const std::string & state_path) {
 
     f.write((const char *)stream->getData(), (std::streamsize)stream->getSize());
     stream->release();
-    return true;
+    f.close();
+    return !f.fail();
 }
 
 static bool setup_processing(PluginInstance & inst, int sample_rate, int block_size,
@@ -843,11 +850,14 @@ struct MonitorState {
     int     T     = 0;
     int     sr    = 0;
     int     pos   = 0;
-    bool    loop  = true;
+    int     loop_lo = 0, loop_hi = 0;          // effective loop range [lo, hi), frames
+    double  loop_in_s = 0, loop_out_s = 0;     // as last requested (0, 0 = whole track)
 
     // Chain
     std::vector<PluginInstance> plugins;
     std::vector<std::string>   state_paths;
+    std::vector<size_t>        file_index;     // stage -> position in the chain file (bypass index)
+    MonitorChainDsp            dsp;            // bypass, A/B, level match, latency delays
 
     // Control
     std::string control_file;
@@ -856,11 +866,14 @@ struct MonitorState {
     FILETIME    control_mtime = {};
     int64_t     control_seq = 0;       // last applied control seq (0 = none seen)
     int64_t     control_seek_seq = 0;  // last applied seekSeq
+    int64_t     control_save_seq = 0;  // last seen saveSeq
+    int64_t     saved_seq = 0;         // last saveSeq whose state files were all written
+    std::string save_error;            // paths that failed on the last save, empty when none
     bool        running = true;
     bool        paused  = false;
 
-    // Processing buffers (reused per block)
-    std::vector<float> buf_a_L, buf_a_R, buf_b_L, buf_b_R;
+    // Source frames for the current block (reused)
+    std::vector<float> buf_L, buf_R;
 
     // Linear resampler state (used only when the WASAPI device format could not
     // be switched to the track's native rate; see monitor_resample_block()).
@@ -868,10 +881,30 @@ struct MonitorState {
     MonitorResampler rs;
 };
 
+// Reads every plugin's reported latency (valid only while active) and rebuilds
+// the bypass and raw delay lines, clearing their history.
+static void monitor_requery_latency(MonitorState & ms, bool log) {
+    std::vector<int> lat(ms.plugins.size(), 0);
+    std::string parts;
+    for (size_t i = 0; i < ms.plugins.size(); i++) {
+        auto & p = ms.plugins[i];
+        if (p.processor && p.active)
+            lat[i] = (int)std::min<uint32>(p.processor->getLatencySamples(), (uint32)(10 * std::max(ms.sr, 1)));
+        parts += (i ? " + " : "") + std::to_string(lat[i]);
+    }
+    const int before = ms.dsp.latency();
+    ms.dsp.configure(lat, ms.sr);
+    if (log || ms.dsp.latency() != before)
+        fprintf(stderr, "[monitor] Chain latency: %d frames (%.1f ms) = %s\n", ms.dsp.latency(),
+                ms.sr > 0 ? 1000.0 * ms.dsp.latency() / ms.sr : 0.0, parts.empty() ? "0" : parts.c_str());
+}
+
 // Flush plugin DSP state (reverb/delay tails, lookahead buffers) without a
 // full re-prepare: the VST3 spec requires plugins to reset their processing
 // state on setActive(false) -> setActive(true). Rate/block setup is unchanged,
 // so this is cheap and does not interfere with the rate re-prepare path.
+// Runs on every jump (seek, loop entry, track switch) and on a latency change;
+// it also requeries latency and clears the delay, level and resampler history.
 static void monitor_flush_plugins(MonitorState & ms) {
     for (auto & p : ms.plugins) {
         if (!p.component || !p.active) continue;
@@ -880,7 +913,51 @@ static void monitor_flush_plugins(MonitorState & ms) {
         p.component->setActive(true);
         if (p.processor) p.processor->setProcessing(true);
     }
+    monitor_requery_latency(ms, false);
+    // A plugin that flags kLatencyChanged from setActive is answered by the requery above.
+    for (auto & p : ms.plugins) if (p.paramHandler) p.paramHandler->latency_changed = false;
     ms.rs.reset();
+}
+
+// Block boundary: restart and requery if a plugin flagged kLatencyChanged.
+static void monitor_check_latency(MonitorState & ms) {
+    bool changed = false;
+    for (auto & p : ms.plugins)
+        if (p.paramHandler && p.paramHandler->latency_changed.exchange(false)) changed = true;
+    if (!changed) return;
+    fprintf(stderr, "[lifecycle] latency changed, restarting plugins\n");
+    monitor_flush_plugins(ms);
+}
+
+// Sets the loop range (seconds; equal = whole track). A position outside the
+// new range jumps to In with a flush; the loop wrap itself never flushes.
+static void monitor_set_loop(MonitorState & ms, double in_s, double out_s) {
+    ms.loop_in_s = in_s; ms.loop_out_s = out_s;
+    monitor_loop_range(in_s, out_s, ms.T, ms.sr, ms.loop_lo, ms.loop_hi);
+    // Level window: one loop pass, at most 10 s.
+    ms.dsp.meter_window = std::max(1, std::min(ms.loop_hi - ms.loop_lo, 10 * ms.sr));
+    ms.dsp.reset_meter();
+    fprintf(stderr, "[lifecycle] loop %.3f-%.3fs (frames %d-%d)\n", (double)ms.loop_lo / ms.sr,
+            (double)ms.loop_hi / ms.sr, ms.loop_lo, ms.loop_hi);
+    if (ms.pos < ms.loop_lo || ms.pos >= ms.loop_hi) {
+        ms.pos = ms.loop_lo;
+        monitor_flush_plugins(ms);
+    }
+}
+
+// Writes every state file now. Returns the paths that failed, comma-separated.
+static std::string monitor_save_states(MonitorState & ms) {
+    std::string failed;
+    for (size_t i = 0; i < ms.plugins.size(); i++) {
+        if (ms.state_paths[i].empty()) continue;  // the server gave no destination
+        if (save_state(ms.plugins[i], ms.state_paths[i])) {
+            fprintf(stderr, "[monitor] State saved: %s\n", ms.state_paths[i].c_str());
+        } else {
+            fprintf(stderr, "[monitor] State save FAILED: %s\n", ms.state_paths[i].c_str());
+            failed += (failed.empty() ? "" : ", ") + ms.state_paths[i];
+        }
+    }
+    return failed;
 }
 
 static bool monitor_load_track(MonitorState & ms, const std::string & path) {
@@ -917,11 +994,12 @@ static bool monitor_load_track(MonitorState & ms, const std::string & path) {
         fprintf(stderr, "[monitor] Track rate changed %d -> %d Hz, plugins re-prepared\n", old_sr, sr);
         fprintf(stderr, "[lifecycle] sample-rate change %d -> %d\n", old_sr, sr);
     }
-    ms.rs.reset();  // buffered frames belong to the old track
     ms.pos = 0;
     ms.current_track = path;
     fprintf(stderr, "[monitor] Loaded: %s (%d frames, %d Hz, %.1fs)\n",
             path.c_str(), T, sr, (float)T / sr);
+    monitor_set_loop(ms, 0, 0);  // a new track starts with the whole track as its range
+    monitor_flush_plugins(ms);   // a jump: drop tails, delay and resampler history
     return true;
 }
 
@@ -993,14 +1071,50 @@ static void monitor_check_control(MonitorState & ms) {
         seek_new = sseq > ms.control_seek_seq;
         if (seek_new) ms.control_seek_seq = sseq;
     }
+    // Audition keys. The file is merged, so each write carries the full state:
+    // a missing key means its default. Loop first, so a seek in the same write
+    // is clamped into the new range.
+    //   loopIn, loopOut  seconds; null, missing or equal = whole track
+    //   ab               "raw" or "chain" (default)
+    //   bypass           bools indexed by position in the chain file
+    //   wetGainDb        gain on the chain path, clamped to +-24 dB
+    {
+        yyjson_val * li = yyjson_obj_get(root, "loopIn"), * lo = yyjson_obj_get(root, "loopOut");
+        double in_s = yyjson_is_num(li) ? yyjson_get_num(li) : 0, out_s = yyjson_is_num(lo) ? yyjson_get_num(lo) : 0;
+        if (in_s != ms.loop_in_s || out_s != ms.loop_out_s) monitor_set_loop(ms, in_s, out_s);
+
+        yyjson_val * ab = yyjson_obj_get(root, "ab");
+        ms.dsp.set_ab(!(yyjson_is_str(ab) && !strcmp(yyjson_get_str(ab), "raw")));
+
+        yyjson_val * bp = yyjson_obj_get(root, "bypass");
+        for (size_t k = 0; k < ms.plugins.size(); k++) {
+            yyjson_val * b = yyjson_is_arr(bp) ? yyjson_arr_get(bp, ms.file_index[k]) : nullptr;
+            ms.dsp.set_bypass(k, b && yyjson_is_true(b));
+        }
+
+        yyjson_val * wg = yyjson_obj_get(root, "wetGainDb");
+        ms.dsp.set_gain_db(yyjson_is_num(wg) ? (float)std::clamp(yyjson_get_num(wg), -24.0, 24.0) : 0.0f);
+    }
+
     if (seek_new && seek_val && yyjson_is_num(seek_val)) {
         double seek_sec = yyjson_get_num(seek_val);  // get_real reads a JSON integer as 0
-        int new_pos = (int)(seek_sec * ms.sr);
-        if (new_pos < 0) new_pos = 0;
-        if (new_pos >= ms.T) new_pos = ms.T - 1;
+        int new_pos = std::clamp((int)(seek_sec * ms.sr), ms.loop_lo, ms.loop_hi - 1);
         fprintf(stderr, "[lifecycle] seek %.3fs (frame %d -> %d)\n", seek_sec, ms.pos, new_pos);
         ms.pos = new_pos;
         monitor_flush_plugins(ms);  // drop tails from the old position
+    }
+
+    // Save: { "save": true, "saveSeq": N } writes every state file once per new
+    // saveSeq. Status savedSeq advances only when every write succeeded.
+    yyjson_val * save_seq_val = yyjson_obj_get(root, "saveSeq");
+    if (yyjson_is_true(yyjson_obj_get(root, "save")) && yyjson_is_num(save_seq_val)) {
+        int64_t sseq = (int64_t)yyjson_get_num(save_seq_val);
+        if (sseq > ms.control_save_seq) {
+            ms.control_save_seq = sseq;
+            ms.save_error = monitor_save_states(ms);
+            if (ms.save_error.empty()) ms.saved_seq = sseq;
+            fprintf(stderr, "[lifecycle] save seq=%lld %s\n", (long long)sseq, ms.save_error.empty() ? "ok" : "FAILED");
+        }
     }
 
     yyjson_doc_free(doc);
@@ -1020,26 +1134,11 @@ static void monitor_process_block(MonitorState & ms, float * out_L, float * out_
         return;
     }
 
-    // Ensure buffers are large enough
-    if ((int)ms.buf_a_L.size() < n) {
-        ms.buf_a_L.resize(n); ms.buf_a_R.resize(n);
-        ms.buf_b_L.resize(n); ms.buf_b_R.resize(n);
-    }
+    if ((int)ms.buf_L.size() < n) { ms.buf_L.resize(n); ms.buf_R.resize(n); }
 
-    // Read from WAV (with loop)
-    float * src_L = ms.buf_a_L.data();
-    float * src_R = ms.buf_a_R.data();
-    for (int i = 0; i < n; i++) {
-        int p = ms.pos + i;
-        if (p >= ms.T) {
-            if (ms.loop) { p = p % ms.T; }
-            else         { src_L[i] = 0; src_R[i] = 0; continue; }
-        }
-        src_L[i] = ms.audio[p];
-        src_R[i] = ms.audio[ms.T + p];
-    }
-    ms.pos += n;
-    if (ms.loop && ms.pos >= ms.T) ms.pos = ms.pos % ms.T;
+    // Read the loop range [lo, hi); the wrap carries plugin tails over, as a DAW does
+    const int start = ms.pos;
+    ms.pos = monitor_read_loop(ms.audio, ms.T, ms.pos, ms.loop_lo, ms.loop_hi, ms.buf_L.data(), ms.buf_R.data(), n);
 
     // Process through each plugin in chunks — JUCE allocates internal buffers
     // at prepareToPlay for maxSamplesPerBlock. Never pass more than that.
@@ -1054,10 +1153,9 @@ static void monitor_process_block(MonitorState & ms, float * out_L, float * out_
     mctx.timeSigNumerator   = 4;
     mctx.timeSigDenominator = 4;
 
-    monitor_run_chain(src_L, src_R, ms.buf_b_L.data(), ms.buf_b_R.data(), out_L, out_R,
-                      n, MAX_CHUNK, ms.plugins.size(),
-                      [&](size_t pi, float * in_L, float * in_R, float * o_L, float * o_R,
-                          int chunk, int processed) {
+    ms.dsp.run(ms.buf_L.data(), ms.buf_R.data(), out_L, out_R, n, MAX_CHUNK,
+               [&](size_t pi, float * in_L, float * in_R, float * o_L, float * o_R,
+                   int chunk, int processed) {
         int32 nIn  = ms.plugins[pi].numActiveInputBuses;
         int32 nOut = ms.plugins[pi].numActiveOutputBuses;
 
@@ -1087,7 +1185,7 @@ static void monitor_process_block(MonitorState & ms, float * out_L, float * out_
         pd.outputs = out_buses;
         pd.inputParameterChanges  = &paramChanges;
         pd.outputParameterChanges = nullptr;
-        mctx.projectTimeSamples = ms.pos - n + processed;
+        mctx.projectTimeSamples = start + processed;
         pd.inputEvents = nullptr; pd.outputEvents = nullptr; pd.processContext = &mctx;
 
         ms.plugins[pi].processor->process(pd);
@@ -1158,7 +1256,7 @@ static int cmd_monitor(const char * chain_json_path, const char * input_path,
     yyjson_val * root = yyjson_doc_get_root(doc);
     yyjson_val * plugins_arr = yyjson_obj_get(root, "plugins");
 
-    struct ChainDef { std::string path, state; };
+    struct ChainDef { std::string path, state; size_t file_index; };
     std::vector<ChainDef> defs;
     if (plugins_arr && yyjson_is_arr(plugins_arr)) {
         size_t idx, max; yyjson_val * val;
@@ -1168,7 +1266,7 @@ static int cmd_monitor(const char * chain_json_path, const char * input_path,
             yyjson_val * pv = yyjson_obj_get(val, "path");
             yyjson_val * sv = yyjson_obj_get(val, "state");
             if (!yyjson_is_str(pv)) continue;
-            defs.push_back({ yyjson_get_str(pv), yyjson_is_str(sv) ? yyjson_get_str(sv) : "" });
+            defs.push_back({ yyjson_get_str(pv), yyjson_is_str(sv) ? yyjson_get_str(sv) : "", idx });
         }
     }
     yyjson_doc_free(doc);
@@ -1186,6 +1284,7 @@ static int cmd_monitor(const char * chain_json_path, const char * input_path,
     // Load plugins
     ms.plugins.resize(defs.size());
     ms.state_paths.resize(defs.size());
+    ms.file_index.resize(defs.size());
     // Must be >= WASAPI buffer size (typically 1024-2048 at 48kHz shared mode).
     // JUCE allocates internal scratch buffers at prepareToPlay for exactly this size.
     // Passing a larger block crashes with 0xC0000005. 4096 covers all WASAPI configs.
@@ -1193,6 +1292,7 @@ static int cmd_monitor(const char * chain_json_path, const char * input_path,
 
     for (size_t i = 0; i < defs.size(); i++) {
         ms.state_paths[i] = defs[i].state;
+        ms.file_index[i]  = defs[i].file_index;
         if (!load_plugin(defs[i].path, ms.plugins[i])) {
             fprintf(stderr, "[monitor] Failed to load plugin %zu: %s\n", i, defs[i].path.c_str());
             return 1;
@@ -1203,6 +1303,7 @@ static int cmd_monitor(const char * chain_json_path, const char * input_path,
             return 1;
         }
     }
+    monitor_requery_latency(ms, true);  // after setActive(true): sizes the delays, logs the total
 
     // Register window class for plugin GUIs
     WNDCLASSA wc = {};
@@ -1359,6 +1460,8 @@ static int cmd_monitor(const char * chain_json_path, const char * input_path,
     while (ms.running) {
         DWORD wait = MsgWaitForMultipleObjects(1, &hAudioEvent, FALSE, 100, QS_ALLINPUT);
 
+        monitor_check_latency(ms);  // block boundary: apply any kLatencyChanged
+
         if (wait == WAIT_OBJECT_0) {
             // WASAPI wants data
             UINT32 padding = 0;
@@ -1409,18 +1512,39 @@ static int cmd_monitor(const char * chain_json_path, const char * input_path,
         static DWORD statusTick = 0;
         if (!ms.status_file.empty() && now - statusTick > 200) {
             statusTick = now;
-            double pos_sec = (ms.sr > 0) ? (double)ms.pos / ms.sr : 0;
-            double dur_sec = (ms.sr > 0) ? (double)ms.T / ms.sr : 0;
-            char sbuf[256];
-            snprintf(sbuf, sizeof(sbuf),
-                     "{\"position\":%.2f,\"duration\":%.2f,\"loop\":%s,\"paused\":%s}",
-                     pos_sec, dur_sec, ms.loop ? "true" : "false", ms.paused ? "true" : "false");
+            const double sr = ms.sr > 0 ? (double)ms.sr : 1.0;
+            auto ms3 = [](double s) { return std::round(s * 1000.0) / 1000.0; };
+            yyjson_mut_doc * sd = yyjson_mut_doc_new(nullptr);
+            yyjson_mut_val * so = yyjson_mut_obj(sd);
+            yyjson_mut_doc_set_root(sd, so);
+            yyjson_mut_obj_add_real(sd, so, "position", ms3(ms.pos / sr));
+            yyjson_mut_obj_add_real(sd, so, "duration", ms3(ms.T / sr));
+            yyjson_mut_obj_add_bool(sd, so, "loop", true);
+            yyjson_mut_obj_add_bool(sd, so, "paused", ms.paused);
+            yyjson_mut_obj_add_real(sd, so, "loopIn", ms3(ms.loop_lo / sr));
+            yyjson_mut_obj_add_real(sd, so, "loopOut", ms3(ms.loop_hi / sr));
+            yyjson_mut_obj_add_str(sd, so, "ab", ms.dsp.ab.target == 1.0f ? "chain" : "raw");
+            if (ms.dsp.has_level) {
+                yyjson_mut_obj_add_real(sd, so, "dryDb", std::round(ms.dsp.raw_db * 100.0) / 100.0);
+                yyjson_mut_obj_add_real(sd, so, "wetDb", std::round(ms.dsp.chain_db * 100.0) / 100.0);
+            } else {
+                yyjson_mut_obj_add_null(sd, so, "dryDb");
+                yyjson_mut_obj_add_null(sd, so, "wetDb");
+            }
+            yyjson_mut_obj_add_real(sd, so, "latency", ms.dsp.latency() / sr);
+            yyjson_mut_obj_add_int(sd, so, "savedSeq", ms.saved_seq);
+            if (ms.save_error.empty()) yyjson_mut_obj_add_null(sd, so, "saveError");
+            else yyjson_mut_obj_add_strcpy(sd, so, "saveError", ms.save_error.c_str());
+            char * sj = yyjson_mut_write(sd, 0, nullptr);
+            yyjson_mut_doc_free(sd);
+            std::string sbuf = sj ? sj : "{}";
+            free(sj);
             HANDLE hStatus = CreateFileA(ms.status_file.c_str(), GENERIC_WRITE,
                                          FILE_SHARE_READ, nullptr,
                                          CREATE_ALWAYS, 0, nullptr);
             if (hStatus != INVALID_HANDLE_VALUE) {
                 DWORD written;
-                WriteFile(hStatus, sbuf, (DWORD)strlen(sbuf), &written, nullptr);
+                WriteFile(hStatus, sbuf.data(), (DWORD)sbuf.size(), &written, nullptr);
                 CloseHandle(hStatus);
             }
         }
@@ -1453,13 +1577,7 @@ static int cmd_monitor(const char * chain_json_path, const char * input_path,
     for (auto * f : plugFrames) delete f;
 
     // Save all plugin states
-    for (size_t i = 0; i < ms.plugins.size(); i++) {
-        if (!ms.state_paths[i].empty()) {
-            if (save_state(ms.plugins[i], ms.state_paths[i])) {
-                fprintf(stderr, "[monitor] State saved: %s\n", ms.state_paths[i].c_str());
-            }
-        }
-    }
+    monitor_save_states(ms);
 
     if (ms.audio) free(ms.audio);
     fprintf(stderr, "[monitor] Done.\n");

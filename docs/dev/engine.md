@@ -540,12 +540,43 @@ exactly `n * track_rate / device_rate` frames per `n` device frames whatever the
 sizes are. Seek, track change and stop drop the buffered frames; pause leaves them for the
 resume. A track at a new rate re-prepares every plugin at that rate.
 `engine/tests/test-monitor-resampler.cpp` checks continuity and frame accounting with
-irregular block sizes (compile line in the file). The plugin chain loop itself lives in
-`tools/monitor-chain.h` (`monitor_run_chain`): each block is cut into chunks of at most
-`MAX_CHUNK` frames and every chunk runs the plugins in order, ping-ponging between two
-scratch buffers, so a non-commutative chain keeps its order and the output may alias the
-input. `engine/tests/test-monitor-chain.cpp` checks order, in-place output and multi-chunk
-blocks without any plugin; it is opt-in (`-DBUILD_TESTING=ON`). On the Node side
+irregular block sizes (compile line in the file). The monitor's DSP lives in
+`tools/monitor-chain.h` (`MonitorChainDsp`), free of VST3 and Win32 types: each block is
+cut into chunks of at most `MAX_CHUNK` frames, and every plugin runs on every chunk, in
+order, bypassed or not. Each stage's output is its bypass blend, the plugin's output or
+its input delayed by that plugin's reported latency (`getLatencySamples()`, read after
+`setActive(true)`), with a 10 ms linear ramp between them, and the blend feeds the next
+stage. "Raw" for A/B is the chain input delayed by the latency sum, so bypass and A/B
+never move the music in time. The start-up log prints the chain latency
+(`[monitor] Chain latency: N frames (x ms) = a + b`). A plugin's
+`restartComponent(kLatencyChanged)` sets a flag that the main loop answers at the next
+block boundary: every plugin is deactivated and reactivated, latencies are read again and
+the delays rebuilt. The same flush, plus clearing the delay, level and resampler history,
+runs on every jump (seek, entry into a new loop range, track switch), never at the loop
+wrap, where tails carry over as in a DAW.
+
+The control file takes these audition keys besides `action`, `track` and `seek`. The file
+is merged, so each write carries the whole state and a missing key means its default:
+
+| Key | Meaning |
+|---|---|
+| `loopIn`, `loopOut` | Loop range in seconds. Missing, `null` or equal means the whole track. Ordered, clamped to the track and widened to at least 0.1 s. A position outside a new range jumps to In with a flush. A track switch resets the range, but keys still in the file are applied again, so the server sets them to `null` on a switch |
+| `ab` | `"raw"` or `"chain"` (default) |
+| `bypass` | Bools indexed by position in the monitor's chain file. Session only |
+| `wetGainDb` | Fixed gain on the chain path, clamped to ±24 dB; level match, no AGC |
+| `save`, `saveSeq` | `true` plus a new `saveSeq` writes every plugin's state file once, without stopping |
+
+A seek is clamped into the effective loop range. The status file adds `loopIn` and
+`loopOut` (the effective range, seconds), `ab`, `dryDb` and `wetDb` (mean-square level of
+raw and of the chain before `wetGainDb`, over one loop pass capped at 10 s; `null` until a
+window completes), `latency` (seconds), `savedSeq` (advances only when every state file
+was written) and `saveError` (the paths that failed, or `null`). A plugin whose chain
+entry has an empty `state` is not saved. Exit still saves every state file.
+`engine/tests/test-monitor-chain.cpp` checks, with fake plugins: all-bypassed and A/B raw
+equal the input delayed by the latency sum bit for bit; all 16 bypass masks over four
+stages keep stage order; bypass, A/B and gain changes ramp with no step and land exactly;
+the loop range arithmetic and the wrapping reader; plus order, in-place output and
+odd block sizes. It is opt-in (`-DBUILD_TESTING=ON`). On the Node side
 (`server/src/routes/vst.ts`), monitor start, restart and stop run one at a time, so
 overlapping requests cannot spawn two hosts on the same control and status files. Host
 lifecycle lines go to `logs/<session>/vst_host.log`.
