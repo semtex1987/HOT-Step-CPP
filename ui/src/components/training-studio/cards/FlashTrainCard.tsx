@@ -102,30 +102,35 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   });
   if (!status) return null;
 
+  const run = status.runs.find(r => r.run === status.activeRun);
+  const live = training && job?.kind === 'flash-train' && job.datasetId === datasetId;
+  const liveRun = live ? run : undefined;
+  const active = batch ? undefined : liveRun;
   const saved = batch ? undefined : status.runs.find(run => run.run === resumeRun);
   const resuming = !!saved;
   const jointResume = saved?.dit?.mode === 'together';
-  const defaults = flashDefaults(status, resuming ? saved.recipe.window : edits.window,
-    resuming ? saved.recipe.scoreEvery ?? FLASH_LEGACY_ABC_SETTINGS.scoreEvery : edits.scoreEvery);
+  const stored = active ?? saved;
+  const defaults = flashDefaults(status, stored ? stored.recipe.window : edits.window,
+    stored ? stored.recipe.scoreEvery ?? FLASH_LEGACY_ABC_SETTINGS.scoreEvery : edits.scoreEvery);
   // Joint runs pin the step budget as soon as both trainers start.
-  const recipe: FlashRecipe = resuming
+  const recipe: FlashRecipe = active?.recipe ?? (resuming
     ? { ...saved.recipe, abcDropout: saved.recipe.abcDropout ?? FLASH_LEGACY_ABC_SETTINGS.abcDropout,
       scoreEvery: saved.recipe.scoreEvery ?? FLASH_LEGACY_ABC_SETTINGS.scoreEvery, steps: jointResume ? saved.recipe.steps : edits.steps ?? saved.recipe.steps, saveEvery: edits.saveEvery ?? saved.recipe.saveEvery }
-    : flashRecipeOf(status, edits);
-  const preview: FlashPreviewOptions = { ...status.previewDefaults, ...previewEdits, ...(resuming ? {
+    : flashRecipeOf(status, edits));
+  const preview: FlashPreviewOptions = active?.preview ?? { ...status.previewDefaults, ...previewEdits, ...(resuming ? {
     adapterScale: saved.preview.adapterScale, seed: saved.preview.seed,
     songId: saved.preview.songId, lyricsSource: saved.preview.lyricsSource, baseline: saved.preview.baseline,
   } : {}) };
   const tokens = status.prepared?.tokens ?? 0;
   const locked = busy;
   const recipeLocked = busy || resuming;
-  const alongsideSelected = resuming ? !!saved.dit : trainDit;
+  const alongsideSelected = stored ? !!stored.dit : trainDit;
   const remote = batch && !!runOn;
   const vramMb = remote ? null : gpuUuid
     ? gpus.find(gpu => gpu.uuid.toLowerCase() === gpuUuid.toLowerCase())?.memoryMB ?? null
     : status.parallel.vramMb;
   const jointFits = flashJointTrainingFits(vramMb);
-  const ditMode = resuming ? saved.dit?.mode ?? 'independent' : ditModePick ?? (jointFits ? 'together' : 'independent');
+  const ditMode = stored ? stored.dit?.mode ?? 'independent' : ditModePick ?? (jointFits ? 'together' : 'independent');
   const independent = alongsideSelected && ditMode === 'independent';
   const joint = alongsideSelected && ditMode === 'together';
   const jointUnavailable = joint && !remote && !jointFits;
@@ -137,7 +142,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const ready = batch || (!!status.prepared && status.prepared.songs > 0 && !status.prepared.stale);
   const resumable = !resuming || (saved.resumable && saved.state !== 'running');
   const lmModels = status.lmModels ?? [];
-  const lm = resuming ? saved.lm ?? '' : lmPick || lmModels[0]?.filename || '';
+  const lm = stored ? stored.lm ?? '' : lmPick || lmModels[0]?.filename || '';
   const lmInstalled = lmModels.some(model => model.filename === lm);
   const lmMissing = !!lm && !lmInstalled;
   const canUseLm = lmInstalled || (!lm && (resuming || remote));
@@ -193,12 +198,10 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
     </PreviewField>;
   };
 
-  const run = status.runs.find(r => r.run === status.activeRun);
-  const live = busy && job?.kind === 'flash-train' && job.datasetId === datasetId;
   const msPerStep = trainStepSeries.slice(-20).map(p => p.stepMs).filter((ms): ms is number => typeof ms === 'number' && ms > 0);
   const last = trainStepSeries.at(-1);
-  const eta = live && !alongsideSelected && last && msPerStep.length
-    ? trainingRunEta({ step: last.step, totalSteps: recipe.steps, msPerStep: msPerStep.reduce((a, b) => a + b, 0) / msPerStep.length, everySteps: 0, previews: [] }) : null;
+  const eta = liveRun && !liveRun.dit && last && msPerStep.length
+    ? trainingRunEta({ step: last.step, totalSteps: liveRun.steps, msPerStep: msPerStep.reduce((a, b) => a + b, 0) / msPerStep.length, everySteps: 0, previews: [] }) : null;
   const shownRun = status.activeRun ?? (resumeRun || null);
   const ditRuns = status.runs.filter(r => !!r.dit);
   const ditRunName = ditRuns.some(r => r.run === ditRun) ? ditRun : (ditRuns.find(r => r.run === shownRun)?.run ?? ditRuns[0]?.run ?? '');
@@ -317,8 +320,8 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
             {t('trainingStudio.flash.jointNeedsVram', 'Training together needs a GPU with at least {{gb}} GB of VRAM.', { gb: FLASH_JOINT_TRAIN_MIN_VRAM_MB / 1024 })}
           </p>}
         </PreviewField>}
-        {(resuming ? !!saved.dit : trainDit) && <p className="text-xs text-zinc-500">{t('trainingStudio.flash.ditTimeEstimate', 'DiT adds about {{minutes}} minutes at 4 seconds per step, plus model loading and previews.', { minutes: Math.ceil(recipe.steps * 4 / 60) })}</p>}
-        {trainDit && !resuming && !batch && !status.prepared?.latentEncoderId && <p className="text-xs text-amber-600">{t('trainingStudio.flash.ditNeedsLatents', 'Prepare DiT latents for every song first.')}</p>}
+        {alongsideSelected && <p className="text-xs text-zinc-500">{t('trainingStudio.flash.ditTimeEstimate', 'DiT adds about {{minutes}} minutes at 4 seconds per step, plus model loading and previews.', { minutes: Math.ceil(recipe.steps * 4 / 60) })}</p>}
+        {trainDit && !stored && !batch && !status.prepared?.latentEncoderId && <p className="text-xs text-amber-600">{t('trainingStudio.flash.ditNeedsLatents', 'Prepare DiT latents for every song first.')}</p>}
       </div>
 
       <TrainingPreviewSettings title={t('trainingStudio.yue2.method.previewTitle', 'Checkpoint previews (optional)')}
@@ -373,7 +376,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
           info={t('trainingStudio.flash.previewParallelInfo', 'Off pauses training for each preview even on a big card. Both modes give the same rungs; pausing is slower but uses less memory.')} />
       </TrainingPreviewSettings>
 
-      <p className="text-[11px] text-zinc-500 mt-3">{resuming
+      <p className="text-[11px] text-zinc-500 mt-3">{!active && resuming
         ? t('trainingStudio.flash.resumeSummary', 'Resume {{run}} from step {{step}} with its saved recipe.', { run: saved.run, step: saved.step })
         : t('trainingStudio.flash.recipeSummary', 'Flash LM LoRA · rank {{rank}} · alpha {{alpha}} · {{steps}} steps · {{targets}} targets', { ...recipe })}</p>
       <p className="text-[11px] text-zinc-500 mt-1">{t('trainingStudio.flash.adapterFolder', 'Adapters are saved in your global adapters folder under flash-lm-adapters/, one folder per run, and appear in the Flash LM adapter picker.')}</p>
@@ -399,15 +402,15 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
         </span>}
         {training && <button type="button" className="text-xs text-red-600 dark:text-red-400 hover:underline" onClick={view.onCancel}
           title={t('trainingStudio.flash.stopInfo', 'Finishes the step in flight, saves a resume state and stops. The run can be resumed.')}>{t('trainingStudio.flash.stop', 'Stop and save')}</button>}
-        {live && job && <span className="text-[11px] text-zinc-600 dark:text-zinc-400">{job.phase ?? job.status}{last ? ` · ${last.step}/${recipe.steps}` : ''}</span>}
+        {live && job && <span className="text-[11px] text-zinc-600 dark:text-zinc-400">{job.phase ?? job.status}{liveRun ? ` · ${last?.step ?? liveRun.step}/${liveRun.steps}` : ''}</span>}
         {!live && run && <span className="text-[11px] text-zinc-600 dark:text-zinc-400">{run.state} · {run.step}/{run.steps}</span>}
       </div>
       {view.error && <p role="alert" className="mt-2 text-xs text-red-500">{view.error}</p>}
-      {live && (flashCharts.lm.length > 0 || flashCharts.dit.length > 0) && <div className="mt-3" aria-live="polite">
+      {liveRun && (flashCharts.lm.length > 0 || flashCharts.dit.length > 0) && <div className="mt-3" aria-live="polite">
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
           <div><h4 className="text-xs font-semibold">LM</h4><Yue2SplitChart mode="flash" points={flashCharts.lm} milestones={trainMilestones}
-            evals={trainEvalSeries.map(e => ({ ep: e.step, loss: e.loss }))} totalSteps={recipe.steps} vramMb={flashCharts.vram} /></div>
-          {(resuming ? !!saved.dit : trainDit) && <div><h4 className="text-xs font-semibold">DiT</h4><Yue2SplitChart mode="flash" points={flashCharts.dit} totalSteps={recipe.steps} vramMb={flashCharts.vram} /></div>}
+            evals={trainEvalSeries.map(e => ({ ep: e.step, loss: e.loss }))} totalSteps={liveRun.steps} vramMb={flashCharts.vram} /></div>
+          {liveRun.dit && <div><h4 className="text-xs font-semibold">DiT</h4><Yue2SplitChart mode="flash" points={flashCharts.dit} totalSteps={liveRun.steps} vramMb={flashCharts.vram} /></div>}
         </div>
         <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] tabular-nums text-zinc-500">{eta && <TrainingEtaLine eta={eta} />}</div>
       </div>}
