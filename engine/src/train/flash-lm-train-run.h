@@ -475,7 +475,8 @@ static int flash_train_adapter_kind(const std::string & t) {
 // one); a fresh run claims it with one mkdir, so of two runs started on the same --out only
 // one creates it and the other stops before writing anything. Trailing separators go first:
 // the parent of "run/" is "run" itself, which would be created here and then fail the claim.
-static bool flash_train_claim(std::string * out, bool resume, const char * who) {
+// lock false leaves run.lock to the caller (flash-lm-train --dit claims two folders first).
+static bool flash_train_claim(std::string * out, bool resume, const char * who, bool lock = true) {
     std::error_code ec;
     if (resume) {
         std::filesystem::create_directories(*out, ec);
@@ -498,7 +499,7 @@ static bool flash_train_claim(std::string * out, bool resume, const char * who) 
         }
     }
     // Fresh or resumed, this process owns the folder until it exits.
-    if (!flash_train_lock(*out)) {
+    if (lock && !flash_train_lock(*out)) {
         fprintf(stderr, "%s: another run holds %s\n", who, out->c_str());
         return false;
     }
@@ -590,11 +591,10 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         fprintf(stderr, "flash-lm-train: --adapter-type dora needs --alpha above 0\n");
         return 2;
     }
-    if (!flash_train_claim(&g.out, !g.resume.empty(), "flash-lm-train")) {
-        return 1;
-    }
     // --dit: the DiT adapter trained beside this one. Its recipe is flash-dit-train's defaults
-    // (the app's FLASH_DIT_RECIPE); the rest follows this run.
+    // (the app's FLASH_DIT_RECIPE); the rest follows this run, the LoKr dim as resolved here.
+    // Its folder is claimed first and locked last, so a claim that fails leaves neither folder
+    // behind: a fresh DiT folder is still empty and unlocked when the LM's claim fails.
     FlashDitSession dit;
     if (!g.dit.empty()) {
         FlashDitArgs & d = dit.g;
@@ -610,11 +610,22 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         d.steps          = g.steps;
         d.stats_every    = g.stats_every;
         d.adapter_type   = g.adapter_type;
-        d.lokr_dim       = g.lokr_dim;
+        d.lokr_dim       = dim;
         d.lokr_factor    = g.lokr_factor;
-        if (!flash_train_claim(&d.out, !d.resume.empty(), "flash-dit-train")) {
+        if (!flash_train_claim(&d.out, !d.resume.empty(), "flash-dit-train", false)) {
             return 1;
         }
+    }
+    if (!flash_train_claim(&g.out, !g.resume.empty(), "flash-lm-train")) {
+        if (dit.joint && dit.g.resume.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(dit.g.out, ec);
+        }
+        return 1;
+    }
+    if (dit.joint && !flash_train_lock(dit.g.out)) {
+        fprintf(stderr, "flash-dit-train: another run holds %s\n", dit.g.out.c_str());
+        return 1;
     }
 
     // ── data ──

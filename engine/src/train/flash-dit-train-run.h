@@ -1,4 +1,3 @@
-#pragma once
 // ace-train flash-dit-train: an adapter (LoRA, DoRA or LoKr: --adapter-type, as flash-lm-train)
 // on the ACE Music v1 Flash DiT over songs that carry exact
 // music tokens and DiT latents: flash-corpus renders, or a real album prepared by
@@ -41,15 +40,20 @@
 // Joint mode: flash-lm-train --dit runs the same session (FlashDitSession below) beside its own
 // LM adapter, one DiT step after each LM step, with this trainer's defaults for the recipe. Its
 // folder, files, state and dit events are this trainer's; the run control is the LM's
-// (flash-lm-train-run.h). flash-lm-train-run.h includes this file before its command, so
-// include that one, not this.
+// (flash-lm-train-run.h). flash-lm-train-run.h includes this file between its helpers and its
+// command, so either file may be included first: this one starts with that one, and its body
+// sits under a plain guard (not #pragma once), so the copy that file pulls in is the one used.
 // ponytail: every song's text encoding stays in memory (fine for an album, a few MB a song);
 // stream them if a run ever covers thousands of songs.
+
+#include "flash-lm-train-run.h"
+
+#ifndef FLASH_DIT_TRAIN_RUN_H
+#define FLASH_DIT_TRAIN_RUN_H
 
 #include "../flash/dit-generate.h"
 #include "../flash/flash-dit-train-graph.h"
 #include "../timer.h"
-#include "flash-lm-train-run.h"
 
 #include <yyjson.h>
 
@@ -665,3 +669,5 @@ static int cmd_flash_dit_train(int argc, char ** argv) {
     fflush(stdout);
     return finish(0);
 }
+
+#endif  // FLASH_DIT_TRAIN_RUN_H
