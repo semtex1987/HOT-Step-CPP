@@ -61,7 +61,8 @@ adapter and optimiser, and the DiT uses rank 16 for LoRA and DoRA. The separate
 LM and DiT charts show loss and other metrics. The trainer samples gradient and
 adapter norms every ten steps. You can enable them in each chart's legend.
 Reopen Train during a run to see its saved recipe and mode. The live charts
-use that run's step budget.
+use that run's step budget. In independent mode, the status line shows the
+active trainer (LM or DiT) and its step count. It shows Preview while rendering.
 
 A stopped run resumes in its original mode. Older DiT runs resume independently.
 A joint run resumes from matching LM and DiT states at the same step. DiT adapters

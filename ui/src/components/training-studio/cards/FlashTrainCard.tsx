@@ -73,20 +73,25 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const workers = workersQuery.data ?? [];
   const [runOn, setRunOn] = useState('');
   const [dispatching, setDispatching] = useState(false);
-  const [flashCharts, setFlashCharts] = useState<{ lm: (Yue2Point & { adapterNorm?: number })[]; dit: (Yue2Point & { adapterNorm?: number })[]; vram?: number }>({ lm: [], dit: [] });
+  const [flashCharts, setFlashCharts] = useState<{ lm: (Yue2Point & { adapterNorm?: number })[]; dit: (Yue2Point & { adapterNorm?: number })[]; vram?: number; trainer?: 'lm' | 'dit' }>({ lm: [], dit: [] });
   useEffect(() => {
     setFlashCharts({ lm: [], dit: [] });
     if (!job || job.kind !== 'flash-train' || job.datasetId !== datasetId || !['queued', 'running'].includes(job.status)) return;
     return subscribeEventSource(jobStreamUrl(job.id, { worker }), { message: data => {
       try {
         const ev = JSON.parse(data) as TrainingStreamEvent & FlashStepStats;
+        // Both independent trainers report "training"; the metric identifies the model.
+        if (ev.type === 'progress' && ev.phase !== 'training') {
+          setFlashCharts(old => old.trainer ? { ...old, trainer: undefined } : old);
+          return;
+        }
         if (ev.type !== 'metric') return;
         if (ev.metric === 'vram') { setFlashCharts(old => ({ ...old, vram: ev.usedMb })); return; }
         if (ev.metric !== 'step' || typeof ev.step !== 'number' || !['flash-lm', 'flash-score', 'flash-dit'].includes(ev.mode ?? '')) return;
         const key = ev.mode === 'flash-dit' ? 'dit' : 'lm';
         const point: Yue2Point & { adapterNorm?: number } = { step: ev.step, ep: ev.step, loss: ev.mode === 'flash-dit' ? ev.narMse : ev.loss,
           arCe: ev.arCe, ma5: ev.ma5, lr: ev.lr, stepMs: ev.stepMs, gradNorm: ev.grad_norm, adapterNorm: ev.adapter_norm };
-        setFlashCharts(old => ({ ...old, [key]: [...old[key].filter(p => p.step !== point.step), point].sort((a, b) => a.step - b.step).slice(-2000) }));
+        setFlashCharts(old => ({ ...old, trainer: key, [key]: [...old[key].filter(p => p.step !== point.step), point].sort((a, b) => a.step - b.step).slice(-2000) }));
       } catch { /* Ignore malformed stream frames. */ }
     } });
   }, [job?.id, job?.kind, job?.datasetId, job?.status, datasetId, worker]);
@@ -133,6 +138,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const ditMode = stored ? stored.dit?.mode ?? 'independent' : ditModePick ?? (jointFits ? 'together' : 'independent');
   const independent = alongsideSelected && ditMode === 'independent';
   const joint = alongsideSelected && ditMode === 'together';
+  const independentLive = !!liveRun?.dit && liveRun.dit.mode !== 'together';
   const jointUnavailable = joint && !remote && !jointFits;
   const parallelMinMb = joint ? FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB : status.parallel.minVramMb;
   const parallelNeedGb = joint ? parallelMinMb / 1024 : flashParallelNeedGb;
@@ -204,6 +210,16 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
     ? trainingRunEta({ step: last.step, totalSteps: liveRun.steps, msPerStep: msPerStep.reduce((a, b) => a + b, 0) / msPerStep.length, everySteps: 0, previews: [] }) : null;
   const shownRun = status.activeRun ?? (resumeRun || null);
   const ditRuns = status.runs.filter(r => !!r.dit);
+  const phase = job?.phase ?? job?.status;
+  let phaseLabel = phase;
+  let progress = liveRun ? `${last?.step ?? liveRun.step}/${liveRun.steps}` : '';
+  if (independentLive && job) {
+    progress = job.total > 0 && phase !== 'preview' ? `${job.done}/${job.total}` : '';
+    if (phase === 'preview') phaseLabel = t('lyric.preview', 'Preview');
+    if (phase === 'training' && flashCharts.trainer) {
+      phaseLabel = flashCharts.trainer === 'dit' ? t('trainingStudio.assets.dit', 'DiT') : t('trainingStudio.assets.lm', 'LM');
+    }
+  }
   const ditRunName = ditRuns.some(r => r.run === ditRun) ? ditRun : (ditRuns.find(r => r.run === shownRun)?.run ?? ditRuns[0]?.run ?? '');
   const shownDit = ditRuns.find(r => r.run === ditRunName)?.dit;
 
@@ -402,8 +418,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
         </span>}
         {training && <button type="button" className="text-xs text-red-600 dark:text-red-400 hover:underline" onClick={view.onCancel}
           title={t('trainingStudio.flash.stopInfo', 'Finishes the step in flight, saves a resume state and stops. The run can be resumed.')}>{t('trainingStudio.flash.stop', 'Stop and save')}</button>}
-        {live && job && <span className="text-[11px] text-zinc-600 dark:text-zinc-400">{job.phase ?? job.status}{liveRun ? ` · ${last?.step ?? liveRun.step}/${liveRun.steps}` : ''}</span>}
-        {!live && run && <span className="text-[11px] text-zinc-600 dark:text-zinc-400">{run.state} · {run.step}/{run.steps}</span>}
+        {live && job && <span className="text-[11px] text-zinc-600 dark:text-zinc-400">{phaseLabel}{progress ? ` · ${progress}` : ''}</span>}
       </div>
       {view.error && <p role="alert" className="mt-2 text-xs text-red-500">{view.error}</p>}
       {liveRun && (flashCharts.lm.length > 0 || flashCharts.dit.length > 0) && <div className="mt-3" aria-live="polite">
