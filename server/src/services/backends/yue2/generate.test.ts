@@ -7,6 +7,35 @@ import { yue2Seed, yue2SeedPlus } from './client.js';
 import type { GenerationJob } from '../../generation/jobTypes.js';
 import type { Yue2PersistedSelection } from './index.js';
 
+test('adapter notes explain missing style template and full caption dropout', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yue2-prompt-'));
+  const write = (name: string, metadata: Record<string, unknown>) => {
+    const header = Buffer.from(JSON.stringify({ __metadata__: metadata }));
+    const len = Buffer.alloc(8);
+    len.writeBigUInt64LE(BigInt(header.length));
+    const file = path.join(dir, `${name}.safetensors`);
+    fs.writeFileSync(file, Buffer.concat([len, header]));
+    return file;
+  };
+  const selection = (file: string): Yue2PersistedSelection => ({
+    ...pick, adapters: { ar: { path: '', scales }, nar: { path: file, scales } },
+  });
+  try {
+    const legacy = mapYue2Params({ caption: 'soft synths' }, selection(write('legacy', { trigger: 'tt' })));
+    assert.ok(legacy.notes.some(n => /records no style_template/.test(n)));
+    assert.equal(legacy.req.style, 'tt, soft synths');
+    const dropout = mapYue2Params({ caption: 'soft synths' }, selection(write('dropout', { trigger: 'tt', style_template: 'upstream', caption_dropout: 1 })));
+    assert.ok(dropout.notes.some(n => /caption dropout 1\.0/.test(n)));
+    const empty = mapYue2Params({ caption: '' }, selection(write('empty', { trigger: 'tt', style_template: 'upstream', caption_dropout: 1 })));
+    assert.ok(!empty.notes.some(n => /full Style Description is off-distribution/.test(n)));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 // #S3: a cover job's source identity and approved ABC are captured into the
 // envelope at submit (index.ts's resolveRequest) and read ONLY from there —

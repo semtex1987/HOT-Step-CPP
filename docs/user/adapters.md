@@ -440,6 +440,12 @@ The trigger is written into the style prompt for you. With both slots filled onl
 adapter's trigger goes in; if the AR adapter was trained under a different trigger, add
 that one to the caption yourself.
 
+The generation log notes when an older adapter has no recorded style template. In that
+case the app uses the legacy trigger-and-caption format; re-export the adapter with the
+current trainer to record its template. It also warns when an adapter trained with
+caption dropout 1.0 receives a full Style Description, which it did not see during
+training. Clear the description to render from the trigger alone.
+
 ### Importing ComfyUI adapters
 
 YuE2 adapters made in ComfyUI or ai-toolkit can come as a `.safetensors` file that holds
