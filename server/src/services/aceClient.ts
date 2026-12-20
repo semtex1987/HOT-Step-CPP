@@ -149,6 +149,8 @@ export interface AceRequest {
   timbre_reference_strength?: number;  // 1 by default; 0 = no reference, above 1 pulls past it
   repainting_start?: number;
   repainting_end?: number;
+  repaint_injection_ratio?: number;   // 0-1; unset = no per-step source injection
+  repaint_crossfade_frames?: number;  // latent frames; unset = hard splice at the region edge
   seed_strength?: number;
   evict_lm?: boolean;
   vae_chunk?: number;

@@ -68,6 +68,8 @@ straight to `/synth` or `ace-synth`.
     "cover_noise_method":   "",
     "repainting_start":     0,
     "repainting_end":       -1,
+    "repaint_injection_ratio": -1,
+    "repaint_crossfade_frames": -1,
     "task_type":            "text2music",
     "track":                "",
     "latent_shift":         0.0,
@@ -304,6 +306,15 @@ reduced range. With `custom_timesteps` set, `"rescale"` truncates.
 **`repainting_start`**, **`repainting_end`** (float seconds, defaults 0 and -1).
 Region for `repaint` and `lego`. A negative start outpaints before the source; an
 end past the source outpaints after it; `-1` means the end of the source.
+
+**`repaint_injection_ratio`** (float 0-1, default -1 = unset), **`repaint_crossfade_frames`**
+(int latent frames, default -1 = unset). Seam controls for `repaint` and `lego`. The
+ratio is the fraction of DiT steps that overwrite the frames outside the region with
+the noised source, so the region is generated against the real neighbours. The
+crossfade blends that many 25 Hz frames each side of the region from the generated
+output to the source, and the latent and audio splices then start outside that band.
+Either key turns the controls on. Unset keeps the hard splice at the region edge. The
+TRT sampler ignores both.
 
 ### Output
 

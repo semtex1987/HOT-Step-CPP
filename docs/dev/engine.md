@@ -1424,6 +1424,17 @@ build context, run DiT, decode). Task routing (text2music, cover, repaint, lego,
 extract, complete) is described in the
 [generation modes reference](../../engine/docs/ARCHITECTURE.md#generation-modes).
 
+Repaint and lego splice the source back outside the region, both in latent space
+before decode and in the waveform after it. The upstream sync dropped the seam
+controls the pre-sync engine derived from `repaint_strength`; they are back as the
+opt-in request keys `repaint_injection_ratio` and `repaint_crossfade_frames`.
+`ops_build_context` then fills `SynthState::repaint_src` (source latents padded with
+silence) for `sampler_repaint_inject` and `sampler_repaint_blend`
+(`sampler-repaint.h`), and both splices start outside the crossfade band. Without
+the keys `repaint_src` stays empty and the hard splice at the region edge is
+unchanged. Song Builder (`songBuilder/sectionOps.ts`) and the Repaint Layer workflow
+(`workflows/repaintLayerWorkflow.ts`) send them; the TRT sampler ignores them.
+
 On Metal, the matrix-matrix kernel (used when a matmul has more than 8 columns, so
 on every prefill) stages its f32 input as half. The 1.7B LM's SwiGLU output goes past
 half's 65504, which would make `down_proj` return inf and fill the KV cache with NaN.
