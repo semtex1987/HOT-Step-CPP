@@ -611,54 +611,54 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         d.lokr_dim       = dim;
         d.lokr_factor    = g.lokr_factor;
     }
-    // Both folders are claimed before either is locked, the outer one first when one holds the
-    // other: a claim makes its folder's parents, so the inner one first would make the outer
-    // one and then fail to claim it. A failed claim removes what the claims before it made (each
-    // folder, then the parents it created, while empty), so a corrected retry can reuse the names.
+    // Both folders are claimed before either is locked, the shallower one first: a claim makes
+    // its folder's parents, so with one folder inside the other the inner one first would make
+    // the outer one and then fail to claim it. Depth, not a path comparison, so letter case
+    // (NTFS) cannot reorder them. Each claim notes the outermost folder missing before it ran;
+    // when one fails, every claim so far, the failed one too, removes the folders from its own
+    // up to that one, newest first and each only while empty, so a retry can reuse every name.
     {
         namespace fs = std::filesystem;
         struct Claim {
             std::string * out;
             bool          resume;
             const char *  who;
-            fs::path      top;  // the outermost folder this claim created, empty if none
+            fs::path      from, top;  // the folder, absolute; the outermost folder missing before the claim
         };
         std::vector<Claim> claims = {
-            { &g.out, !g.resume.empty(), "flash-lm-train", {} }
+            { &g.out, !g.resume.empty(), "flash-lm-train", {}, {} }
         };
         if (dit.joint) {
-            claims.push_back({ &dit.g.out, !dit.g.resume.empty(), "flash-dit-train", {} });
-            auto folder = [](const std::string & p) {  // absolute, without a trailing separator
+            claims.push_back({ &dit.g.out, !dit.g.resume.empty(), "flash-dit-train", {}, {} });
+            auto depth = [](const std::string & p) {  // a trailing separator adds an empty element
                 const fs::path a = fs::absolute(p).lexically_normal();
-                return a.has_filename() ? a : a.parent_path();
+                return std::distance(a.begin(), a.end()) - (a.has_filename() ? 0 : 1);
             };
-            const fs::path rel = folder(g.out).lexically_relative(folder(dit.g.out));
-            if (!rel.empty() && *rel.begin() != "..") {  // --out is --dit-out or inside it
+            if (depth(dit.g.out) < depth(g.out)) {
                 std::swap(claims[0], claims[1]);
             }
         }
         for (size_t i = 0; i < claims.size(); i++) {
             Claim &         c = claims[i];
             std::error_code ec;
-            fs::path        top;
-            for (fs::path p = fs::absolute(*c.out, ec); !c.resume && !p.empty() && !fs::exists(p, ec); p = p.parent_path()) {
-                top = p;
+            c.from = fs::absolute(*c.out, ec);
+            for (fs::path p = c.from; !p.empty() && !fs::exists(p, ec); p = p.parent_path()) {
+                c.top = p;
                 if (p == p.parent_path()) {
                     break;
                 }
             }
             if (!flash_train_claim(c.out, c.resume, c.who, false)) {
-                for (size_t j = i; j-- > 0;) {  // newest first: an inner folder before the one holding it
-                    for (fs::path p = fs::absolute(*claims[j].out, ec); !claims[j].top.empty() && fs::remove(p, ec);
-                         p = p.parent_path()) {
-                        if (p == claims[j].top) {
+                for (size_t j = i + 1; j-- > 0;) {
+                    for (fs::path p = claims[j].from; !claims[j].top.empty(); p = p.parent_path()) {
+                        fs::remove(p, ec);  // only an empty folder goes; a missing one is no error here
+                        if (p == claims[j].top || p == p.parent_path()) {
                             break;
                         }
                     }
                 }
                 return 1;
             }
-            c.top = top;
         }
         for (const Claim & c : claims) {
             if (!flash_train_lock(*c.out)) {
