@@ -303,6 +303,10 @@ The loader's fingerprint mismatch means it needs that run's exact residual;
 re-downloading a different residual cannot repair the pairing. Keep a copy
 with your adapters. Older adapters cannot detect this mismatch.
 
+LM adapters need the q8_0 language model. On the f16 LM an adapter renders garbled
+audio, so a render with an adapter on f16 stops before it starts and asks you to set
+the LM quant to q8_0 in the model picker.
+
 1. Put adapters in `adapters/mm3-lm-adapters/`, up to two folder levels deep. The Training
    Studio already writes there. The list is read when the panel opens, so reopen it after
    adding files.
