@@ -85,7 +85,8 @@ export interface FlashRecipe {
   /** Core loop visits, as the songs were rendered: 1 to 3. */
   depth: 1 | 2 | 3;
   seed: number;
-  /** Songs held out of training (the last n by id). 0 trains on all of them. */
+  /** Songs held out of training (the last n by id), read for a held-out loss at every save. 0 trains on all
+   *  of them. New runs hold out 1 on an album of FLASH_HOLDOUT_MIN_SONGS or more (flashHoldoutFor). */
   holdout: number;
   /** `soft` passes `--soft` and needs the head's top-8 files from flash-prepare. */
   targets: FlashTargets;
@@ -100,8 +101,15 @@ export interface FlashRecipe {
 export const FLASH_RECIPE_DEFAULTS: Required<FlashRecipe> = {
   steps: 1000, saveEvery: 250, rank: 32, alpha: 32, learningRate: 8e-5, weightDecay: 0,
   adapterType: 'lora', lokrDim: 32, lokrFactor: 8,
-  warmup: 25, window: 512, depth: 2, seed: 1, holdout: 0, targets: 'hard', abcDropout: 0.5, scoreEvery: 5,
+  warmup: 25, window: 512, depth: 2, seed: 1, holdout: 1, targets: 'hard', abcDropout: 0.5, scoreEvery: 5,
 };
+
+/** Smaller albums train on every song by default: one held out would cost too large a share of them. */
+export const FLASH_HOLDOUT_MIN_SONGS = 5;
+
+/** The default hold-out for an album of `songs` songs; the contract default when the count is unknown. */
+export const flashHoldoutFor = (songs?: number): number =>
+  songs !== undefined && songs < FLASH_HOLDOUT_MIN_SONGS ? 0 : FLASH_RECIPE_DEFAULTS.holdout;
 
 /** Score settings for saved recipes that predate ABC training. */
 export const FLASH_LEGACY_ABC_SETTINGS = { abcDropout: 1, scoreEvery: 0 } as const;
@@ -146,8 +154,11 @@ export interface FlashPreviewOptions {
   adapterScale: number;
   /** Fixed seed of the first take at every rung, so rungs compare like with like. */
   seed: number;
-  /** Dataset sample whose caption and lyrics the previews use; absent = the first sung track. */
+  /** Dataset sample whose caption and lyrics the previews use. Absent: the first sung track's caption with
+   *  the newest Lyric Studio lyrics for the dataset's artist, so rungs sing words they never trained on. */
   songId?: string;
+  /** 'dataset' keeps the first sung track's own lyrics when no track is picked. */
+  lyricsSource?: 'dataset';
 }
 
 export const FLASH_PREVIEW_DEFAULTS: FlashPreviewOptions = {

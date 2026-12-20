@@ -122,7 +122,7 @@ async function renderLocked(datasetId: string, runName: string, step: number): P
   const { preview, recipe } = run.manifest;
   let prompt = run.manifest.previewPrompt;
   if (!prompt) {
-    try { prompt = resolveFlashPreviewPrompt(await buildSamples(ds), preview.songId); }
+    try { prompt = resolveFlashPreviewPrompt(ds, await buildSamples(ds), preview); }
     catch (err: any) { throw fail(400, err?.message || 'No preview prompt could be built for this run'); }
     patchFlashManifest(run.dir, { previewPrompt: prompt });
   }

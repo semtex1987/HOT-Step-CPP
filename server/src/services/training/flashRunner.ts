@@ -353,12 +353,12 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
       prompt ??= stored.previewPrompt;
       // A run started without previews has no prompt yet: resolve it now, from the saved track choice, and record it.
       if (!prompt && mode !== 'off') {
-        try { prompt = resolveFlashPreviewPrompt(await buildSamples(ds), preview.songId); }
+        try { prompt = resolveFlashPreviewPrompt(ds, await buildSamples(ds), preview); }
         catch (err: any) { log(job, 'warn', `No checkpoint previews: ${err?.message || err}`); }
       }
       patchFlashManifest(dir, { lm, recipe, preview, previewMode: mode, ...(prompt ? { previewPrompt: prompt } : {}), outcome: undefined, error: undefined });
     } else if (mode !== 'off' && !prompt) {
-      try { prompt = resolveFlashPreviewPrompt(await buildSamples(ds), preview.songId); }
+      try { prompt = resolveFlashPreviewPrompt(ds, await buildSamples(ds), preview); }
       catch (err: any) { log(job, 'warn', `No checkpoint previews: ${err?.message || err}`); }
     }
     log(job, 'info', `${opts.resume ? 'Resuming' : 'Starting'}: ${recipe.steps} steps at rank ${recipe.rank}, a save every ${recipe.saveEvery}`

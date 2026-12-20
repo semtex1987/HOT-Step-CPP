@@ -14,7 +14,8 @@ test('with an album prepared, steps default to ten passes and save a quarter of 
   assert.equal(d.steps, 994);
   assert.equal(d.saveEvery, 250);
   assert.equal(d.rank, 32);
-  assert.equal(d.holdout, 0);
+  assert.equal(d.holdout, 1, 'a 13-song album holds one out');
+  assert.equal(flashDefaults(status({ ...prepared, songs: 4 })).holdout, 0, 'a small album holds none out');
   assert.equal(d.targets, 'hard');
 });
 

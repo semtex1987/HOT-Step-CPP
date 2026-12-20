@@ -111,7 +111,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
     : flashRecipeOf(status, edits);
   const preview: FlashPreviewOptions = { ...status.previewDefaults, ...previewEdits, ...(resuming ? {
     adapterScale: saved.preview.adapterScale, seed: saved.preview.seed,
-    songId: saved.preview.songId, baseline: saved.preview.baseline,
+    songId: saved.preview.songId, lyricsSource: saved.preview.lyricsSource, baseline: saved.preview.baseline,
   } : {}) };
   const tokens = status.prepared?.tokens ?? 0;
   const locked = busy;
@@ -134,7 +134,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const resetEdit = (key: keyof FlashRecipe) => setEdits(previous => { const next = { ...previous }; delete next[key]; return next; });
   const setPreview = (patch: PreviewEdits) => setPreviewEdits(previous => ({ ...previous, ...patch }));
   const resetPreview = (key: keyof FlashPreviewOptions) => () => setPreviewEdits(previous => { const next = { ...previous }; delete next[key]; return next; });
-  const previewEdited = (key: keyof FlashPreviewOptions) => !locked && !(resuming && ['adapterScale', 'seed', 'songId', 'baseline'].includes(key)) && previewEdits[key] !== undefined && previewEdits[key] !== status.previewDefaults[key];
+  const previewEdited = (key: keyof FlashPreviewOptions) => !locked && !(resuming && ['adapterScale', 'seed', 'songId', 'lyricsSource', 'baseline'].includes(key)) && previewEdits[key] !== undefined && previewEdits[key] !== status.previewDefaults[key];
   const scoreEvery = status.prepared?.hasAbc ? recipe.scoreEvery ?? 0 : 0;
   const activePreset = flashActivePreset(recipe, tokens, scoreEvery);
   const adapterType = recipe.adapterType ?? FLASH_RECIPE_DEFAULTS.adapterType;
@@ -321,12 +321,22 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
             onChange={event => setPreview({ seed: event.target.valueAsNumber })} />
         </PreviewField>
         <PreviewField wide label={t('trainingStudio.flash.previewSong', 'Preview track')}
-          info={t('trainingStudio.flash.previewSongInfo', "The dataset track whose caption and lyrics every preview uses. Automatic picks the first sung track.")}
+          info={t('trainingStudio.flash.previewSongInfo', "The dataset track whose caption and lyrics every preview uses. Automatic takes the first sung track's caption and, by default, lyrics from Lyric Studio, so the previews sing a song the run never trained on.")}
           onReset={previewEdited('songId') ? resetPreview('songId') : undefined}>
           <StyledSelect accent="amber" className="w-full" disabled={locked || resuming} value={preview.songId ?? ''} onChange={value => setPreview({ songId: value || undefined })}
-            options={[{ value: '', label: t('trainingStudio.flash.previewSongAuto', 'Automatic: the first sung track') },
+            options={[{ value: '', label: t('trainingStudio.flash.previewSongAuto', "Automatic: the first sung track's caption") },
               ...status.previewSongs.map(s => ({ value: s.id, label: s.title }))]} />
         </PreviewField>
+        {!preview.songId && <PreviewField wide label={t('trainingStudio.flash.previewLyrics', 'Preview lyrics')}
+          info={t('trainingStudio.flash.previewLyricsInfo', "Lyric Studio generation: the newest lyrics generated for this dataset's artist, so every rung sings words it never trained on; falls back to the dataset's lyrics. Dataset lyrics: the first sung track's own.")}
+          onReset={previewEdited('lyricsSource') ? resetPreview('lyricsSource') : undefined}>
+          <StyledSelect accent="amber" className="w-full" disabled={locked || resuming} value={preview.lyricsSource ?? 'generated'}
+            onChange={value => setPreview({ lyricsSource: value === 'dataset' ? 'dataset' : undefined })}
+            options={[
+              { value: 'generated', label: t('trainingStudio.flash.previewLyricsGenerated', 'Lyric Studio generation (falls back to dataset lyrics)') },
+              { value: 'dataset', label: t('trainingStudio.flash.previewLyricsDataset', 'Dataset lyrics') },
+            ]} />
+        </PreviewField>}
         <Toggle accent="amber" disabled={locked || resuming} checked={preview.baseline} defaultValue={FLASH_PREVIEW_DEFAULTS.baseline} onChange={baseline => setPreview({ baseline })}
           label={t('trainingStudio.flash.previewBaseline', 'Render the base model first')}
           info={t('trainingStudio.flash.previewBaselineInfo', 'One take with no adapter at the same seed, so every rung has something to be compared with. Every score so far was relative to the base.')} />

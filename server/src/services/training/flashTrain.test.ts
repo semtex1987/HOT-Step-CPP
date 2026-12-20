@@ -74,12 +74,17 @@ test('every field is range checked; soft targets need the top-8 files; a hold-ou
   assert.throws(() => resolveFlashRecipe({ targets: 'soft' }, { tokens: 1, hasTopK: false, songs: 3 }), /top-8/);
   assert.throws(() => resolveFlashRecipe({ holdout: 3 }, { tokens: 1, hasTopK: true, songs: 3 }), /holdout/);
   assert.equal(resolveFlashRecipe({ holdout: 2 }, { tokens: 1000, hasTopK: true, songs: 3 }).holdout, 2);
-  assert.equal(resolveFlashRecipe({ holdout: 0 }).holdout, 0, 'hold-out 0 is the default and is allowed');
+  assert.equal(resolveFlashRecipe({ holdout: 0 }).holdout, 0, 'hold-out 0 is allowed');
+  assert.equal(resolveFlashRecipe({}).holdout, 1, 'one song is held out by default');
+  assert.equal(resolveFlashRecipe({}, { tokens: 1000, hasTopK: true, songs: 13 }).holdout, 1);
+  assert.equal(resolveFlashRecipe({}, { tokens: 1000, hasTopK: true, songs: 4 }).holdout, 0, 'a small album trains on every song by default');
 });
 
 test('preview options default on, in the safe range, with a fixed seed', () => {
   assert.deepEqual(resolveFlashPreview(undefined), { enabled: true, parallel: true, baseline: true, adapterScale: 1, seed: 424242 });
   assert.equal(resolveFlashPreview({ songId: 'abc' }).songId, 'abc');
+  assert.equal(resolveFlashPreview({ lyricsSource: 'dataset' }).lyricsSource, 'dataset');
+  assert.throws(() => resolveFlashPreview({ lyricsSource: 'lyric-studio' }), /lyricsSource/);
   assert.throws(() => resolveFlashPreview({ adapterScale: 3 }), /adapterScale/);
   assert.throws(() => resolveFlashPreview({ seed: -1 }), /seed/);
   assert.throws(() => resolveFlashPreview({ baseline: 'yes' }), /baseline/);

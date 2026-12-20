@@ -14,22 +14,30 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomInt } from 'node:crypto';
 import { config } from '../../config.js';
-import type { FlashLadderPreview } from '../../contracts/flashTraining.js';
+import type { FlashLadderPreview, FlashPreviewOptions } from '../../contracts/flashTraining.js';
 import { engineReady } from '../../engineState.js';
 import { aceClient, type AceJobStatus } from '../aceClient.js';
 import { isEngineSuspended } from '../aceEngineProcess.js';
 import { flashBackend, flashLmScore } from '../backends/flash/index.js';
 import { flashCaption, flashLyrics, flashUsableSamples } from './flashPrepare.js';
 import type { FlashPreviewPrompt } from './flashRuns.js';
-import type { TrainingSample } from './types.js';
+import type { TrainingDatasetRow, TrainingSample } from './types.js';
+import { datasetGenerationLyrics } from './yue2JointTrainRunner.js';
 
-/** The prompt: the picked track's caption and lyrics, else the first sung track's (as YuE2 picks). */
-export function resolveFlashPreviewPrompt(samples: TrainingSample[], songId?: string): FlashPreviewPrompt {
+/** The prompt, by AceDit's and YuE2's rules: a picked track gives its caption and lyrics. Otherwise the first sung
+ *  track gives the caption, and the lyrics are the newest Lyric Studio generation for the dataset's artist (words
+ *  no rung trained on) unless `lyricsSource` is 'dataset' or there is none, then that track's own. */
+export function resolveFlashPreviewPrompt(
+  ds: Pick<TrainingDatasetRow, 'lyricsSetId' | 'sourceDir'>, samples: TrainingSample[],
+  preview: Pick<FlashPreviewOptions, 'songId' | 'lyricsSource'>,
+): FlashPreviewPrompt {
   const usable = flashUsableSamples(samples);
-  const song = (songId && usable.find(s => s.sampleId === songId))
-    ?? usable.find(s => !s.isInstrumental && s.lyrics.trim()) ?? usable[0];
+  const chosen = preview.songId ? usable.find(s => s.sampleId === preview.songId) : undefined;
+  const song = chosen ?? usable.find(s => !s.isInstrumental && s.lyrics.trim()) ?? usable[0];
   if (!song) throw new Error('The dataset has no track with a caption for previews to use');
-  return { songId: song.sampleId, title: song.tagTitle || song.filename, caption: flashCaption(song), lyrics: flashLyrics(song) };
+  const prompt = { songId: song.sampleId, title: song.tagTitle || song.filename, caption: flashCaption(song), lyrics: flashLyrics(song) };
+  const gen = chosen || preview.lyricsSource === 'dataset' ? undefined : datasetGenerationLyrics(ds);
+  return gen ? { ...prompt, title: gen.title || prompt.title, lyrics: gen.lyrics, generationId: gen.id } : prompt;
 }
 
 /** Sung tracks first, for the preview picker. */

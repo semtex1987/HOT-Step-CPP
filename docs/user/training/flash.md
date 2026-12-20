@@ -121,9 +121,13 @@ training seed, hold-out songs, loop depth and targets. **Changed from defaults**
 lists what you moved, each with its own reset. Rank 32 and alpha 32 give an adapter
 scale of 1. Targets are **hard** (the token the audio model picked, the recipe
 that passed) or **soft** (its top eight guesses, which lost the listening test).
-Hold-out is 0 by default: on two real albums the held-out loss ranked rungs the
-opposite way to the ear, and each held-out song is one fewer to learn from. You can
-save your own presets and share them as files.
+Hold-out is 1 by default on an album of five songs or more, and 0 on a smaller one.
+The held-out song (the last by id) does not train; at every save the trainer reads
+its loss, so the curve shows when the LM stops improving on music it has not
+memorised. For a song with an ABC score the run's log records the score's loss too. Each
+held-out song is one fewer to learn from, and on two earlier albums the held-out
+loss ranked rungs the opposite way to the ear, so listen as well. Set it to 0 to
+train on every song. You can save your own presets and share them as files.
 
 Two settings act only on tracks prepared with an ABC score. **ABC dropout** is the chance
 a music step trains such a track without its score. The default is 0.5. A track
@@ -189,11 +193,16 @@ run still trains on this PC only.
 
 ## Checkpoint previews
 
-With previews on, every saved rung gets one full-song take, made from a dataset
-track's caption and lyrics at a fixed seed, plus a take from the base model (no
-adapter) before training. Every take uses the run's recorded LM so you can
-compare each rung with the base.
-Choose the track, the adapter strength and the seed under **Checkpoint previews**.
+With previews on, every saved rung gets one full-song take at a fixed seed, plus a
+take from the base model (no adapter) before training. Every take uses the run's
+recorded LM so you can compare each rung with the base.
+
+By default a take uses the first sung track's caption with the newest lyrics Lyric
+Studio generated for the dataset's artist, so every rung sings words it never
+trained on. With no generation it uses that track's own lyrics. Set **Preview
+lyrics** to **Dataset lyrics** to use the track's lyrics anyway, or pick a
+**Preview track** to use that track's caption and lyrics. Choose the track, the
+lyrics, the adapter strength and the seed under **Checkpoint previews**.
 
 There are two modes, and the Train page says which one a run will use:
 

@@ -3,7 +3,7 @@
 // request. No React, so trainingStudio's form rules are unit-tested.
 
 import {
-  FLASH_HOT_APPROVED, FLASH_LOKR_LIMIT, FLASH_RECIPE_DEFAULTS, FLASH_PRESET_IDS, FLASH_PRESET_PASSES, FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB, flashPassesForSteps, flashSaveEveryFor, flashStepsForPasses,
+  FLASH_HOT_APPROVED, FLASH_LOKR_LIMIT, FLASH_RECIPE_DEFAULTS, FLASH_PRESET_IDS, FLASH_PRESET_PASSES, FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB, flashHoldoutFor, flashPassesForSteps, flashSaveEveryFor, flashStepsForPasses,
   type FlashPresetId, type FlashPreviewOptions, type FlashRecipe, type FlashStatusResponse, type FlashTrainRequest,
 } from '../../../../../server/src/contracts/flashTraining';
 
@@ -34,7 +34,7 @@ export const FLASH_FIELDS: ReadonlyArray<{ key: FlashNumericKey; label: string; 
   { key: 'seed', label: 'Training seed', min: 0, max: 0x7fffffff, step: 1,
     info: 'Seed for which songs and offsets each step draws, and the adapter start. Keep it fixed when comparing recipes.' },
   { key: 'holdout', label: 'Hold-out songs', min: 0, max: 100, step: 1,
-    info: 'Songs kept out of training to read a held-out loss. 0 trains on every song. On two real albums the held-out loss ranked rungs the opposite way to the ear, and each held-out song is one fewer to learn from.' },
+    info: 'Songs kept out of training to read a held-out loss at every save, so you can see when the LM stops improving on music it has not memorised. The default holds out 1 on an album of 5 or more songs; 0 trains on every song. Each held-out song is one fewer to learn from, and on two real albums the held-out loss ranked rungs the opposite way to the ear, so listen as well.' },
   { key: 'abcDropout', label: 'ABC dropout', min: 0, max: 1, step: 0.05,
     info: "Chance a song with an ABC score trains without it on a music step. A song with no score always trains without one. The default 0.5 trains with the score on half of those music steps. Only a dataset prepared with ABC sidecars has scores." },
   { key: 'scoreEvery', label: 'Score step every', min: 0, max: 1000, step: 1,
@@ -49,7 +49,7 @@ export function flashDefaults(status: Pick<FlashStatusResponse, 'defaults' | 'pr
   const steps = tokens > 0
     ? flashStepsForPasses(tokens, window, FLASH_PRESET_PASSES.balanced, status.prepared?.hasAbc ? scoreEvery : 0)
     : status.defaults.steps;
-  return { ...status.defaults, steps, saveEvery: flashSaveEveryFor(steps) };
+  return { ...status.defaults, steps, saveEvery: flashSaveEveryFor(steps), holdout: flashHoldoutFor(status.prepared?.songs) };
 }
 
 /** Defaults, then the edits. A step count edited without a save interval keeps the interval a quarter of it. */

@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { config, PORTABLE_MODE, PROJECT_ROOT } from '../../config.js';
 import {
-  FLASH_ADAPTER_DIR, FLASH_LOKR_LIMIT, FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB, FLASH_PREVIEW_DEFAULTS, FLASH_RECIPE_DEFAULTS,
+  FLASH_ADAPTER_DIR, FLASH_LOKR_LIMIT, FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB, FLASH_PREVIEW_DEFAULTS, FLASH_RECIPE_DEFAULTS, flashHoldoutFor,
   FLASH_LEGACY_ABC_SETTINGS, FLASH_PRESET_PASSES, flashLmFamily, flashSaveEveryFor, flashStepsForPasses,
   type FlashPreviewOptions, type FlashRecipe, type FlashTrainingLm,
 } from '../../contracts/flashTraining.js';
@@ -133,7 +133,7 @@ export function resolveFlashRecipe(input: unknown, prepared?: { tokens: number; 
   const targets = b.targets ?? FLASH_RECIPE_DEFAULTS.targets;
   if (targets !== 'hard' && targets !== 'soft') throw new Error('targets must be hard or soft');
   if (targets === 'soft' && prepared && !prepared.hasTopK) throw new Error('Soft targets need the head\'s top-8 files; prepare the dataset again');
-  const holdout = num(b, 'holdout', FLASH_RECIPE_DEFAULTS.holdout);
+  const holdout = num(b, 'holdout', flashHoldoutFor(prepared?.songs));
   if (prepared && prepared.songs > 0 && holdout >= prepared.songs) throw new Error(`holdout must leave at least one of the ${prepared.songs} songs to train on`);
   const adapterType = b.adapterType ?? FLASH_RECIPE_DEFAULTS.adapterType;
   if (adapterType !== 'lora' && adapterType !== 'lokr' && adapterType !== 'dora') throw new Error('adapterType must be lora, lokr or dora');
@@ -164,7 +164,9 @@ export function resolveFlashPreview(input: unknown): FlashPreviewOptions {
   if (typeof seed !== 'number' || !Number.isInteger(seed) || seed < 0 || seed > 2 ** 32 - 1) throw new Error('preview.seed must be a whole number from 0 to 4294967295');
   const songId = b.songId;
   if (songId !== undefined && (typeof songId !== 'string' || !songId || songId.length > 128)) throw new Error('preview.songId must be a sample id');
-  return { enabled: flag('enabled'), parallel: flag('parallel'), baseline: flag('baseline'), adapterScale, seed, ...(songId ? { songId } : {}) };
+  const lyricsSource = b.lyricsSource;
+  if (lyricsSource !== undefined && lyricsSource !== 'dataset') throw new Error("preview.lyricsSource must be 'dataset' or absent");
+  return { enabled: flag('enabled'), parallel: flag('parallel'), baseline: flag('baseline'), adapterScale, seed, ...(songId ? { songId } : {}), ...(lyricsSource ? { lyricsSource } : {}) };
 }
 
 /** Steps and the save cadence may change on a resume; everything else the state's identity line checks. */
