@@ -112,6 +112,7 @@ interface EngineProcess {
   retryIfGaveUp(): void;
   process(): ChildProcess | null;
   suspended(): boolean;
+  pauseReason(): string;
 }
 
 const processes = new Map<EngineWorker, EngineProcess>();
@@ -143,6 +144,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
 
   /** True while a deliberate stop is in effect — the exit handler must not respawn. */
   let suspended = false;
+  let pauseReason = '';
 
   /**
    * Pending crash-respawn timer, and the lifecycle epoch it was scheduled in.
@@ -458,7 +460,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
     // A shutdown is not a suspension: leaving `suspended` set makes
     // POST /api/generate answer with the training-preprocess message during the
     // Ctrl-C window, which is misleading in the logs.
-    if (opts.suspend !== false) suspended = true;
+    if (opts.suspend !== false) { suspended = true; pauseReason = reason; }
     cancelPendingRespawn();
     setReady(false, reason);
 
@@ -541,6 +543,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
     // `suspended`, or the orphaned timer spawns a duplicate engine 3 s from now.
     cancelPendingRespawn();
     suspended = false;
+    pauseReason = '';
     gaveUp = false;
     crashCount = 0;
     setNoModels(false);
@@ -632,6 +635,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
     start, boot, stop, restart, retryIfGaveUp,
     process: () => aceProcess,
     suspended: () => suspended,
+    pauseReason: () => pauseReason,
   };
 }
 
@@ -660,6 +664,11 @@ export function getAceProcess(): ChildProcess | null {
 /** True while a deliberate stop of the primary is in effect (something else owns the GPU). */
 export function isEngineSuspended(): boolean {
   return primary().suspended();
+}
+
+export function enginePausedError(): Error & { status: number } {
+  const reason = primary().pauseReason().replace(/^paused for\s+/i, '') || 'a job';
+  return Object.assign(new Error(`Engine paused for ${reason}, retry when it finishes`), { status: 503 });
 }
 
 /** Stop the primary ace-server and wait for it to exit. See stop() above. */

@@ -16,7 +16,7 @@ import { config } from '../config.js';
 import { getUserId } from './auth.js';
 import { logGeneration, failGenerationLog } from '../services/logger.js';
 import { engineReady, engineBootStatus } from '../engineState.js';
-import { isEngineSuspended, engineCrashSeq } from '../services/aceEngineProcess.js';
+import { isEngineSuspended, engineCrashSeq, enginePausedError } from '../services/aceEngineProcess.js';
 import { pushLog } from './logs.js';
 import { getBackend, getActiveBackendId } from '../services/backends/registry.js';
 import { mm3StreamUrl } from '../services/backends/minimax/client.js';
@@ -367,7 +367,7 @@ function enqueueGeneration(job: GenerationJob): void {
 // `yue2Abc` on an ordinary POST / with the seed pinned.
 router.post('/yue2/plan', async (req, res) => {
   if (isEngineSuspended()) {
-    res.status(503).json({ error: 'Engine is paused for training preprocessing — try again when the job finishes' });
+    res.status(503).json({ error: enginePausedError().message });
     return;
   }
   if (!engineReady) {
@@ -485,7 +485,7 @@ async function prepareGeneration(raw: any, userId: string | null): Promise<Prepa
   // The engine is deliberately stopped while a training preprocess job owns the
   // GPU — say so instead of the generic "not ready" boot message.
   if (isEngineSuspended()) {
-    return { ok: false, status: 503, body: { error: 'Engine is paused for training preprocessing — try again when the job finishes' } };
+    return { ok: false, status: 503, body: { error: enginePausedError().message } };
   }
 
   // Reject requests while engine is still bootstrapping (downloading DLLs, etc.)

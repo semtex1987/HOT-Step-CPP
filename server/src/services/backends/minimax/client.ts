@@ -22,6 +22,7 @@
 // per call instead, so a hot-reloaded host/port is picked up.
 
 import { config } from '../../../config.js';
+import { isEngineSuspended, enginePausedError } from '../../aceEngineProcess.js';
 
 const base = () => config.aceServer.url;
 
@@ -543,7 +544,7 @@ async function mm3Post<T>(endpoint: string, body: unknown, timeoutMs: number): P
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body ?? {}),
     signal: AbortSignal.timeout(timeoutMs),
-  });
+  }).catch(err => { if (isEngineSuspended()) throw enginePausedError(); throw err; });
   if (!res.ok) throw new Error(await mm3ErrorMessage(res, `POST ${endpoint}`));
   return await res.json() as T;
 }

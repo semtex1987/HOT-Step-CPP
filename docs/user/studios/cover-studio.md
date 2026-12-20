@@ -127,21 +127,22 @@ the full uploaded audio sent to the transform.
 
 Load a recording in Cover Studio with MiniMax-Music3 active. Source preparation
 runs automatically after upload, Library send or restoring a draft. The progress
-strip shows metadata/BPM/key, lyrics, source caption and encoding. Dataset sidecars
+strip shows metadata/BPM/key, lyrics and source caption. Dataset sidecars
 supply BPM, key, lyrics and the matching `<stem>.mm3.txt` source caption. Otherwise
 the usual source analysis supplies BPM/key and Music-Flamingo supplies lyrics
 when installed. The facts line identifies the source of the analysis.
 
-The source is always laundered through MM3 before its semantic codes are saved as
-a reference plank. This takes roughly the clip duration and about 14.5 GB of VRAM.
+Choose **Encode source** to launder the source through MM3 and save its semantic codes
+as a reference plank. This takes roughly the clip duration and about 14.5 GB of VRAM.
 The rec7 model needs a source longer than about 5.5 seconds.
-Install the missing encoder/rec7 files in Model Manager when prompted. A matching
-saved plank is reused only when the source bytes, launder steps, seed and caption
-match. **Re-encode** always makes a new plank. **Retry** restarts failed preparation.
+Install the missing encoder/rec7 files in Model Manager. When a saved plank matches
+the source bytes, **Use saved encoding for this source** offers it without encoding.
+It retains the original launder settings and caption. **Re-encode** always makes a
+new plank. **Retry** restarts failed preparation.
 
 **Source caption** is read-only until you choose **Edit source caption**. If no
 sidecar caption exists, **Caption with Music-Flamingo** captions the recording
-and re-encodes it with that description. The button explains when Music-Flamingo
+without starting an encode. The button explains when Music-Flamingo
 is unavailable and directs you to Model Manager. A blank source caption uses a
 neutral source description for laundering.
 
