@@ -7,7 +7,7 @@ import { revealDownload, exportSongsZip } from './services/shellTransport';
 // Playback is managed by playbackStore — App.tsx just renders WaveSurfer
 // DOM hosts and wires their callbacks to the store.
 
-import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useCallback, useEffect, useMemo, useRef, lazy, Suspense } from 'react';
 import { viewFromUrl, urlForView } from './app/viewRoutes';
 import { KitGallery } from './components/shared/kit/KitGallery';
 import { RestartingOverlay, ServerOfflineOverlay } from './app/ServerOverlays';
@@ -31,7 +31,9 @@ import { bridgeEvents } from './queries/sseBridge';
 import { SONG_VIEWS } from './queries/shell-queue/songs';
 import { Sidebar } from './components/sidebar/Sidebar';
 import { CreatePanel } from './components/create/CreatePanel';
-import { CreateBuildTab, CreateTabs } from './components/create/CreateBuildTab';
+import { CreateTabs } from './components/create/CreateTabs';
+// Build tab body carries abcjs and the YuE2 build modules: fetched when the tab first opens.
+const CreateBuildTab = lazy(() => import('./components/create/CreateBuildTab').then(m => ({ default: m.CreateBuildTab })));
 import { SongList } from './components/library/SongList';
 import { StreamWaveform } from './components/player/StreamWaveform';
 import { enqueueSimpleGen, clearFinishedFromAudioQueue } from './stores/audioGenQueueStore';
@@ -964,7 +966,7 @@ const AppContent: React.FC = () => {
     return (
       <div className="flex flex-1 min-w-0 min-h-0 flex-col">
       <CreateTabs tab={createTab} onTab={setCreateTab} />
-      {createTab === 'build' && <CreateBuildTab token={token} getParams={() => {
+      {createTab === 'build' && <Suspense fallback={null}><CreateBuildTab token={token} getParams={() => {
         const content = createParamsRef.current?.();
         return content ? enrichCreateParams(content) as Record<string, unknown> : null;
       }} onSave={(params) => {
@@ -974,7 +976,7 @@ const AppContent: React.FC = () => {
         void enqueueSimpleGen(body, token, handleSongCreated, { kind: 'create', params: body }, false);
       }}
         savedSessions={savedBuildSessions}
-        onOneShot={() => setCreateTab('oneshot')} />}
+        onOneShot={() => setCreateTab('oneshot')} /></Suspense>}
       <div className={`flex flex-1 min-w-0 min-h-0
         min-[1024px]:flex-row max-[1023px]:flex-col
         min-[1024px]:overflow-clip max-[1023px]:overflow-visible

@@ -890,6 +890,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
           duration={duration} onDurationChange={setDuration}
           vocalLanguage={vocalLanguage} onVocalLanguageChange={setVocalLanguage}
           vocalGender={vocalGender} onVocalGenderChange={setVocalGender}
+          vocalGenderAvailable={mm3Mode && !mm3CaptionLocked}
         />
 
         {/* Latent import — only ACE-Step reads a source latent */}
