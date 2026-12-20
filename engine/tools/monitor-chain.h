@@ -72,6 +72,7 @@ struct MonitorChainDsp {
     // Raw and chain (before gain) levels: mean square over meter_window frames,
     // published as dB when a window completes.
     int meter_window = 48000, meter_n = 0;
+    int meter_hold = 0;             // frames to skip before measuring (a bypass ramp)
     double meter_raw = 0, meter_chain = 0;
     bool has_level = false;
     float raw_db = -120.0f, chain_db = -120.0f;
@@ -91,9 +92,17 @@ struct MonitorChainDsp {
     }
     int latency() const { int t = 0; for (int l : lat) t += l; return t; }
     void clear_history() { for (auto & d : byp) d.clear(); raw.clear(); reset_meter(); }
-    void reset_meter() { meter_n = 0; meter_raw = meter_chain = 0; has_level = false; }
+    void reset_meter() { meter_n = 0; meter_raw = meter_chain = 0; has_level = false; meter_hold = 0; }
 
-    void set_bypass(size_t k, bool b) { if (k < mix.size()) mix[k].set(b ? 0.0f : 1.0f, ramp_len); }
+    // A real mask change invalidates the chain level: drop it and start the next
+    // window once the ramp has finished, so Match never reads the old mask or a mix.
+    void set_bypass(size_t k, bool b) {
+        const float t = b ? 0.0f : 1.0f;
+        if (k >= mix.size() || mix[k].target == t) return;
+        mix[k].set(t, ramp_len);
+        reset_meter();
+        meter_hold = ramp_len;
+    }
     void set_ab(bool chain) { ab.set(chain ? 1.0f : 0.0f, ramp_len); }
     void set_gain_db(float db) { gain.set(std::pow(10.0f, db / 20.0f), ramp_len); }
 
@@ -119,12 +128,16 @@ struct MonitorChainDsp {
                 }
             }
             for (int i = 0; i < c; i++) {
-                meter_raw   += (double)rL[i] * rL[i] + (double)rR[i] * rR[i];
-                meter_chain += (double)xL[i] * xL[i] + (double)xR[i] * xR[i];
-                if (++meter_n >= meter_window) {
-                    auto db = [&](double s) { s /= 2.0 * meter_n; return s > 1e-12 ? (float)(10.0 * std::log10(s)) : -120.0f; };
-                    raw_db = db(meter_raw); chain_db = db(meter_chain); has_level = true;
-                    meter_n = 0; meter_raw = meter_chain = 0;
+                if (meter_hold > 0) {
+                    meter_hold--;
+                } else {
+                    meter_raw   += (double)rL[i] * rL[i] + (double)rR[i] * rR[i];
+                    meter_chain += (double)xL[i] * xL[i] + (double)xR[i] * xR[i];
+                    if (++meter_n >= meter_window) {
+                        auto db = [&](double s) { s /= 2.0 * meter_n; return s > 1e-12 ? (float)(10.0 * std::log10(s)) : -120.0f; };
+                        raw_db = db(meter_raw); chain_db = db(meter_chain); has_level = true;
+                        meter_n = 0; meter_raw = meter_chain = 0;
+                    }
                 }
                 const float gv = gain.next(), a = ab.next();
                 oL[off + i] = monitor_mix(a, xL[i] * gv, rL[i]);

@@ -316,7 +316,22 @@ static int run_meter_case() {
               std::fabs(dsp.chain_db - dsp.raw_db - 6.0206f) < 0.01f;
     printf("%s: meter raw %.3f dB (want %.3f), chain - raw %.3f dB (want 6.021), none before the window=%d\n",
            ok ? "PASS" : "FAIL", dsp.raw_db, want_raw, dsp.chain_db - dsp.raw_db, !early);
-    return ok ? 0 : 1;
+    // Bypass the x2 stage mid-window: the level is dropped at once, and the next
+    // one is measured after the ramp, so it is the new mask only (0 dB), not a mix.
+    int f = ok ? 0 : 1;
+    dsp.run(s.data(), s.data(), o.data(), o.data(), 1000, 4096, x2);
+    dsp.set_bypass(0, true);
+    const bool dropped = !dsp.has_level;
+    dsp.set_bypass(0, true);  // the same mask again must not restart the window
+    // Exactly ramp + one window (5280 frames). Without the hold, the only window
+    // to complete would hold the ramp and read about +0.5 dB.
+    dsp.run(s.data(), s.data(), o.data(), o.data(), 4800, 4096, x2);
+    dsp.run(s.data(), s.data(), o.data(), o.data(), 480, 4096, x2);
+    const bool hold_ok = dsp.has_level;
+    ok = dropped && hold_ok && std::fabs(dsp.chain_db - dsp.raw_db) < 0.01f;
+    printf("%s: bypass change drops the level at once=%d, next window after the ramp reads chain - raw %.3f dB "
+           "(want 0)\n", ok ? "PASS" : "FAIL", dropped, dsp.chain_db - dsp.raw_db);
+    return f + (ok ? 0 : 1);
 }
 
 // Loop range arithmetic and the wrapping reader.

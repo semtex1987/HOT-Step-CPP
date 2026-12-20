@@ -553,23 +553,24 @@ never move the music in time. The start-up log prints the chain latency
 block boundary: every plugin is deactivated and reactivated, latencies are read again and
 the delays rebuilt. The same flush, plus clearing the delay, level and resampler history,
 runs on every jump (seek, entry into a new loop range, track switch), never at the loop
-wrap, where tails carry over as in a DAW.
+wrap, where tails carry over as in a DAW. A plugin that fails to reactivate stops the
+monitor, as a rejected rate change does, so `process()` never reaches an inactive plugin.
 
 The control file takes these audition keys besides `action`, `track` and `seek`. The file
 is merged, so each write carries the whole state and a missing key means its default:
 
 | Key | Meaning |
 |---|---|
-| `loopIn`, `loopOut` | Loop range in seconds. Missing, `null` or equal means the whole track. Ordered, clamped to the track and widened to at least 0.1 s. A position outside a new range jumps to In with a flush. A track switch resets the range, but keys still in the file are applied again, so the server sets them to `null` on a switch |
+| `loopIn`, `loopOut` | Loop range in seconds. Either one missing or `null`, or both equal, means the whole track. Ordered, clamped to the track and widened to at least 0.1 s. A position outside a new range jumps to In with a flush. A track switch resets the range, but keys still in the file are applied again, so the server sets them to `null` on a switch |
 | `ab` | `"raw"` or `"chain"` (default) |
 | `bypass` | Bools indexed by position in the monitor's chain file. Session only |
 | `wetGainDb` | Fixed gain on the chain path, clamped to ±24 dB; level match, no AGC |
-| `save`, `saveSeq` | `true` plus a new `saveSeq` writes every plugin's state file once, without stopping |
+| `save`, `saveSeq` | `true` plus a new `saveSeq` writes every plugin's state file once, without stopping. Queued editor edits are first handed to each plugin with a zero-sample `process()` (the VST3 parameter flush), so a save while paused keeps them. Each file goes to a sibling `.tmp` and replaces the old preset only after a clean close |
 
 A seek is clamped into the effective loop range. The status file adds `loopIn` and
 `loopOut` (the effective range, seconds), `ab`, `dryDb` and `wetDb` (mean-square level of
 raw and of the chain before `wetGainDb`, over one loop pass capped at 10 s; `null` until a
-window completes), `latency` (seconds), `savedSeq` (advances only when every state file
+window completes, and again from a bypass change until a full window after its ramp), `latency` (seconds), `savedSeq` (advances only when every state file
 was written) and `saveError` (the paths that failed, or `null`). A plugin whose chain
 entry has an empty `state` is not saved. Exit still saves every state file.
 `engine/tests/test-monitor-chain.cpp` checks, with fake plugins: all-bypassed and A/B raw
