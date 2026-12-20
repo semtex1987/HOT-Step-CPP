@@ -475,28 +475,37 @@ static int flash_train_adapter_kind(const std::string & t) {
 // one); a fresh run claims it with one mkdir, so of two runs started on the same --out only
 // one creates it and the other stops before writing anything. Trailing separators go first:
 // the parent of "run/" is "run" itself, which would be created here and then fail the claim.
+// The path is made one folder at a time, and *made (when given) gets each folder this call
+// created, outermost first, failed or not: what a caller may remove again, and nothing else.
 // lock false leaves run.lock to the caller (flash-lm-train --dit claims two folders first).
-static bool flash_train_claim(std::string * out, bool resume, const char * who, bool lock = true) {
+static bool flash_train_claim(std::string * out, bool resume, const char * who, bool lock = true,
+                              std::vector<std::filesystem::path> * made = nullptr) {
+    namespace fs = std::filesystem;
     std::error_code ec;
-    if (resume) {
-        std::filesystem::create_directories(*out, ec);
-        if (!std::filesystem::is_directory(*out, ec)) {
-            fprintf(stderr, "%s: cannot create %s\n", who, out->c_str());
-            return false;
-        }
-    } else {
+    if (!resume) {
         while (out->size() > 1 && (out->back() == '/' || out->back() == '\\') && (*out)[out->size() - 2] != ':') {
             out->pop_back();
         }
-        const std::filesystem::path p(*out);
-        if (p.has_parent_path()) {
-            std::filesystem::create_directories(p.parent_path(), ec);
+    }
+    std::vector<fs::path> chain;  // the folder, then each parent
+    for (fs::path q(*out); q.has_relative_path(); q = q.parent_path()) {
+        chain.push_back(q);
+    }
+    bool created = false;  // the folder itself, by this call
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        created = fs::create_directory(*it, ec);
+        if (created && made) {
+            made->push_back(*it);
         }
-        if (!std::filesystem::create_directory(p, ec)) {
+    }
+    if (resume ? !fs::is_directory(*out, ec) : !created) {
+        if (resume) {
+            fprintf(stderr, "%s: cannot create %s\n", who, out->c_str());
+        } else {
             fprintf(stderr, "%s: %s already exists or cannot be created; give each run a new folder\n", who,
                     out->c_str());
-            return false;
         }
+        return false;
     }
     // Fresh or resumed, this process owns the folder until it exits.
     if (lock && !flash_train_lock(*out)) {
@@ -614,22 +623,21 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
     // Both folders are claimed before either is locked, the shallower one first: a claim makes
     // its folder's parents, so with one folder inside the other the inner one first would make
     // the outer one and then fail to claim it. Depth, not a path comparison, so letter case
-    // (NTFS) cannot reorder them. Each claim notes the outermost folder missing before it ran;
-    // when one fails, every claim so far, the failed one too, removes the folders from its own
-    // up to that one, newest first and each only while empty, so a retry can reuse every name.
+    // (NTFS) cannot reorder them. When a claim fails, every folder the claims so far created
+    // (the failed one's parents too) is removed again, newest first and each only while empty,
+    // so a retry can reuse every name. Only folders a claim's own mkdir made are touched.
     {
         namespace fs = std::filesystem;
         struct Claim {
             std::string * out;
             bool          resume;
             const char *  who;
-            fs::path      from, top;  // the folder, absolute; the outermost folder missing before the claim
         };
         std::vector<Claim> claims = {
-            { &g.out, !g.resume.empty(), "flash-lm-train", {}, {} }
+            { &g.out, !g.resume.empty(), "flash-lm-train" }
         };
         if (dit.joint) {
-            claims.push_back({ &dit.g.out, !dit.g.resume.empty(), "flash-dit-train", {}, {} });
+            claims.push_back({ &dit.g.out, !dit.g.resume.empty(), "flash-dit-train" });
             auto depth = [](const std::string & p) {  // a trailing separator adds an empty element
                 const fs::path a = fs::absolute(p).lexically_normal();
                 return std::distance(a.begin(), a.end()) - (a.has_filename() ? 0 : 1);
@@ -638,24 +646,12 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
                 std::swap(claims[0], claims[1]);
             }
         }
-        for (size_t i = 0; i < claims.size(); i++) {
-            Claim &         c = claims[i];
-            std::error_code ec;
-            c.from = fs::absolute(*c.out, ec);
-            for (fs::path p = c.from; !p.empty() && !fs::exists(p, ec); p = p.parent_path()) {
-                c.top = p;
-                if (p == p.parent_path()) {
-                    break;
-                }
-            }
-            if (!flash_train_claim(c.out, c.resume, c.who, false)) {
-                for (size_t j = i + 1; j-- > 0;) {
-                    for (fs::path p = claims[j].from; !claims[j].top.empty(); p = p.parent_path()) {
-                        fs::remove(p, ec);  // only an empty folder goes; a missing one is no error here
-                        if (p == claims[j].top || p == p.parent_path()) {
-                            break;
-                        }
-                    }
+        std::vector<fs::path> made;
+        for (const Claim & c : claims) {
+            if (!flash_train_claim(c.out, c.resume, c.who, false, &made)) {
+                std::error_code ec;
+                for (auto it = made.rbegin(); it != made.rend(); ++it) {
+                    fs::remove(*it, ec);  // only an empty folder goes
                 }
                 return 1;
             }
