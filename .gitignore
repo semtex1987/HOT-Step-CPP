@@ -84,6 +84,7 @@ tools/*
 !tools/update-gate/
 !tools/mm3-refiner/
 !tools/flash-corpus/
+!tools/flash-abc-eval/
 !tools/flash-quant-ladder.mjs
 !tools/extract-flash-arrangement-notes.mjs
 !tools/extract-flash-arrangement-notes.test.mjs

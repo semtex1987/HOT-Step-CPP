@@ -935,6 +935,33 @@ before the next, so the render's peak is one stage's, not the three together. A 
 render should be smaller and a song near the 600-second cap larger; neither was measured.
 Studio parallel previews need a threshold above 13.1 GB with room for both; YuE2's is 28 GB.
 
+## Flash ABC evaluation
+
+`tools/flash-abc-eval/eval.mjs` asks whether a Flash LM run moves the ABC scores the model
+writes towards the album. For the base model and a few checkpoints it samples scores with
+the render request's `score_only` flag (plan and score, no music), from the dataset songs'
+captions and lyrics, and compares them with the album's transcriptions and with every other
+album that has a scored Flash corpus. The transcriptions all come from the same transcriber,
+so the comparison is relative: a score has to sit nearer this album than the others.
+
+Per score it reads scale degrees (key-normalised), melodic intervals, note lengths and onset
+position in the beat, for the Vocal and Ins voices (`features.mjs`), and reports:
+
+- `llr`: the log-likelihood ratio per note of this album against the other albums pooled.
+  A featureless average of every album scores below the album's own songs, so a blander
+  score does not gain.
+- `closeness`: the mean distance to the other albums minus the distance to this one.
+- Both against the base, pairing each song and seed, with 95% bootstrap intervals.
+- `copy`: the longest run of note steps shared with a training transcription, against the
+  same figure for the real songs among themselves.
+- Reference rows: the real transcriptions measured the same way, and the generic average.
+
+The prompt song's own transcription is left out of the album profile. With a hold-out run,
+`--songs holdout` (the default then) prompts only with songs the adapter never trained on.
+On the transcriptions themselves, leaving each song out, these features pick the right one of
+nine albums 47% of the time (chance 11%); separability differs widely by album, so read the
+intervals, not the point values. Samples are cached in `<run>/abc-eval/samples/`.
+
 ## Flash LM Studio runs
 
 Training Studio's `flash` target (CUDA engines only) runs two jobs over `ace-train`; the
