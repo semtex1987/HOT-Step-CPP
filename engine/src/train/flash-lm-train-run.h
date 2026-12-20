@@ -593,8 +593,6 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
     }
     // --dit: the DiT adapter trained beside this one. Its recipe is flash-dit-train's defaults
     // (the app's FLASH_DIT_RECIPE); the rest follows this run, the LoKr dim as resolved here.
-    // Its folder is claimed first and locked last, so a claim that fails leaves neither folder
-    // behind: a fresh DiT folder is still empty and unlocked when the LM's claim fails.
     FlashDitSession dit;
     if (!g.dit.empty()) {
         FlashDitArgs & d = dit.g;
@@ -612,20 +610,62 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         d.adapter_type   = g.adapter_type;
         d.lokr_dim       = dim;
         d.lokr_factor    = g.lokr_factor;
-        if (!flash_train_claim(&d.out, !d.resume.empty(), "flash-dit-train", false)) {
-            return 1;
-        }
     }
-    if (!flash_train_claim(&g.out, !g.resume.empty(), "flash-lm-train")) {
-        if (dit.joint && dit.g.resume.empty()) {
+    // Both folders are claimed before either is locked, the outer one first when one holds the
+    // other: a claim makes its folder's parents, so the inner one first would make the outer
+    // one and then fail to claim it. A failed claim removes what the claims before it made (each
+    // folder, then the parents it created, while empty), so a corrected retry can reuse the names.
+    {
+        namespace fs = std::filesystem;
+        struct Claim {
+            std::string * out;
+            bool          resume;
+            const char *  who;
+            fs::path      top;  // the outermost folder this claim created, empty if none
+        };
+        std::vector<Claim> claims = {
+            { &g.out, !g.resume.empty(), "flash-lm-train", {} }
+        };
+        if (dit.joint) {
+            claims.push_back({ &dit.g.out, !dit.g.resume.empty(), "flash-dit-train", {} });
+            auto folder = [](const std::string & p) {  // absolute, without a trailing separator
+                const fs::path a = fs::absolute(p).lexically_normal();
+                return a.has_filename() ? a : a.parent_path();
+            };
+            const fs::path rel = folder(g.out).lexically_relative(folder(dit.g.out));
+            if (!rel.empty() && *rel.begin() != "..") {  // --out is --dit-out or inside it
+                std::swap(claims[0], claims[1]);
+            }
+        }
+        for (size_t i = 0; i < claims.size(); i++) {
+            Claim &         c = claims[i];
             std::error_code ec;
-            std::filesystem::remove(dit.g.out, ec);
+            fs::path        top;
+            for (fs::path p = fs::absolute(*c.out, ec); !c.resume && !p.empty() && !fs::exists(p, ec); p = p.parent_path()) {
+                top = p;
+                if (p == p.parent_path()) {
+                    break;
+                }
+            }
+            if (!flash_train_claim(c.out, c.resume, c.who, false)) {
+                for (size_t j = i; j-- > 0;) {  // newest first: an inner folder before the one holding it
+                    for (fs::path p = fs::absolute(*claims[j].out, ec); !claims[j].top.empty() && fs::remove(p, ec);
+                         p = p.parent_path()) {
+                        if (p == claims[j].top) {
+                            break;
+                        }
+                    }
+                }
+                return 1;
+            }
+            c.top = top;
         }
-        return 1;
-    }
-    if (dit.joint && !flash_train_lock(dit.g.out)) {
-        fprintf(stderr, "flash-dit-train: another run holds %s\n", dit.g.out.c_str());
-        return 1;
+        for (const Claim & c : claims) {
+            if (!flash_train_lock(*c.out)) {
+                fprintf(stderr, "%s: another run holds %s\n", c.who, c.out->c_str());
+                return 1;
+            }
+        }
     }
 
     // ── data ──
