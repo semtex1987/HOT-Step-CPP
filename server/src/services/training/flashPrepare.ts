@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { FlashPreparedCorpus } from '../../contracts/flashTraining.js';
 import crypto from 'node:crypto';
-import { readAbcSidecar, withAbcTempo } from './abcSidecar.js';
+import { abcTempo, readAbcSidecar, withAbcTempo } from './abcSidecar.js';
 import { saveAbcManifestSidecars } from './yue2Sheet.js';
 import { normalizeKeyscale, normalizeTimeSignature } from './metadataVocab.js';
 import { datasetDir } from './paths.js';
@@ -83,7 +83,9 @@ export function writeFlashDatasetJson(slug: string, samples: TrainingSample[], t
     return {
       id: s.sampleId, audio_path: s.audioPath, lyrics: flashLyrics(s),
       caption: trigger && caption !== trigger && !caption.startsWith(`${trigger}, `) ? `${trigger}, ${caption}` : caption,
-      bpm: s.bpm === null ? null : Math.round(s.bpm),
+      // The plan carries the score's beat level (withAbcTempo set it from the measured bpm), so a song measured
+      // at 162 whose score counts 81 plans 81: the plan and the score agree on the tempo they train.
+      bpm: abcTempo(abc) ?? (s.bpm === null ? null : Math.round(s.bpm)),
       keyscale: flashKeyscale(s.key), timesignature: normalizeTimeSignature(s.signature),
       duration: Math.round(s.duration), language: s.language, excluded: false, ...(abc ? { abc } : {}),
     };

@@ -147,6 +147,10 @@ text every fifth step by default. This combination scored highest in a blind
 listening test. Set the interval to 0 to turn score steps off. Score steps add
 about 2 GB of video memory.
 
+Prepare gives a track with a score the score's tempo in its plan. A measured tempo
+can count the same song at double or half speed (162 where the score counts 81);
+the plan then carries 81, so the plan and the score it trains with agree.
+
 **Stop and save** finishes the step in flight, saves a resume state and stops. Pick
 the run under **Resume a previous run** to continue it with the same recipe and the
 same songs; only the step budget and save interval can change. A resumed run is

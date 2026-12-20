@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { abcKeyString, abcSidecarPath, readAbcSidecar, withAbcTempo, writeAbcSidecar } from './abcSidecar.js';
+import { abcKeyString, abcSidecarPath, abcTempo, readAbcSidecar, withAbcTempo, writeAbcSidecar } from './abcSidecar.js';
 import { seedAbcManifestFromSidecars, saveAbcManifestSidecars, buildYue2SheetArgs, readYue2CoverAbc } from './yue2Sheet.js';
 import { runYue2CoverSheetJob, runYue2SheetJob, transcribeLabelSheets } from './yue2ArTrainRunner.js';
 import { jobsDir } from './paths.js';
@@ -204,4 +204,11 @@ test('label key pass transcribes only files without a lead sheet and reads key a
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(path.join(jobsDir(), job.id), { recursive: true, force: true });
   }
+});
+
+test('abcTempo reads the header tempo; a measured bpm an octave off the score keeps the score level', () => {
+  assert.equal(abcTempo('X:1\nQ:1/4=81\nK:G'), 81);
+  assert.equal(abcTempo('X:1\nQ:120\nK:G'), 120);
+  assert.equal(abcTempo('X:1\nK:G'), null);
+  assert.equal(abcTempo(withAbcTempo('X:1\nQ:1/4=81\nK:G', 162)), 81, 'the plan takes the score tempo, not the doubled label');
 });

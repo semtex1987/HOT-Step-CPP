@@ -78,6 +78,7 @@ test('Flash prepare hands each song its ABC sidecar at the plan tempo, ending in
   assert.equal(rows[0].abc, 'X:1\nL:1/16\nQ:1/4=79\nK:C\n"C"C4|\n\n');
   assert.equal(rows[1].abc, 'X:1\nQ:1/4=80\nK:C\nC4|\n\n');
   assert.equal('abc' in rows[2], false);
+  assert.deepEqual(rows.map((r: any) => r.bpm), [79, 80, 157], 'a scored song plans the score tempo (157.2 measured, score at 80); one without a score keeps the measurement');
 });
 
 test('a score rewritten while the prepare runs leaves the corpus stale', async () => {

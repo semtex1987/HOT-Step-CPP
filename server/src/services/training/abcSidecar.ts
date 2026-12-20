@@ -21,6 +21,12 @@ export function abcKeyString(abc: string): string {
   return `${m[1]} ${m[2] && !m[2].startsWith('maj') ? 'Minor' : 'Major'}`;
 }
 
+/** The quarter-note tempo of a score's header (`Q:1/4=N`, or a bare `Q:N`), rounded; null without one. */
+export function abcTempo(abc: string): number | null {
+  const m = /^Q:\s*(?:1\/4\s*=\s*)?(\d+(?:\.\d+)?)\s*$/m.exec(abc);
+  return m ? Math.round(Number(m[1])) : null;
+}
+
 /** The score with its header tempo (`Q:1/4=N`) set to a measured `bpm`, at the
  *  score's own beat level: a score written at 80 stays near 80 when the
  *  measurement counts the same song at 157, or its notes would play twice as
