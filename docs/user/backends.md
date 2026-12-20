@@ -647,7 +647,8 @@ The **Generation** dropdown:
   is Flash's own DiT and decoder. **YuE2** keeps everything Flash writes (plan,
   score, music tokens) and renders the tokens with YuE2, so you get the same song
   with YuE2's sound. With YuE2, the Flash DiT controls below are hidden and a
-  **YuE2 renderer** block shows YuE2's LM pack and decoder pickers. These are
+  **YuE2 renderer** block shows a **YuE2 renderer model** picker (YuE2's model pack, whose
+  NAR half does the rendering) and a decoder picker. These are
   YuE2 mode's own picks, so choose a fine-tune such as RS-FTW here or in YuE2 mode
   and both change. ODE steps, NAR solver and scheduler come from YuE2 mode's
   Generation dropdown. YuE2 adapters are not used. The Flash LM adapter still

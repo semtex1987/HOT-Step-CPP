@@ -186,12 +186,17 @@ export const BackendModelsDropdown: React.FC<{ backendId?: string }> = ({ backen
       {buckets.map(([bucket, options]) => {
         const current = String(catalogue.defaults?.[bucket] ?? '');
         const meta = catalogue.meta?.[bucket] ?? {};
+        // Under Flash's YuE2 renderer the pack only renders: Flash's LM writes the music.
+        const renderer = backendId === 'yue2' && bucket === 'lm';
         return (
           <div key={bucket}>
             <label htmlFor={`backend-model-${bucket}`}>
             <ParamLabel
-              label={t(`globalBar.modelBucket.${bucket}`, BUCKET_LABELS[bucket] ?? bucket)}
-              info={t('globalBar.modelBucketInfo', 'Selects the weights for this component. Different quantizations trade memory use for precision. Incompatible files cannot be selected.')}
+              label={renderer ? t('globalBar.yue2RendererModel', 'YuE2 renderer model')
+                : t(`globalBar.modelBucket.${bucket}`, BUCKET_LABELS[bucket] ?? bucket)}
+              info={renderer
+                ? t('globalBar.yue2RendererModelInfo', "The YuE2 model pack that turns Flash's music into audio. Flash's own language model still writes the music; this pack only renders it, so different packs sound different.")
+                : t('globalBar.modelBucketInfo', 'Selects the weights for this component. Different quantizations trade memory use for precision. Incompatible files cannot be selected.')}
               className="text-xs font-medium text-zinc-500 uppercase tracking-wider"
               rootClassName="block mb-1.5" />
             </label>
