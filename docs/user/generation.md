@@ -485,10 +485,17 @@ render.
 
 With at least one plugin enabled, "Monitor with VST Chain" plays the track currently loaded
 in the player through the chain, pausing the normal player so you do not hear both (Windows
-only for now). While the monitor runs, a strip replaces the Profiles and VRAM controls
-at the right of the bar,
-with the track name, a seek bar, the time, pause and stop. Changes made in a plugin window
-while monitoring are only heard after you restart the monitor; a banner offers the restart.
+only for now). While the monitor runs, the right end of the bar shows its transport.
+Click **VST audition** on that strip and drag on the waveform to loop a section. Click
+**Whole track** to clear the range. **A · Raw** and **B · Chain** switch what you hear at the
+same position. Each plugin switch changes the live audition for this session.
+
+After playback measures the loop, click **Match** to apply the displayed fixed gain
+to the chain. Click it again after changing the plugin mix if you want to match the new
+level. **Save** writes plugin states while the monitor keeps running. **Stop** also
+saves them. The plugin editors opened by the monitor apply edits live. If you use a
+separate editor from the VST Chain panel, close it to save and restart the monitor
+to load those settings.
 The monitor plays at the track's own rate (44.1 kHz for some backends, 48 kHz for
 ACE-Step). If your sound device cannot switch to that rate, the monitor converts to the
 device's rate itself, at the same pitch and speed. When the next track has a different rate,
@@ -501,7 +508,7 @@ and its presets are both stored by the server, so they are the same in every bro
 Presets an older version saved in this browser move to the server the first time the
 panel loads them; one whose name matches a preset already on the server waits for you to
 pick Keep both or Replace saved.
-<!-- TODO(verify): VST3 scanning and the monitor on Linux and macOS builds. The route and host binary exist, but only the Windows path has been confirmed here. -->
+<!-- TODO(verify): VST3 scanning on Linux and macOS builds. -->
 
 ### Cover art
 

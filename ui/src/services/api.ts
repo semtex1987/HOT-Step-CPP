@@ -19,6 +19,7 @@ import type {
   VstPlugin, ChainEntry, ScanPluginsResponse, GetChainResponse, UpdateChainResponse,
   GuiResponse, MonitorStartResponse, MonitorStopResponse, MonitorSwitchResponse,
   MonitorStatusResponse, MonitorSeekResponse,
+  MonitorAuditionRequest, MonitorAuditionResponse, MonitorSaveResponse,
 } from '../../../server/src/contracts/vst';
 import type { ReportLogsResponse } from '../../../server/src/contracts/reportLogs';
 import type { FadeCurve, FadeKind } from '../../../server/src/contracts/fade';
@@ -425,6 +426,10 @@ export const vstApi = {
   /** Seek monitor to a position */
   monitorSeek: (position: number) =>
     post<MonitorSeekResponse>('/vst/monitor/seek', { position }),
+  monitorAudition: (patch: MonitorAuditionRequest) =>
+    post<MonitorAuditionResponse>('/vst/monitor/audition', patch),
+  monitorSave: () =>
+    post<MonitorSaveResponse>('/vst/monitor/save', {}),
 };
 
 // ── Settings / .env ─────────────────────────────────────────
