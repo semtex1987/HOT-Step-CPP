@@ -5,24 +5,24 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   MM3_DEFAULT_FLOW_HOP, MM3_DEFAULT_STEPS, MM3_FP8_CALIB_PATH, applyMm3VramFit, mapMinimaxParams, minimaxStageText,
-  mm3AdapterLmProblem, mm3LowStepShift, mm3StripTagDescriptors, mm3TakeLogLine,
+  mm3AdapterLmProblem, mm3AdapterPropsProblem, mm3LowStepShift, mm3StripTagDescriptors, mm3TakeLogLine,
 } from './generate.js';
 import { mm3PlankDir } from './plank.js';
 import { listMm3LmAdapters } from './lmAdapter.js';
 
 test('MM3 per-take log line names the ending, the cap, the adapter and the handoff', () => {
   const ended = mm3TakeLogLine({
-    take: 2, takes: 3, seed: '4243', frames: 600, durationS: 24, eos: true, capped: false, round: 1,
+    take: 2, takes: 3, seed: '4243', plannerSeed: '9001', frames: 600, durationS: 24, eos: true, capped: false, round: 1,
     rescued: false, adapterPath: 'adapter_model.safetensors', adapterMode: 'runtime', adapterScale: 0.5, adapterPlan: 0.25,
   });
-  assert.match(ended, /^\[MM3\] Take 2\/3: seed=4243 frames=600 duration=24s ended=eos round=1 rescued=no /);
+  assert.match(ended, /^\[MM3\] Take 2\/3: seed=4243 planner_seed=9001 frames=600 duration=24s ended=eos round=1 rescued=no /);
   assert.match(ended, /adapter=adapter_model\.safetensors mode=runtime scale=0\.50 plan=0\.25/);
   const capped = mm3TakeLogLine({
-    take: 1, takes: 1, seed: '7', frames: 7500, durationS: 300, eos: false, capped: true, round: 0, rescued: false,
+    take: 1, takes: 1, seed: '7', plannerSeed: '7', frames: 7500, durationS: 300, eos: false, capped: true, round: 0, rescued: false,
   });
   assert.match(capped, /ended=capped round=0 rescued=no adapter=base/);
   const rescued = mm3TakeLogLine({
-    take: 1, takes: 1, seed: '9', frames: 800, durationS: 32, eos: true, capped: false, round: 2,
+    take: 1, takes: 1, seed: '9', plannerSeed: '9', frames: 800, durationS: 32, eos: true, capped: false, round: 2,
     rescued: true, handoffCueS: 10.5, handoffEosS: 4.25,
   });
   assert.match(rescued, /ended=eos round=2 rescued=yes cue=10\.5s handoff_eos=4\.3s adapter=base/);
@@ -38,6 +38,20 @@ test('MM3 refuses an adapter render on an f16 LM base only', () => {
   // An empty or missing `selected` is unknown on this engine, not f16.
   assert.equal(mm3AdapterLmProblem('', true), null);
   assert.equal(mm3AdapterLmProblem(undefined, true), null);
+});
+
+test('MM3 adapter guard trusts only a fresh props read from the job\'s worker', () => {
+  const lm = (selected?: string) => ({ variants: { lm: selected === undefined ? undefined : { selected } } });
+  assert.equal(mm3AdapterPropsProblem({ props: lm('q8_0'), stale: false }), null);
+  assert.match(mm3AdapterPropsProblem({ props: lm('f16'), stale: false }) ?? '', /set to f16/);
+  // A stale read is the process-wide last-known-good copy, possibly another
+  // worker's: refused whatever it says, so neither a cached q8_0 nor a cached
+  // f16 decides the render.
+  assert.match(mm3AdapterPropsProblem({ props: lm('q8_0'), stale: true, error: 'timeout' }) ?? '', /Could not read .*timeout/);
+  assert.match(mm3AdapterPropsProblem({ props: lm('f16'), stale: true }) ?? '', /not started/);
+  assert.match(mm3AdapterPropsProblem({ props: null, stale: true }) ?? '', /not started/);
+  // A fresh read with no variants is an older engine: let through.
+  assert.equal(mm3AdapterPropsProblem({ props: {}, stale: false }), null);
 });
 
 test('MM3 stores the KV type and candidate count the engine VRAM fit ran, not what was sent', () => {

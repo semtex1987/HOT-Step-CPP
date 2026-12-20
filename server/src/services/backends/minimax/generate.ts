@@ -1110,13 +1110,34 @@ export function mm3AdapterLmProblem(lmSelected: string | null | undefined, hasAd
     + 'and an adapter on f16 renders garbled. Set the LM quant to q8_0 and try again.';
 }
 
+/** The guard on a /mm3/props read from the job's own worker. A stale read is
+ *  `mm3Props()`'s process-wide last-known-good copy, which can belong to
+ *  another worker or an older selection, so it proves nothing either way: the
+ *  render is refused rather than risk a garbled song. A fresh read without
+ *  `variants` is an older engine and is let through. Exported for the unit test. */
+export function mm3AdapterPropsProblem(r: {
+  props: { variants?: { lm?: { selected?: string } } } | null;
+  stale: boolean;
+  error?: string;
+}): string | null {
+  if (r.stale) {
+    return `Could not read the MiniMax-Music3 LM quant from the engine (${r.error || 'no answer'}). `
+      + 'An LM adapter needs the q8_0 LM, so the render was not started. Try again.';
+  }
+  const selected = r.props?.variants?.lm?.selected;
+  return selected === undefined ? null : mm3AdapterLmProblem(selected, true);
+}
+
 /** One structured line per rendered take: enough to see why a take ended or
  *  capped and what it ran under, without re-reading the engine log (T10).
  *  Exported for the unit test. */
 export function mm3TakeLogLine(o: {
   take: number;
   takes: number;
+  /** The seed saved with the song. */
   seed: string;
+  /** The seed the AR planner ran with (differs when ar_seed is split off). */
+  plannerSeed: string;
   frames: number;
   durationS: number;
   eos: boolean;
@@ -1138,7 +1159,7 @@ export function mm3TakeLogLine(o: {
     ? `adapter=${o.adapterPath} mode=${o.adapterMode ?? 'runtime'} scale=${Number(o.adapterScale ?? 1).toFixed(2)}`
       + ` plan=${Number(o.adapterPlan ?? 1).toFixed(2)}`
     : 'adapter=base';
-  return `[MM3] Take ${o.take}/${o.takes}: seed=${o.seed} frames=${o.frames} duration=${o.durationS}s`
+  return `[MM3] Take ${o.take}/${o.takes}: seed=${o.seed} planner_seed=${o.plannerSeed} frames=${o.frames} duration=${o.durationS}s`
     + ` ${stop} round=${o.round}${rescued} ${adapter}`;
 }
 
@@ -1152,13 +1173,13 @@ export async function runMinimaxGeneration(job: GenerationJob, deps: MinimaxGene
 
   const { req, notes, autoDuration } = mapMinimaxParams(job.params);
 
-  // Adapter renders are refused on f16 before any GPU work. `selected`
-  // undefined means the engine did not report variants (older build); leave
-  // that path alone rather than guessing.
+  // Adapter renders are refused on f16 before any GPU work. This runs in the
+  // job's worker scope, so mm3Props() asks that worker; only a fresh answer
+  // counts (see mm3AdapterPropsProblem). The job holds the lane, so the engine
+  // is not mid-render and the longer timeout is only for a slow answer.
   if (req.lm_adapter) {
-    const lmSelected = (await mm3Props()).props?.variants?.lm?.selected;
-    const problem = mm3AdapterLmProblem(lmSelected, true);
-    if (lmSelected !== undefined && problem) throw new Error(problem);
+    const problem = mm3AdapterPropsProblem(await mm3Props(15_000));
+    if (problem) throw new Error(problem);
   }
 
   startGenerationLog(job.id, 'mm3-text2music');
@@ -1642,10 +1663,17 @@ export async function runMinimaxGeneration(job: GenerationJob, deps: MinimaxGene
         lm_adapter_mode?: string; lm_adapter_scale?: number; lm_adapter_scale_attn?: number;
         lm_adapter_scale_mlp?: number; lm_adapter_plan?: number;
       };
+      // The planner seed: take_detail carries the engine's own (mm3-job.h);
+      // without it, ar_seed when it was split off, else the render seed.
+      const plannerBase = req.ar_seed !== undefined ? String(req.ar_seed) : (sub.seed_str ?? String(sub.seed));
+      const plannerSeed = td.seed_str !== undefined
+        ? String(td.seed_str)
+        : (BigInt(plannerBase) + BigInt(takeIdx)).toString();
       log('INFO', mm3TakeLogLine({
         take: takeIdx + 1,
         takes: nTakes,
         seed: takeSeed,
+        plannerSeed,
         frames: takeFrames,
         durationS: duration,
         eos: takeEos,

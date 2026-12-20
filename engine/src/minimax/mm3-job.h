@@ -789,13 +789,16 @@ static void mm3_log_take_diag(const std::string & jid, int t, int K, const MM3Ge
     const uint64_t seed  = r.ar.seed ? r.ar.seed : base_seed + (uint64_t) t;
     std::string blocks;
     double      last_top_share = 0.0;
-    const size_t n = r.ar.semantic_all.size();
-    int          max_run       = n > 0 ? 1 : 0;
+    // semantic_all[0] is the un-emitted iteration 0 (mm3-ar-loop.h); the
+    // emitted codes are [1:], one per frame.
+    const size_t    n     = r.ar.semantic_all.size() > 1 ? r.ar.semantic_all.size() - 1 : 0;
+    const int32_t * codes = n > 0 ? r.ar.semantic_all.data() + 1 : nullptr;
+    int             max_run = n > 0 ? 1 : 0;
     for (size_t off = 0; off < n; off += 625) {  // 625 frames = 25 s at 25 fps
         const size_t           end = std::min(n, off + 625);
         std::map<int32_t, int> freq;
         for (size_t i = off; i < end; i++) {
-            freq[r.ar.semantic_all[i]]++;
+            freq[codes[i]]++;
         }
         int top = 0;
         for (const auto & kv : freq) {
@@ -805,7 +808,7 @@ static void mm3_log_take_diag(const std::string & jid, int t, int K, const MM3Ge
         last_top_share = end > off ? (double) top / (double) (end - off) : 0.0;
     }
     for (size_t i = 1, run = 1; i < n; i++) {
-        run = r.ar.semantic_all[i] == r.ar.semantic_all[i - 1] ? run + 1 : 1;
+        run = codes[i] == codes[i - 1] ? run + 1 : 1;
         max_run = std::max(max_run, (int) run);
     }
     std::string extra;
