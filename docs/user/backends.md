@@ -685,10 +685,10 @@ The **LM** dropdown:
   higher on its benchmark but follows the prompt less closely than 1.
 - **Write a score** (on by default) has the LM write an ABC score between the plan
   and the music. Off skips it, so the music starts sooner.
-  King Balance and King Diverse always skip this stage. Install either LM in
+  King Balance and King Diverse were post-trained and evaluated with this stage
+  off, so leave it off for the sound their authors tuned. Install either LM in
   Model Manager, restart the app to refresh the list, then select the LM under
-  **Models**. Both use the standard Flash DiT and decoder. Flash Cover requires
-  a standard Flash LM to follow its approved ABC score.
+  **Models**. Both use the standard Flash DiT and decoder.
 - **Plan sampling**, **Score sampling** and **Music sampling** fold open to the
   temperature, top K, top P, repetition penalty and penalty window of each stage.
   The defaults are upstream's evaluated settings: plan 1.0 / 30 / 0.9 / 1.0 / 0,

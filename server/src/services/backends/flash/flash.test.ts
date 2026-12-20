@@ -196,17 +196,16 @@ test('Flash cover retains the transformed input and ignores the stored output sc
   }
 });
 
-test('Flash forces ABC off for every King LM and rejects approved-score covers', () => {
+test('Flash King LMs follow the score toggle and accept approved-score covers', () => {
   const base = 'flash-lm-Q8_0.gguf';
   const input = { flashAbc: true };
   const cover = { flashCover: { score: 'M:4/4\nK:C\nCDEF|', sourceId: '/references/source.wav', sourceLabel: 'Source', keyShift: 0, vocalOctave: 0 } };
   for (const king of ['balance', 'diverse']) {
     for (const quant of ['bf16', 'Q8_0', 'Q4_K_M']) {
       const lm = 'flash-lm-king-' + king + '-' + quant + '.gguf';
-      assert.deepEqual(flashLmScore(input, lm, [base, lm]), { lm, abc: false });
-      assert.deepEqual(flashLmScore({}, '', [lm, base]), { lm, abc: false });
-      assert.deepEqual(flashLmScore(input, 'removed.gguf', [lm, base]), { lm, abc: false });
-      assert.throws(() => flashLmScore(cover, lm, [base, lm]), /Flash Cover needs an ABC-capable LM/);
+      assert.deepEqual(flashLmScore(input, lm, [base, lm]), { lm, abc: true });
+      assert.deepEqual(flashLmScore({ flashAbc: false }, lm, [base, lm]), { lm, abc: false });
+      assert.equal(flashLmScore(cover, lm, [base, lm]).abc, true);
     }
   }
   assert.deepEqual(flashLmScore(input, '', [base]), { lm: base, abc: true });
