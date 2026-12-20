@@ -60,9 +60,11 @@ export const FLASH_ADAPTER_DIR = 'flash-lm-adapters';
  *  Smaller or unknown cards pause: checkpoint, stop, render, resume. */
 export const FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB = 20 * 1024;
 
-/** Joint trainer peak (HOTSTEP-1725 gate C, RTX 4090, 6 songs): 14.3 GB at the default recipe,
- *  about 14.7 GB at rank 64. It follows the longest song. One render adds 6.0 GB. */
-export const FLASH_JOINT_TRAIN_MIN_VRAM_MB = 16 * 1024;
+/** Joint trainer peak (HOTSTEP-1725 gate C, RTX 4090, 6 songs): the LM-alone peak plus about 3.6 GB,
+ *  about 14 GB in all; rank 64 adds about 0.07 GB. The LM peak follows the longest song, and cards
+ *  report a little under their nominal size, so joint needs a 24 GB card for now (same convention as
+ *  the parallel preview floor). One render adds 6.0 GB. */
+export const FLASH_JOINT_TRAIN_MIN_VRAM_MB = 20 * 1024;
 export const FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB = 23 * 1024;
 
 export type FlashDitMode = 'together' | 'independent';

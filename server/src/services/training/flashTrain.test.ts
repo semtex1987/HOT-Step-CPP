@@ -106,6 +106,8 @@ test('joint training and joint parallel previews have separate VRAM floors', () 
   assert.equal(flashJointTrainingFits(null), false);
   assert.equal(flashJointTrainingFits(FLASH_JOINT_TRAIN_MIN_VRAM_MB - 1), false);
   assert.equal(flashJointTrainingFits(FLASH_JOINT_TRAIN_MIN_VRAM_MB), true);
+  assert.equal(flashJointTrainingFits(16_380), false); // a 16 GB card stays independent
+  assert.equal(flashJointTrainingFits(24_563), true); // a 24 GB card as it reports itself
   assert.equal(flashPreviewMode(on, FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB - 1, 'together'), 'pause');
   assert.equal(flashPreviewMode(on, FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB, 'together'), 'parallel');
   assert.equal(flashPreviewMode({ ...on, parallel: false }, Infinity, 'together'), 'pause');
