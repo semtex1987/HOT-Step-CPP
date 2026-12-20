@@ -598,13 +598,18 @@ static bool flash_train_window_init(FlashTrainWindow * w, const FlashLM * m, ggm
 // [n, k]. The label row is the weights over their sum, so a row need not sum to 1; ids with
 // weight 0 are ignored. Without them the label row is one-hot on the target. A one-hot soft
 // row (weight 1 on the target) writes the same label bits as the hard path.
+// A hard target of FLASH_TRAIN_IGNORE leaves its label row zero: the token is still an input
+// but adds nothing to the loss (the loss stays a mean over all n rows; callers rescale).
+static const int32_t FLASH_TRAIN_IGNORE = -100;
+
 static bool flash_train_window_set(FlashTrainWindow * w, const FlashLM * m, const int32_t * tokens,
                                    const int32_t * targets, const int32_t * soft_ids = nullptr,
                                    const float * soft_p = nullptr, int k = 0) {
     FlashProfScope ps("tokens + label upload");
     auto row = [&](int id) { return id < 0 || id >= m->n_vocab ? -1 : w->head ? w->head->row[id] : id; };
     for (int t = 0; t < w->n; t++) {
-        if (tokens[t] < 0 || tokens[t] >= m->n_vocab || (targets && row(targets[t]) < 0)) {
+        if (tokens[t] < 0 || tokens[t] >= m->n_vocab ||
+            (targets && row(targets[t]) < 0 && (soft_ids || targets[t] != FLASH_TRAIN_IGNORE))) {
             fprintf(stderr, "[Flash-Train] token %d of the window is outside the vocabulary or the scored rows\n", t);
             return false;
         }
@@ -616,7 +621,9 @@ static bool flash_train_window_set(FlashTrainWindow * w, const FlashLM * m, cons
         for (int t = 0; t < w->n; t++) {
             float * dst = lab.data() + (size_t) t * rows;
             if (!soft_ids) {
-                dst[row(targets[t])] = 1.0f;
+                if (targets[t] != FLASH_TRAIN_IGNORE) {
+                    dst[row(targets[t])] = 1.0f;
+                }
                 continue;
             }
             const int32_t * id  = soft_ids + (size_t) t * k;

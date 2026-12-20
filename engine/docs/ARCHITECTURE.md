@@ -1469,7 +1469,9 @@ backend that passes its `supports_op` probe.
 | `--soft` | off | Labels from each line's `topk_ids`/`topk_probs` (`[tokens, k]` NPY, C order), normalised per row; inputs stay the hard tokens. A missing or malformed pair stops the run |
 | `--abc-dropout <p>` | 0.5 | Songs whose line has an `abc` score: the chance a music step trains one without it in the prefix. A song without a score always trains without |
 | `--score-every <n>` | 5 | Every nth step trains a window of a song's score (through `</abc>`, whole-vocabulary cross-entropy) instead of its music; 0 is off, 1 is refused. Needs songs with a score |
-| `--score-window <n>` | 256 | Score tokens per score step |
+| `--score-window <n>` | 256 | Score tokens per score step; one at least as long as a score trains it whole |
+| `--score-only` | off | Every step that is not a plan step is a score step: no music steps, songs without a score are not drawn |
+| `--plan-every <n>` | 0 | Every nth step trains a song's plan (after the chat prompt, through `</think>`, whole-vocabulary cross-entropy) with its `caption:` line left out of the loss; 0 is off, 1 is refused; takes precedence over a score step |
 
 Held-out cross-entropy prints at step 0 and every save and goes into `train_log.jsonl`.
 Every save also writes `state-stepNNNNNN.bin` (about 375 MB at rank 32): the adapter, both

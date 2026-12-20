@@ -252,7 +252,8 @@ corpus hold-out, from audio, its top-1 is the script's 19.7%.
 ace-train flash-lm-train --lm lm.gguf --corpus DIR --out DIR [--match <caption text>]
     [--holdout 3] [--rank 16] [--alpha 16] [--lr 1e-4] [--steps 2000] [--save-every 250]
     [--window 512] [--chunk 1024] [--depth 2] [--soft] [--abc-dropout 0.5]
-    [--score-every 5] [--score-window 256] [--device CUDA0] [--pause-at N] [--resume DIR/state-stepNNNNNN.bin]
+    [--score-every 5] [--score-window 256] [--score-only] [--plan-every N]
+    [--device CUDA0] [--pause-at N] [--resume DIR/state-stepNNNNNN.bin]
 ```
 
 Each step trains one window of `--window` music tokens at a random offset in one
@@ -304,6 +305,18 @@ order, and a resume needs no extra state. Score steps print and log as their own
 the loss average stays music only. Held-out songs with a score also print their music
 cross-entropy without and with it, and their score's own. A corpus with no scores draws and
 trains as before, byte for byte, and its older states still resume.
+
+`--score-only` makes every step a score step (no music steps; only songs with a score are drawn,
+and the loss average follows the score loss). A `--score-window` at least as long as a score
+trains it whole from its first token. `--plan-every N` (0 is off, 1 is refused) makes every Nth
+step a plan step, ahead of a score step on the same step: one training song's plan, as compose()
+writes it after the chat prompt (`use_abc` on, as the plan stage samples it), cross-entropy over
+the whole vocabulary through `</think>`. The plan's `caption:` line, which the base LM wrote when
+the corpus was prepared, stays an input but is left out of the loss; the reported loss is the
+mean over the trained tokens (about 30 of 160 to 200 on a plan with a long caption). Plan steps
+draw their song from their own hash stream and print and log as `plan` / `plan_loss`;
+held-out songs add `plan_ce`. Neither flag changes a run that does not set it, and both enter
+the state's identity line only when set.
 
 `flash-corpus` takes an optional `lora` path and `lora_scale` per prompt line, so
 one prompt list renders the base model and every saved adapter with the same
