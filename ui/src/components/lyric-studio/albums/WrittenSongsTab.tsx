@@ -915,7 +915,7 @@ export const WrittenSongsTab: React.FC<WrittenSongsTabProps> = ({
                         {gen.lyrics?.trim() === '[Instrumental]' ? <p className="text-sm text-zinc-500">{t('lyric.instrumentalNoRefine', 'Instrumental tracks have no lyrics to refine')}</p> : <>
                         <h3 className="text-sm font-semibold text-zinc-600 dark:text-zinc-400 uppercase tracking-wider mb-2">{t('lyric.lyrics')}</h3>
                         <SectionedLyricsEditor genId={gen.id} lyrics={gen.lyrics || ''} provider={refinementModel.provider} model={refinementModel.model}
-                          onSave={(v) => { savedLyrics.current[gen.id] = v; handleSaveField(gen.id, 'lyrics', v); }} showToast={showToast} />
+                          onSave={async (v) => { await metadataMut.mutateAsync({ genId: gen.id, field: 'lyrics', value: v }); savedLyrics.current[gen.id] = v; }} showToast={showToast} />
                         </>}
                       </div>
                     </div>
