@@ -115,7 +115,7 @@ export const SampleDrawer: React.FC<SampleDrawerProps> = ({ sampleId }) => {
 
         {/* Preview */}
         {!sample.fileMissing && (
-          <audio src={sampleAudioUrl(datasetId, sampleId)} controls className="w-full h-9" preload="none" />
+          <audio src={sampleAudioUrl(datasetId, sampleId)} controls className="w-full h-9 flex-shrink-0" preload="none" />
         )}
 
         <SampleScore worker={worker} datasetId={datasetId} sampleId={sampleId} />
