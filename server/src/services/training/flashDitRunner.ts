@@ -13,6 +13,14 @@ import type { FlashPreviewOptions, FlashRecipe } from '../../contracts/flashTrai
 import { emitProgress, isCancelled, killJobChild, pushEvent, type TrainingJob } from './labelingQueue.js';
 import { runYue2AceTrain, YUE2_IDLE_MS, type RelayState } from './yue2TrainRunner.js';
 
+export function relayFlashDitStep(job: TrainingJob, ev: Record<string, unknown>, totalSteps: number): number | undefined {
+  const loss = Number(ev.loss);
+  if (!Number.isFinite(loss)) return undefined;
+  pushEvent(job, { type: 'metric', metric: 'step', ts: Date.now(), step: Number(ev.step), totalSteps, narMse: loss,
+    ma5: Number(ev.avg), mode: 'flash-dit', lr: Number(ev.lr), stepMs: Number(ev.step_ms), ...flashStepStats(ev) });
+  return loss;
+}
+
 interface DitState extends RelayState { loaded: boolean; pausedAt: number; resumeState: string }
 export interface FlashDitStageOptions {
   out: string; corpus: string; dit: string; lm: string; lmAdapter: string; trigger?: string;
@@ -56,11 +64,9 @@ export async function runFlashDitStage(job: TrainingJob, o: FlashDitStageOptions
     switch (ev.stage) {
       case 'load': s.loaded = true; job.phase = 'training'; job.total = Number(ev.total) || o.recipe.steps; job.done = step || 0; emitProgress(job); break;
       case 'dit': {
-        const loss = Number(ev.loss);
-        if (!Number.isFinite(loss)) { s.fatalMessage ||= 'The DiT trainer reported a non-finite loss'; break; }
+        const loss = relayFlashDitStep(job, ev, job.total);
+        if (loss === undefined) { s.fatalMessage ||= 'The DiT trainer reported a non-finite loss'; break; }
         s.lastStep = step; s.lastLoss = loss; job.done = step; emitProgress(job);
-        pushEvent(job, { type: 'metric', metric: 'step', ts: Date.now(), step, totalSteps: job.total, narMse: loss,
-          ma5: Number(ev.avg), mode: 'flash-dit', lr: Number(ev.lr), stepMs: Number(ev.step_ms), ...flashStepStats(ev) });
         break;
       }
       case 'checkpoint': break; // LM milestones own the LM chart's markers.

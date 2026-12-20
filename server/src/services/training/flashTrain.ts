@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { config, PORTABLE_MODE, PROJECT_ROOT } from '../../config.js';
 import {
+  FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB, type FlashDitMode,
   FLASH_ADAPTER_DIR, FLASH_LOKR_LIMIT, FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB, FLASH_PREVIEW_DEFAULTS, FLASH_RECIPE_DEFAULTS, flashHoldoutFor,
   FLASH_LEGACY_ABC_SETTINGS, FLASH_PRESET_PASSES, flashLmFamily, flashSaveEveryFor, flashStepsForPasses,
   type FlashPreviewOptions, type FlashRecipe, type FlashTrainingLm,
@@ -188,9 +189,11 @@ export function resumePreview(stored: FlashPreviewOptions, asked: unknown): Flas
 // ── preview mode ─────────────────────────────────────────────────────────
 
 /** Previews render beside training when the card holds both (measured peaks, contracts/flashTraining.ts), else they pause it. */
-export function flashPreviewMode(preview: Pick<FlashPreviewOptions, 'enabled' | 'parallel'>, vramMB: number | null): 'parallel' | 'pause' | 'off' {
+export function flashPreviewMode(preview: Pick<FlashPreviewOptions, 'enabled' | 'parallel'>, vramMB: number | null, ditMode?: FlashDitMode): 'parallel' | 'pause' | 'off' {
   if (!preview.enabled) return 'off';
-  return preview.parallel && vramMB !== null && vramMB >= FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB ? 'parallel' : 'pause';
+  if (ditMode === 'independent') return 'pause';
+  const minVramMb = ditMode === 'together' ? FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB : FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB;
+  return preview.parallel && vramMB !== null && vramMB >= minVramMb ? 'parallel' : 'pause';
 }
 
 /** The next save a pause-mode segment stops at, after `from`; 0 when the run reaches its last step first. */
@@ -223,6 +226,7 @@ function flashAdapterArgs(recipe?: FlashAdapterRecipe): string[] {
 
 export function buildFlashTrainArgs(o: {
   lm: string; corpus: string; out: string; recipe: FlashRecipe; resumeState?: string; pauseAt?: number; trigger?: string;
+  jointDit?: { model: string; out: string; resumeState?: string };
 }): string[] {
   const r = o.recipe;
   const args = ['flash-lm-train', '--lm', o.lm, '--corpus', o.corpus, '--out', o.out,
@@ -235,6 +239,10 @@ export function buildFlashTrainArgs(o: {
   if (o.trigger) args.push('--trigger', o.trigger);
   if (r.targets === 'soft') args.push('--soft');
   if (o.resumeState) args.push('--resume', o.resumeState);
+  if (o.jointDit) {
+    args.push('--dit', o.jointDit.model, '--dit-out', o.jointDit.out);
+    if (o.jointDit.resumeState) args.push('--dit-resume', o.jointDit.resumeState);
+  }
   if (o.pauseAt) args.push('--pause-at', String(o.pauseAt));
   return args;
 }

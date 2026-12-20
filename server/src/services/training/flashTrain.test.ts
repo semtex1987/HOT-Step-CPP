@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
-import { FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB, FLASH_RECIPE_DEFAULTS, flashPassesForSteps, flashSaveEveryFor, flashStepsForPasses } from '../../contracts/flashTraining.js';
+import { FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB, FLASH_JOINT_TRAIN_MIN_VRAM_MB, flashJointTrainingFits, FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB, FLASH_RECIPE_DEFAULTS, flashPassesForSteps, flashSaveEveryFor, flashStepsForPasses } from '../../contracts/flashTraining.js';
 import {
   buildFlashDitTrainArgs, buildFlashPrepareArgs, buildFlashTrainArgs, flashTrainingLms, flashPreviewMode, flashStepStats, nextFlashPause, resolveFlashPreview, resolveFlashRecipe, resumePreview, resumeRecipe,
 } from './flashTrain.js';
@@ -101,6 +101,18 @@ test('previews render beside training only on a card that holds both, else they 
   assert.equal(flashPreviewMode({ enabled: false, parallel: true }, 32 * 1024), 'off');
 });
 
+test('joint training and joint parallel previews have separate VRAM floors', () => {
+  const on = { enabled: true, parallel: true };
+  assert.equal(flashJointTrainingFits(null), false);
+  assert.equal(flashJointTrainingFits(FLASH_JOINT_TRAIN_MIN_VRAM_MB - 1), false);
+  assert.equal(flashJointTrainingFits(FLASH_JOINT_TRAIN_MIN_VRAM_MB), true);
+  assert.equal(flashPreviewMode(on, FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB - 1, 'together'), 'pause');
+  assert.equal(flashPreviewMode(on, FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB, 'together'), 'parallel');
+  assert.equal(flashPreviewMode({ ...on, parallel: false }, Infinity, 'together'), 'pause');
+  assert.equal(flashPreviewMode(on, Infinity, 'independent'), 'pause');
+  assert.equal(flashPreviewMode({ ...on, enabled: false }, Infinity, 'together'), 'off');
+});
+
 test('pause mode stops at every save but the last, so no rung is lost', () => {
   for (const [steps, every] of [[20, 10], [1000, 250], [1000, 300], [25, 25], [7, 3], [100, 1000 > 100 ? 100 : 1]] as const) {
     const saves = new Set<number>();
@@ -196,6 +208,19 @@ test('a resume pins the previews to the run: only on/off and beside-or-pause can
   assert.equal(resumed.baseline, false);
   assert.deepEqual(resumePreview(stored, undefined), stored);
   assert.throws(() => resumePreview(stored, { enabled: 'yes' }), /enabled/);
+});
+
+test('joint argv starts both models and resumes both at the same pause boundary', () => {
+  const opts = { lm: 'lm.gguf', corpus: 'corpus', out: 'lm run', recipe: FLASH_RECIPE_DEFAULTS };
+  const jointDit = { model: 'dit model.gguf', out: 'dit run' };
+  const fresh = buildFlashTrainArgs({ ...opts, jointDit });
+  assert.deepEqual(fresh.slice(-4), ['--dit', 'dit model.gguf', '--dit-out', 'dit run']);
+  assert.equal(fresh.includes('--dit-resume'), false);
+  assert.equal(buildFlashTrainArgs(opts).includes('--dit'), false);
+  const resumed = buildFlashTrainArgs({ ...opts, resumeState: 'lm run/state-step000020.bin', pauseAt: 40,
+    jointDit: { ...jointDit, resumeState: 'dit run/state-step000020.bin' } });
+  assert.deepEqual(resumed.slice(-10), ['--resume', 'lm run/state-step000020.bin', '--dit', 'dit model.gguf', '--dit-out', 'dit run',
+    '--dit-resume', 'dit run/state-step000020.bin', '--pause-at', '40']);
 });
 
 test('DiT trainer receives its models, recipe and resume boundary', () => {

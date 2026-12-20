@@ -60,6 +60,16 @@ export const FLASH_ADAPTER_DIR = 'flash-lm-adapters';
  *  Smaller or unknown cards pause: checkpoint, stop, render, resume. */
 export const FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB = 20 * 1024;
 
+// Provisional VRAM floors until the joint trainer's peak is measured (HOTSTEP-1725, gate C).
+export const FLASH_JOINT_TRAIN_MIN_VRAM_MB = 20 * 1024;
+export const FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB = 26 * 1024;
+
+export type FlashDitMode = 'together' | 'independent';
+
+export function flashJointTrainingFits(vramMb: number | null): boolean {
+  return vramMb !== null && vramMb >= FLASH_JOINT_TRAIN_MIN_VRAM_MB;
+}
+
 export type FlashTargets = 'hard' | 'soft';
 
 export const FLASH_ADAPTER_TYPES = ['lora', 'lokr', 'dora'] as const;
@@ -181,6 +191,8 @@ export interface FlashTrainRequest {
   /** Installed Flash LM filename for a new run. Resume uses the run's recorded file. */
   lm?: string;
   trainDit?: boolean;
+  /** Training mode for a new DiT run. Existing callers default to independent. */
+  ditMode?: FlashDitMode;
   preview?: Partial<FlashPreviewOptions>;
   gpuUuid?: string;
   /** Continue a stopped run from its newest saved state (same recipe identity; steps may rise). */
@@ -260,7 +272,7 @@ export interface FlashRunSummary {
   checkpoints: number;
   recipe: FlashRecipe;
   preview: FlashPreviewOptions;
-  dit?: { encoderId: string; state: 'pending' | 'running' | 'finished'; checkpoints: Array<{ step: number; ref: string; previewUrl?: string }> };
+  dit?: { encoderId: string; mode?: FlashDitMode; state: 'pending' | 'running' | 'finished'; checkpoints: Array<{ step: number; ref: string; previewUrl?: string }> };
 }
 
 export interface FlashTrainingLm {

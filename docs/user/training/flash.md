@@ -48,14 +48,22 @@ stock family is the default when installed, with F16 first. Each run records the
 uses it for LM training, the optional DiT stage, and checkpoint previews,
 including the base preview. Resume needs the original file.
 
-On the Train card, **Train DiT alongside LM** is on by default. The trainers
-alternate at each save, using the same step budget and save interval; DiT uses
-rank 16. Each preview pairs the LM and DiT checkpoints at the same step. DiT
-adds roughly four seconds per step, plus model loading and preview time. The
-separate LM and DiT charts show loss and other selectable metrics. Gradient and
-adapter norms are sampled every ten steps and can be enabled in each chart's legend. A stopped run
-can resume from its saved states. DiT adapters are stored under
-`flash-dit-adapters/`, separately from the LM run folder.
+On the Train card, **Train DiT** is on by default. It gives you two modes.
+
+- **Train both models together** keeps both models loaded in one trainer and
+  updates both adapters at each step. It is the default when the selected GPU
+  has enough memory for both models.
+- **Train both models independently** alternates between trainers at each save
+  and uses less GPU memory.
+
+Both modes share the step budget and save interval. Each model keeps its own
+adapter and optimiser, and the DiT uses rank 16 for LoRA and DoRA. The separate
+LM and DiT charts show loss and other metrics. The trainer samples gradient and
+adapter norms every ten steps. You can enable them in each chart's legend.
+
+A stopped run resumes in its original mode. Older DiT runs resume independently.
+A joint run resumes from matching LM and DiT states at the same step. DiT adapters
+are stored under `flash-dit-adapters/`, separately from the LM run folder.
 - Labelled tracks: each song needs its caption and lyrics. A track marked
   excluded is skipped.
 - About 8 GB of video memory to train, plus 6 GB if previews render beside
@@ -149,11 +157,11 @@ run trains on this PC only; a batch can run on a training worker, see
 with one recipe. Tick the datasets, then set the recipe on the Train page as for
 one dataset and press **Start batch**. For each dataset the server:
 
-1. Prepares it, unless its tokens are current. With **Train DiT alongside LM**
+1. Prepares it, unless its tokens are current. With **Train DiT**
    on, a dataset without DiT latents is prepared again with the default latent
    encoder. Preparation writes plans for tracks that have none, as **Perform all
    stages** does.
-2. Starts a new run with the batch's recipe, LM and DiT together when DiT is on.
+2. Starts a new run with the batch's recipe and selected training mode.
    Each run picks its own preview track.
 
 A dataset that fails, for example because a Training Pack is missing, shows the
@@ -214,10 +222,11 @@ There are two modes, and the Train page says which one a run will use:
 
 Turn **Render beside training when the card has room** off to force pausing.
 
-With **Train DiT alongside LM** on, previews always pause training, and each
-rung's take is rendered with that rung's LM and DiT adapters together. The ladder
-on **Review** plays those takes, and **Render more** on such a rung renders with
-both adapters too.
+With **Train DiT** on, each preview pairs the LM and DiT adapters from the same
+step. Independent training pauses for every preview. Joint training can render
+beside training when that option is on and the selected GPU has room for both
+trainers and the render. Otherwise it pauses at each save to render. The ladder
+on **Review** plays the paired takes, and **Render more** uses both adapters too.
 
 ## Review
 

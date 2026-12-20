@@ -8,6 +8,7 @@ import { Loader2, Play } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB, FLASH_JOINT_TRAIN_MIN_VRAM_MB, flashJointTrainingFits, type FlashDitMode,
   FLASH_ADAPTER_TYPES, FLASH_HOT_APPROVED, FLASH_RECIPE_DEFAULTS, FLASH_LEGACY_ABC_SETTINGS, FLASH_PREVIEW_DEFAULTS, FLASH_PRESET_HEARD, FLASH_PRESET_IDS, FLASH_PRESET_PASSES, flashLatentEncoderFor, flashPassesForSteps, type FlashPreviewOptions, type FlashRecipe, type FlashStepStats,
 } from '../../../../../server/src/contracts/flashTraining';
 import { ParamLabel } from '@/components/shared/controls/ParamLabel';
@@ -16,7 +17,7 @@ import { Toggle } from '@/components/shared/controls/Toggle';
 import { Yue2SplitChart } from '@/components/training-studio/charts/Yue2SplitChart';
 import { TrainingEtaLine } from '@/components/training-studio/charts/TrainingEtaLine';
 import {
-  FLASH_FIELDS, flashActivePreset, flashAdapterBytes, flashChanged, flashDefaults, flashParallelNeedGb, flashPresetEdits, flashPreviewMode, flashRecipeError,
+  FLASH_FIELDS, flashActivePreset, flashAdapterBytes, flashChanged, flashDefaults, flashParallelNeedGb, flashPresetEdits, flashRecipeError,
   flashRecipeOf, flashTrainRequest, type FlashEdits, type FlashNumericKey,
 } from '@/components/training-studio/lib/flashRecipe';
 import { trainingRunEta } from '@/components/training-studio/lib/trainingRunEta';
@@ -56,6 +57,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const [lmPick, setLmPick] = useState('');
   const [resumeRun, setResumeRun] = useState('');
   const [trainDit, setTrainDit] = useState(true);
+  const [ditModePick, setDitModePick] = useState<FlashDitMode>();
   const [ditRun, setDitRun] = useState('');
   const job = useActiveTrainingJob();
   const worker = useTrainingStore(s => s.trainingWorker);
@@ -102,12 +104,13 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
 
   const saved = batch ? undefined : status.runs.find(run => run.run === resumeRun);
   const resuming = !!saved;
+  const jointResume = saved?.dit?.mode === 'together';
   const defaults = flashDefaults(status, resuming ? saved.recipe.window : edits.window,
     resuming ? saved.recipe.scoreEvery ?? FLASH_LEGACY_ABC_SETTINGS.scoreEvery : edits.scoreEvery);
-  // A resumed run keeps its saved recipe: only the step budget and the save interval can move.
+  // Joint runs pin the step budget as soon as both trainers start.
   const recipe: FlashRecipe = resuming
     ? { ...saved.recipe, abcDropout: saved.recipe.abcDropout ?? FLASH_LEGACY_ABC_SETTINGS.abcDropout,
-      scoreEvery: saved.recipe.scoreEvery ?? FLASH_LEGACY_ABC_SETTINGS.scoreEvery, steps: edits.steps ?? saved.recipe.steps, saveEvery: edits.saveEvery ?? saved.recipe.saveEvery }
+      scoreEvery: saved.recipe.scoreEvery ?? FLASH_LEGACY_ABC_SETTINGS.scoreEvery, steps: jointResume ? saved.recipe.steps : edits.steps ?? saved.recipe.steps, saveEvery: edits.saveEvery ?? saved.recipe.saveEvery }
     : flashRecipeOf(status, edits);
   const preview: FlashPreviewOptions = { ...status.previewDefaults, ...previewEdits, ...(resuming ? {
     adapterScale: saved.preview.adapterScale, seed: saved.preview.seed,
@@ -117,19 +120,28 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const locked = busy;
   const recipeLocked = busy || resuming;
   const alongsideSelected = resuming ? !!saved.dit : trainDit;
-  const mode = alongsideSelected && preview.enabled ? 'pause' : flashPreviewMode(status, preview);
+  const remote = batch && !!runOn;
+  const vramMb = remote ? null : gpuUuid
+    ? gpus.find(gpu => gpu.uuid.toLowerCase() === gpuUuid.toLowerCase())?.memoryMB ?? null
+    : status.parallel.vramMb;
+  const jointFits = flashJointTrainingFits(vramMb);
+  const ditMode = resuming ? saved.dit?.mode ?? 'independent' : ditModePick ?? (jointFits ? 'together' : 'independent');
+  const independent = alongsideSelected && ditMode === 'independent';
+  const joint = alongsideSelected && ditMode === 'together';
+  const jointUnavailable = joint && !remote && !jointFits;
+  const parallelMinMb = joint ? FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB : status.parallel.minVramMb;
+  const parallelNeedGb = joint ? parallelMinMb / 1024 : flashParallelNeedGb;
+  const mode = !preview.enabled ? 'off' : !independent && preview.parallel && vramMb !== null && vramMb >= parallelMinMb ? 'parallel' : 'pause';
   const problem = flashRecipeError(recipe, preview);
   // A batch prepares each dataset on the server before it trains, so this one need not be ready yet.
   const ready = batch || (!!status.prepared && status.prepared.songs > 0 && !status.prepared.stale);
   const resumable = !resuming || (saved.resumable && saved.state !== 'running');
-  // On a worker, this dataset's job here does not matter, and the worker checks its own engine and files.
-  const remote = batch && !!runOn;
   const lmModels = status.lmModels ?? [];
   const lm = resuming ? saved.lm ?? '' : lmPick || lmModels[0]?.filename || '';
   const lmInstalled = lmModels.some(model => model.filename === lm);
   const lmMissing = !!lm && !lmInstalled;
   const canUseLm = lmInstalled || (!lm && (resuming || remote));
-  const canStart = canUseLm && (remote ? !dispatching : !busy && !view.trainBlockedReason) && ready && !problem && resumable && (resuming || batch || !trainDit || !!status.prepared?.latentEncoderId);
+  const canStart = canUseLm && (remote ? !dispatching : !busy && !view.trainBlockedReason) && ready && !problem && resumable && !jointUnavailable && (resuming || batch || !trainDit || !!status.prepared?.latentEncoderId);
   const setEdit = <K extends keyof FlashRecipe>(key: K, value: FlashRecipe[K]) => setEdits(previous => ({ ...previous, [key]: value }));
   const resetEdit = (key: keyof FlashRecipe) => setEdits(previous => { const next = { ...previous }; delete next[key]; return next; });
   const setPreview = (patch: PreviewEdits) => setPreviewEdits(previous => ({ ...previous, ...patch }));
@@ -143,13 +155,14 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
     ...(adapterType === 'lokr' ? ['lokrDim', 'lokrFactor'] as const : ['rank'] as const), 'alpha'];
   const passes = flashPassesForSteps(tokens, recipe.window, recipe.steps, scoreEvery);
   const changed = flashChanged(recipe, defaults);
+  const ditOptions = { trainDit, ...(trainDit ? { ditMode } : {}) };
   const startBatch = () => {
     const { resumeRun: _resume, ...request } = flashTrainRequest({ recipe, preview, gpuUuid: gpuUuid || undefined });
     // With DiT on, the machine that prepares picks its own default encoder (flashBatchBody); a worker
     // may have only Roman V2. Without DiT, latents are optional: this PC adds them if it can.
     const encoderId = flashLatentEncoderFor(status.latentEncoders);
     const encoder = !trainDit && !remote && status.latentEncoders.some(e => e.id === encoderId && e.installed) ? { latentEncoderId: encoderId } : {};
-    const body = { ...request, ...(lm ? { lm } : {}), trainDit, prepare: { modelWrittenPlans: true, ...encoder } };
+    const body = { ...request, ...(lm ? { lm } : {}), ...ditOptions, prepare: { modelWrittenPlans: true, ...encoder } };
     if (remote) {
       setDispatching(true);
       void dispatchFlashBatch(runOn, { datasetIds: batchDraft!, recipe: body })
@@ -163,12 +176,12 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   };
   const start = batch ? startBatch : () => view.onTrain({
     ...flashTrainRequest({ recipe, preview, gpuUuid: gpuUuid || undefined, resumeRun: saved?.run }),
-    ...(!resuming ? { lm, trainDit } : {}),
+    ...(!resuming ? { lm, ...ditOptions } : {}),
   });
 
   const numberField = (key: FlashNumericKey) => {
     const f = FIELD[key];
-    const stepLocked = recipeLocked && !(resuming && (key === 'steps' || key === 'saveEvery') && !busy);
+    const stepLocked = recipeLocked && !(resuming && ((key === 'steps' && !jointResume) || key === 'saveEvery') && !busy);
     const value = recipe[key] ?? FLASH_RECIPE_DEFAULTS[key];
     return <PreviewField key={key} label={t(`trainingStudio.flash.field.${key}`, f.label)} info={key === 'alpha' && adapterType === 'lokr'
       ? t('trainingStudio.flash.lokrAlphaInfo', 'Alpha divided by dim sets the scale on factorized LoKr sites. Sites that use a full second factor train at scale 1.')
@@ -197,7 +210,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
       <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
         <div className="flex flex-col gap-1">
           <TrainingRunPicker label={t('trainingStudio.yue2.method.resumePrevious', 'Resume a previous run')}
-            info={t('trainingStudio.flash.resumeInfo', 'Continue a stopped run from its newest saved state, with its recipe and the same songs. Only the step budget and the save interval can change.')}
+            info={t('trainingStudio.flash.resumeInfo', 'Continue from the newest saved state with the original recipe and songs. You can change the save interval. The step budget is locked once DiT training has started.')}
             value={batch ? '' : resumeRun} disabled={busy || batch} onChange={setResumeRun}
             options={[{ value: '', label: t('trainingStudio.yue2.method.resumeStartNew', 'Start a new run') },
               ...status.runs.map(r => ({ value: r.run, label: `${r.run} · ${r.step}/${r.steps} · ${r.state}`, disabled: !r.resumable }))]} />
@@ -289,8 +302,21 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
       </details>
 
       <div className="mt-4 space-y-1">
-        <Toggle accent="amber" disabled={busy || resuming} checked={resuming ? !!saved.dit : trainDit} defaultValue={true} onChange={setTrainDit}
-          label={t('trainingStudio.flash.trainDitAlongside', 'Train DiT alongside LM')} />
+        <Toggle accent="amber" disabled={recipeLocked || dispatching} checked={alongsideSelected} defaultValue={true} onChange={setTrainDit}
+          label={t('trainingStudio.flash.trainDit', 'Train DiT')} />
+        {alongsideSelected && <PreviewField
+          label={t('trainingStudio.flash.ditMode', 'Training mode')}
+          info={t('trainingStudio.flash.ditModeInfo', 'Together keeps both models loaded. Independently alternates trainers at each save.')}>
+          <StyledSelect accent="amber" className="w-full" disabled={recipeLocked || dispatching} value={ditMode}
+            onChange={value => setDitModePick(value === 'together' ? 'together' : 'independent')}
+            options={[
+              { value: 'together', label: t('trainingStudio.flash.ditTogether', 'Train both models together') },
+              { value: 'independent', label: t('trainingStudio.flash.ditIndependent', 'Train both models independently') },
+            ]} />
+          {jointUnavailable && <p className="mt-1 text-xs text-amber-600" role="status">
+            {t('trainingStudio.flash.jointNeedsVram', 'Training together needs a GPU with at least {{gb}} GB of VRAM.', { gb: FLASH_JOINT_TRAIN_MIN_VRAM_MB / 1024 })}
+          </p>}
+        </PreviewField>}
         {(resuming ? !!saved.dit : trainDit) && <p className="text-xs text-zinc-500">{t('trainingStudio.flash.ditTimeEstimate', 'DiT adds about {{minutes}} minutes at 4 seconds per step, plus model loading and previews.', { minutes: Math.ceil(recipe.steps * 4 / 60) })}</p>}
         {trainDit && !resuming && !batch && !status.prepared?.latentEncoderId && <p className="text-xs text-amber-600">{t('trainingStudio.flash.ditNeedsLatents', 'Prepare DiT latents for every song first.')}</p>}
       </div>
@@ -300,12 +326,14 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
         enableDefault={FLASH_PREVIEW_DEFAULTS.enabled}
         enableLabel={t('trainingStudio.flash.enablePreviews', 'Render a full-song preview at every saved rung')}
         enableInfo={t('trainingStudio.flash.enablePreviewsInfo', 'Each saved rung gets one full-song take from a dataset track\'s caption and lyrics at a fixed seed, rendered on the Flash LM you generate with. The takes appear in the ladder below as they land.')}
-        afterToggle={<p className="mt-2 text-[11px] text-zinc-500" aria-live="polite">{mode === 'parallel'
-          ? t('trainingStudio.flash.modeParallel', 'Previews render beside training: this card has room for both ({{gb}} GB or more).', { gb: flashParallelNeedGb })
+        afterToggle={<p className="mt-2 text-[11px] text-zinc-500" aria-live="polite">{remote && preview.enabled && preview.parallel && !independent
+          ? t('trainingStudio.flash.workerParallel', 'Previews render beside training if the worker GPU has enough memory.')
+          : mode === 'parallel'
+          ? t('trainingStudio.flash.modeParallel', 'Previews render beside training: this card has room for both ({{gb}} GB or more).', { gb: parallelNeedGb })
           : mode === 'pause'
             ? t('trainingStudio.flash.modePause', 'Previews pause training at each rung: it saves, stops, the rung renders, and training resumes exactly where it left off. {{why}}', {
-              why: preview.parallel && !alongsideSelected ? t('trainingStudio.flash.modeNoRoom', 'This card has {{have}} of the {{need}} GB needed to render beside training.', {
-                have: status.parallel.vramMb === null ? '?' : Math.round(status.parallel.vramMb / 1024), need: flashParallelNeedGb }) : '' })
+              why: preview.parallel && !independent && !remote ? t('trainingStudio.flash.modeNoRoom', 'This card has {{have}} of the {{need}} GB needed to render beside training.', {
+                have: vramMb === null ? '?' : Math.round(vramMb / 1024), need: parallelNeedGb }) : '' })
             : t('trainingStudio.flash.modeOff', 'No previews: rungs are saved and can be rendered from the ladder afterwards.')}</p>}>
         {resuming && <p className="text-[11px] text-zinc-500 col-span-full">{t('trainingStudio.flash.resumePinned', 'A resumed run keeps the preview seed, strength, track and base take it started with, so its rungs stay comparable. Only whether previews run, and whether they run beside training, can change.')}</p>}
         <PreviewField label={t('trainingStudio.flash.previewStrength', 'Adapter strength')}
@@ -340,7 +368,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
         <Toggle accent="amber" disabled={locked || resuming} checked={preview.baseline} defaultValue={FLASH_PREVIEW_DEFAULTS.baseline} onChange={baseline => setPreview({ baseline })}
           label={t('trainingStudio.flash.previewBaseline', 'Render the base model first')}
           info={t('trainingStudio.flash.previewBaselineInfo', 'One take with no adapter at the same seed, so every rung has something to be compared with. Every score so far was relative to the base.')} />
-        <Toggle accent="amber" disabled={locked || alongsideSelected} checked={alongsideSelected ? false : preview.parallel} defaultValue={FLASH_PREVIEW_DEFAULTS.parallel} onChange={parallel => setPreview({ parallel })}
+        <Toggle accent="amber" disabled={locked || independent} checked={independent ? false : preview.parallel} defaultValue={FLASH_PREVIEW_DEFAULTS.parallel} onChange={parallel => setPreview({ parallel })}
           label={t('trainingStudio.flash.previewParallel', 'Render beside training when the card has room')}
           info={t('trainingStudio.flash.previewParallelInfo', 'Off pauses training for each preview even on a big card. Both modes give the same rungs; pausing is slower but uses less memory.')} />
       </TrainingPreviewSettings>

@@ -62,9 +62,13 @@ test('a run is its folder: state, log, blind letters, scores and cleanup', async
     write(path.join(ditDir, 'previews', 'step000250.wav'));
     const dit = runs.flashRunSummary(runs.readFlashRun(run)!, false).dit!;
     assert.equal(dit.encoderId, 'encoder-v2');
+    assert.equal(dit.mode, undefined, 'older manifests leave the mode absent');
     assert.equal(dit.checkpoints[0].ref, train.flashAdapterFile(ditDir, 250));
     assert.match(dit.checkpoints[0].previewUrl!, /stage=dit/);
-    runs.patchFlashManifest(dir, { dit: { encoderId: 'encoder-v2', state: 'finished' } });
+    runs.patchFlashManifest(dir, { dit: { encoderId: 'encoder-v2', state: 'finished', mode: 'together' } });
+    const stored = runs.readFlashRun(run)!;
+    assert.equal(stored.manifest.dit?.mode, 'together');
+    assert.equal(runs.flashRunSummary(stored, false).dit?.mode, 'together');
     assert.equal(runs.flashRunState(runs.readFlashRun(run)!, false), 'finished');
     runs.patchFlashManifest(dir, { dit: undefined });
     fs.rmSync(train.flashAdapterFile(dir, 300));

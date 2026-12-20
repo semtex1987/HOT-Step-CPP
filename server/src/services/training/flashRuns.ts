@@ -9,7 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
-  FlashLossPoint, FlashPreviewOptions, FlashRecipe, FlashRunState, FlashRunSummary,
+  FlashDitMode, FlashLossPoint, FlashPreviewOptions, FlashRecipe, FlashRunState, FlashRunSummary,
 } from '../../contracts/flashTraining.js';
 import { flashAdapterRoot, flashRunDir, flashDitRunDir, flashAdapterFile } from './flashTrain.js';
 import { withBlindLabels } from './yue2AitkRuns.js';
@@ -30,7 +30,7 @@ export interface FlashRunManifest {
   recipe: FlashRecipe;
   preview: FlashPreviewOptions;
   previewMode: 'parallel' | 'pause' | 'off';
-  dit?: { encoderId: string; state: 'pending' | 'running' | 'finished' };
+  dit?: { encoderId: string; mode?: FlashDitMode; state: 'pending' | 'running' | 'finished' };
   previewPrompt?: FlashPreviewPrompt;
   /** The LM file the run trained on. */
   lm: string;
