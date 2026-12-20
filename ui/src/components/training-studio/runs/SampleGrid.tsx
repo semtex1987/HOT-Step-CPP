@@ -196,7 +196,8 @@ export const SampleGrid: React.FC = () => {
   const bulkBtn = 'px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-zinc-100 dark:bg-white/5 border border-zinc-200 dark:border-white/10 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-white/10 transition-colors';
 
   return (
-    <div className="flex flex-col gap-2">
+    <div className="flex gap-3">
+    <div className="flex-1 min-w-0 flex flex-col gap-2">
       {/* Toolbar */}
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <div className="flex items-center gap-2">
@@ -373,6 +374,9 @@ export const SampleGrid: React.FC = () => {
                 saving={savingSampleIds.has(row.sampleId)}
                 hasSaveError={saveError?.sampleId === row.sampleId}
                 isPreviewing={previewId === row.sampleId}
+                isOpen={openSampleId === row.sampleId}
+                // While the drawer is open, a click anywhere on a row shows that track in it.
+                onRowClick={openSampleId ? () => setOpenSampleId(row.sampleId) : undefined}
                 onToggleSelect={() => toggleSampleSelected(row.sampleId)}
                 onOpenDrawer={() => setOpenSampleId(row.sampleId)}
                 onTogglePreview={() => setPreviewId(prev => (prev === row.sampleId ? null : row.sampleId))}
@@ -396,8 +400,10 @@ export const SampleGrid: React.FC = () => {
         />
       )}
 
-      {openSampleId && <SampleDrawer sampleId={openSampleId} />}
+    </div>
 
+      {/* Docked on the right on wide windows (see SampleDrawer). */}
+      {openSampleId && <SampleDrawer sampleId={openSampleId} />}
     </div>
   );
 };

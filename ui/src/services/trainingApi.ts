@@ -2686,6 +2686,11 @@ export async function getSampleMm3(id: string, sampleId: string, reqOpts?: Train
   return request(`/datasets/${encodeURIComponent(id)}/samples/${encodeURIComponent(sampleId)}/mm3`, undefined, reqOpts);
 }
 
+/** ABC lead sheet (`<stem>.abc`), read-only; `text: ''` when the track has no score yet. */
+export async function getSampleAbc(id: string, sampleId: string, reqOpts?: TrainingReadOptions): Promise<{ text: string }> {
+  return request(`/datasets/${encodeURIComponent(id)}/samples/${encodeURIComponent(sampleId)}/abc`, undefined, reqOpts);
+}
+
 export async function saveSampleMm3(id: string, sampleId: string, text: string, reqOpts?: TrainingTarget): Promise<{ text: string }> {
   return request(
     `/datasets/${encodeURIComponent(id)}/samples/${encodeURIComponent(sampleId)}/mm3`,

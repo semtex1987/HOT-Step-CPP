@@ -37,13 +37,16 @@ interface SampleRowProps {
   saving: boolean;
   hasSaveError: boolean;
   isPreviewing: boolean;
+  /** This row's track is the one the drawer shows. */
+  isOpen: boolean;
+  onRowClick?: () => void;
   onToggleSelect: () => void;
   onOpenDrawer: () => void;
   onTogglePreview: () => void;
 }
 
 export const SampleRow: React.FC<SampleRowProps> = ({
-  sample, columns, selected, saving, hasSaveError, isPreviewing,
+  sample, columns, selected, saving, hasSaveError, isPreviewing, isOpen, onRowClick,
   onToggleSelect, onOpenDrawer, onTogglePreview,
 }) => {
   const { t } = useTranslation();
@@ -241,9 +244,10 @@ export const SampleRow: React.FC<SampleRowProps> = ({
 
   return (
     <tr
+      onClick={onRowClick}
       className={`group border-t border-zinc-100 dark:border-white/5 transition-colors hover:bg-black/[0.02] dark:hover:bg-white/5 ${
         selected ? 'bg-amber-500/10' : ''
-      } ${sample.excluded ? 'opacity-50' : ''}`}
+      } ${isOpen ? 'outline outline-1 -outline-offset-1 outline-amber-500/60' : ''} ${onRowClick ? 'cursor-pointer' : ''} ${sample.excluded ? 'opacity-50' : ''}`}
     >
       {columns.map(c => (
         <td

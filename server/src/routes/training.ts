@@ -48,6 +48,7 @@ import { selectYue2Audio, YUE2_AUDIO_EXTS, yue2SeparationAudioDir } from '../ser
 //   PUT    /datasets/:id/samples/:sampleId/mm3          — write <stem>.mm3.txt
 //   GET    /datasets/:id/samples/:sampleId/yue2         — read <stem>.yue2.txt
 //   PUT    /datasets/:id/samples/:sampleId/yue2         — write <stem>.yue2.txt
+//   GET    /datasets/:id/samples/:sampleId/abc          — read <stem>.abc (lead sheet)
 //   POST   /datasets/:id/label                          — start a labeling job
 //   POST   /datasets/:id/enhance/genius                 — start a Genius job
 //   POST   /datasets/:id/enhance/caption                — start an LLM caption job
@@ -189,6 +190,7 @@ import { planYue2Cleanup, runYue2Cleanup } from '../services/training/yue2Cleanu
 import { listMm3LmAdapters } from '../services/backends/minimax/lmAdapter.js';
 import { listMm3PreviewCandidates } from '../services/training/mm3Preview.js';
 import { writeSidecar } from '../services/training/sidecarIO.js';
+import { readAbcSidecar } from '../services/training/abcSidecar.js';
 import { CaptionReplaceError, replaceSelectedCaptions } from '../services/training/captionReplace.js';
 import { essentiaAvailable, essentiaTempoProfile } from '../services/training/essentiaClient.js';
 import { parsePipelineLabelOptions } from '../services/training/pipelineLabelOptions.js';
@@ -1378,6 +1380,24 @@ function captionSidecarRoutes(kind: string, suffix: string, label: string): void
 
 captionSidecarRoutes('mm3', '.mm3.txt', 'MM3');
 captionSidecarRoutes('yue2', '.yue2.txt', 'YuE2');
+
+// The ABC lead sheet a transcription writes beside the audio (`<stem>.abc`).
+// Read-only: the drawer views and plays it; transcription owns the writes.
+router.get('/datasets/:id/samples/:sampleId/abc', async (req: Request, res: Response) => {
+  try {
+    const ds = repo.getDataset(req.params.id as string);
+    const sample = ds && (await buildSamples(ds)).find(s => s.sampleId === req.params.sampleId);
+    if (!sample) {
+      res.status(404).json({ error: 'Sample not found' });
+      return;
+    }
+    // No score yet is `text: ''`, as for the caption files above.
+    res.json({ text: readAbcSidecar(sample.audioPath) });
+  } catch (err: any) {
+    console.error(`[Training] ABC read failed: ${err.message}`);
+    res.status(500).json({ error: err.message });
+  }
+});
 
 
 router.get('/datasets/:id/samples/:sampleId/audio', async (req: Request, res: Response) => {

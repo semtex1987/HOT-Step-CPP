@@ -1,4 +1,4 @@
-// SampleDrawer.tsx — full caption / lyrics editor with audio preview
+// SampleDrawer.tsx — full caption / lyrics editor with audio and score preview
 //
 // Same optimistic + debounced edit path as the grid cells. The <audio>
 // element is local to the drawer: preview never touches the global playback
@@ -13,6 +13,7 @@ import { mergedSample, useTrainingStore } from '@/stores/trainingStore';
 import { useCaptionFile } from '@/components/training-studio/hooks/useCaptionFile';
 import { ParamLabel } from '@/components/shared/controls/ParamLabel';
 import { Toggle } from '@/components/shared/controls/Toggle';
+import { SampleScore } from './SampleScore';
 
 interface SampleDrawerProps {
   sampleId: string;
@@ -74,9 +75,12 @@ export const SampleDrawer: React.FC<SampleDrawerProps> = ({ sampleId }) => {
   const area = `w-full rounded-lg px-3 py-2 text-sm bg-zinc-100 dark:bg-black/20 border border-zinc-300 dark:border-white/10 text-zinc-800 dark:text-zinc-200 placeholder-zinc-400 dark:placeholder-zinc-600 focus:outline-none focus:border-amber-500 disabled:opacity-50`;
 
   return (
-    <div className="fixed inset-0 z-[140] flex justify-end">
-      <div className="absolute inset-0 bg-black/30 dark:bg-black/60 backdrop-blur-sm" onClick={close} />
-      <div className="relative w-[560px] max-w-full h-full overflow-y-auto bg-white dark:bg-suno-card border-l border-zinc-200 dark:border-white/10 shadow-2xl flex flex-col gap-4 p-5">
+    // From xl up the drawer docks beside the grid (SampleGrid's flex row), so
+    // the list stays usable and a row click switches track. Narrower windows
+    // keep the full-height overlay over the grid.
+    <div className="fixed inset-0 z-[140] flex justify-end xl:sticky xl:inset-auto xl:top-4 xl:z-auto xl:block xl:flex-shrink-0 xl:self-start">
+      <div className="absolute inset-0 bg-black/30 dark:bg-black/60 backdrop-blur-sm xl:hidden" onClick={close} />
+      <div className="relative w-[560px] max-w-full h-full overflow-y-auto bg-white dark:bg-suno-card border-l border-zinc-200 dark:border-white/10 shadow-2xl flex flex-col gap-4 p-5 xl:w-[420px] xl:h-auto xl:max-h-[calc(100vh-10rem)] xl:rounded-xl xl:border xl:shadow-none">
         {/* Header */}
         <div className="flex items-center gap-2">
           <div className="flex-1 min-w-0">
@@ -113,6 +117,8 @@ export const SampleDrawer: React.FC<SampleDrawerProps> = ({ sampleId }) => {
         {!sample.fileMissing && (
           <audio src={sampleAudioUrl(datasetId, sampleId)} controls className="w-full h-9" preload="none" />
         )}
+
+        <SampleScore worker={worker} datasetId={datasetId} sampleId={sampleId} />
 
         {/* Caption */}
         <label className="flex flex-col gap-1.5">

@@ -62,6 +62,7 @@ export const TD = {
   scanPreview: 'training-data/scan-preview',
   sampleMm3: 'training-data/sample-mm3',
   sampleYue2: 'training-data/sample-yue2',
+  sampleAbc: 'training-data/sample-abc',
   lyricStudioPreview: 'training-data/lyric-studio-preview',
   yue2CaptionSource: 'training-data/yue2-caption-source',
   heartmulaStatus: 'training-data/heartmula-status',
@@ -164,6 +165,11 @@ export const trainingQueries = {
   sampleYue2: (worker: Worker, id: string, sampleId: string) => queryOptions({
     queryKey: serverKey(TD.sampleYue2, { worker, id, filters: { sampleId } }),
     queryFn: ({ queryKey, signal }) => api.getSampleYue2(id, sampleId, { worker: workerOf(queryKey), signal }),
+    staleTime: 0,
+  }),
+  sampleAbc: (worker: Worker, id: string, sampleId: string) => queryOptions({
+    queryKey: serverKey(TD.sampleAbc, { worker, id, filters: { sampleId } }),
+    queryFn: ({ queryKey, signal }) => api.getSampleAbc(id, sampleId, { worker: workerOf(queryKey), signal }),
     staleTime: 0,
   }),
   /** This PC only (worker null), whatever "Train on" says. */
