@@ -2055,6 +2055,9 @@ static void mm3_handle_synth(const httplib::Request & hreq, httplib::Response & 
     // RESOLVED value (equal to seed unless it was split), reuse_ar is what the
     // job will actually do a lookup with.
     yyjson_mut_obj_add_uint(o, orot, "ar_seed", req.gen.ar_seed_set ? req.gen.ar_seed : req.gen.seed);
+    // Lossless, like seed_str: a uint64 does not survive a JS number.
+    yyjson_mut_obj_add_strcpy(o, orot, "ar_seed_str",
+                              std::to_string(req.gen.ar_seed_set ? req.gen.ar_seed : req.gen.seed).c_str());
     yyjson_mut_obj_add_bool(o, orot, "reuse_ar", req.reuse_ar);
     // Whether GET /mm3/stream will actually serve this job. Today it is simply
     // what was asked for — the serial pipeline can always emit windows as they

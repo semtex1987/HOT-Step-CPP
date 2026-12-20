@@ -355,6 +355,9 @@ export interface Mm3SynthResponse {
    *  ensemble's takes report one seed and become individually
    *  unreproducible. Prefer this everywhere a seed is stored or displayed. */
   seed_str?: string;
+  /** The planner (AR) seed the engine resolved, as a decimal string: equal
+   *  to seed_str unless ar_seed was split off. Absent on older engines. */
+  ar_seed_str?: string;
   /** Ensemble takes the engine ACCEPTED — clamped to the checkpoint's row
    *  budget, so it is how many songs and how many streams will exist, not
    *  what was asked for. 1 for an ordinary render. */

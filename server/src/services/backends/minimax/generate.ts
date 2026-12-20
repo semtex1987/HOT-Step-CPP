@@ -480,7 +480,14 @@ export function mapMinimaxParams(params: any): MinimaxParamMapping {
   // planner to seed 0.
   const arSeedRaw = String(params.mm3ArSeed ?? '').trim();
   const arSeedNum = arSeedRaw === '' ? NaN : Number(arSeedRaw);
-  const arSeed: number = Number.isFinite(arSeedNum) && arSeedNum >= 0 ? Math.round(arSeedNum) : -1;
+  // Above 2^53 a JS number no longer holds the integer, and the engine reads
+  // ar_seed through a double into int64 (1e21 came back as seed 0), so such a
+  // value is dropped with a note rather than sent.
+  const arSeedOk = Number.isFinite(arSeedNum) && arSeedNum >= 0 && Number.isSafeInteger(Math.round(arSeedNum));
+  const arSeed: number = arSeedOk ? Math.round(arSeedNum) : -1;
+  if (arSeedRaw !== '' && !arSeedOk) {
+    notes.push(`AR seed "${arSeedRaw}" is not a whole number from 0 to ${Number.MAX_SAFE_INTEGER}; the planner follows the seed instead.`);
+  }
 
   // The one combination that cannot work, called out rather than left to look
   // like a dead toggle: a fresh random seed each render means a fresh plan each
@@ -1128,6 +1135,22 @@ export function mm3AdapterPropsProblem(r: {
   return selected === undefined ? null : mm3AdapterLmProblem(selected, true);
 }
 
+/** The planner seed for one take's log line. Never throws: it runs after the
+ *  audio is saved and before the song row is written. Order: the engine's
+ *  per-take seed, the engine's resolved ar_seed_str plus the take index, the
+ *  request's ar_seed when it is a safe integer, else the render seed (ar_seed
+ *  not split). Anything else (a non-integer request, an older engine) logs
+ *  "unknown" rather than a guess. Exported for the unit test. */
+export function mm3PlannerSeed(takeSeedStr: unknown, arSeedStr: string | undefined, reqArSeed: number | undefined,
+                               seedStr: string | undefined, takeIdx: number): string {
+  if (typeof takeSeedStr === 'string' && /^\d+$/.test(takeSeedStr)) return takeSeedStr;
+  const plus = (s: string | undefined) => (s && /^\d+$/.test(s) ? (BigInt(s) + BigInt(takeIdx)).toString() : null);
+  return plus(arSeedStr)
+    ?? (reqArSeed === undefined ? plus(seedStr)
+      : Number.isSafeInteger(reqArSeed) && reqArSeed >= 0 ? plus(String(reqArSeed)) : null)
+    ?? 'unknown';
+}
+
 /** One structured line per rendered take: enough to see why a take ended or
  *  capped and what it ran under, without re-reading the engine log (T10).
  *  Exported for the unit test. */
@@ -1665,10 +1688,7 @@ export async function runMinimaxGeneration(job: GenerationJob, deps: MinimaxGene
       };
       // The planner seed: take_detail carries the engine's own (mm3-job.h);
       // without it, ar_seed when it was split off, else the render seed.
-      const plannerBase = req.ar_seed !== undefined ? String(req.ar_seed) : (sub.seed_str ?? String(sub.seed));
-      const plannerSeed = td.seed_str !== undefined
-        ? String(td.seed_str)
-        : (BigInt(plannerBase) + BigInt(takeIdx)).toString();
+      const plannerSeed = mm3PlannerSeed(td.seed_str, sub.ar_seed_str, req.ar_seed, sub.seed_str, takeIdx);
       log('INFO', mm3TakeLogLine({
         take: takeIdx + 1,
         takes: nTakes,

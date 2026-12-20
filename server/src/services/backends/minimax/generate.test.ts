@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   MM3_DEFAULT_FLOW_HOP, MM3_DEFAULT_STEPS, MM3_FP8_CALIB_PATH, applyMm3VramFit, mapMinimaxParams, minimaxStageText,
-  mm3AdapterLmProblem, mm3AdapterPropsProblem, mm3LowStepShift, mm3StripTagDescriptors, mm3TakeLogLine,
+  mm3AdapterLmProblem, mm3AdapterPropsProblem, mm3LowStepShift, mm3PlannerSeed, mm3StripTagDescriptors, mm3TakeLogLine,
 } from './generate.js';
 import { mm3PlankDir } from './plank.js';
 import { listMm3LmAdapters } from './lmAdapter.js';
@@ -26,6 +26,28 @@ test('MM3 per-take log line names the ending, the cap, the adapter and the hando
     rescued: true, handoffCueS: 10.5, handoffEosS: 4.25,
   });
   assert.match(rescued, /ended=eos round=2 rescued=yes cue=10\.5s handoff_eos=4\.3s adapter=base/);
+});
+
+test('MM3 planner seed for the take line prefers the engine and never throws', () => {
+  // The engine's per-take seed wins.
+  assert.equal(mm3PlannerSeed('18226392072674864222', '777', 777, '5000', 1), '18226392072674864222');
+  // Else the engine's resolved ar_seed_str plus the take index, lossless.
+  assert.equal(mm3PlannerSeed(undefined, '18226392072674864222', 1e21, '5000', 1), '18226392072674864223');
+  // An older engine: the request's ar_seed if it is a safe integer, else the render seed when not split.
+  assert.equal(mm3PlannerSeed(undefined, undefined, 777, '5000', 2), '779');
+  assert.equal(mm3PlannerSeed(undefined, undefined, undefined, '5000', 0), '5000');
+  // 1e21 is not a safe integer: no BigInt('1e+21') throw, just "unknown".
+  assert.equal(mm3PlannerSeed(undefined, undefined, 1e21, '5000', 0), 'unknown');
+  assert.equal(mm3PlannerSeed(undefined, undefined, undefined, undefined, 0), 'unknown');
+});
+
+test('MM3 drops an AR seed a number cannot hold, with a note', () => {
+  const base = { prompt: 'Instrumental ambient', seed: 42 };
+  assert.equal(mapMinimaxParams({ ...base, mm3ArSeed: '777' }).req.ar_seed, 777);
+  const big = mapMinimaxParams({ ...base, mm3ArSeed: '1e21' });
+  assert.equal(big.req.ar_seed, undefined);
+  assert.ok(big.notes.some(n => /AR seed "1e21"/.test(n)));
+  assert.equal(mapMinimaxParams({ ...base, mm3ArSeed: '' }).notes.some(n => /AR seed/.test(n)), false);
 });
 
 test('MM3 refuses an adapter render on an f16 LM base only', () => {
