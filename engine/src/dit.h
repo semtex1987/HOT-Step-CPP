@@ -288,8 +288,7 @@ static bool dit_ends_with_onnx(const char * path) {
 // For .onnx files: parent directory (sidecars live alongside the ONNX file)
 // For directories (ONNX subdirs or safetensors): the directory itself
 static std::string dit_sidecar_dir(const char * path) {
-    size_t len = strlen(path);
-    if (len >= 5 && strcmp(path + len - 5, ".onnx") == 0) {
+    if (dit_path_has_onnx_ext(path)) {
         std::string p(path);
         auto sep = p.find_last_of("/\\");
         return (sep != std::string::npos) ? p.substr(0, sep) : ".";

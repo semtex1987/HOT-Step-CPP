@@ -769,17 +769,14 @@ int main(int argc, char ** argv) {
         }
     }
 
-    // Write metadata only (header + tensor info, no data)
-    bool ok = gguf_write_to_file(out, out_path, true);
-    if (!ok) {
-        fprintf(stderr, "[Quantize] Failed to write metadata %s\n", out_path);
-        return 1;
-    }
-
-    // Stream tensor data one at a time (low memory)
-    FILE * fout = fopen(out_path, "ab");
+    // Metadata (header + tensor info) and then the tensor data, one tensor at a
+    // time (low memory), all through this one checked stream. gguf_write_to_file
+    // closes its own stream without checking, so a truncated header could pass
+    // unnoticed; and a FILE* must not cross into ggml's DLL (its C runtime can
+    // differ, e.g. a /MT release build), so the metadata comes as a buffer.
+    FILE * fout = fopen(out_path, "wb");
     if (!fout) {
-        fprintf(stderr, "[Quantize] Failed to open %s for append\n", out_path);
+        fprintf(stderr, "[Quantize] Failed to open %s for writing\n", out_path);
         return 1;
     }
     // A short write (disk full, network drive gone) must not leave a file
@@ -793,6 +790,11 @@ int main(int argc, char ** argv) {
         remove(out_path);
         return false;
     };
+    {
+        std::vector<uint8_t> meta(gguf_get_meta_size(out));
+        gguf_get_meta_data(out, meta.data());
+        if (!put(meta.data(), meta.size(), "metadata")) return 1;
+    }
 
     const size_t alignment   = gguf_get_alignment(out);
     int          n_quantized = 0, n_promoted = 0;

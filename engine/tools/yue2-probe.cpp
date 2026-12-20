@@ -5708,13 +5708,17 @@ static bool yue2_write_wav_s16_stereo(const std::string & path, const std::vecto
         }
     }
     FILE * f = fopen(path.c_str(), "wb");
-    if (!f || fwrite(wav.data(), 1, wav.size(), f) != wav.size()) {
-        if (f) {
-            fclose(f);
-        }
+    if (!f) {
         return false;
     }
-    fclose(f);
+    // A short write or a failed close (the final flush) leaves a partial WAV:
+    // delete it rather than report success.
+    const bool wrote  = fwrite(wav.data(), 1, wav.size(), f) == wav.size();
+    const bool closed = fclose(f) == 0;
+    if (!wrote || !closed) {
+        std::remove(path.c_str());
+        return false;
+    }
     return true;
 }
 
