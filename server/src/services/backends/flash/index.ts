@@ -335,8 +335,11 @@ export function flashOptions(
   adapters = scanAdapterSlot(ADAPTER_SLOTS[0]),
   ditAdapters = scanAdapterSlot(ADAPTER_SLOTS[1]),
 ): Record<string, unknown> {
+  const renderer = input.flashRenderer ?? 'flash';
+  if (renderer !== 'flash' && renderer !== 'yue2') throw new Error('Flash renderer must be flash or yue2');
   const adapter = input.flashLmAdapter ?? '';
-  const ditAdapter = input.flashDitAdapter ?? '';
+  // YuE2 renders the music, so Flash's DiT never runs: drop its adapter and trigger word.
+  const ditAdapter = renderer === 'yue2' ? '' : input.flashDitAdapter ?? '';
   if (typeof adapter !== 'string' || (adapter && !adapters.includes(adapter))) throw new Error('Flash LM adapter is not installed');
   if (typeof ditAdapter !== 'string' || (ditAdapter && !ditAdapters.includes(ditAdapter))) throw new Error('Flash DiT adapter is not installed');
   const scales = Object.fromEntries(adapterScales.map(({ key, label, max }) => {
@@ -361,8 +364,6 @@ export function flashOptions(
   const plugins = samplerPlugins(input, 'flashFlowShift');
   if (Array.isArray(plugins.plugin_params)) throw new Error('Flash plugin params must be an object');
   const flashCover = flashCoverInput(input.flashCover);
-  const renderer = input.flashRenderer ?? 'flash';
-  if (renderer !== 'flash' && renderer !== 'yue2') throw new Error('Flash renderer must be flash or yue2');
   const options: Record<string, unknown> = {
     flashRenderer: renderer, ...(renderer === 'yue2' ? flashYue2Options(input) : {}),
     ...flashPlanOptions(input),

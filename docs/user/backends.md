@@ -650,7 +650,10 @@ The **Generation** dropdown:
   **YuE2 renderer** block shows YuE2's LM pack and decoder pickers. These are
   YuE2 mode's own picks, so choose a fine-tune such as RS-FTW here or in YuE2 mode
   and both change. ODE steps, NAR solver and scheduler come from YuE2 mode's
-  Generation dropdown. YuE2 adapters are not used. YuE2 starts after the music is
+  Generation dropdown. YuE2 adapters are not used. The Flash LM adapter still
+  shapes the music Flash writes; the Flash DiT adapter picker is hidden, because
+  the Flash DiT never runs, and its trigger word is left out of the caption.
+  YuE2 starts after the music is
   written, so Play While Rendering is off. The song is saved as a Flash song with
   its score and music tokens, so **Render with YuE2: same music** can render it
   again with other YuE2 settings.
