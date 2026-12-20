@@ -120,6 +120,9 @@ export interface TrainingJob {
    *  An AbortController does nothing to a spawned process — cancelJob() kills
    *  this directly. */
   child?: ChildProcess;
+  /** Every live runYue2AceTrain child, for a job that runs two at once
+   *  (Flash Prepare's lead sheets beside its tokens). Killed with `child`. */
+  children?: Set<ChildProcess>;
   /** Graceful trainer cancellation; the GPU lane stays held until close/restart. */
   cancelChild?: () => void;
   cleanupPending?: boolean;
@@ -619,18 +622,19 @@ export function runReservedPreview<T>(fn: () => Promise<T>): Promise<T> {
  * startup purge. Same reasoning as the engine stop's `taskkill /T`.
  */
 export function killJobChild(job: TrainingJob): void {
-  const child = job.child;
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  try {
-    if (process.platform === 'win32' && child.pid) {
-      execSync(`taskkill /PID ${child.pid} /T /F`, { stdio: 'ignore' });
-    } else if (child.pid) {
-      // Not detached, so there is no process group to signal — kill the leader
-      // and let ffmpeg die on its broken stdio pipe.
-      child.kill('SIGKILL');
+  for (const child of new Set([job.child, ...(job.children ?? [])])) {
+    if (!child || child.exitCode !== null || child.signalCode !== null) continue;
+    try {
+      if (process.platform === 'win32' && child.pid) {
+        execSync(`taskkill /PID ${child.pid} /T /F`, { stdio: 'ignore' });
+      } else if (child.pid) {
+        // Not detached, so there is no process group to signal — kill the leader
+        // and let ffmpeg die on its broken stdio pipe.
+        child.kill('SIGKILL');
+      }
+    } catch {
+      try { child.kill(); } catch { /* already gone */ }
     }
-  } catch {
-    try { child.kill(); } catch { /* already gone */ }
   }
 }
 
@@ -642,8 +646,9 @@ export function killJobChild(job: TrainingJob): void {
  */
 export function killActiveChildren(): void {
   for (const job of jobs.values()) {
-    if (job.child) {
-      console.log(`[Training] Shutdown — killing child of job ${job.id} (pid ${job.child.pid})`);
+    const pids = [...new Set([job.child, ...(job.children ?? [])])].flatMap(c => c ? [c.pid] : []);
+    if (pids.length) {
+      console.log(`[Training] Shutdown — killing child of job ${job.id} (pid ${pids.join(', ')})`);
       killJobChild(job);
     }
   }

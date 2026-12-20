@@ -121,6 +121,33 @@ export function writeFlashSource(slug: string, rows: SourceRow[], trigger = ''):
   fs.renameSync(`${file}.part`, file);
 }
 
+/** Lead sheets transcribed beside flash-prepare land after it read dataset.json. Copy each new score
+ *  into its manifest row, as flash-prepare would have, and its hash into `rows` (the fingerprint
+ *  writeFlashSource stores), so the corpus carries the scores and does not read as stale.
+ *  A row that already has a score keeps it. Returns how many rows gained one. */
+export function mergeFlashCorpusScores(slug: string, samples: TrainingSample[], rows: SourceRow[]): number {
+  const key = (file: string) => path.resolve(file).toLowerCase();
+  const byAudio = new Map(flashUsableSamples(samples).map(s => [key(s.audioPath), s]));
+  const file = path.join(flashCorpusDir(slug), 'manifest.jsonl');
+  let merged = 0;
+  const lines = fs.readFileSync(file, 'utf8').split('\n').map(line => {
+    if (!line.trim()) return line;
+    const row = JSON.parse(line) as { audio?: string; abc?: string };
+    const s = row.audio && !row.abc ? byAudio.get(key(row.audio)) : undefined;
+    const abc = s ? flashScore(s) : '';
+    if (!s || !abc) return line;
+    merged++;
+    const source = rows.find(r => r.id === s.sampleId);
+    if (source) source.abc = crypto.createHash('sha1').update(abc).digest('hex');
+    return JSON.stringify({ ...row, abc });
+  });
+  if (merged) {
+    fs.writeFileSync(`${file}.part`, lines.join('\n'), 'utf8');
+    fs.renameSync(`${file}.part`, file);
+  }
+  return merged;
+}
+
 /** The trigger the corpus was prepared with, including legacy corpora without one. */
 export function readFlashCorpusTrigger(slug: string): string {
   const trigger = readSource(slug)?.trigger;

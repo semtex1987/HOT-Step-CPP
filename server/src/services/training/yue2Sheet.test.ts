@@ -124,9 +124,9 @@ function mockCoverRun(action: (call: number, stopEngine: boolean, args: string[]
   return async <S extends RelayState>(
     _job: TrainingJob, _kind: string, args: string[], _idleMs: number,
     _verify: () => string | null, onLine: (line: string, st: S) => void,
-    st: S, _env?: NodeJS.ProcessEnv, stopEngine = true,
+    st: S, _env?: NodeJS.ProcessEnv, stopEngine: boolean | 'held' = true,
   ): Promise<S> => {
-    await action(++calls, stopEngine, args, onLine as (line: string, st: RelayState) => void, st);
+    await action(++calls, stopEngine === true, args, onLine as (line: string, st: RelayState) => void, st);
     return st;
   };
 }

@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { config } from '../../config.js';
-import { buildGpuEnv } from '../gpuDevices.js';
+import { buildGpuEnv, selectedGpuFreeMB } from '../gpuDevices.js';
 import { FLASH_DEFAULT_LATENT_ENCODER, type FlashPrepareRequest, type FlashPreviewOptions, type FlashRecipe } from '../../contracts/flashTraining.js';
 import { flashBackend } from '../backends/flash/index.js';
 import { runOnGpuLane } from '../generation/gpuLane.js';
@@ -29,7 +29,7 @@ import {
   FLASH_STOCK_LM, flashTrainingLms, resolveFlashTrainModels, flashLatentEncoders, flashRegistryPath, flashDitRunDir, resolveFlashDitModel, flashStepStats,
 } from './flashTrain.js';
 import { runFlashDitStage } from './flashDitRunner.js';
-import { readFlashCorpusTrigger, writeFlashDatasetJson, writeFlashSource, writeFlashSheetManifest, saveFlashSheetSidecars } from './flashPrepare.js';
+import { mergeFlashCorpusScores, readFlashCorpusTrigger, writeFlashDatasetJson, writeFlashSource, writeFlashSheetManifest, saveFlashSheetSidecars } from './flashPrepare.js';
 import { buildYue2SheetArgs, missingYue2SheetModels, readYue2AbcStatus, seedAbcManifestFromSidecars } from './yue2Sheet.js';
 import {
   flashTakeDone, renderFlashTake, resolveFlashPreviewPrompt, saveFlashTake, type FlashTake,
@@ -37,7 +37,7 @@ import {
 import {
   flashAdapterSteps, flashStateSteps, lossAt, patchFlashManifest, readFlashLog, readFlashManifest, writeFlashManifest, type FlashPreviewPrompt, type FlashRunManifest,
 } from './flashRuns.js';
-import { log, runYue2AceTrain, YUE2_IDLE_MS, type RelayState } from './yue2TrainRunner.js';
+import { log, restartEngineForJob, runYue2AceTrain, stopEngineForJob, YUE2_IDLE_MS, type RelayState } from './yue2TrainRunner.js';
 import { emitJob, emitProgress, finishJob, isCancelled, killJobChild, pushEvent, releaseJobCleanup, type TrainingJob } from './labelingQueue.js';
 
 // ── prepare ──────────────────────────────────────────────────────────────
@@ -47,6 +47,10 @@ export type FlashPrepareJobOpts = FlashPrepareRequest;
 /** `[flash-prepare] a01 12345 tokens (MERT …) 246.8 s audio in 9.1 s`, one per song. */
 const RE_SONG = /^\[flash-prepare\]\s+(a\d+)\s+(\d+)\s+tokens/;
 const RE_FATAL_PREPARE = /^\[flash-prepare\]\s+(?!a\d+\s+\d+\s+tokens)(.+)$/;
+
+// ponytail: one measured pair (RTX 5090, three four-minute songs, model-written plans, MS2 latents): 11.7 GB
+// peak together (lead sheets 7.2 GB, tokens 4.9 GB). 16 GB leaves room for longer songs; refit if one runs out.
+const FLASH_PREPARE_SIDE_BY_SIDE_MB = 16 * 1024;
 
 /** TF32 off, as MERT and the head were gated; the tool refuses to run otherwise. */
 const gpuEnv = (gpuUuid?: string) => ({ ...buildGpuEnv(process.env, gpuUuid).env, NVIDIA_TF32_OVERRIDE: '0' });
@@ -82,14 +86,30 @@ export async function runFlashPrepareJob(job: TrainingJob): Promise<void> {
     // to this job, and save partial results even when transcription is stopped.
     fs.mkdirSync(datasetDir(ds.slug), { recursive: true });
     const sheetDir = fs.mkdtempSync(path.join(datasetDir(ds.slug), 'flash-sheet-'));
+    const trigger = ds.customTag.trim();
+    let list: ReturnType<typeof writeFlashDatasetJson> | undefined;
+    let engineStopped = false;
+    const stopped = () => isCancelled(job) || job.status === 'failed';
     try {
       const sheet = writeFlashSheetManifest(sheetDir, samples);
       if (sheet.count) {
         const missingSheet = missingYue2SheetModels();
         if (missingSheet.length) throw new Error(`The SheetSage2 transcriber is missing: ${missingSheet.join(', ')}`);
         seedAbcManifestFromSidecars(sheet.file);
-        job.total = sheet.count; job.done = 0; job.failed = 0; job.phase = 'transcribing';
+      } else log(job, 'info', 'Lead sheets: every usable song already has a score.');
+      if (opts.sheetOnly && !sheet.count) { finishJob(job, 'done'); return; }
+
+      // The bar counts every pass that is running or done, so it never jumps back when two run at once.
+      const p = { sheets: 0, sheetTotal: sheet.count, tokens: 0, tokenTotal: 0, sheetsOn: false, tokensOn: false, counted: { sheets: false, tokens: false } };
+      const report = () => {
+        job.phase = p.sheetsOn && p.tokensOn ? 'transcribing-encoding' : p.sheetsOn ? 'transcribing' : 'encoding';
+        job.done = (p.counted.sheets ? p.sheets : 0) + (p.counted.tokens ? p.tokens : 0);
+        job.total = (p.counted.sheets ? p.sheetTotal : 0) + (p.counted.tokens ? p.tokenTotal : 0);
         emitProgress(job);
+      };
+      const transcribe = async (): Promise<void> => {
+        if (!sheet.count) return;
+        p.sheetsOn = true; p.counted.sheets = true; report();
         log(job, 'info', `Lead sheets: transcribing ${sheet.count} song(s) without a score.`);
         const sheetState: RelayState = { fatalMessage: '', doneSeen: false, lastStep: 0, totalSteps: 0 };
         try {
@@ -102,40 +122,69 @@ export async function runFlashPrepareJob(job: TrainingJob): Promise<void> {
             line => {
               const m = /^\[yue2-sheet\]\s+(\d+)\/(\d+)\s+(ok|error|FAIL)\b\s*(.*)$/.exec(line);
               if (m) {
-                job.phase = 'transcribing'; job.done = Number(m[1]); job.total = Number(m[2]);
+                p.sheets = Number(m[1]); p.sheetTotal = Number(m[2]);
                 if (m[3] === 'FAIL') job.failed++;
-                job.currentSampleId = null; emitProgress(job);
+                job.currentSampleId = null; report();
                 log(job, m[3] === 'FAIL' ? 'error' : 'info', `Lead sheet ${m[1]}/${m[2]}: ${m[4].trim()} (${m[3]})`);
               }
-            }, sheetState, gpuEnv(opts.gpuUuid));
+            }, sheetState, gpuEnv(opts.gpuUuid), 'held');
         } finally {
+          p.sheetsOn = false;
           saveFlashSheetSidecars(sheet.file);
         }
-        if (isCancelled(job) || job.status === 'failed') return;
-      } else log(job, 'info', 'Lead sheets: every usable song already has a score.');
-    } finally { fs.rmSync(sheetDir, { recursive: true, force: true }); }
-    if (isCancelled(job)) return;
-    if (opts.sheetOnly) { finishJob(job, 'done'); return; }
-    const trigger = ds.customTag.trim();
-    const list = writeFlashDatasetJson(ds.slug, samples, trigger);
-    if (list.count === 0) throw new Error('The dataset has no usable track: each needs audio on disk and a caption');
-    // flash-prepare claims --out with one directory create, so the previous corpus goes first.
-    // The folder is ours (inside this dataset's own training folder) and nothing trains from it
-    // while a prepare is admitted (the route refuses with any job active for the dataset).
-    const out = flashCorpusDir(ds.slug);
-    fs.rmSync(out, { recursive: true, force: true });
-    job.total = list.count; job.done = 0; job.failed = 0; job.currentSampleId = null;
-    log(job, 'info', `Turning ${list.count} track(s) into Flash tokens (MERT, then the token head).`);
-    await runYue2AceTrain(job, 'flash-prepare', buildFlashPrepareArgs({ dataset: path.dirname(list.file), out, mert: models.mert, head: models.head, planLm,
-      ...(opts.latentEncoderId ? { latent: { encoderId: opts.latentEncoderId, registry: flashRegistryPath(), models: config.aceServer.models, decoder: models.decoder || undefined } } : {}) }),
-      YUE2_IDLE_MS, () => fs.existsSync(path.join(out, 'manifest.jsonl')) ? null : 'flash-prepare finished but wrote no manifest',
-      (line, s) => {
-        let m: RegExpExecArray | null;
-        if ((m = RE_SONG.exec(line))) { job.done++; job.phase = 'encoding'; job.currentSampleId = m[1]; emitProgress(job); log(job, 'info', line.replace('[flash-prepare] ', '')); return; }
-        if ((m = RE_FATAL_PREPARE.exec(line)) && /(cannot|failed|refusing|not found|already exists|no usable)/i.test(m[1])) s.fatalMessage ||= m[1];
-      }, st, gpuEnv(opts.gpuUuid), true, [0], false);  // no log sinks: the tool claims --out itself
-    if (isCancelled(job)) return;
-    writeFlashSource(ds.slug, list.source, trigger);
+      };
+      // dataset.json is written when this pass starts: after transcription in turn, before it side by side
+      // (mergeFlashCorpusScores adds those scores afterwards).
+      const encode = async (): Promise<void> => {
+        list = writeFlashDatasetJson(ds.slug, samples, trigger);
+        if (list.count === 0) throw new Error('The dataset has no usable track: each needs audio on disk and a caption');
+        // flash-prepare claims --out with one directory create, so the previous corpus goes first.
+        // The folder is ours (inside this dataset's own training folder) and nothing trains from it
+        // while a prepare is admitted (the route refuses with any job active for the dataset).
+        const out = flashCorpusDir(ds.slug);
+        fs.rmSync(out, { recursive: true, force: true });
+        p.tokenTotal = list.count; p.tokensOn = true; p.counted.tokens = true; job.currentSampleId = null; report();
+        log(job, 'info', `Turning ${list.count} track(s) into Flash tokens (MERT, then the token head).`);
+        try {
+          await runYue2AceTrain(job, 'flash-prepare', buildFlashPrepareArgs({ dataset: path.dirname(list.file), out, mert: models.mert, head: models.head, planLm,
+            ...(opts.latentEncoderId ? { latent: { encoderId: opts.latentEncoderId, registry: flashRegistryPath(), models: config.aceServer.models, decoder: models.decoder || undefined } } : {}) }),
+            YUE2_IDLE_MS, () => fs.existsSync(path.join(out, 'manifest.jsonl')) ? null : 'flash-prepare finished but wrote no manifest',
+            (line, s) => {
+              let m: RegExpExecArray | null;
+              if ((m = RE_SONG.exec(line))) { p.tokens++; job.currentSampleId = m[1]; report(); log(job, 'info', line.replace('[flash-prepare] ', '')); return; }
+              if ((m = RE_FATAL_PREPARE.exec(line)) && /(cannot|failed|refusing|not found|already exists|no usable)/i.test(m[1])) s.fatalMessage ||= m[1];
+            }, st, gpuEnv(opts.gpuUuid), 'held', [0], false);  // no log sinks: the tool claims --out itself
+        } finally { p.tokensOn = false; }
+      };
+
+      // One engine stop for both passes.
+      job.status = 'running'; job.startedAt ??= Date.now(); emitJob(job);
+      engineStopped = true;
+      if (!await stopEngineForJob(job, 'flash-prepare')) throw new Error('The engine did not shut down — Flash training needs its VRAM. Restart the app and try again.');
+      if (isCancelled(job)) return;
+      const free = sheet.count && !opts.sheetOnly ? await selectedGpuFreeMB(opts.gpuUuid) : null;
+      if (free !== null && free >= FLASH_PREPARE_SIDE_BY_SIDE_MB) {
+        log(job, 'info', `Lead sheets and music tokens run side by side (${(free / 1024).toFixed(1)} GB free).`);
+        // A pass that fails stops the other: the job fails either way, and the card must not be left busy.
+        let first: unknown;
+        const stopOthers = (err: unknown) => { first ??= err; killJobChild(job); };
+        await Promise.allSettled([transcribe().catch(stopOthers), encode().catch(stopOthers)]);
+        if (first !== undefined) throw first;
+      } else {
+        if (free !== null) log(job, 'info', `Lead sheets first, then music tokens: ${(free / 1024).toFixed(1)} GB free, side by side needs ${FLASH_PREPARE_SIDE_BY_SIDE_MB / 1024} GB.`);
+        await transcribe();
+        if (!stopped() && !opts.sheetOnly) await encode();
+      }
+    } finally {
+      if (engineStopped) await restartEngineForJob(job, 'flash-prepare');
+      fs.rmSync(sheetDir, { recursive: true, force: true });
+    }
+    if (stopped()) return;
+    if (list) {
+      const merged = mergeFlashCorpusScores(ds.slug, samples, list.source);
+      if (merged) log(job, 'info', `Added ${merged} new lead sheet(s) to the music tokens.`);
+      writeFlashSource(ds.slug, list.source, trigger);
+    }
     finishJob(job, 'done');
   } catch (err: any) {
     if (!isCancelled(job)) finishJob(job, 'failed', err?.message || String(err));

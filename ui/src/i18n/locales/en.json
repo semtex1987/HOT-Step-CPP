@@ -581,6 +581,7 @@
     "trainingStudio.heartmula.review": "Review checkpoint previews",
     "trainingStudio.heartmula.loading": "Loading HeartMuLa training status…",
     "trainingStudio.job.phaseEncoding": "Encoding audio",
+    "trainingStudio.job.phaseFlashSheetsAndTokens": "Lead sheets and music tokens",
     "trainingStudio.heartmula.presetStorageError": "Could not save presets in this browser.",
     "trainingStudio.heartmula.presetImportError": "Import a valid HeartMuLa preset file of up to 100 KB.",
     "trainingStudio.heartmula.batchInfo": "Choose datasets, then apply the recipe below to each in order. The queue survives closing the page and server restarts.",

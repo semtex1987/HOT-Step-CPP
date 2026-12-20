@@ -387,8 +387,9 @@ export async function runYue2AceTrain<S extends RelayState>(
   st: S,
   spawnEnv?: NodeJS.ProcessEnv,
   // false keeps the engine up (generation stays available and shares the GPU),
-  // the mirror of the DiT trainer's stopEngine. Default: stop it.
-  stopEngine = true,
+  // the mirror of the DiT trainer's stopEngine. 'held': the caller has stopped
+  // it (stopEngineForJob) and restarts it. Default: stop it.
+  stopEngine: boolean | 'held' = true,
   // Exit codes that are not a failure (HeartMuLa: 3 = paused at a checkpoint).
   okCodes: readonly number[] = [0],
   // false: the caller owns the run folder's log files. Flash's trainer claims a fresh --out with
@@ -407,14 +408,9 @@ export async function runYue2AceTrain<S extends RelayState>(
   job.startedAt ??= Date.now();
   emitJob(job);
   let engineExited = true;
-  if (stopEngine) {
-    job.phase = 'engine-stop';
-    emitProgress(job);
-    log(job, 'info', 'Stopping the engine to free VRAM…');
-    // Not gated on a live child: a crashed engine leaves a respawn scheduled and
-    // suspendEngines is what cancels it.
-    engineExited = await suspendEngines(`Paused for ${kind}`);
-  } else {
+  if (stopEngine === true) {
+    engineExited = await stopEngineForJob(job, kind);
+  } else if (!stopEngine) {
     log(job, 'info', 'Keeping the engine running: generation stays available and shares the GPU with training.');
   }
 
@@ -432,6 +428,7 @@ export async function runYue2AceTrain<S extends RelayState>(
     const child = spawn(exe, args, { windowsHide: true, env: withFfmpegOnPath(spawnEnv ?? buildGpuEnv().env) });
     trainerLine(job, `$ ${exe} ${args.join(' ')}`);
     job.child = child;
+    (job.children ??= new Set()).add(child);
 
     const sinks = logSinks ? openRunLog(args, wantsJsonl(kind)) : { jsonl: null, console: null };
     const record = (stream: fs.WriteStream | null, line: string): void => {
@@ -471,7 +468,8 @@ export async function runYue2AceTrain<S extends RelayState>(
       try { rlOut.close(); } catch { /* already closed */ }
       try { sinks.jsonl?.end(); } catch { /* already closed */ }
       try { sinks.console?.end(); } catch { /* already closed */ }
-      job.child = undefined;
+      job.children?.delete(child);
+      if (job.child === child) job.child = job.children?.values().next().value;
     });
 
     if (isCancelled(job)) return st;
@@ -499,18 +497,30 @@ export async function runYue2AceTrain<S extends RelayState>(
     if (problem) throw new Error(problem);
   } finally {
     // ALWAYS restore a stopped engine — success, failure, cancel, timeout.
-    if (stopEngine) {
-    job.phase = 'engine-restart';
-    emitProgress(job);
-    log(job, 'info', 'Restarting the engine…');
-    pushLog(`[Training] ${kind} job ${job.id}: restarting the engine…`);
-    const back = await resumeEngines();
-    if (!back) {
-      log(job, 'warn', 'Engine did not answer /health within 90 s — restart the app if generation fails');
-    }
-    }
+    if (stopEngine === true) await restartEngineForJob(job, kind);
   }
   return st;
+}
+
+/** Stop the engines so a trainer has the VRAM; false when they did not stop. Pair with restartEngineForJob, always. */
+export async function stopEngineForJob(job: TrainingJob, kind: string): Promise<boolean> {
+  job.phase = 'engine-stop';
+  emitProgress(job);
+  log(job, 'info', 'Stopping the engine to free VRAM…');
+  // Not gated on a live child: a crashed engine leaves a respawn scheduled and
+  // suspendEngines is what cancels it.
+  return suspendEngines(`Paused for ${kind}`);
+}
+
+export async function restartEngineForJob(job: TrainingJob, kind: string): Promise<void> {
+  job.phase = 'engine-restart';
+  emitProgress(job);
+  log(job, 'info', 'Restarting the engine…');
+  pushLog(`[Training] ${kind} job ${job.id}: restarting the engine…`);
+  const back = await resumeEngines();
+  if (!back) {
+    log(job, 'warn', 'Engine did not answer /health within 90 s — restart the app if generation fails');
+  }
 }
 
 // ── yue2-preprocess ─────────────────────────────────────────────────────────

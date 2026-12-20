@@ -47,6 +47,8 @@ const PHASE_KEYS: Record<string, string> = {
   // DiT run its own wording; every other phase falls through to the plain key.
   'train-dit:train': 'trainingStudio.job.phaseTrainDit',
   'train-dit:export': 'trainingStudio.job.phaseExportDit',
+  // Flash Prepare runs its lead sheets beside the tokens when the card has room.
+  'flash-prepare:transcribing-encoding': 'trainingStudio.job.phaseFlashSheetsAndTokens',
 };
 
 function formatEta(seconds: number): string {

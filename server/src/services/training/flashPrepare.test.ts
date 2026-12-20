@@ -118,6 +118,46 @@ test('a score rewritten while the prepare runs leaves the corpus stale', async (
 });
 
 
+test('scores transcribed beside the prepare are merged into the corpus, which then reads as current', async () => {
+  const { writeFlashDatasetJson, writeFlashSource, flashPrepared, readFlashCorpus, mergeFlashCorpusScores, flashScore } = await import('./flashPrepare.js');
+  const { flashCorpusDir } = await import('./flashTrain.js');
+  const base: TrainingSample = {
+    sampleId: '', relPath: '', audioPath: '',
+    filename: '', sidecarPath: path.join(root, 'side.txt'), sidecarExists: false,
+    fileMissing: false, caption: 'Test caption', genre: '', bpm: 120, key: '',
+    signature: '4/4', language: '', isInstrumental: true, lyrics: '', customTag: '',
+    repeat: 1, promptOverride: null, excluded: false, labelStatus: 'unlabeled',
+    error: null, hasAudioCodes: false, sources: {}, duration: 100, sizeBytes: 0,
+    tagArtist: '', tagTitle: '', tagAlbum: '', labeledAt: '',
+  };
+  const samples = ['side-a', 'side-b', 'side-c'].map(id => {
+    const audioPath = path.join(root, `${id}.flac`);
+    fs.writeFileSync(audioPath, `audio ${id}`);
+    return { ...base, sampleId: id, relPath: `${id}.flac`, audioPath, filename: `${id}.flac` };
+  });
+  fs.writeFileSync(path.join(root, 'side-a.abc'), 'X:1\nK:C\nC4|\n', 'utf8');
+  const list = writeFlashDatasetJson('fixture-side', samples);
+  // flash-prepare wrote its manifest from that list: only a has a score.
+  fs.mkdirSync(flashCorpusDir('fixture-side'), { recursive: true });
+  const manifest = path.join(flashCorpusDir('fixture-side'), 'manifest.jsonl');
+  fs.writeFileSync(manifest, samples.map((s, i) => JSON.stringify({
+    id: `a0${i + 1}`, n_tokens: 100, ...(i === 0 ? { abc: flashScore(s) } : {}), audio: s.audioPath.toUpperCase(),
+  }) + '\n').join(''));
+  // The lead-sheet pass finished afterwards: b got a score, c's transcription failed.
+  fs.writeFileSync(path.join(root, 'side-b.abc'), 'X:1\nK:G\nG4|\n', 'utf8');
+  assert.equal(mergeFlashCorpusScores('fixture-side', samples, list.source), 1);
+  const rows = fs.readFileSync(manifest, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(rows[0].abc, flashScore(samples[0]));
+  assert.equal(rows[1].abc, flashScore(samples[1]));
+  assert.equal(rows[1].id, 'a02');
+  assert.equal(rows[2].abc, undefined);
+  writeFlashSource('fixture-side', list.source);
+  assert.equal(readFlashCorpus('fixture-side')?.scoredSongs, 2);
+  assert.equal(flashPrepared('fixture-side', samples)?.stale, false);
+  // A second merge has nothing to add.
+  assert.equal(mergeFlashCorpusScores('fixture-side', samples, list.source), 0);
+});
+
 test('sheet manifest selects only usable tracks without sidecars and distinguishes duplicate names', async () => {
   const { writeFlashSheetManifest, writeFlashDatasetJson, saveFlashSheetSidecars } = await import('./flashPrepare.js');
   const { seedAbcManifestFromSidecars } = await import('./yue2Sheet.js');

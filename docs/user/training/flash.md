@@ -64,7 +64,7 @@ can resume from its saved states. DiT adapters are stored under
 
 ## Prepare
 
-The **Lead sheets** stage shows how many usable songs have a score, how many are missing, and whether SheetSage2 is installed (install `yue2-sheetsage2-f16` from Models). Run it on its own or use **Perform all stages** to transcribe missing sheets before preparing tokens. Existing ABC sidecars are kept. A transcription can soft-fail, leaving that song without a score.
+The **Lead sheets** stage shows how many usable songs have a score, how many are missing, and whether SheetSage2 is installed (install `yue2-sheetsage2-f16` from Models). Pick the transcriber on the card: **SheetSage2**, or **SheetSage2-Refined** for odd meters and richer chords. It is the same setting as **Lead-sheet transcriber** in the YuE2 Models dropdown and stays as you leave it. Run the stage on its own, or let **Prepare tokens** (or **Perform all stages**) transcribe the missing sheets first. When the card has at least 16 GB of free video memory with the engine stopped, Prepare transcribes and makes tokens at the same time and adds the new scores to the tokens when both finish; otherwise it transcribes first. Existing ABC sidecars are kept. A transcription can soft-fail, leaving that song without a score.
 
 Prepare then listens to every labelled track with MERT and turns it into music tokens
 with the Flash token head, one token per 40 ms. It also saves the head's eight
