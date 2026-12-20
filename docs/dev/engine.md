@@ -1740,7 +1740,10 @@ decoder's own unit list; the encoder keeps `res_dilations`) and a 40-frame decod
 because the extra units widen the receptive field to 29 frames. Build one with
 `tools/yue2-vae-train` (train, then `export.py`, then `convert-yue2.py --src-vae-dec2x`);
 `yue2-probe --vae-roundtrip <in.f32> <out.f32> --vae <variant>` measures what any VAE
-loses on real audio.
+loses on real audio. `yue2-probe --decode-latent <latents/<stem>.f32> <out.wav> --models
+<dir> [--vae <variant>] [--gain-file <file>]` decodes one cached training latent to a
+16-bit WAV so a prepared dataset can be listened to; it undoes the gain in the `.gain`
+file beside the latent.
 
 `rs-x3` (`yue2-vae-rs-x3-f32.gguf`, on Hugging Face) is Ruach Studio's YuE2-VAE-RS x3
 decoder (goldhub/YuE2-VAE-RS-x3) with Standard's encoder. Its decoder adds three

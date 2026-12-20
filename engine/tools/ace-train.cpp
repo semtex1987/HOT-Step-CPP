@@ -261,7 +261,7 @@ static void print_usage(void) {
             "                [--pissa-fold on|off] default off. With --weights bf16 on a\n"
             "                q8_0 base (CUDA) and --pissa/--hot-pizza: each layer's BF16\n"
             "                weights are built as W - s B0 A0, so the frozen branch\n"
-            "                leaves the graph (~11 % per step). Not bit-identical.\n"
+            "                leaves the graph (~11 %% per step). Not bit-identical.\n"
             "                [--ckpt-offload on|off] default off. The per-layer\n"
             "                activation checkpoints live in pinned host RAM, two on\n"
             "                the GPU: less VRAM for PCIe copies. Bit-identical.\n"

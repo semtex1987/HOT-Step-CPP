@@ -782,6 +782,17 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "[Quantize] Failed to open %s for append\n", out_path);
         return 1;
     }
+    // A short write (disk full, network drive gone) must not leave a file
+    // that parses as a complete GGUF: delete it and fail.
+    auto put = [&](const void * data, size_t n, const char * name) {
+        if (fwrite(data, 1, n, fout) == n) {
+            return true;
+        }
+        fprintf(stderr, "[Quantize] FATAL: write failed for '%s'\n", name);
+        fclose(fout);
+        remove(out_path);
+        return false;
+    };
 
     const size_t alignment   = gguf_get_alignment(out);
     int          n_quantized = 0, n_promoted = 0;
@@ -803,7 +814,7 @@ int main(int argc, char ** argv) {
         size_t pad = (alignment - (data_pos % alignment)) % alignment;
         if (pad > 0) {
             uint8_t zeros[64] = {};
-            fwrite(zeros, 1, pad, fout);
+            if (!put(zeros, pad, name)) return 1;
             data_pos += pad;
         }
 
@@ -814,7 +825,7 @@ int main(int argc, char ** argv) {
             std::vector<float> f32((size_t) nel);
             to_f32(src, f32.data(), nel, t->type);
             size_t out_size = (size_t) nel * sizeof(float);
-            fwrite(f32.data(), 1, out_size, fout);
+            if (!put(f32.data(), out_size, name)) return 1;
             data_pos += out_size;
             bytes_out += (int64_t) out_size;
             n_promoted++;
@@ -849,19 +860,23 @@ int main(int argc, char ** argv) {
             std::vector<uint8_t> qbuf(qsize);
             ggml_quantize_chunk(plan.target, f32.data(), qbuf.data(), 0, nrows, n_per_row, iw);
 
-            fwrite(qbuf.data(), 1, qsize, fout);
+            if (!put(qbuf.data(), qsize, name)) return 1;
             data_pos += qsize;
             bytes_out += (int64_t) qsize;
             n_quantized++;
         } else {
             // Keep as-is
-            fwrite(src, 1, src_size, fout);
+            if (!put(src, src_size, name)) return 1;
             data_pos += src_size;
             bytes_out += (int64_t) src_size;
         }
     }
 
-    fclose(fout);
+    if (fclose(fout) != 0) {
+        fprintf(stderr, "[Quantize] FATAL: close failed for %s\n", out_path);
+        remove(out_path);
+        return 1;
+    }
 
     fprintf(stderr, "[Quantize] Quantized %d/%d tensors, promoted %d to F32\n", n_quantized, n_tensors, n_promoted);
     if (imat_path) {
