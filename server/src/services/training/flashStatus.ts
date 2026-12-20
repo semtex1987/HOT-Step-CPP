@@ -13,7 +13,7 @@ import { missingYue2SheetModels, resolveYue2SheetModel } from './yue2Sheet.js';
 import path from 'node:path';
 import { flashPreviewSongs } from './flashPreview.js';
 import { flashDatasetOnWorker, flashRunLiveOnWorker, flashRunSummary, listFlashRuns, type FlashRunInfo } from './flashRuns.js';
-import { flashLatentEncoders, missingFlashModels, resolveFlashDitModel } from './flashTrain.js';
+import { flashLatentEncoders, flashTrainingLms, missingFlashPrepareModels, resolveFlashDitModel } from './flashTrain.js';
 import { activeJobForDataset } from './labelingQueue.js';
 import type { TrainingDatasetRow } from './types.js';
 
@@ -38,9 +38,11 @@ export async function flashStatus(ds: TrainingDatasetRow): Promise<FlashStatusRe
   const mb = vramMb();
   const usable = flashUsableSamples(samples);
   const scored = usable.filter(s => !!readAbcSidecar(s.audioPath)).length;
+  const lmModels = flashTrainingLms().map(({ filename, name }) => ({ filename, name }));
   return {
     ...flashTrainability(),
-    missingModels: missingFlashModels(),
+    missingModels: [...missingFlashPrepareModels(), ...(lmModels.length ? [] : ['flash-lm-bf16'])],
+    lmModels,
     latentEncoders: flashLatentEncoders(),
     sheets: { total: usable.length, scored, missing: usable.length - scored,
       model: path.basename(resolveYue2SheetModel()) || 'SheetSage2', missingModels: missingYue2SheetModels() },

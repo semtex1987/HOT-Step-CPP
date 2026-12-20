@@ -382,6 +382,10 @@ while it writes the plan and ABC score. At 0 these stages use the base LM. At
 1 they use the full effect of the LM strength, group and depth settings. Music
 composition uses the master, group and depth settings directly.
 
+When a Flash LM adapter carries a run manifest, the picker checks its training
+LM against the selected generation LM. A different family shows a warning and
+generation can still run. F16, BF16, Q8 and Q4 variants of the same family match.
+
 Flash reads embedded trigger words from both selected adapters. It adds missing
 words at the start of the prompt and the plan caption, including a plan the LM
 writes. If both adapters carry the same word, Flash adds it once. The generation

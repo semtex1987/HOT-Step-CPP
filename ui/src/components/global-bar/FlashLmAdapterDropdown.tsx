@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { ChevronDown, FolderOpen, Search } from 'lucide-react';
+import { ChevronDown, FolderOpen, Search, TriangleAlert } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { backendModelsOptions } from '@/queries/global-models/options';
@@ -10,6 +10,7 @@ import { StyledSelect } from '@/components/shared/controls/StyledSelect';
 import { Slider } from '@/components/shared/controls/Slider';
 import { QueryError } from '@/components/shared/feedback/QueryError';
 import { FileBrowserModal } from '@/components/shared/overlays/FileBrowserModal';
+import { flashLmMismatch } from '../../../../server/src/contracts/flashTraining';
 import { backendInputClasses, useBackendExtensions } from './BackendExtensionControls';
 
 const name = (value: string) => value.split(/[\\/]/).slice(-2).join('/');
@@ -21,9 +22,10 @@ interface AdapterSlotProps {
   paths: string[];
   savedFolder: string;
   disabled: boolean;
+  mismatch?: string;
 }
 
-function FlashAdapterSlot({ slot, paths, savedFolder, disabled }: AdapterSlotProps) {
+function FlashAdapterSlot({ slot, paths, savedFolder, disabled, mismatch }: AdapterSlotProps) {
   const { t } = useTranslation();
   const selectModels = useBackendStore(s => s.selectModels);
   const params = useGlobalParamsStore(s => s.backendParams);
@@ -84,6 +86,7 @@ function FlashAdapterSlot({ slot, paths, savedFolder, disabled }: AdapterSlotPro
           ...paths.map(value => ({ value, label: name(value) })),
         ]}
         onChange={value => set(slot, value)} />
+      {mismatch && <p role="status" className="text-xs text-amber-600 dark:text-amber-400">{mismatch}</p>}
       {missing && <p className="text-xs text-amber-500">
         {t('globalBar.flashAdapterMissing', 'This adapter is no longer in the list. Check the folder, pick another adapter, or select None.')}
       </p>}
@@ -138,15 +141,26 @@ function FlashAdapterSlot({ slot, paths, savedFolder, disabled }: AdapterSlotPro
   </section>;
 }
 
+function useFlashAdapterPicker() {
+  const { t } = useTranslation();
+  const query = useQuery(backendModelsOptions('flash'));
+  const selected = useGlobalParamsStore(s => String(s.backendParams?.flashLmAdapter ?? ''));
+  const trainedLm = query.data?.lmAdapterMeta?.[selected]?.trainedLm;
+  const lm = String(query.data?.defaults?.lm ?? '');
+  const mismatch = flashLmMismatch(trainedLm, lm)
+    ? t('globalBar.flashAdapterLmMismatch', 'This adapter was trained on {{trainedLm}}. Generation is set to {{lm}}.', { trainedLm, lm })
+    : undefined;
+  return { query, selected, mismatch };
+}
+
 export function FlashLmAdapterDropdown() {
-  const backend = useBackendStore(s => s.activeBackendId);
-  const { data, error, isPending, refetch } = useQuery(backendModelsOptions(backend));
+  const { query: { data, error, isPending, refetch }, mismatch } = useFlashAdapterPicker();
   const disabled = isPending || !!error;
   // YuE2 renders the music, so Flash's DiT and its adapter never run.
   const yue2Renders = useGlobalParamsStore(s => s.backendParams?.flashRenderer === 'yue2');
   return <div className="space-y-4 divide-y divide-zinc-200 dark:divide-white/10 [&>section+section]:pt-4">
     {error && <QueryError error={error} onRetry={() => void refetch()} compact />}
-    <FlashAdapterSlot slot="flashLmAdapter" paths={data?.lmAdapters ?? []}
+    <FlashAdapterSlot slot="flashLmAdapter" paths={data?.lmAdapters ?? []} mismatch={mismatch}
       savedFolder={String(data?.defaults?.flashLmAdapterFolder ?? '')} disabled={disabled} />
     {!yue2Renders && <FlashAdapterSlot slot="flashDitAdapter" paths={data?.adapters ?? []}
       savedFolder={String(data?.defaults?.flashDitAdapterFolder ?? '')} disabled={disabled} />}
@@ -154,6 +168,9 @@ export function FlashLmAdapterDropdown() {
 }
 
 export function FlashLmAdapterBadge() {
-  const selected = useGlobalParamsStore(s => String(s.backendParams?.flashLmAdapter ?? ''));
-  return <span className="text-[10px] text-zinc-500 font-mono truncate">{selected ? name(selected) : 'None'}</span>;
+  const { selected, mismatch } = useFlashAdapterPicker();
+  return <span className="flex min-w-0 items-center gap-1 text-[10px] text-zinc-500 font-mono" title={mismatch}>
+    {mismatch && <TriangleAlert size={12} className="shrink-0 text-amber-500" aria-label={mismatch} />}
+    <span className="truncate">{selected ? name(selected) : 'None'}</span>
+  </span>;
 }

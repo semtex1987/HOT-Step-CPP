@@ -4,11 +4,35 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { flashAdapters, flashBackend, flashExtensions, flashLmScore, flashModelDefault, flashModelMeta, flashOptions, flashTriggerCaptions } from './index.js';
+import { flashAdapterLmMeta, flashAdapters, flashBackend, flashExtensions, flashLmScore, flashModelDefault, flashModelMeta, flashOptions, flashTriggerCaptions } from './index.js';
+import { flashLmMismatch } from '../../../contracts/flashTraining.js';
 import { flashCodesPath, validFlashCodes } from './codes.js';
 import { flashYue2Settings } from './yue2Render.js';
 
 const header = fs.readFileSync(fileURLToPath(new URL('../../../../../engine/src/flash/flash-pipeline.h', import.meta.url)), 'utf8');
+
+test('Flash adapter manifests warn across LM families and match across precision variants', () => {
+  const root = fs.mkdtempSync(path.resolve('.test-flash-adapter-lm-'));
+  try {
+    const files = ['stock', 'king', 'older', 'exported'].map(dir => path.join(root, dir, 'adapter.safetensors'));
+    const stored = ['flash-lm-bf16.gguf', 'flash-lm-king-diverse-bf16.gguf', undefined];
+    for (const [i, lm] of stored.entries()) {
+      const dir = path.dirname(files[i]);
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir, 'hotstep-run.json'), JSON.stringify({ version: 1, recipe: {}, lm }));
+    }
+    const meta = flashAdapterLmMeta(files);
+    const warns = (i: number, selected: string) => flashLmMismatch(meta[files[i]]?.trainedLm, selected);
+    assert.equal(warns(0, 'flash-lm-Q8_0.gguf'), false);
+    assert.equal(warns(1, 'flash-lm-king-diverse-Q4_K_M.gguf'), false);
+    assert.equal(warns(1, 'flash-lm-king-balance-Q8_0.gguf'), true);
+    assert.equal(warns(1, 'flash-lm-bf16.gguf'), true);
+    assert.equal(warns(2, 'flash-lm-bf16.gguf'), false);
+    assert.equal(warns(3, 'flash-lm-bf16.gguf'), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('Flash model metadata describes only engine-listed registered weights', () => {
   const diverse = 'flash-lm-king-diverse-bf16.gguf';

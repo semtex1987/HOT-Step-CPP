@@ -194,11 +194,13 @@ test('a Flash worker run whose name a run trained here already has is refused, n
 
 test('a Flash dispatch checks the worker after the push and sends the batch without the GPU UUID of this PC', async () => {
   for (const id of ['ok', 'nopack', 'noenc', 'nodit', 'join', 'other']) { put(path.join(root, 'src', id, 'a.wav'), 'A'); dataset(`ds-${id}`, id, path.join(root, 'src', id)); }
+  const lm = 'flash-lm-king-diverse-bf16.gguf';
   const status = (extra: Record<string, unknown>) => ({ trainable: true, missingModels: [], prepared: null, ditModelInstalled: true,
+    lmModels: [{ filename: lm, name: 'King Diverse' }],
     latentEncoders: [{ id: 'flash-latent-encoder-roman-v2-f16', name: 'enc', installed: true }], ...extra });
   const statuses: Record<string, unknown> = {
     'ds-ok': status({}),
-    'ds-nopack': status({ missingModels: ['flash-lm-bf16'] }),
+    'ds-nopack': status({ missingModels: ['flash-lm-bf16'], lmModels: [] }),
     'ds-noenc': status({ latentEncoders: [{ id: 'flash-latent-encoder-roman-v2-f16', name: 'enc', installed: false }] }),
     'ds-nodit': status({ ditModelInstalled: false }),
     'ds-join': status({}),
@@ -241,6 +243,14 @@ test('a Flash dispatch checks the worker after the push and sends the batch with
     startDispatch(w, { family: 'flash', datasetIds: ['ds-nodit'], lyricTiming: false, recipe: { trainDit: true } });
     await until();
     assert.match(getDispatch(w.name)!.items[0].error ?? '', /no Flash DiT training weights/);
+
+    startDispatch(w, { family: 'flash', datasetIds: ['ds-ok'], lyricTiming: false,
+      recipe: { lm: 'flash-lm-king-balance-bf16.gguf', recipe: {} } });
+    await until();
+    assert.match(getDispatch(w.name)!.items[0].error ?? '', /does not have the selected Flash training LM/);
+    startDispatch(w, { family: 'flash', datasetIds: ['ds-ok'], lyricTiming: false, recipe: { lm, recipe: {} } });
+    await until();
+    assert.deepEqual(batches.at(-1), { datasetIds: ['ds-ok'], recipe: { lm, recipe: {} } });
 
     // Someone else's running Flash batch: joined only with the same recipe.
     batches.length = 0;

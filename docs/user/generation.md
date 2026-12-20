@@ -127,7 +127,9 @@ In ACE Music Flash, the Language Model, Flow DiT and Audio Decoder pickers show
 catalogue names such as King Balance and King Diverse. Each Quantization list
 shows the installed weights for that model. Files outside the catalogue appear
 with their filename and a custom label. Install more quants in Model Manager,
-then restart HOT-Step to refresh the Flash model list.
+then restart HOT-Step to refresh the Flash model list. The Flash LM adapter
+picker warns when the adapter was trained on a different LM family. Choosing
+another quantization of the same family keeps the adapter matched.
 
 YuE2 keeps its standard, legacy and four rs-x3 VAE choices visible. The rs-x3 decoders
 are Ruach Studio's YuE2-VAE-RS x3 releases (v1, v2, v3.1, v3.2; CC BY-NC 4.0, credit Ruach

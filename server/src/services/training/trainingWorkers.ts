@@ -645,6 +645,9 @@ const familyName = (f: string | undefined) => f === 'mm3' ? 'MiniMax-Music3' : f
 async function checkFlashOnWorker(w: WorkerInfo, datasetId: string, recipe: Record<string, unknown>): Promise<void> {
   const s = await workerJson<FlashStatusResponse>(w, `/api/training/datasets/${encodeURIComponent(datasetId)}/flash`);
   if (!s.trainable) throw new Error(`${w.name}: ${s.blockedReason || 'its engine cannot train Flash'}`);
+  if (recipe.lm !== undefined && !s.lmModels?.some(model => model.filename === recipe.lm)) {
+    throw new Error(`${w.name} does not have the selected Flash training LM ${recipe.lm} installed`);
+  }
   if (s.missingModels?.length) throw new Error(`${w.name} is missing Flash training files: ${s.missingModels.join(', ')}`);
   if (recipe.trainDit && !s.ditModelInstalled) throw new Error(`${w.name} has no Flash DiT training weights (flash-dit-bf16); install the Flash DiT Training Pack there, or turn DiT off`);
   // The batch's prepare-skip rule (flashBatchBody): a current corpus, with latents when DiT trains.

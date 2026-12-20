@@ -21,8 +21,8 @@ import { flashStatus, flashTrainability } from '../../services/training/flashSta
 import type { FlashPrepareJobOpts } from '../../services/training/flashRunner.js';
 import type { FlashTrainJobOpts } from '../../services/training/flashRunner.js';
 import {
-  flashPreviewMode, flashRunDir, missingFlashModels, newFlashRunName, resolveFlashPreview, resolveFlashRecipe, resumePreview, resumeRecipe,
-  resolveFlashTrainModels, flashLatentEncoders, resolveFlashDitModel, flashDitRunDir,
+  FLASH_STOCK_LM, flashPreviewMode, flashRunDir, flashTrainingLms, missingFlashPrepareModels, newFlashRunName, resolveFlashPreview, resolveFlashRecipe, resumePreview, resumeRecipe,
+  flashLatentEncoders, resolveFlashDitModel, flashDitRunDir,
 } from '../../services/training/flashTrain.js';
 import type { TrainingDatasetRow } from '../../services/training/types.js';
 
@@ -35,7 +35,7 @@ function admit(ds: TrainingDatasetRow, need: 'prepare' | 'train' | 'sheet'): voi
   if (queue.gpuPreviewReserved()) throw conflict('A checkpoint preview is rendering; training waits until it ends.');
   const t = flashTrainability();
   if (!t.trainable) throw conflict(t.blockedReason!);
-  const missing = need === 'sheet' ? [] : missingFlashModels(need);
+  const missing = need === 'prepare' ? missingFlashPrepareModels() : [];
   if (missing.length) throw conflict(`Flash training models are missing: ${missing.join(', ')}`);
 }
 
@@ -82,9 +82,11 @@ export function mountFlashTrainingRoutes(router: Router): void {
     const ds = dataset(req);
     const b = object(req.body, 'Options');
     const gpuUuid = gpuUuidOf(b);
-    admit(ds, 'train');
     const customTag = b.resumeRun === undefined ? ds.customTag : readFlashCorpusTrigger(ds.slug);
     const prepared = flashPrepared(ds.slug, await buildSamples(ds), customTag);
+    admit(ds, 'train');
+    if (b.lm !== undefined && (typeof b.lm !== 'string' || !b.lm)) throw bad('lm must be an installed Flash LM filename');
+    const lms = flashTrainingLms();
     let run: string, opts: FlashTrainJobOpts;
     try {
       let vramMb: number | null;
@@ -92,6 +94,9 @@ export function mountFlashTrainingRoutes(router: Router): void {
       if (b.resumeRun !== undefined) {
         const stored = typeof b.resumeRun === 'string' ? readFlashRun(b.resumeRun) : null;
         if (!stored || stored.manifest.datasetId !== ds.id) throw new TrainingOperationFailure(404, { error: 'No such run to resume for this dataset' });
+        const lm = stored.manifest.lm || FLASH_STOCK_LM;
+        if (b.lm !== undefined && b.lm !== lm) throw bad('A resumed run must keep its original Flash LM');
+        if (!lms.some(model => model.filename === lm)) throw conflict(`Install ${lm} to resume this run`);
         if (!stored.stateSteps.length) throw conflict('That run has no saved state to resume from');
         if (stored.manifest.dit && (!prepared || prepared.stale || prepared.latentEncoderId !== stored.manifest.dit.encoderId)) throw conflict('The prepared DiT latents changed; restore the original corpus before resuming');
         if (stored.manifest.dit && !resolveFlashDitModel()) throw conflict('Install the Flash DiT Training Pack first');
@@ -100,7 +105,7 @@ export function mountFlashTrainingRoutes(router: Router): void {
           if (requested.steps !== undefined && requested.steps !== stored.manifest.recipe.steps) throw conflict('The LM step budget is pinned once the DiT stage has started');
         }
         const preview = resumePreview(stored.manifest.preview, object(b.preview, 'preview'));
-        const manifest = { ...stored.manifest, recipe: resumeRecipe(stored.manifest.recipe, object(b.recipe, 'recipe')), preview,
+        const manifest = { ...stored.manifest, lm, recipe: resumeRecipe(stored.manifest.recipe, object(b.recipe, 'recipe')), preview,
           previewMode: flashPreviewMode(preview, vramMb) };
         run = stored.run;
         opts = { run, runDir: stored.dir, manifest, resume: true, previewMode: flashPreviewMode(preview, vramMb), gpuUuid };
@@ -115,11 +120,14 @@ export function mountFlashTrainingRoutes(router: Router): void {
         run = newFlashRunName(ds.slug);
         if (fs.existsSync(flashRunDir(run))) throw conflict('A run with that name already exists; try again in a second');
         if (b.trainDit && fs.existsSync(flashDitRunDir(run))) throw conflict('A DiT run with that name already exists; try again in a second');
-        const models = resolveFlashTrainModels();
+        const lm = b.lm === undefined ? lms[0] : lms.find(model => model.filename === b.lm);
+        if (!lm) throw conflict(b.lm === undefined
+          ? 'Install a Flash LM in Model Manager before training'
+          : 'The selected Flash training LM is not installed');
         opts = {
           run, runDir: flashRunDir(run), resume: false, previewMode: flashPreviewMode(preview, vramMb), gpuUuid,
           manifest: { version: 1, run, datasetId: ds.id, datasetSlug: ds.slug, datasetName: ds.name, createdAt: Date.now(), recipe, preview,
-            previewMode: flashPreviewMode(preview, vramMb), lm: path.basename(models.lm),
+            previewMode: flashPreviewMode(preview, vramMb), lm: lm.filename,
             ...(b.trainDit ? { dit: { encoderId: prepared.latentEncoderId!, state: 'pending' as const } } : {}) },
         };
       }

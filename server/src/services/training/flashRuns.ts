@@ -200,7 +200,7 @@ export function flashRunSummary(r: FlashRunInfo, live: boolean): FlashRunSummary
   const state = flashRunState(r, live);
   const step = r.steps[r.steps.length - 1] ?? 0;
   return {
-    run: r.run, state, startedAt: r.manifest.createdAt, updatedAt: r.updatedAt, steps: r.manifest.recipe.steps, step,
+    run: r.run, lm: r.manifest.lm, state, startedAt: r.manifest.createdAt, updatedAt: r.updatedAt, steps: r.manifest.recipe.steps, step,
     resumable: !live && state !== 'finished' && r.stateSteps.length > 0, checkpoints: r.steps.length, recipe: r.manifest.recipe, preview: r.manifest.preview,
     ...(r.manifest.dit ? { dit: { ...r.manifest.dit, checkpoints: flashAdapterSteps(flashDitRunDir(r.run)).map(step => {
       const dir = flashDitRunDir(r.run);

@@ -14,6 +14,8 @@ import { flashCodesPath, validFlashCodes } from './codes.js';
 import { flashYue2Options, renderWithYue2 } from './yue2Render.js';
 import type { RegistryFileEntry } from '../../../contracts/modelManager.js';
 import { flashRegistryPath } from '../../training/flashTrain.js';
+import { flashManifestPath, readFlashManifest } from '../../training/flashRuns.js';
+import { flashLmMismatch } from '../../../contracts/flashTraining.js';
 import type { GenerationJob } from '../../generation/jobTypes.js';
 import { runPostProcessingChain, scoreRawTracks, type TrackQualityScores } from '../../generation/postProcessing.js';
 import { startGenerationLog, logGeneration, logGenerationParams, finishGenerationLog, failGenerationLog } from '../../logger.js';
@@ -69,6 +71,22 @@ export function flashAdapters(root = adapterRoot()): string[] {
   };
   scan(root, 0);
   return files.sort();
+}
+
+/** Read each run's manifest once even when the catalogue includes several checkpoints. */
+export function flashAdapterLmMeta(adapters: readonly string[]): NonNullable<BackendModels['lmAdapterMeta']> {
+  const runLms = new Map<string, string | undefined>();
+  const metadata: NonNullable<BackendModels['lmAdapterMeta']> = {};
+  for (const adapter of adapters) {
+    const dir = path.dirname(adapter);
+    if (!runLms.has(dir)) {
+      const lm = fs.existsSync(flashManifestPath(dir)) ? readFlashManifest(dir)?.lm : undefined;
+      runLms.set(dir, typeof lm === 'string' && lm.trim() ? lm : undefined);
+    }
+    const trainedLm = runLms.get(dir);
+    if (trainedLm) metadata[adapter] = { trainedLm };
+  }
+  return metadata;
 }
 
 export function flashTriggerCaptions(caption: string, planCaption: string | undefined, adapterPaths: string[]) {
@@ -505,6 +523,11 @@ async function generate(job: GenerationJob, ctx: GenerationContext): Promise<Gen
     compose_only: yue2Renders || undefined,
   };
   startGenerationLog(job.id, 'flash');
+  const lmAdapter = adapters.lora;
+  const trainedLm = typeof lmAdapter === 'string' ? flashAdapterLmMeta([lmAdapter])[lmAdapter]?.trainedLm : undefined;
+  if (flashLmMismatch(trainedLm, lm)) {
+    logGeneration(job.id, 'WARNING', `Flash LM adapter was trained on ${trainedLm}. This generation uses ${lm}.`);
+  }
   if (words.length && !plan) logGeneration(job.id, 'INFO', `[Trigger] Preserve "${words.join(', ')}" in the Flash model-written plan`);
   for (const [label, result] of [['caption', prompt], ['plan override', plan]] as const) {
     if (result?.applied.length) logGeneration(job.id, 'INFO', `[Trigger] Applied "${result.applied.join(', ')}" to Flash ${label}`);
@@ -675,9 +698,10 @@ export const flashBackend: EngineBackend = {
     const saved = flashSettings();
     const defaults = Object.fromEntries(ROLES.map(key => [key, flashModelDefault(key, saved[key], buckets[key])]));
     for (const key of FOLDER_KEYS) defaults[key] = saved[key];
+    const lmAdapters = scanAdapterSlot(ADAPTER_SLOTS[0], defaults.flashLmAdapterFolder);
     return {
       buckets, defaults, meta: flashModelMeta(buckets),
-      lmAdapters: scanAdapterSlot(ADAPTER_SLOTS[0], defaults.flashLmAdapterFolder),
+      lmAdapters, lmAdapterMeta: flashAdapterLmMeta(lmAdapters),
       adapters: scanAdapterSlot(ADAPTER_SLOTS[1], defaults.flashDitAdapterFolder),
     };
   },

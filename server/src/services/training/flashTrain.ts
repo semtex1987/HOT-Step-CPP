@@ -10,16 +10,17 @@ import path from 'node:path';
 import { config, PORTABLE_MODE, PROJECT_ROOT } from '../../config.js';
 import {
   FLASH_ADAPTER_DIR, FLASH_LOKR_LIMIT, FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB, FLASH_PREVIEW_DEFAULTS, FLASH_RECIPE_DEFAULTS,
-  FLASH_LEGACY_ABC_SETTINGS, FLASH_PRESET_PASSES, flashSaveEveryFor, flashStepsForPasses,
-  type FlashPreviewOptions, type FlashRecipe,
+  FLASH_LEGACY_ABC_SETTINGS, FLASH_PRESET_PASSES, flashLmFamily, flashSaveEveryFor, flashStepsForPasses,
+  type FlashPreviewOptions, type FlashRecipe, type FlashTrainingLm,
 } from '../../contracts/flashTraining.js';
+import type { RegistryFileEntry } from '../../contracts/modelManager.js';
 import { datasetDir } from './paths.js';
 import { resolveYue2TokenizerModel } from './yue2Tokenize.js';
 
 // ── models ───────────────────────────────────────────────────────────────
 
 /** Registry file ids (flash-lm-training pack) and the file names they land as. */
-const LM_FILE = 'flash-lm-bf16.gguf';
+export const FLASH_STOCK_LM = 'flash-lm-bf16.gguf';
 const HEAD_FILE = 'flash-token-head-f16.gguf';
 /** The Flash decoder (registry `flash-decoder-f16`); the MS2 latent encoder renders its low band. */
 const DECODER_FILE = 'flash-decoder-f16.gguf';
@@ -42,20 +43,29 @@ function findFile(name: string, modelsDir?: string): string {
   return '';
 }
 
-export interface FlashTrainModels { lm: string; mert: string; head: string; decoder: string }
-
-/** The three training files; an empty string is a missing one. The LM is the converter's F16 file,
- *  which the registry ships as `flash-lm-bf16` (HOTSTEP-1583). */
-export function resolveFlashTrainModels(modelsDir?: string): FlashTrainModels {
-  return { lm: findFile(LM_FILE, modelsDir), mert: resolveYue2TokenizerModel('v9'), head: findFile(HEAD_FILE, modelsDir), decoder: findFile(DECODER_FILE, modelsDir) };
+/** Discover installed Flash LMs without asking the engine, which can be suspended during training. */
+export function flashTrainingLms(modelsDir = config.aceServer.models): Array<FlashTrainingLm & { file: string }> {
+  const { files } = JSON.parse(fs.readFileSync(flashRegistryPath(), 'utf8')) as { files: RegistryFileEntry[] };
+  const stockFamily = flashLmFamily(FLASH_STOCK_LM);
+  const priority = (name: string) => name === FLASH_STOCK_LM ? 0 : flashLmFamily(name) === stockFamily ? 1 : 2;
+  return files.flatMap(entry => {
+    if (entry.role !== 'flash' || entry.variant !== 'lm' || !entry.filename.toLowerCase().endsWith('.gguf')) return [];
+    const file = [path.join(modelsDir, entry.subdir ?? 'flash', entry.filename), path.join(modelsDir, entry.filename)]
+      .find(candidate => fs.statSync(candidate, { throwIfNoEntry: false })?.isFile());
+    return file ? [{ filename: entry.filename, name: entry.displayName, file }] : [];
+  }).sort((a, b) => priority(a.filename) - priority(b.filename));
 }
 
-/** Registry ids of the pack files that are not installed (empty = ready). `need` limits the check to a stage. */
-export function missingFlashModels(need: 'prepare' | 'train' | 'all' = 'all', models = resolveFlashTrainModels()): string[] {
+export interface FlashTrainModels { mert: string; head: string; decoder: string }
+
+export function resolveFlashTrainModels(modelsDir?: string): FlashTrainModels {
+  return { mert: resolveYue2TokenizerModel('v9'), head: findFile(HEAD_FILE, modelsDir), decoder: findFile(DECODER_FILE, modelsDir) };
+}
+
+export function missingFlashPrepareModels(models = resolveFlashTrainModels()): string[] {
   const out: string[] = [];
-  if (need !== 'train' && !models.mert) out.push('yue2-tok-f16');
-  if (need !== 'train' && !models.head) out.push('flash-token-head-f16');
-  if (need !== 'prepare' && !models.lm) out.push('flash-lm-bf16');
+  if (!models.mert) out.push('yue2-tok-f16');
+  if (!models.head) out.push('flash-token-head-f16');
   return out;
 }
 

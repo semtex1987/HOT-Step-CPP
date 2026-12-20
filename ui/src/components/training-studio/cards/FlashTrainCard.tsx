@@ -53,6 +53,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const [edits, setEdits] = usePersistedState<FlashEdits>(`hs-flash-edits:${datasetId}`, {});
   const [previewEdits, setPreviewEdits] = usePersistedState<PreviewEdits>(`hs-flash-preview-edits:${datasetId}`, {});
   const [gpuUuid, setGpuUuid] = usePersistedState<string>(`hs-flash-gpu:${datasetId}`, '');
+  const [lmPick, setLmPick] = useState('');
   const [resumeRun, setResumeRun] = useState('');
   const [trainDit, setTrainDit] = useState(true);
   const [ditRun, setDitRun] = useState('');
@@ -123,7 +124,12 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const resumable = !resuming || (saved.resumable && saved.state !== 'running');
   // On a worker, this dataset's job here does not matter, and the worker checks its own engine and files.
   const remote = batch && !!runOn;
-  const canStart = (remote ? !dispatching : !busy && !view.trainBlockedReason) && ready && !problem && resumable && (resuming || batch || !trainDit || !!status.prepared?.latentEncoderId);
+  const lmModels = status.lmModels ?? [];
+  const lm = resuming ? saved.lm ?? '' : lmPick || lmModels[0]?.filename || '';
+  const lmInstalled = lmModels.some(model => model.filename === lm);
+  const lmMissing = !!lm && !lmInstalled;
+  const canUseLm = lmInstalled || (!lm && (resuming || remote));
+  const canStart = canUseLm && (remote ? !dispatching : !busy && !view.trainBlockedReason) && ready && !problem && resumable && (resuming || batch || !trainDit || !!status.prepared?.latentEncoderId);
   const setEdit = <K extends keyof FlashRecipe>(key: K, value: FlashRecipe[K]) => setEdits(previous => ({ ...previous, [key]: value }));
   const resetEdit = (key: keyof FlashRecipe) => setEdits(previous => { const next = { ...previous }; delete next[key]; return next; });
   const setPreview = (patch: PreviewEdits) => setPreviewEdits(previous => ({ ...previous, ...patch }));
@@ -143,7 +149,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
     // may have only Roman V2. Without DiT, latents are optional: this PC adds them if it can.
     const encoderId = flashLatentEncoderFor(status.latentEncoders);
     const encoder = !trainDit && !remote && status.latentEncoders.some(e => e.id === encoderId && e.installed) ? { latentEncoderId: encoderId } : {};
-    const body = { ...request, trainDit, prepare: { modelWrittenPlans: true, ...encoder } };
+    const body = { ...request, ...(lm ? { lm } : {}), trainDit, prepare: { modelWrittenPlans: true, ...encoder } };
     if (remote) {
       setDispatching(true);
       void dispatchFlashBatch(runOn, { datasetIds: batchDraft!, recipe: body })
@@ -155,7 +161,10 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
     void startFlashBatch(batchDraft!, body)
       .catch(err => useTrainingStore.setState({ error: errorMessage(err) }));
   };
-  const start = batch ? startBatch : () => view.onTrain({ ...flashTrainRequest({ recipe, preview, gpuUuid: gpuUuid || undefined, resumeRun: resumeRun || undefined }), ...(!resuming && trainDit ? { trainDit: true } : {}) });
+  const start = batch ? startBatch : () => view.onTrain({
+    ...flashTrainRequest({ recipe, preview, gpuUuid: gpuUuid || undefined, resumeRun: saved?.run }),
+    ...(!resuming ? { lm, trainDit } : {}),
+  });
 
   const numberField = (key: FlashNumericKey) => {
     const f = FIELD[key];
@@ -193,6 +202,21 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
             options={[{ value: '', label: t('trainingStudio.yue2.method.resumeStartNew', 'Start a new run') },
               ...status.runs.map(r => ({ value: r.run, label: `${r.run} · ${r.step}/${r.steps} · ${r.state}`, disabled: !r.resumable }))]} />
           {resuming && !resumable && !busy && <p role="alert" className="text-xs text-amber-600">{t('trainingStudio.flash.resumeInvalid', 'This run has no saved state to continue from.')}</p>}
+        </div>
+        <div className="flex flex-col gap-1">
+          <ParamLabel label={t('trainingStudio.flash.baseLm', 'Training LM')}
+            info={t('trainingStudio.flash.baseLmInfo', 'Choose an installed Flash LM and precision. The run keeps this file for training and previews.')} />
+          <StyledSelect accent="amber" className="w-full" value={lm} onChange={setLmPick} disabled={recipeLocked || dispatching || !lmModels.length}
+            options={[
+              ...(!lm ? [{ value: '', label: resuming ? t('trainingStudio.flash.originalLm', 'Original training LM')
+                : remote ? t('trainingStudio.flash.workerDefaultLm', 'Worker default')
+                : t('trainingStudio.flash.noTrainingLm', 'No training LM installed') }] : []),
+              ...lmModels.map(model => ({ value: model.filename, label: model.name })),
+              ...(lmMissing ? [{ value: lm, label: t('trainingStudio.flash.lmMissing', '{{lm}} (not installed)', { lm }) }] : []),
+            ]} />
+          {lmMissing && <p role="alert" className="text-xs text-amber-600 dark:text-amber-400">
+            {t('trainingStudio.flash.lmMissingInfo', 'Install {{lm}} to use it for training.', { lm })}
+          </p>}
         </div>
         <label className="flex flex-col gap-1">
           <ParamLabel label={t('trainingStudio.yue2.method.trainingGpu', 'Training GPU')} className="text-[10px] font-medium text-zinc-500 uppercase tracking-wider"

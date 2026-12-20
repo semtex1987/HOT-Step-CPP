@@ -52,6 +52,8 @@ export interface FlashTake {
 
 export interface FlashRenderInput {
   prompt: FlashPreviewPrompt;
+  /** Run's recorded LM filename. Older runs may have no recorded base. */
+  lm?: string;
   /** Rung adapter file; absent renders the base model. */
   adapter?: string;
   /** DiT rung used together with the fixed LM adapter. */
@@ -67,11 +69,13 @@ export interface FlashRenderInput {
   signal?: AbortSignal;
 }
 
-/** Render one take on the running engine with the user's selected Flash models. */
+/** Render one take with the run's LM and the user's selected DiT and decoder. */
 export async function renderFlashTake(input: FlashRenderInput): Promise<FlashTake> {
   if (isEngineSuspended() || !engineReady) throw new Error('The engine is not running; previews need it up');
   const models = await flashBackend.models!();
-  const { lm, abc } = flashLmScore({ flashAbc: input.abc }, String(models.defaults?.lm ?? ''), models.buckets.lm ?? []);
+  const available = models.buckets.lm ?? [];
+  if (input.lm && !available.includes(input.lm)) throw new Error(`Install ${input.lm} on this PC to render a preview for the run`);
+  const { lm, abc } = flashLmScore({ flashAbc: input.abc }, input.lm || String(models.defaults?.lm ?? ''), available);
   const [dit, decoder] = (['dit', 'decoder'] as const).map(k => String(models.defaults?.[k] ?? ''));
   const t0 = Date.now();
   const res = await fetch(config.aceServer.url + '/flash/synth', {

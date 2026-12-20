@@ -60,11 +60,11 @@ export function useFlashController({ datasetId }: TrainingRenderContext): FlashT
   const refresh = () => queryManager.invalidate(client, key);
 
   const remote = worker !== null ? t('trainingStudio.flash.localOnly', 'Flash training runs on this PC only. Set Train on to this PC.') : undefined;
-  const missing = status?.missingModels.length
-    ? t('trainingStudio.flash.missingModels', 'Flash training files are missing: {{files}}. Install the Flash LM Training Pack from Models.', { files: status.missingModels.join(', ') })
+  const missingPrep = status?.missingModels.filter(id => id !== 'flash-lm-bf16') ?? [];
+  const missing = missingPrep.length
+    ? t('trainingStudio.flash.missingModels', 'Flash training files are missing: {{files}}. Install the Flash LM Training Pack from Models.', { files: missingPrep.join(', ') })
     : undefined;
-  const trainBlockedReason = remote ?? (status && !status.trainable ? status.blockedReason ?? t('trainingStudio.flash.notTrainable', 'This engine cannot train Flash.') : undefined)
-    ?? missing;
+  const trainBlockedReason = remote ?? (status && !status.trainable ? status.blockedReason ?? t('trainingStudio.flash.notTrainable', 'This engine cannot train Flash.') : undefined);
   return {
     scopeKey: `${worker ?? ''}:${datasetId}`,
     datasetId,
@@ -75,7 +75,7 @@ export function useFlashController({ datasetId }: TrainingRenderContext): FlashT
     preparing: busy && mine?.kind === 'flash-prepare',
     training: busy && mine?.kind === 'flash-train',
     trainBlockedReason,
-    prepareBlockedReason: trainBlockedReason,
+    prepareBlockedReason: trainBlockedReason ?? missing,
     onPrepare: request => { void startPrepare(request).then(refresh); },
     onTrain: request => { void startTrain(request).then(refresh); },
     onCancel: () => { void cancel().then(refresh); },

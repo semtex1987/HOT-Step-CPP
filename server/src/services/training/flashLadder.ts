@@ -137,6 +137,7 @@ async function renderLocked(datasetId: string, runName: string, step: number): P
     await evictOtherFamilies('flash');
     const seed = extra ? extraSeed(preview.seed) : preview.seed;
     const take = await renderFlashTake({
+      lm: run.manifest.lm,
       prompt: prompt!, adapter: base ? undefined : flashAdapterFile(run.dir, step), ditAdapter, step, seed, scale: preview.adapterScale,
       depth: recipe.depth, extra, loss: base ? undefined : lossAt(readFlashLog(run.dir).loss, step),
     });

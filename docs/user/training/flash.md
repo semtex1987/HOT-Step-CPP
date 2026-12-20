@@ -30,8 +30,8 @@ Each dataset card shows two chips: **Tokens** (prepared songs) and **LM adapter*
   its matrix units have not been checked against the reference yet.
 - Training runs on this PC. Set **Train on** to this PC.
 - The **Flash LM Training Pack** from [Models](../models.md): the token head, the
-  MERT audio model it reads and the Flash LM the adapter trains on. The Prepare and
-  Train cards name any file that is missing.
+  MERT audio model it reads and the stock Flash LM. You can train on another
+  installed Flash LM from Model Manager.
 - **Also prepare DiT latents** is on by default and requires the **Flash DiT Training Pack**.
   Pick an installed encoder from the registry. The default is the MS2 latent
   encoder by mcnameface, which also needs the Flash decoder installed (both are in
@@ -41,6 +41,12 @@ Each dataset card shows two chips: **Tokens** (prepared songs) and **LM adapter*
   them again. Preparing latents does not start training.
   **Perform all stages** prepares latents when the default encoder is installed;
   otherwise it prepares music tokens and model-written plans.
+
+On the Train card, **Training LM** lists installed Flash LMs and their
+precisions from Model Manager, including King Balance and King Diverse. The
+stock family is the default when installed, with F16 first. Each run records the exact file and
+uses it for LM training, the optional DiT stage, and checkpoint previews,
+including the base preview. Resume needs the original file.
 
 On the Train card, **Train DiT alongside LM** is on by default. The trainers
 alternate at each save, using the same step budget and save interval; DiT uses
@@ -163,7 +169,7 @@ run still trains on this PC only.
   panel first; **Start batch** refuses a worker on another version.
 - Each dataset's files go to the worker (only the files it does not already
   have). The app then reads the worker's own Flash status and fails that dataset
-  if the worker cannot train Flash, lacks a Training Pack file (the DiT training
+  if the worker cannot train Flash, lacks the selected LM or a Training Pack file (the DiT training
   weights too when DiT is on), or lacks the latent encoder its preparation would
   need. A dataset joins a Flash batch already running there only if that batch
   has the same recipe. Otherwise the dataset joins the
@@ -185,8 +191,8 @@ run still trains on this PC only.
 
 With previews on, every saved rung gets one full-song take, made from a dataset
 track's caption and lyrics at a fixed seed, plus a take from the base model (no
-adapter) before training. The takes use the Flash LM you generate with. Rungs
-therefore compare like with like, and every rung can be compared with the base.
+adapter) before training. Every take uses the run's recorded LM so you can
+compare each rung with the base.
 Choose the track, the adapter strength and the seed under **Checkpoint previews**.
 
 There are two modes, and the Train page says which one a run will use:

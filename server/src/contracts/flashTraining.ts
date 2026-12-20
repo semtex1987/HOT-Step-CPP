@@ -167,6 +167,8 @@ export interface FlashPrepareRequest {
 
 export interface FlashTrainRequest {
   recipe: Partial<FlashRecipe>;
+  /** Installed Flash LM filename for a new run. Resume uses the run's recorded file. */
+  lm?: string;
   trainDit?: boolean;
   preview?: Partial<FlashPreviewOptions>;
   gpuUuid?: string;
@@ -235,6 +237,7 @@ export type FlashRunState = 'running' | 'finished' | 'stopped' | 'failed';
 
 export interface FlashRunSummary {
   run: string;
+  lm?: string;
   state: FlashRunState;
   startedAt: number;
   updatedAt: number;
@@ -249,13 +252,29 @@ export interface FlashRunSummary {
   dit?: { encoderId: string; state: 'pending' | 'running' | 'finished'; checkpoints: Array<{ step: number; ref: string; previewUrl?: string }> };
 }
 
+export interface FlashTrainingLm {
+  filename: string;
+  name: string;
+}
+
+/** Strip the GGUF precision suffix while keeping the model's checkpoint family. */
+export function flashLmFamily(file: string): string {
+  return file.toLowerCase().replace(/(?:[-_.](?:bf16|f16|f32|i?q[1-9][a-z0-9_]*))?\.gguf$/, '');
+}
+
+export function flashLmMismatch(trained: string | undefined, selected: string): boolean {
+  return !!trained && !!selected && flashLmFamily(trained) !== flashLmFamily(selected);
+}
+
 export interface FlashStatusResponse {
   /** False on Vulkan, HIP, CPU and unknown engines: Train is disabled with `blockedReason`. */
   trainable: boolean;
   blockedReason?: string;
   engineBackend: string;
-  /** Registry file ids the prepare or train stage needs that are not installed. */
+  /** Registry file ids for missing preparation files or, when no LM is installed, the stock LM. */
   missingModels: string[];
+  /** Installed training LMs, with the stock family first when present. */
+  lmModels: FlashTrainingLm[];
   latentEncoders: Array<{ id: string; name: string; installed: boolean }>;
   sheets: { total: number; scored: number; missing: number; model: string; missingModels: string[] };
   prepared: FlashPreparedCorpus | null;

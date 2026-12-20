@@ -1,10 +1,39 @@
 // flashTrain.test.ts — recipe validation, step maths, the preview-mode decision, pause points and argv.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import fs from 'node:fs';
+import path from 'node:path';
 import { FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB, FLASH_RECIPE_DEFAULTS, flashPassesForSteps, flashSaveEveryFor, flashStepsForPasses } from '../../contracts/flashTraining.js';
 import {
-  buildFlashDitTrainArgs, buildFlashPrepareArgs, buildFlashTrainArgs, flashPreviewMode, flashStepStats, nextFlashPause, resolveFlashPreview, resolveFlashRecipe, resumePreview, resumeRecipe,
+  buildFlashDitTrainArgs, buildFlashPrepareArgs, buildFlashTrainArgs, flashTrainingLms, flashPreviewMode, flashStepStats, nextFlashPause, resolveFlashPreview, resolveFlashRecipe, resumePreview, resumeRecipe,
 } from './flashTrain.js';
+
+test('Flash training lists installed LM files and prefers stock when present', () => {
+  const models = fs.mkdtempSync(path.resolve('.test-flash-models-'));
+  const flash = path.join(models, 'flash');
+  const stock = 'flash-lm-bf16.gguf', stockQ8 = 'flash-lm-Q8_0.gguf', king = 'flash-lm-king-diverse-bf16.gguf';
+  const kingQ8 = 'flash-lm-king-diverse-Q8_0.gguf';
+  try {
+    fs.mkdirSync(flash);
+    const lm = path.join(flash, king);
+    fs.writeFileSync(lm, '');
+    fs.writeFileSync(path.join(flash, kingQ8), '');
+    fs.mkdirSync(path.join(flash, 'flash-lm-king-balance-bf16.gguf'));
+    fs.writeFileSync(path.join(flash, 'flash-dit-bf16.gguf'), '');
+    assert.deepEqual(flashTrainingLms(models).map(m => m.filename), [king, kingQ8]);
+    fs.writeFileSync(path.join(flash, stockQ8), '');
+    assert.deepEqual(flashTrainingLms(models).map(m => m.filename), [stockQ8, king, kingQ8]);
+    fs.writeFileSync(path.join(models, stock), '');
+    assert.deepEqual(flashTrainingLms(models).map(m => m.filename), [stock, stockQ8, king, kingQ8]);
+    const selected = flashTrainingLms(models).find(m => m.filename === king)!;
+    const opts = { lm: selected.file, dit: 'dit', corpus: 'corpus', out: 'out', recipe: FLASH_RECIPE_DEFAULTS };
+    for (const args of [buildFlashTrainArgs(opts), buildFlashDitTrainArgs(opts)]) {
+      assert.equal(args[args.indexOf('--lm') + 1], lm);
+    }
+  } finally {
+    fs.rmSync(models, { recursive: true, force: true });
+  }
+});
 
 test('the T2 recipe is the default, and steps follow ten passes over the prepared tokens', () => {
   assert.deepEqual(resolveFlashRecipe({}), FLASH_RECIPE_DEFAULTS);

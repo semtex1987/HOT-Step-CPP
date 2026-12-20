@@ -25,8 +25,8 @@ import { getDataset } from './datasetsRepo.js';
 import { buildSamples } from './datasetScan.js';
 import { datasetDir } from './paths.js';
 import {
-  buildFlashPrepareArgs, buildFlashTrainArgs, flashAdapterFile, flashCorpusDir, flashStateFile, missingFlashModels, nextFlashPause,
-  resolveFlashTrainModels, flashLatentEncoders, flashRegistryPath, flashDitRunDir, resolveFlashDitModel, flashStepStats,
+  buildFlashPrepareArgs, buildFlashTrainArgs, flashAdapterFile, flashCorpusDir, flashStateFile, missingFlashPrepareModels, nextFlashPause,
+  FLASH_STOCK_LM, flashTrainingLms, resolveFlashTrainModels, flashLatentEncoders, flashRegistryPath, flashDitRunDir, resolveFlashDitModel, flashStepStats,
 } from './flashTrain.js';
 import { runFlashDitStage } from './flashDitRunner.js';
 import { readFlashCorpusTrigger, writeFlashDatasetJson, writeFlashSource, writeFlashSheetManifest, saveFlashSheetSidecars } from './flashPrepare.js';
@@ -58,7 +58,7 @@ export async function runFlashPrepareJob(job: TrainingJob): Promise<void> {
     const ds = getDataset(job.datasetId);
     if (!ds) throw new Error('Dataset not found');
     const models = resolveFlashTrainModels();
-    const missing = opts.sheetOnly ? [] : missingFlashModels('prepare', models);
+    const missing = opts.sheetOnly ? [] : missingFlashPrepareModels(models);
     if (missing.length) throw new Error(`Flash training models are missing: ${missing.join(', ')}`);
     if (opts.latentEncoderId && !flashLatentEncoders().some(e => e.id === opts.latentEncoderId && e.installed)) throw new Error('Selected Flash latent encoder is not installed');
     if (opts.latentEncoderId === FLASH_DEFAULT_LATENT_ENCODER && !models.decoder) throw new Error('MS2 needs the Flash decoder, install flash-decoder-f16');
@@ -187,6 +187,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
   const opts = job.opts as FlashTrainJobOpts | undefined;
   if (!opts?.runDir || !opts.manifest) { finishJob(job, 'failed', 'flash-train job is missing its run'); return; }
   const dir = opts.runDir;
+  const lm = opts.manifest.lm || FLASH_STOCK_LM;
   let recipe: FlashRecipe = opts.manifest.recipe;
   const preview: FlashPreviewOptions = opts.manifest.preview;
   const alongside = !!opts.manifest.dit;
@@ -228,7 +229,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
     try {
       const take = await runOnGpuLane(async () => {
         await evictOtherFamilies('flash');
-        return renderFlashTake({ prompt: prompt!, adapter: flashAdapterFile(dir, step), step, seed: preview.seed, scale: preview.adapterScale,
+        return renderFlashTake({ lm, prompt: prompt!, adapter: flashAdapterFile(dir, step), step, seed: preview.seed, scale: preview.adapterScale,
           depth: recipe.depth, extra: false, loss: lossAt(readFlashLog(dir).loss, step), signal: job.controller.signal });
       }, { label: 'flash checkpoint preview', family: 'flash' });
       saveFlashTake(dir, take);
@@ -254,7 +255,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
         s.totalSteps = Number(ev.total) || recipe.steps;
         job.phase = 'training'; job.total = s.totalSteps; job.done = step || 0; emitProgress(job);
         // The trainer has made the folder: now the run is on disk and may say what it is.
-        if (!opts.resume && !readFlashManifest(dir)) writeFlashManifest(dir, { ...opts.manifest, previewPrompt: prompt });
+        if (!opts.resume && !readFlashManifest(dir)) writeFlashManifest(dir, { ...opts.manifest, lm, previewPrompt: prompt });
         if (pendingBase) { saveFlashTake(dir, pendingBase); pendingBase = undefined; }
         pushEvent(job, { type: 'metric', metric: 'data', ts: Date.now(), samples: Number(ev.songs) || undefined, totalSteps: s.totalSteps });
         log(job, 'info', `Training ${ev.songs} song(s)${Number(ev.holdout) ? ` (+${ev.holdout} held out)` : ''} on ${ev.device}, ${s.totalSteps} steps from step ${step}.`);
@@ -291,9 +292,8 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
     job.status = 'running'; job.startedAt ??= Date.now(); emitJob(job);
     const ds = getDataset(job.datasetId);
     if (!ds) throw new Error('Dataset not found');
-    const models = resolveFlashTrainModels();
-    const missing = missingFlashModels('train', models);
-    if (missing.length) throw new Error(`Flash training models are missing: ${missing.join(', ')}`);
+    const model = flashTrainingLms().find(candidate => candidate.filename === lm);
+    if (!model) throw new Error(`Install ${lm} before training or resuming this run`);
     const corpus = flashCorpusDir(ds.slug);
     if (!fs.existsSync(path.join(corpus, 'manifest.jsonl'))) throw new Error('The Flash corpus is gone: run Prepare again');
     const trigger = readFlashCorpusTrigger(ds.slug);
@@ -307,7 +307,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
         try { prompt = resolveFlashPreviewPrompt(await buildSamples(ds), preview.songId); }
         catch (err: any) { log(job, 'warn', `No checkpoint previews: ${err?.message || err}`); }
       }
-      patchFlashManifest(dir, { recipe, preview, previewMode: mode, ...(prompt ? { previewPrompt: prompt } : {}), outcome: undefined, error: undefined });
+      patchFlashManifest(dir, { lm, recipe, preview, previewMode: mode, ...(prompt ? { previewPrompt: prompt } : {}), outcome: undefined, error: undefined });
     } else if (mode !== 'off' && !prompt) {
       try { prompt = resolveFlashPreviewPrompt(await buildSamples(ds), preview.songId); }
       catch (err: any) { log(job, 'warn', `No checkpoint previews: ${err?.message || err}`); }
@@ -321,7 +321,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
       if (!ditModel) return true;
       const ditManifest = { ...opts.manifest.dit!, state: 'running' as const };
       patchFlashManifest(dir, { dit: ditManifest });
-      const done = await runFlashDitStage(job, { out: flashDitRunDir(opts.run), corpus, dit: ditModel, lm: models.lm,
+      const done = await runFlashDitStage(job, { out: flashDitRunDir(opts.run), corpus, dit: ditModel, lm: model.file,
         lmAdapter: flashAdapterFile(dir, step), prompt, preview, depth: recipe.depth, gpuUuid: opts.gpuUuid, recipe, target: step, trigger });
       if (!done) patchFlashManifest(dir, { outcome: 'stopped', dit: { ...ditManifest, state: 'pending' } });
       return done;
@@ -336,7 +336,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
       try {
         pendingBase = await runOnGpuLane(async () => {
           await evictOtherFamilies('flash');
-          return renderFlashTake({ prompt: prompt!, step: 0, seed: preview.seed, scale: preview.adapterScale, depth: recipe.depth, extra: false, signal: job.controller.signal });
+          return renderFlashTake({ lm, prompt: prompt!, step: 0, seed: preview.seed, scale: preview.adapterScale, depth: recipe.depth, extra: false, signal: job.controller.signal });
         }, { label: 'flash base preview', family: 'flash' });
       } catch (err: any) { if (!isCancelled(job)) log(job, 'warn', `Base preview failed; training goes on: ${err?.message || err}`); }
     }
@@ -350,7 +350,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
         try {
           saveFlashTake(dir, await runOnGpuLane(async () => {
             await evictOtherFamilies('flash');
-            return renderFlashTake({ prompt: prompt!, step: 0, seed: preview.seed, scale: preview.adapterScale, depth: recipe.depth, extra: false, signal: job.controller.signal });
+            return renderFlashTake({ lm, prompt: prompt!, step: 0, seed: preview.seed, scale: preview.adapterScale, depth: recipe.depth, extra: false, signal: job.controller.signal });
           }, { label: 'flash base preview', family: 'flash' }));
         } catch (err: any) { if (!isCancelled(job)) log(job, 'warn', `Base preview failed; training goes on: ${err?.message || err}`); }
       }
@@ -371,7 +371,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
       if (isCancelled(job)) break;
       const pauseAt = alongside || mode === 'pause' ? nextFlashPause(from, recipe.saveEvery, recipe.steps) : 0;
       st.loaded = false; st.pausedAt = 0; st.resumeState = ''; st.cancelledAt = 0; loaded.delete(job.id);
-      await runYue2AceTrain(job, 'flash-train', buildFlashTrainArgs({ lm: models.lm, corpus, out: dir, recipe, resumeState, pauseAt, trigger }),
+      await runYue2AceTrain(job, 'flash-train', buildFlashTrainArgs({ lm: model.file, corpus, out: dir, recipe, resumeState, pauseAt, trigger }),
         YUE2_IDLE_MS, () => null, onLine, st, gpuEnv(opts.gpuUuid), mode !== 'parallel', [0, 130], false);
       loaded.delete(job.id);
       if (isCancelled(job) || st.exitCode === 130) break;

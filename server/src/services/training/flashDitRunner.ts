@@ -36,7 +36,7 @@ export async function runFlashDitStage(job: TrainingJob, o: FlashDitStageOptions
     try {
       const take = await runOnGpuLane(async () => {
         await evictOtherFamilies('flash');
-        return renderFlashTake({ prompt: o.prompt!, adapter: o.lmAdapter, ditAdapter: flashAdapterFile(o.out, step), step,
+        return renderFlashTake({ lm: path.basename(o.lm), prompt: o.prompt!, adapter: o.lmAdapter, ditAdapter: flashAdapterFile(o.out, step), step,
           seed: o.preview.seed, scale: o.preview.adapterScale, depth: o.depth, extra: false, signal: job.controller.signal });
       }, { label: 'flash DiT checkpoint preview', family: 'flash' });
       saveFlashTake(o.out, take);

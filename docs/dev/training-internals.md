@@ -956,8 +956,9 @@ current corpus and checkpoint files on disk.
   `runYue2AceTrain` (its `logSinks` flag): a folder made by the server would stop the tool.
   `source.json` beside the manifest fingerprints the samples (audio size and mtime, caption,
   lyrics, a hash of the score); `stale` is any difference from it. Tokens come from the manifest's `n_tokens`.
-  Models: `flash-lm-bf16.gguf`, `flash-token-head-f16.gguf` (registry pack `flash-lm-training`,
-  under `<models>/flash` or `<models>`) and the YuE2 tokenizer (`resolveYue2TokenizerModel`).
+  Models: `flash-token-head-f16.gguf` (registry pack `flash-lm-training`, under `<models>/flash`
+  or `<models>`) and the YuE2 tokenizer (`resolveYue2TokenizerModel`). Model-written plans use
+  the generation LM selected at prepare time.
 - **Train** (`flash-train`). One run is one folder, `<adapters>/flash-lm-adapters/<run>/`, named
   `<dataset slug>-<yyyymmdd>-<hhmmss>`. The generation picker lists that folder, so every saved
   rung is selectable there. The trainer creates the folder (a fresh `--out` is claimed with one
@@ -967,7 +968,11 @@ current corpus and checkpoint files on disk.
   every take and every Render more sings the same words), the blind letters, the LM file name
   and the last outcome (`finished`, `stopped`, `failed`). A run is `running` while its job is
   live, `finished` when the last step has an adapter, `failed` on a recorded failure, else
-  `stopped`; it is resumable while a `state-stepN.bin` exists.
+  `stopped`; it is resumable while a `state-stepN.bin` exists. Train lists installed Flash LMs from
+  the registry, including quantized variants. The stock family comes first, with `flash-lm-bf16.gguf`
+  first when installed. The selected filename
+  is validated at admission and resolved again at execution. The manifest pins it for both trainers
+  and resume. Worker dispatch checks the same filename on the worker before queueing its batch.
 - **Steps.** The UI computes steps from passes (steps = passes * tokens / window, clamped 300 to
   3,000; Fast, Balanced and Thorough are 5, 10 and 15 passes). The server defaults a missing
   `steps` to ten passes and validates every field (`resolveFlashRecipe`).
@@ -981,7 +986,7 @@ current corpus and checkpoint files on disk.
   prompt resolved on resume. Deleting a run keeps its rung and album scores.
 - **Previews at every saved rung.** One full-song take per rung from the run's preview prompt, at a
   fixed seed (default 424242) with the rung's adapter at the preview strength, rendered on the
-  user's selected Flash models (Q8_0 by default) through `POST /flash/synth` (not streamed), plus
+  run's recorded Flash LM and the selected DiT and decoder through `POST /flash/synth`, plus
   an optional base take (no adapter) once before training. Records live in `<run>/previews/`
   (`stepNNNNNN.wav` and `.wav.json`; Render more adds `-s<seed>` takes). The record keeps the
   engine's `music_end` as `endedOnItsOwn`. The mode is decided at start from the selected card's

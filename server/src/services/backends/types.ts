@@ -212,6 +212,8 @@ export interface BackendModels {
     bytes?: number;
     /** HeartMuLa: the adapter carries MLP factors, so its MLP dial does something. */
     mlp?: boolean;
+    /** Flash: the LM filename recorded by the training run. */
+    trainedLm?: string;
     /** HeartMuLa: the variant the adapter was trained on (its home base for re-base). */
     variant?: string;
     dataset?: string;
