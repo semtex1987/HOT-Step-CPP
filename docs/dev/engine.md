@@ -2353,7 +2353,7 @@ for the tensor format, generation warning and CPU regression check.
 | `mm3-lm-loss`, `mm3-lm-probe` | MM3 LM trainer diagnostics and wiring gate |
 | `mm3-preprocess` | MM3 dataset to flow-DiT target latents |
 | `mm3-condition` | MM3 AR rollout to a flow-DiT conditioning cache |
-| `mm3-train-dit` | Train an MM3 flow-DiT LoRA, or DoRA with `--dora`; CLI-only |
+| `mm3-train-dit` | Train an MM3 flow-DiT LoRA, or DoRA with `--dora`; `--attn flash` trades step time for VRAM; CLI-only |
 | `rec7-selftest` | Parity gate for the rec7 state encoder |
 | `sa3-train` | Train a Stable Audio 3 Medium DoRA-rows adapter on CUDA or CPU (see [Stable Audio 3 training](#stable-audio-3-training)) |
 | `sa3-train-check` | Replay the official SA3 trainer capture; exits 77 when the fixtures or the base DiT are absent |

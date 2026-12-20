@@ -1403,6 +1403,13 @@ arguments as LoRA and needs the outputs of both `mm3-preprocess` and
 `mm3-condition`. This trainer is CLI-only: it is not an app training job or a DiT
 adapter capability.
 
+`--attn exact|flash|flash-f32` (default `exact`) picks its self-attention path. `flash`
+runs the fused `FLASH_ATTN_TRAIN`/`_BACK` ops with no mask; `flash-f32` pins the strict
+F32 kernels. A backend that lacks the fused ops at the run's shape stops the run. Flash
+saves device memory and is slower per step. `--attn-verify` compares one micro-batch on
+both arms and exits; under `GGML_BACKEND=CPU` it is the f32 parity check (fwd and grad
+rel at most 1e-4).
+
 `ace-train train-dit` pauses for checkpoint previews (`train/dit-pause.h`):
 
 | Flag | Effect |
