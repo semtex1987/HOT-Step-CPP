@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { releaseYue2RenderLane, coverScoreHealth, jobCover, mapYue2Params, planYue2Jobs, yue2RequestForJob, waitYue2PlanJob, Yue2PlanStuckError, yue2MovesMelody, yue2PlanMode, yue2TrackReplayParams, type Yue2PreparedJob } from './generate.js';
+import { releaseYue2RenderLane, coverScoreHealth, jobCover, mapYue2Params, planYue2Jobs, yue2RequestForJob, waitYue2PlanJob, Yue2PlanStuckError, yue2MovesMelody, yue2PlanMode, yue2PreviewAbc, yue2TrackReplayParams, type Yue2PreparedJob } from './generate.js';
 import { classifyYue2Score } from './scoreHealth.js';
 import { buildYue2LyricSchedule } from './lyricSchedule.js';
 import { yue2Seed, yue2SeedPlus } from './client.js';
@@ -730,4 +730,16 @@ test('instrumental melody moves to Ins only without an adapter unless forced', (
   assert.equal(yue2MovesMelody({ yue2InstrumentalMode: 'resting' }, true), true);   // Cover Studio's instrumentalise
   assert.match(mapYue2Params({ caption: 'folk', yue2Abc: abc }, pick).req.abc!, /V: Vocal\nZ\|/);
   assert.equal(mapYue2Params({ caption: 'folk', yue2Abc: abc, yue2InstrumentalMelody: 'keep' }, pick).req.abc, abc);
+});
+
+// #430: the score preview shows an instrumental as Continue renders it, and the
+// re-submitted score is not moved a second time.
+test('score preview moves an instrumental melody to Ins as the render would', () => {
+  const notes: string[] = [];
+  const shown = yue2PreviewAbc(abc, '', {}, false, notes);
+  assert.match(shown, /V: Vocal\nZ\|/);
+  assert.match(notes[0], /^Instrumental: moved/);
+  assert.equal(mapYue2Params({ caption: 'folk', yue2Abc: shown }, pick).req.abc, shown);
+  assert.equal(yue2PreviewAbc(abc, '[Verse]\nla la', {}, false, []), abc);   // sung: untouched
+  assert.equal(yue2PreviewAbc(abc, '', {}, true, []), abc);                 // adapter keeps Vocal (#401)
 });

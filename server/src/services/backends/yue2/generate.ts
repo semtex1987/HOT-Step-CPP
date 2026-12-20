@@ -349,6 +349,12 @@ function yue2InstrumentalAbc(abc: string, notes: string[], mode: InstrumentalMod
   return moved.abc;
 }
 
+/** @internal exported for tests. A previewed plan as the render will play it:
+ *  an instrumental's Vocal melody moved to Ins whenever the render would move it. */
+export function yue2PreviewAbc(abc: string, lyrics: string, params: Record<string, unknown>, adapted: boolean, notes: string[]): string {
+  return !lyrics && yue2MovesMelody(params, adapted) ? yue2InstrumentalAbc(abc, notes, yue2InstrumentalMode(params)) : abc;
+}
+
 /** The LM tab's planner and composer sampler fields, as wire fields. Only
  *  what the UI actually sent travels (an untouched control is absent), so the
  *  engine keeps its checkpoint value otherwise. Shared with training previews,
@@ -1965,7 +1971,7 @@ export interface Yue2PlanPreview {
 
 export async function runYue2PlanPreview(params: any, signal?: AbortSignal): Promise<Yue2PlanPreview> {
   const pick = yue2ResolvePick(params);
-  const { req, notes } = mapYue2Params(params, pick);
+  const { req, notes, halves } = mapYue2Params(params, pick);
   if (req.cot === 'off') throw new Error('Score preview needs Chain of Thought "melody" or "full" — cot=off has no lead sheet to preview');
   // params.semantic: run the semantic stage too and return its codec ids
   // (about a minute) instead of stopping at the lead sheet (seconds).
@@ -1979,8 +1985,12 @@ export async function runYue2PlanPreview(params: any, signal?: AbortSignal): Pro
   const sub = await yue2Synth(planReq);
   await waitYue2PlanJob(sub.job_id, { signal, cancelMessage: 'Score preview cancelled' });
   const detail = await yue2FinalDetail(sub.job_id);
-  const abc = (detail.abc ?? '').trim();
-  if (!abc) throw new Error('YuE2 returned no score for the plan stage');
+  const planned = (detail.abc ?? '').trim();
+  if (!planned) throw new Error('YuE2 returned no score for the plan stage');
+  // An instrumental shows the score Continue will render (#430): the planner
+  // always writes the tune on Vocal, and the render moves it to Ins under the
+  // same rule. The move is idempotent, so the re-submitted score is unchanged.
+  const abc = yue2PreviewAbc(planned, req.lyrics ?? '', params, !!(halves.ar.path || halves.nar.path), notes);
   const end_reason = detail.end_reason ?? 'completed';
   let semantic_ids: number[] | undefined;
   if (semantic) {

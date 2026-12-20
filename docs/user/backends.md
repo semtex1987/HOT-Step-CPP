@@ -302,7 +302,8 @@ What sets it apart:
   Choose the base model or an explicit AR/NAR adapter pair for that job.
 - Instrumental follows the upstream YuE2 instrumental workflow. Whenever the app holds
   the score before rendering (a cover, a previewed or pasted lead sheet, or the plan
-  picked by re-planning), it moves the Vocal melody onto the Ins voice. Where both
+  picked by re-planning), it moves the Vocal melody onto the Ins voice. The lead sheet
+  preview shows the score with the melody already moved, as it will render. Where both
   voices sound at once, the melody wins and Ins keeps the rest of its notes; chord
   symbols stay on Vocal. On the base model the style also gains "Instrumental" and
   "no vocals, no singing, no choir, no spoken words"; an adapter's style is left as
