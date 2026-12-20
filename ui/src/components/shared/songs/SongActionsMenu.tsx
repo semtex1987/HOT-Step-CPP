@@ -47,7 +47,8 @@ import {
 import { openCoverArtPrompt } from '@/components/library/CoverArtPromptModal';
 import { scoreAbcOptions, lrcOptions, lyricsJsonOptions } from '@/queries/shell-queue/lyrics';
 import { songOptions } from '@/queries/shell-queue/songs';
-import { flashCodeFrames, flashScore } from '@/components/details/songFacts';
+import { flashCodeFrames, flashScore, yue2Score } from '@/components/details/songFacts';
+import { SongScoreModal } from '@/components/details/SongScoreModal';
 import { downloadLyricsLrc } from '@/utils/audio/downloadTrack';
 import { useRetranscribe } from '@/stores/retranscribeStore';
 import { BottomSheet, useIsMobile } from '@/components/shared/overlays/BottomSheet';
@@ -370,6 +371,7 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [measureSongId, setMeasureSongId] = useState<string | null>(null);
+  const [viewingScore, setViewingScore] = useState<string | null>(null);
   /** The word-placement editor is a modal of its own, opened from this menu.
    *  The row's song and the lines it opened with are held from the click until
    *  the modal closes, so a list that renders a different track into this
@@ -434,6 +436,7 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
       ? t('songActions.revealInFinder', 'Reveal in Finder')
       : t('songActions.showInFileManager', 'Show in File Manager');
   const { data: scoreAbc } = useQuery({ ...scoreAbcOptions(audioUrl), enabled: open && !!audioUrl });
+  const viewableScore = [flashAbc, finishedSong ? yue2Score(renderSource) : '', scoreAbc ?? ''].find(abc => abc.trim()) ?? '';
   // Only offer the .lrc export when the track actually has synced lyrics —
   // either the engine's LRC or the word-level JSON a retranscription writes.
   const { data: lrc } = useQuery({ ...lrcOptions(audioUrl), enabled: open && !!audioUrl });
@@ -629,6 +632,14 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
               onClick={handleRevert}
               title="Deletes the processed file so the chain can be run again. The raw render is untouched."
               tone="text-amber-400 hover:bg-amber-500/10"
+            />
+          )}
+          {viewableScore && (
+            <Item
+              icon={<FileMusic size={14} />}
+              label={t('songActions.viewScore', 'View ABC Score')}
+              onClick={() => act(() => setViewingScore(viewableScore))}
+              title={t('songActions.viewScoreHint', 'Show and play the ABC score this track was written from')}
             />
           )}
           {scoreAbc && (
@@ -833,6 +844,7 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
           )}
         </PortalMenu>
       )}
+      {viewingScore && <SongScoreModal title={song.title || t('songActions.viewScore', 'View ABC Score')} abc={viewingScore} onClose={() => setViewingScore(null)} />}
       {measureSongId && <MeasureMetadataDialog key={measureSongId} songId={measureSongId} onClose={() => setMeasureSongId(null)} />}
 
       {editing && (
