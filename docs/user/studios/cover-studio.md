@@ -538,12 +538,15 @@ always in view. It checks that the score has at least one section
 and that its section names are usable as lyric tags (no square brackets), then
 locks the structure. It does not need lyrics and does not start a transcription.
 The confirmation is tied to the exact score: any later change to the ABC
-withdraws it.
+withdraws it. Once the structure is locked, the same button reads **Continue to
+lyrics**.
 
 #### Step 2: Assign lyrics
 
-The left side holds the full lyrics text and, in the collapsed **Lyric Blocks**
-panel, your pasted lyrics as blocks, one per `[Tag]` line. The tag
+The left side holds the full lyrics text: paste it, or use **Load lyrics file
+(.txt or .lrc)**. Until the structure is confirmed, the box is disabled and says
+so. In the collapsed **Lyric Blocks** panel, your lyrics show as blocks, one per
+`[Tag]` line. The tag
 is only a hint about where the words were meant to go; it never renames a section.
 The right side has one row for each section of the confirmed score, in order. Each
 row shows its words, **Instrumental**, or **Needs words**, and a **Hear** button.
@@ -561,16 +564,18 @@ The score itself is read-only here.
 - **Exclude** keeps a block in the draft without singing it. **Instrumental**
   marks a section as wordless, and **Mark every empty section Instrumental**
   does that for every section still without words.
-- Suggestions from the tags and the order are made when you first arrive at this
-  step, once per confirmed structure, as long as a section still needs words. They
+- Suggestions are made when you first arrive at this step, once per confirmed
+  structure, as long as a section still needs words. When the source recording is
+  available they use it from the start (see below); otherwise they come from the
+  tags and the order. They
   mark doubtful ones **not sure** and list blocks left unplaced. **Suggest from tags
   and order** makes them again at any time, for instance after discarding the
   recording suggestions. Pick which
   suggestions to take and press **Accept selected**, or **Discard**. Nothing
   changes until you accept, and suggestions are dropped if the score or lyrics
   change while they are being made.
-- **Use the recording to improve suggestions** is a button for when the first
-  suggestions are not good enough. It listens to the vocal in the source recording
+- **Use the recording to improve suggestions** asks again using the recording.
+  The arrival suggestions already do this when a recording is available. It listens to the vocal in the source recording
   to see where each block is sung. It takes longer, and the first run may need to separate the vocals. If it
   fails, you get the tag and order suggestions with a note. It is not offered when
   there is no recording or after a cut. Manual assignment always works.
