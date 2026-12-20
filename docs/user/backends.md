@@ -44,7 +44,7 @@ the server, and is hidden when there is only one.
   on it are hidden.
 - The sidebar lists only the studios the active backend can use. Cover Studio is listed
   under ACE-Step, YuE2, Stable Audio 3 and HeartMuLa; Repaint, Stem Builder and Song Builder under ACE-Step
-  only; STORM under ACE-Step and YuE2. The rest, Training included, are always listed.
+  only; STORM under ACE-Step, YuE2 and Stable Audio 3. The rest, Training included, are always listed.
   If the open studio is not listed for the backend you switch to, the app moves to
   Custom-Gen.
 - If the active backend's model files are not installed, the bar says so and shows a
