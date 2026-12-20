@@ -542,15 +542,23 @@ resume. A track at a new rate re-prepares every plugin at that rate.
 
 On macOS the monitor is a different shell around the same core. A default output
 AudioUnit takes the track's rate on its input and converts to the device rate itself, so
-the linear resampler is not used; a track at a new rate restarts the unit at that rate.
-CoreAudio renders on its own thread, so the render callback and the Cocoa main thread share
-one lock. The main thread runs a 50 ms timer that reads the control file and writes the
-status file outside the lock, and takes the lock only to apply a changed control file, a
-latency change or a save, and to snapshot the status. The editors open in one NSWindow each
-(`tools/vst-host-gui-mac.mm`), and closing the last one stops the monitor, as on Windows.
-The log counts render callbacks that found the lock held (a few microseconds each, mostly
-around a jump or a save) and the output device's processor overloads, which are the real
-glitch record: `[monitor] CoreAudio: N render wait(s) on the control lock, M device overload(s)`.
+the linear resampler is not used. CoreAudio's render thread is the processing thread: it
+runs every `process()` call. The Cocoa main thread runs the editors and a 50 ms timer for
+control, latency, save and status. The two share one lock, which the main thread holds only
+to apply a changed control file or a latency restart. The render callback only try-locks
+it: when the lock is held, that callback outputs silence and is counted, so it never waits
+on the main thread. No file I/O happens under the lock. A new track is decoded before the
+lock is taken. A track at another rate stops the unit first, so no callback plays it at the
+old rate; the unit restarts at the new rate after the apply. The status reads the position
+and levels from atomics the callback updates. A save asks the render callback for the
+VST3 parameter flush, which also runs while paused, and waits for it; then `getState` and
+the file writes run on the main thread. The exit save does the same before the unit stops.
+The editors open in one NSWindow each (`tools/vst-host-gui-mac.mm`), and closing the last
+one stops the monitor, as on Windows. The log line `[monitor] CoreAudio: N callback(s)
+silenced while the control side held the lock, M device overload(s)` is the glitch record.
+For tests only, `VST_HOST_TEST_EDIT=stage,paramIndex,value,seconds` makes one edit the way
+an editor does, that many seconds after start, so a save after it can be checked without
+clicking a window.
 `engine/tests/test-monitor-resampler.cpp` checks continuity and frame accounting with
 irregular block sizes (compile line in the file). The monitor's DSP lives in
 `tools/monitor-chain.h` (`MonitorChainDsp`), free of VST3 and platform types: each block is
