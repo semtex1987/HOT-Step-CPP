@@ -62,6 +62,14 @@
 //   {"stage":"paused","step":n,"resume":state path}     exit 0
 //   {"stage":"cancelled","step":n,"resume":state path or null before any step}  exit 130
 //   {"stage":"done","step":n}                           exit 0
+// --dit <dit.gguf> --dit-out <dir> [--dit-resume <state>] (the joint mode) trains a DiT adapter in
+// the same process, flash-dit-train-run.h's session: after each LM step one DiT step, with its
+// {"stage":"dit",...} event as flash-dit-train prints it. Every save writes the DiT's adapter and
+// state first, then the LM's, and the one checkpoint event adds "dit_adapter" and "dit_state";
+// paused and cancelled add "dit_resume" (a path, or null). One step counter, one STOP (this
+// run's <out>), one load event and held-out pass (the LM's). A joint resume passes both states,
+// which must be of the same step. Each adapter keeps its own recipe, optimiser and generators,
+// so a joint run's files match the two trainers run alone, and either trainer resumes the other's.
 // --stats-every N (0, the default, adds nothing) adds to every lm and score event the window's
 // "prefix" (tokens before it) and to lm events "abc" (trained after its score), and every Nth
 // step "grad_norm" (global L2 norm of the step's gradient) and "adapter_norm" (of every
@@ -416,6 +424,7 @@ static bool flash_train_state_load(const std::string & path, const std::string &
 
 struct FlashTrainArgs {
     std::string lm, corpus, out, match, resume, device, trigger;
+    std::string dit, dit_out, dit_resume;  // --dit: train a DiT adapter beside the LM one
     int         holdout = 3, rank = 16, steps = 2000, save_every = 250, warmup = 50, window = 512, chunk = 1024;
     int         depth = 2, pause_at = 0, score_every = 5, score_window = 256, stats_every = 0;
     int         lokr_dim = 0, lokr_factor = 8;  // lokr_dim 0: --rank
@@ -433,6 +442,7 @@ static void flash_train_usage() {
             "         [--soft] [--abc-dropout 0.5] [--score-every 5] [--score-window 256]\n"
             "         [--device <name>] [--pause-at N] [--resume <state-stepN.bin>] [--stats-every N]\n"
             "         [--adapter-type lora|lokr|dora] [--lokr-dim N] [--lokr-factor 8] [--trigger <phrase>]\n"
+            "         [--dit <dit.gguf> --dit-out <dir> [--dit-resume <dit state-stepN.bin>]]\n"
             "  --match keeps the songs whose caption contains the text; the last --holdout of them\n"
             "  by id stay out of training and are listed in <out>/songs.json for the listening test;\n"
             "  their cross-entropy prints at the start and at every save.\n"
@@ -448,13 +458,55 @@ static void flash_train_usage() {
             "  --stats-every N adds prefix and abc to every step event, and the gradient and adapter\n"
             "  norms every N steps (0 = off).\n"
             "  --adapter-type: lora (default), dora (LoRA plus a trained magnitude per output row) or\n"
-            "  lokr (Kronecker factors: --lokr-dim, default --rank, and --lokr-factor, -1 = no cap).\n");
+            "  lokr (Kronecker factors: --lokr-dim, default --rank, and --lokr-factor, -1 = no cap).\n"
+            "  --dit trains a DiT adapter too, in this process: one DiT step after each LM step, with\n"
+            "  flash-dit-train's recipe defaults and this run's steps, saves, pause, stop, adapter type,\n"
+            "  LoKr shape, trigger and --stats-every. Its files go to --dit-out as flash-dit-train writes\n"
+            "  them; a resume names both states (--resume, --dit-resume, of one step), and --dit-out\n"
+            "  defaults to the DiT state's folder.\n");
 }
 
 // --adapter-type as a FlashAdapterKind, or -1.
 static int flash_train_adapter_kind(const std::string & t) {
     return t == "lora" ? FLASH_ADAPTER_LORA : t == "lokr" ? FLASH_ADAPTER_LOKR : t == "dora" ? FLASH_ADAPTER_DORA : -1;
 }
+
+// Make *out the run's folder and hold its run.lock. A resume continues in its folder (or a new
+// one); a fresh run claims it with one mkdir, so of two runs started on the same --out only
+// one creates it and the other stops before writing anything. Trailing separators go first:
+// the parent of "run/" is "run" itself, which would be created here and then fail the claim.
+static bool flash_train_claim(std::string * out, bool resume, const char * who) {
+    std::error_code ec;
+    if (resume) {
+        std::filesystem::create_directories(*out, ec);
+        if (!std::filesystem::is_directory(*out, ec)) {
+            fprintf(stderr, "%s: cannot create %s\n", who, out->c_str());
+            return false;
+        }
+    } else {
+        while (out->size() > 1 && (out->back() == '/' || out->back() == '\\') && (*out)[out->size() - 2] != ':') {
+            out->pop_back();
+        }
+        const std::filesystem::path p(*out);
+        if (p.has_parent_path()) {
+            std::filesystem::create_directories(p.parent_path(), ec);
+        }
+        if (!std::filesystem::create_directory(p, ec)) {
+            fprintf(stderr, "%s: %s already exists or cannot be created; give each run a new folder\n", who,
+                    out->c_str());
+            return false;
+        }
+    }
+    // Fresh or resumed, this process owns the folder until it exits.
+    if (!flash_train_lock(*out)) {
+        fprintf(stderr, "%s: another run holds %s\n", who, out->c_str());
+        return false;
+    }
+    return true;
+}
+
+// The joint mode's DiT session; it uses the helpers above.
+#include "flash-dit-train-run.h"
 
 static int cmd_flash_lm_train(int argc, char ** argv) {
     FlashTrainArgs g;
@@ -495,6 +547,9 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         else if (!strcmp(k, "--trigger")) g.trigger = next(k);
         else if (!strcmp(k, "--lokr-dim")) g.lokr_dim = atoi(next(k));
         else if (!strcmp(k, "--lokr-factor")) g.lokr_factor = atoi(next(k));
+        else if (!strcmp(k, "--dit")) g.dit = next(k);
+        else if (!strcmp(k, "--dit-out")) g.dit_out = next(k);
+        else if (!strcmp(k, "--dit-resume")) g.dit_resume = next(k);
         else {
             fprintf(stderr, "flash-lm-train: unknown argument %s\n", k);
             flash_train_usage();
@@ -506,6 +561,19 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         if (g.out.empty()) {
             g.out = ".";
         }
+    }
+    if (!g.dit_resume.empty() && g.dit_out.empty()) {
+        g.dit_out = std::filesystem::path(g.dit_resume).parent_path().string();
+        if (g.dit_out.empty()) {
+            g.dit_out = ".";
+        }
+    }
+    // --dit's flags need --dit, and its resume goes with the LM's: a joint run saves both at once.
+    if ((g.dit.empty() ? !g.dit_out.empty() || !g.dit_resume.empty() :
+                         g.dit_out.empty() || g.resume.empty() != g.dit_resume.empty())) {
+        fprintf(stderr, "flash-lm-train: --dit needs --dit-out (or --dit-resume), --dit-out and --dit-resume need --dit, "
+                        "and --resume and --dit-resume go together\n");
+        return 2;
     }
     if (g.lm.empty() || g.corpus.empty() || g.out.empty() || g.rank < 1 || g.steps < 1 || g.save_every < 1 ||
         g.window < 2 || g.chunk < 1 || g.holdout < 0 || g.pause_at < 0 || !(g.abc_dropout >= 0.0f && g.abc_dropout <= 1.0f) ||
@@ -522,37 +590,31 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         fprintf(stderr, "flash-lm-train: --adapter-type dora needs --alpha above 0\n");
         return 2;
     }
-    if (!g.resume.empty()) {
-        // A resume continues in its folder (or a new one); nothing to claim.
-        std::error_code ec;
-        std::filesystem::create_directories(g.out, ec);
-        if (!std::filesystem::is_directory(g.out, ec)) {
-            fprintf(stderr, "flash-lm-train: cannot create %s\n", g.out.c_str());
-            return 1;
-        }
-    } else {
-        // Claim the run folder: create_directory is one mkdir, so of two runs started on the
-        // same --out only one creates it; the other stops before writing anything.
-        // Trailing separators off first: the parent of "run/" is "run" itself, which would be
-        // created here and then fail the claim.
-        while (g.out.size() > 1 && (g.out.back() == '/' || g.out.back() == '\\') && g.out[g.out.size() - 2] != ':') {
-            g.out.pop_back();
-        }
-        std::error_code             ec;
-        const std::filesystem::path out(g.out);
-        if (out.has_parent_path()) {
-            std::filesystem::create_directories(out.parent_path(), ec);
-        }
-        if (!std::filesystem::create_directory(out, ec)) {
-            fprintf(stderr, "flash-lm-train: %s already exists or cannot be created; give each run a new --out\n",
-                    g.out.c_str());
-            return 1;
-        }
-    }
-    // Fresh or resumed, this process owns the folder until it exits.
-    if (!flash_train_lock(g.out)) {
-        fprintf(stderr, "flash-lm-train: another run holds %s\n", g.out.c_str());
+    if (!flash_train_claim(&g.out, !g.resume.empty(), "flash-lm-train")) {
         return 1;
+    }
+    // --dit: the DiT adapter trained beside this one. Its recipe is flash-dit-train's defaults
+    // (the app's FLASH_DIT_RECIPE); the rest follows this run.
+    FlashDitSession dit;
+    if (!g.dit.empty()) {
+        FlashDitArgs & d = dit.g;
+        dit.joint        = true;
+        d.dit            = g.dit;
+        d.lm             = g.lm;
+        d.corpus         = g.corpus;
+        d.out            = g.dit_out;
+        d.match          = g.match;
+        d.device         = g.device;
+        d.resume         = g.dit_resume;
+        d.trigger        = g.trigger;
+        d.steps          = g.steps;
+        d.stats_every    = g.stats_every;
+        d.adapter_type   = g.adapter_type;
+        d.lokr_dim       = g.lokr_dim;
+        d.lokr_factor    = g.lokr_factor;
+        if (!flash_train_claim(&d.out, !d.resume.empty(), "flash-dit-train")) {
+            return 1;
+        }
     }
 
     // ── data ──
@@ -725,6 +787,10 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         fprintf(stderr, "flash-lm-train: no backend\n");
         return 1;
     }
+    // The DiT first: its text pass loads a whole inference DiT and frees it before the LM loads.
+    if (dit.joint && !flash_dit_session_init(&dit, be)) {
+        return 1;
+    }
     FlashLM           m;
     FlashTrainAdapter a;
     if (!flash_train_load(&m, g.lm.c_str(), be, false, g.depth) ||
@@ -893,6 +959,11 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         }
         printf("flash-lm-train: resumed %s at step %d\n", g.resume.c_str(), start);
     }
+    if (dit.joint && dit.start != start) {
+        fprintf(stderr, "flash-lm-train: the LM state is at step %d and the DiT state at step %d; resume both from one save\n",
+                start, dit.start);
+        return 1;
+    }
     if (start >= g.steps || (g.pause_at && (g.pause_at <= start || g.pause_at >= g.steps))) {
         fprintf(stderr, "flash-lm-train: --steps %d and --pause-at %d must lie after the start step %d (pause before the last step)\n",
                 g.steps, g.pause_at, start);
@@ -1060,13 +1131,25 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         flash_train_adapter_free(&a);
         flash_train_head_free(&head);
         flash_train_unload(&m);
+        if (dit.joint) {
+            flash_dit_session_free(&dit);
+        }
         ggml_backend_free(be);
         return code;
     };
     // The newest saved state: what a stopped run continues from.
     int         last_saved = start;
     std::string last_state = g.resume;
-    auto        save       = [&](int step) {
+    // Joint: an event's DiT key, a path or null; nothing otherwise.
+    auto        dit_key    = [&](const char * key, const std::string & path) {
+        return dit.joint ? std::string(",\"") + key + "\":" + (path.empty() ? "null" : flash_train_json_str(path)) :
+                                  std::string();
+    };
+    auto save = [&](int step) {
+        // Joint: the DiT first, so an LM state at N always has a DiT state at N beside it.
+        if (dit.joint && !flash_dit_session_save(&dit, step)) {
+            return false;
+        }
         char name[64], sname[64];
         snprintf(name, sizeof(name), "/adapter-step%06d.safetensors", step);
         snprintf(sname, sizeof(sname), "/state-step%06d.bin", step);
@@ -1078,8 +1161,9 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         last_saved = step;
         last_state = g.out + sname;
         printf("saved %s\n", name + 1);
-        printf("{\"stage\":\"checkpoint\",\"step\":%d,\"adapter\":%s,\"state\":%s}\n", step,
-               flash_train_json_str(g.out + name).c_str(), flash_train_json_str(last_state).c_str());
+        printf("{\"stage\":\"checkpoint\",\"step\":%d,\"adapter\":%s,\"state\":%s%s%s}\n", step,
+               flash_train_json_str(g.out + name).c_str(), flash_train_json_str(last_state).c_str(),
+               dit_key("dit_adapter", dit.last_adapter).c_str(), dit_key("dit_state", dit.last_state).c_str());
         fflush(stdout);
         return true;
     };
@@ -1094,8 +1178,9 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         }
         std::error_code ec;
         std::filesystem::remove(stop_file, ec);
-        printf("{\"stage\":\"cancelled\",\"step\":%d,\"resume\":%s}\n", done,
-               last_state.empty() ? "null" : flash_train_json_str(last_state).c_str());
+        printf("{\"stage\":\"cancelled\",\"step\":%d,\"resume\":%s%s}\n", done,
+               last_state.empty() ? "null" : flash_train_json_str(last_state).c_str(),
+               dit_key("dit_resume", dit.last_state).c_str());
         fflush(stdout);
         return finish(130);
     };
@@ -1208,6 +1293,9 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         if (logf) {
             fflush(logf);
         }
+        if (dit.joint && !flash_dit_session_step(&dit, step)) {
+            return 1;
+        }
         const bool cadence = step % g.save_every == 0 || step == g.steps;
         const bool pause   = step == g.pause_at;  // before --steps, checked at start
         if (cadence || pause) {
@@ -1221,7 +1309,8 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
                 return cancel(step);
             }
             if (pause) {
-                printf("{\"stage\":\"paused\",\"step\":%d,\"resume\":%s}\n", step, flash_train_json_str(last_state).c_str());
+                printf("{\"stage\":\"paused\",\"step\":%d,\"resume\":%s%s}\n", step, flash_train_json_str(last_state).c_str(),
+                       dit_key("dit_resume", dit.last_state).c_str());
                 fflush(stdout);
                 return finish(0);
             }
