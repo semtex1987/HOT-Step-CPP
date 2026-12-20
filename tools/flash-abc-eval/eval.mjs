@@ -98,8 +98,9 @@ async function sample(step, song, seed) {
       fs.writeFileSync(file, JSON.stringify(row));
       return row;
     }
-    // A job lost to an engine restart comes back unknown; ask again once.
-    if (attempt >= 1) throw new Error(`engine job ${s.status}: ${s.error || ''}`);
+    // A job lost to an engine restart comes back unknown: wait for the engine and ask again.
+    if (s.status === 'failed' || attempt >= 5) throw new Error(`engine job ${s.status}: ${s.error || ''}`);
+    await new Promise((r) => setTimeout(r, 10000));
   }
 }
 
