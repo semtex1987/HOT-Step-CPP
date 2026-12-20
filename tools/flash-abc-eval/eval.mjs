@@ -99,7 +99,14 @@ async function sample(step, song, seed) {
       return row;
     }
     // A job lost to an engine restart comes back unknown: wait for the engine and ask again.
-    if (s.status === 'failed' || attempt >= 5) throw new Error(`engine job ${s.status}: ${s.error || ''}`);
+    // A render the engine refuses (a checkpoint that can no longer write a plan, say) is a result: kept as a failed row.
+    if (s.status === 'failed') {
+      const row = { step, song: song.id, seed, abc: '', failed: s.error || 'failed', plan: {}, ms: Date.now() - t0 };
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(row));
+      return row;
+    }
+    if (attempt >= 5) throw new Error(`engine job ${s.status}: ${s.error || ''}`);
     await new Promise((r) => setTimeout(r, 10000));
   }
 }
@@ -141,7 +148,7 @@ for (const step of steps) for (const song of evalSongs) for (let i = 0; i < seed
   if (!r) continue;
   let m = null;
   try { const f = features(r.abc); if (f.voc || f.ins) m = measure(f, song.id); } catch { /* invalid */ }
-  rows.push({ step, song: song.id, seed: r.seed, valid: !!m, ...m, plan: given ? null : planScore(r.plan, song), planRaw: r.plan });
+  rows.push({ step, song: song.id, seed: r.seed, valid: !!m, ...m, failed: r.failed, plan: given || r.failed ? null : planScore(r.plan, song), planRaw: r.plan });
   if (!args['report-only'] && done % 10 === 0) console.log(`  ${done}/${total}`);
 }
 
@@ -158,16 +165,16 @@ const table = [], plans = [];
 for (const step of steps) {
   const rs = rows.filter((r) => r.step === step), ok = rs.filter((r) => r.valid);
   table.push({
-    step: step === 0 ? 'base' : step, renders: rs.length, valid: rs.length ? `${Math.round(100 * ok.length / rs.length)}%` : '-',
+    step: step === 0 ? 'base' : step, renders: rs.length, failed: rs.filter((r) => r.failed).length, valid: rs.length ? `${Math.round(100 * ok.length / rs.length)}%` : '-',
     llr: fmt(meanCI(ok.map((r) => r.llr))), llrVsBase: step ? fmt(vsBase(ok, 'llr')) : '',
     melodyVsBase: step ? fmt(vsBase(ok, 'melody')) : '', chordsVsBase: step ? fmt(vsBase(ok, 'chords')) : '',
     closenessVsBase: step ? fmt(vsBase(ok, 'closeness')) : '', rank: ok.length ? avg(ok.map((r) => r.rank)).toFixed(2) : '-',
     copy: ok.length ? `${median(ok.map((r) => r.copy))} / ${Math.max(...ok.map((r) => r.copy))}` : '-',
   });
   if (!given) plans.push({
-    step: step === 0 ? 'base' : step, tempoOff: avg(rs.map((r) => r.plan.tempo)).toFixed(3), tempoOffFolded: avg(rs.map((r) => r.plan.tempoFolded)).toFixed(3),
-    modeMatch: avg(rs.map((r) => r.plan.mode)).toFixed(2), metreMatch: avg(rs.map((r) => r.plan.metre)).toFixed(2),
-    medianBpm: median(rs.map((r) => Number(r.planRaw.bpm)).filter((x) => x > 0)), minorShare: avg(rs.map((r) => +minor(r.planRaw.key))).toFixed(2),
+    step: step === 0 ? 'base' : step, tempoOff: avg(rs.filter((r) => r.plan).map((r) => r.plan.tempo)).toFixed(3), tempoOffFolded: avg(rs.filter((r) => r.plan).map((r) => r.plan.tempoFolded)).toFixed(3),
+    modeMatch: avg(rs.filter((r) => r.plan).map((r) => r.plan.mode)).toFixed(2), metreMatch: avg(rs.filter((r) => r.plan).map((r) => r.plan.metre)).toFixed(2),
+    medianBpm: median(rs.filter((r) => r.plan).map((r) => Number(r.planRaw.bpm)).filter((x) => x > 0)), minorShare: avg(rs.filter((r) => r.plan).map((r) => +minor(r.planRaw.key))).toFixed(2),
   });
 }
 table.push({ step: 'real', renders: real.length, valid: '', llr: fmt(meanCI(real.map((r) => r.llr))), llrVsBase: '', melodyVsBase: '', chordsVsBase: '',
