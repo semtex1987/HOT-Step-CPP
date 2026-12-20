@@ -484,8 +484,9 @@ render.
 4. The power icon bypasses a plugin without removing it; the bin removes it.
 
 With at least one plugin enabled, "Monitor with VST Chain" plays the track currently loaded
-in the player through the chain, pausing the normal player so you do not hear both (Windows
-only for now). While the monitor runs, the right end of the bar shows its transport.
+in the player through the chain, pausing the normal player so you do not hear both. It runs
+on Windows and macOS and plays on your default output device. While the monitor runs, the
+right end of the bar shows its transport.
 Click **VST audition** on that strip and drag on the waveform to loop a section. Click
 **Whole track** to clear the range. **A · Raw** and **B · Chain** switch what you hear at the
 same position. Each plugin switch changes the live audition for this session.
@@ -498,7 +499,8 @@ separate editor from the VST Chain panel, close it to save and restart the monit
 to load those settings.
 The monitor plays at the track's own rate (44.1 kHz for some backends, 48 kHz for
 ACE-Step). If your sound device cannot switch to that rate, the monitor converts to the
-device's rate itself, at the same pitch and speed. When the next track has a different rate,
+device's rate itself, at the same pitch and speed. On macOS the system's audio output
+handles any conversion. When the next track has a different rate,
 the plugins are set up again for it. Chains of any length run their plugins in the order
 shown, including three or more. If the monitor misbehaves, `vst_host.log` in the newest
 `logs/<session>` folder records each start, stop, seek and rate change.

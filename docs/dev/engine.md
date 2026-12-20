@@ -501,7 +501,7 @@ All targets are defined in `engine/CMakeLists.txt`.
 | `mp3-codec` | `tools/mp3-codec.cpp` | Standalone MP3 encoder and decoder |
 | `quantize` | `tools/quantize.cpp` | GGUF requantizer for ACE-Step, MM3, YuE2, SheetSage2 and SA3 DiT files, with optional `--imatrix` |
 | `mastering` | `tools/mastering.cpp` | Reference-based mastering (the matchering algorithm) |
-| `vst-host` | `tools/vst-host.cpp` | VST3 host: `--list-modules`, `--scan [--plugin <module>]` (the server scans each module in its own process, so one crashing plugin fails alone), `--gui` (Windows: Win32 window; macOS: an NSWindow from `tools/vst-host-gui-mac.mm`), `--process`, `--process-chain`, `--monitor`. Each plugin gets a 10 s warm-up pre-roll of the track's opening, fed time-reversed so plugin buffers hold the song's own start when the real pass begins. `--monitor` (Windows, WASAPI) plays a track through the chain live, driven by a control file the server rewrites atomically with an increasing `seq`; see the note below |
+| `vst-host` | `tools/vst-host.cpp` | VST3 host: `--list-modules`, `--scan [--plugin <module>]` (the server scans each module in its own process, so one crashing plugin fails alone), `--gui` (Windows: Win32 window; macOS: an NSWindow from `tools/vst-host-gui-mac.mm`), `--process`, `--process-chain`, `--monitor`. Each plugin gets a 10 s warm-up pre-roll of the track's opening, fed time-reversed so plugin buffers hold the song's own start when the real pass begins. `--monitor` (Windows: WASAPI; macOS: CoreAudio) plays a track through the chain live, driven by a control file the server rewrites atomically with an increasing `seq`; see the note below |
 | `yue2-probe` | `tools/yue2-probe.cpp` | YuE2 bring-up and parity CLI (`--info`, `--load`, `--tokenize`, `--ar-parity` and more) |
 | `heartmula-generate` | `tools/heartmula-generate.cpp` | HeartMuLa text-to-music CLI using the same pipeline as `/heartmula/synth`, with seed, cancellation and audio checks |
 | `mulacover-check` | `tools/mulacover-check.cpp` | MuLaCover port checks: Qwen style vector against capture-layout fixtures, the converted pair through discovery and load, refusals of bad cover tensors, and conditioning, GACA and prefill/decode parity against the 2c captures ([MuLaCover](#mulacover-cover-model)) |
@@ -532,16 +532,28 @@ same 1e-4 tolerance as CPU. The timing and check modes (`--bench`, `--bench-lm`,
 question), or Metal with `--backend metal` for the Metal FA-train checks, and reject any other
 `--backend` rather than silently ignoring it.
 
-`vst-host --monitor` first asks WASAPI's shared mode to take the track's own rate. If the
+On Windows, `vst-host --monitor` first asks WASAPI's shared mode to take the track's own rate. If the
 device refuses, it renders at the device rate through a linear resampler
 (`tools/monitor-resampler.h`). The resampler keeps every processed source frame it has not
 yet passed, plus the fractional phase, across device callbacks, so the track advances by
 exactly `n * track_rate / device_rate` frames per `n` device frames whatever the callback
 sizes are. Seek, track change and stop drop the buffered frames; pause leaves them for the
 resume. A track at a new rate re-prepares every plugin at that rate.
+
+On macOS the monitor is a different shell around the same core. A default output
+AudioUnit takes the track's rate on its input and converts to the device rate itself, so
+the linear resampler is not used; a track at a new rate restarts the unit at that rate.
+CoreAudio renders on its own thread, so the render callback and the Cocoa main thread share
+one lock. The main thread runs a 50 ms timer that reads the control file and writes the
+status file outside the lock, and takes the lock only to apply a changed control file, a
+latency change or a save, and to snapshot the status. The editors open in one NSWindow each
+(`tools/vst-host-gui-mac.mm`), and closing the last one stops the monitor, as on Windows.
+The log counts render callbacks that found the lock held (a few microseconds each, mostly
+around a jump or a save) and the output device's processor overloads, which are the real
+glitch record: `[monitor] CoreAudio: N render wait(s) on the control lock, M device overload(s)`.
 `engine/tests/test-monitor-resampler.cpp` checks continuity and frame accounting with
 irregular block sizes (compile line in the file). The monitor's DSP lives in
-`tools/monitor-chain.h` (`MonitorChainDsp`), free of VST3 and Win32 types: each block is
+`tools/monitor-chain.h` (`MonitorChainDsp`), free of VST3 and platform types: each block is
 cut into chunks of at most `MAX_CHUNK` frames, and every plugin runs on every chunk, in
 order, bypassed or not. Each stage's output is its bypass blend, the plugin's output or
 its input delayed by that plugin's reported latency (`getLatencySamples()`, read after

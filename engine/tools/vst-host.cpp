@@ -21,6 +21,11 @@
 #include <atomic>
 #ifndef _WIN32
 #include <unistd.h>  // getpid
+#include <sys/stat.h>
+#endif
+#ifdef __APPLE__
+#include <AudioToolbox/AudioToolbox.h>  // --monitor output unit
+#include <CoreAudio/CoreAudio.h>
 #endif
 
 // Windows headers MUST come before VST3 SDK to avoid IConnectionPoint collision
@@ -874,9 +879,9 @@ static int cmd_process_chain(const char * chain_json_path, const char * input_pa
     return 0;
 }
 
-// ── Monitor Mode (Windows WASAPI) ────────────────────────────────────────────
+// ── Monitor Mode (Windows WASAPI, macOS CoreAudio) ───────────────────────────
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
 
 struct MonitorState {
     // Audio data (planar [L:T][R:T])
@@ -897,7 +902,7 @@ struct MonitorState {
     std::string control_file;
     std::string status_file;
     std::string current_track;
-    FILETIME    control_mtime = {};
+    int64_t     control_mtime = 0;     // platform file time of the last parsed control file
     int64_t     control_seq = 0;       // last applied control seq (0 = none seen)
     int64_t     control_seek_seq = 0;  // last applied seekSeq
     int64_t     control_save_seq = 0;  // last seen saveSeq
@@ -913,6 +918,11 @@ struct MonitorState {
     // be switched to the track's native rate; see monitor_resample_block()).
     bool   rs_active = false;
     MonitorResampler rs;
+
+    // macOS only: CoreAudio renders on its own thread, so the render callback
+    // and the main thread (control, latency, status, save) share this lock.
+    // Windows runs all of it on one thread and never takes it.
+    std::mutex lock;
 };
 
 // Reads every plugin's reported latency (valid only while active) and rebuilds
@@ -1082,31 +1092,45 @@ static bool monitor_load_track(MonitorState & ms, const std::string & path) {
     return true;
 }
 
-static void monitor_check_control(MonitorState & ms) {
-    if (ms.control_file.empty()) return;
-    HANDLE hFile = CreateFileA(ms.control_file.c_str(), GENERIC_READ,
+// Reads the control file if its modification time differs from `last`. Touches
+// no monitor state, so the macOS shell runs it outside the lock.
+static bool monitor_read_control(const std::string & path, int64_t last, int64_t & mtime, std::string & text) {
+    if (path.empty()) return false;
+#ifdef _WIN32
+    HANDLE hFile = CreateFileA(path.c_str(), GENERIC_READ,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                nullptr, OPEN_EXISTING, 0, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) return;
-
+    if (hFile == INVALID_HANDLE_VALUE) return false;
     FILETIME ft;
     GetFileTime(hFile, nullptr, nullptr, &ft);
-    bool changed = (ft.dwHighDateTime != ms.control_mtime.dwHighDateTime ||
-                    ft.dwLowDateTime  != ms.control_mtime.dwLowDateTime);
-    if (!changed) { CloseHandle(hFile); return; }
-
-    DWORD size = GetFileSize(hFile, nullptr);
-    if (size == 0 || size == INVALID_FILE_SIZE) { CloseHandle(hFile); return; }
-    std::vector<char> buf(size + 1, 0);
+    mtime = (int64_t)(((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime);
+    DWORD size = mtime == last ? 0 : GetFileSize(hFile, nullptr);
+    if (size == 0 || size == INVALID_FILE_SIZE) { CloseHandle(hFile); return false; }
+    text.assign(size, '\0');
     DWORD bytesRead = 0;
-    ReadFile(hFile, buf.data(), size, &bytesRead, nullptr);
+    ReadFile(hFile, text.data(), size, &bytesRead, nullptr);
     CloseHandle(hFile);
+    text.resize(bytesRead);
+#else
+    FILE * f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0) { fclose(f); return false; }
+    mtime = (int64_t)st.st_mtimespec.tv_sec * 1000000000LL + st.st_mtimespec.tv_nsec;
+    if (mtime == last || st.st_size <= 0) { fclose(f); return false; }
+    text.assign((size_t)st.st_size, '\0');
+    text.resize(fread(text.data(), 1, text.size(), f));
+    fclose(f);
+#endif
+    return !text.empty();
+}
 
-    yyjson_doc * doc = yyjson_read(buf.data(), bytesRead, 0);
+static void monitor_apply_control(MonitorState & ms, const std::string & text, int64_t mtime) {
+    yyjson_doc * doc = yyjson_read(text.data(), text.size(), 0);
     if (!doc) return;  // partial or empty write: mtime not recorded, retry next poll
     yyjson_val * root = yyjson_doc_get_root(doc);
     if (!yyjson_is_obj(root)) { yyjson_doc_free(doc); return; }
-    ms.control_mtime = ft;  // record only after a successful parse
+    ms.control_mtime = mtime;  // record only after a successful parse
 
     // Act only on a newer seq. Files without seq (older servers) act on mtime.
     yyjson_val * seq_val = yyjson_obj_get(root, "seq");
@@ -1200,6 +1224,127 @@ static void monitor_check_control(MonitorState & ms) {
     yyjson_doc_free(doc);
 }
 
+static void monitor_check_control(MonitorState & ms) {
+    int64_t mtime = 0;
+    std::string text;
+    if (monitor_read_control(ms.control_file, ms.control_mtime, mtime, text))
+        monitor_apply_control(ms, text, mtime);
+}
+
+// Status file body, polled by the server for the UI.
+static std::string monitor_status_json(const MonitorState & ms) {
+    const double sr = ms.sr > 0 ? (double)ms.sr : 1.0;
+    yyjson_mut_doc * sd = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val * so = yyjson_mut_obj(sd);
+    yyjson_mut_doc_set_root(sd, so);
+    yyjson_mut_obj_add_real(sd, so, "position", ms.pos / sr);
+    yyjson_mut_obj_add_real(sd, so, "duration", ms.T / sr);
+    yyjson_mut_obj_add_bool(sd, so, "loop", true);
+    yyjson_mut_obj_add_bool(sd, so, "paused", ms.paused);
+    yyjson_mut_obj_add_real(sd, so, "loopIn", ms.loop_lo / sr);
+    yyjson_mut_obj_add_real(sd, so, "loopOut", ms.loop_hi / sr);
+    yyjson_mut_obj_add_str(sd, so, "ab", ms.dsp.ab.target == 1.0f ? "chain" : "raw");
+    if (ms.dsp.has_level) {
+        yyjson_mut_obj_add_real(sd, so, "dryDb", std::round(ms.dsp.raw_db * 100.0) / 100.0);
+        yyjson_mut_obj_add_real(sd, so, "wetDb", std::round(ms.dsp.chain_db * 100.0) / 100.0);
+    } else {
+        yyjson_mut_obj_add_null(sd, so, "dryDb");
+        yyjson_mut_obj_add_null(sd, so, "wetDb");
+    }
+    yyjson_mut_obj_add_real(sd, so, "latency", ms.dsp.latency() / sr);
+    yyjson_mut_obj_add_int(sd, so, "savedSeq", ms.saved_seq);
+    if (ms.save_error.empty()) yyjson_mut_obj_add_null(sd, so, "saveError");
+    else yyjson_mut_obj_add_strcpy(sd, so, "saveError", ms.save_error.c_str());
+    char * sj = yyjson_mut_write(sd, 0, nullptr);
+    yyjson_mut_doc_free(sd);
+    std::string out = sj ? sj : "{}";
+    free(sj);
+    return out;
+}
+
+static void monitor_write_status(const std::string & path, const std::string & body) {
+#ifdef _WIN32
+    HANDLE hStatus = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                 CREATE_ALWAYS, 0, nullptr);
+    if (hStatus != INVALID_HANDLE_VALUE) {
+        DWORD written;
+        WriteFile(hStatus, body.data(), (DWORD)body.size(), &written, nullptr);
+        CloseHandle(hStatus);
+    }
+#else
+    // temp then rename, so the server never reads a half-written file
+    const std::string tmp = path + ".tmp";
+    FILE * f = fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    const bool ok = fwrite(body.data(), 1, body.size(), f) == body.size();
+    if (fclose(f) == 0 && ok) std::rename(tmp.c_str(), path.c_str());
+    else std::remove(tmp.c_str());
+#endif
+}
+
+// Parses the chain file, loads the first track and every enabled plugin with
+// its state, prepares them for realtime and reads the chain latency. titles
+// gets each plugin's file name for its editor window.
+static bool monitor_open(MonitorState & ms, const char * chain_json_path, const char * input_path,
+                         std::vector<std::string> & titles) {
+    std::ifstream cf(chain_json_path);
+    if (!cf.is_open()) { fprintf(stderr, "[monitor] Failed to read chain: %s\n", chain_json_path); return false; }
+    std::string json_str((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+    cf.close();
+
+    yyjson_doc * doc = yyjson_read(json_str.c_str(), json_str.size(), 0);
+    if (!doc) { fprintf(stderr, "[monitor] Failed to parse chain JSON\n"); return false; }
+    yyjson_val * root = yyjson_doc_get_root(doc);
+    yyjson_val * plugins_arr = yyjson_obj_get(root, "plugins");
+
+    struct ChainDef { std::string path, state; size_t file_index; };
+    std::vector<ChainDef> defs;
+    if (plugins_arr && yyjson_is_arr(plugins_arr)) {
+        size_t idx, max; yyjson_val * val;
+        yyjson_arr_foreach(plugins_arr, idx, max, val) {
+            yyjson_val * ev = yyjson_obj_get(val, "enabled");
+            if (ev && !yyjson_get_bool(ev)) continue;
+            yyjson_val * pv = yyjson_obj_get(val, "path");
+            yyjson_val * sv = yyjson_obj_get(val, "state");
+            if (!yyjson_is_str(pv)) continue;
+            defs.push_back({ yyjson_get_str(pv), yyjson_is_str(sv) ? yyjson_get_str(sv) : "", idx });
+        }
+    }
+    yyjson_doc_free(doc);
+
+    if (defs.empty()) { fprintf(stderr, "[monitor] No enabled plugins\n"); return false; }
+
+    // Load initial track
+    if (!monitor_load_track(ms, input_path)) return false;
+
+    // Load plugins
+    ms.plugins.resize(defs.size());
+    ms.state_paths.resize(defs.size());
+    ms.file_index.resize(defs.size());
+    titles.resize(defs.size());
+    // Must be >= the device buffer size (WASAPI shared mode is typically 1024-2048
+    // at 48kHz). JUCE allocates internal scratch buffers at prepareToPlay for
+    // exactly this size. Passing a larger block crashes with 0xC0000005.
+    const int block_size = 4096;
+
+    for (size_t i = 0; i < defs.size(); i++) {
+        ms.state_paths[i] = defs[i].state;
+        ms.file_index[i]  = defs[i].file_index;
+        titles[i] = defs[i].path.substr(defs[i].path.find_last_of("/\\") + 1);
+        if (!load_plugin(defs[i].path, ms.plugins[i])) {
+            fprintf(stderr, "[monitor] Failed to load plugin %zu: %s\n", i, defs[i].path.c_str());
+            return false;
+        }
+        if (!defs[i].state.empty()) load_state(ms.plugins[i], defs[i].state);
+        if (!setup_processing(ms.plugins[i], ms.sr, block_size, kRealtime)) {
+            fprintf(stderr, "[monitor] Failed to setup plugin %zu\n", i);
+            return false;
+        }
+    }
+    monitor_requery_latency(ms, true);  // after setActive(true): sizes the delays, logs the total
+    return true;
+}
+
 static void monitor_process_block(MonitorState & ms, float * out_L, float * out_R, int n) {
     if (!ms.running || !ms.audio || ms.T <= 0) {  // stopping: a plugin may be inactive
         memset(out_L, 0, n * sizeof(float));
@@ -1272,6 +1417,8 @@ static void monitor_process_block(MonitorState & ms, float * out_L, float * out_
     });
 }
 
+#ifdef _WIN32
+
 // Fallback path when the WASAPI device could not be switched to the track's
 // native sample rate (ms.sr). Pulls processed source frames through
 // monitor_process_block() (advancing ms.pos in *source* frames, so looping
@@ -1325,65 +1472,11 @@ static int cmd_monitor(const char * chain_json_path, const char * input_path,
                         const char * control_path, const char * status_path) {
     init_host_context();
 
-    // Parse chain JSON
-    std::ifstream cf(chain_json_path);
-    if (!cf.is_open()) { fprintf(stderr, "[monitor] Failed to read chain: %s\n", chain_json_path); return 1; }
-    std::string json_str((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
-    cf.close();
-
-    yyjson_doc * doc = yyjson_read(json_str.c_str(), json_str.size(), 0);
-    if (!doc) { fprintf(stderr, "[monitor] Failed to parse chain JSON\n"); return 1; }
-    yyjson_val * root = yyjson_doc_get_root(doc);
-    yyjson_val * plugins_arr = yyjson_obj_get(root, "plugins");
-
-    struct ChainDef { std::string path, state; size_t file_index; };
-    std::vector<ChainDef> defs;
-    if (plugins_arr && yyjson_is_arr(plugins_arr)) {
-        size_t idx, max; yyjson_val * val;
-        yyjson_arr_foreach(plugins_arr, idx, max, val) {
-            yyjson_val * ev = yyjson_obj_get(val, "enabled");
-            if (ev && !yyjson_get_bool(ev)) continue;
-            yyjson_val * pv = yyjson_obj_get(val, "path");
-            yyjson_val * sv = yyjson_obj_get(val, "state");
-            if (!yyjson_is_str(pv)) continue;
-            defs.push_back({ yyjson_get_str(pv), yyjson_is_str(sv) ? yyjson_get_str(sv) : "", idx });
-        }
-    }
-    yyjson_doc_free(doc);
-
-    if (defs.empty()) { fprintf(stderr, "[monitor] No enabled plugins\n"); return 1; }
-
-    // Setup monitor state
     MonitorState ms;
     ms.control_file = control_path ? control_path : "";
     ms.status_file  = status_path  ? status_path  : "";
-
-    // Load initial track
-    if (!monitor_load_track(ms, input_path)) return 1;
-
-    // Load plugins
-    ms.plugins.resize(defs.size());
-    ms.state_paths.resize(defs.size());
-    ms.file_index.resize(defs.size());
-    // Must be >= WASAPI buffer size (typically 1024-2048 at 48kHz shared mode).
-    // JUCE allocates internal scratch buffers at prepareToPlay for exactly this size.
-    // Passing a larger block crashes with 0xC0000005. 4096 covers all WASAPI configs.
-    const int block_size = 4096;
-
-    for (size_t i = 0; i < defs.size(); i++) {
-        ms.state_paths[i] = defs[i].state;
-        ms.file_index[i]  = defs[i].file_index;
-        if (!load_plugin(defs[i].path, ms.plugins[i])) {
-            fprintf(stderr, "[monitor] Failed to load plugin %zu: %s\n", i, defs[i].path.c_str());
-            return 1;
-        }
-        if (!defs[i].state.empty()) load_state(ms.plugins[i], defs[i].state);
-        if (!setup_processing(ms.plugins[i], ms.sr, block_size, kRealtime)) {
-            fprintf(stderr, "[monitor] Failed to setup plugin %zu\n", i);
-            return 1;
-        }
-    }
-    monitor_requery_latency(ms, true);  // after setActive(true): sizes the delays, logs the total
+    std::vector<std::string> titles;
+    if (!monitor_open(ms, chain_json_path, input_path, titles)) return 1;
 
     // Register window class for plugin GUIs
     WNDCLASSA wc = {};
@@ -1413,7 +1506,7 @@ static int cmd_monitor(const char * chain_json_path, const char * input_path,
         RECT wr = { 0, 0, w, h };
         AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW & ~(WS_THICKFRAME | WS_MAXIMIZEBOX), FALSE);
 
-        std::string title = "Monitor: " + defs[i].path.substr(defs[i].path.find_last_of("/\\") + 1);
+        std::string title = "Monitor: " + titles[i];
         HWND hwnd = CreateWindowA("VstMonitorWindow", title.c_str(),
                                    WS_OVERLAPPEDWINDOW & ~(WS_THICKFRAME | WS_MAXIMIZEBOX),
                                    CW_USEDEFAULT, CW_USEDEFAULT,
@@ -1592,40 +1685,7 @@ static int cmd_monitor(const char * chain_json_path, const char * input_path,
         static DWORD statusTick = 0;
         if (!ms.status_file.empty() && now - statusTick > 200) {
             statusTick = now;
-            const double sr = ms.sr > 0 ? (double)ms.sr : 1.0;
-            yyjson_mut_doc * sd = yyjson_mut_doc_new(nullptr);
-            yyjson_mut_val * so = yyjson_mut_obj(sd);
-            yyjson_mut_doc_set_root(sd, so);
-            yyjson_mut_obj_add_real(sd, so, "position", ms.pos / sr);
-            yyjson_mut_obj_add_real(sd, so, "duration", ms.T / sr);
-            yyjson_mut_obj_add_bool(sd, so, "loop", true);
-            yyjson_mut_obj_add_bool(sd, so, "paused", ms.paused);
-            yyjson_mut_obj_add_real(sd, so, "loopIn", ms.loop_lo / sr);
-            yyjson_mut_obj_add_real(sd, so, "loopOut", ms.loop_hi / sr);
-            yyjson_mut_obj_add_str(sd, so, "ab", ms.dsp.ab.target == 1.0f ? "chain" : "raw");
-            if (ms.dsp.has_level) {
-                yyjson_mut_obj_add_real(sd, so, "dryDb", std::round(ms.dsp.raw_db * 100.0) / 100.0);
-                yyjson_mut_obj_add_real(sd, so, "wetDb", std::round(ms.dsp.chain_db * 100.0) / 100.0);
-            } else {
-                yyjson_mut_obj_add_null(sd, so, "dryDb");
-                yyjson_mut_obj_add_null(sd, so, "wetDb");
-            }
-            yyjson_mut_obj_add_real(sd, so, "latency", ms.dsp.latency() / sr);
-            yyjson_mut_obj_add_int(sd, so, "savedSeq", ms.saved_seq);
-            if (ms.save_error.empty()) yyjson_mut_obj_add_null(sd, so, "saveError");
-            else yyjson_mut_obj_add_strcpy(sd, so, "saveError", ms.save_error.c_str());
-            char * sj = yyjson_mut_write(sd, 0, nullptr);
-            yyjson_mut_doc_free(sd);
-            std::string sbuf = sj ? sj : "{}";
-            free(sj);
-            HANDLE hStatus = CreateFileA(ms.status_file.c_str(), GENERIC_WRITE,
-                                         FILE_SHARE_READ, nullptr,
-                                         CREATE_ALWAYS, 0, nullptr);
-            if (hStatus != INVALID_HANDLE_VALUE) {
-                DWORD written;
-                WriteFile(hStatus, sbuf.data(), (DWORD)sbuf.size(), &written, nullptr);
-                CloseHandle(hStatus);
-            }
+            monitor_write_status(ms.status_file, monitor_status_json(ms));
         }
     }
 
@@ -1662,7 +1722,177 @@ static int cmd_monitor(const char * chain_json_path, const char * input_path,
     fprintf(stderr, "[monitor] Done.\n");
     return 0;
 }
-#endif // _WIN32
+
+#else  // __APPLE__: CoreAudio output unit, Cocoa editor windows
+
+// vst-host-gui-mac.mm: one window per editor, Cocoa loop on the main thread,
+// tick(ctx) every interval seconds until it returns false or the last window
+// closes. Every editor is detached before it returns.
+void vst_gui_mac_monitor(IPlugView * const * views, const char * const * names, int n,
+                         double interval, bool (*tick)(void *), void * ctx);
+
+struct MacMonitor {
+    MonitorState * ms = nullptr;
+    AudioUnit      unit = nullptr;
+    int            unit_sr = 0;      // rate the unit's input is set to; it converts to the device rate
+    AudioObjectID  device = kAudioObjectUnknown;
+    std::atomic<int> waits { 0 };    // render callbacks that found the lock held
+    std::atomic<int> overloads { 0 };// device-reported overloads (late callbacks)
+    int reported_waits = 0, reported_overloads = 0;
+    int ticks = 0;
+};
+
+// Render thread. Blocks on the lock: the main thread holds it only to apply a
+// changed control file, a latency change or a save, and to snapshot status.
+static OSStatus mac_monitor_render(void * ref, AudioUnitRenderActionFlags *, const AudioTimeStamp *,
+                                   UInt32, UInt32 frames, AudioBufferList * io) {
+    auto & mm = *(MacMonitor *)ref;
+    if (!io || io->mNumberBuffers < 2) return noErr;
+    float * L = (float *)io->mBuffers[0].mData, * R = (float *)io->mBuffers[1].mData;
+    std::unique_lock<std::mutex> g(mm.ms->lock, std::try_to_lock);
+    if (!g.owns_lock()) { mm.waits++; g.lock(); }
+    monitor_process_block(*mm.ms, L, R, (int)frames);
+    return noErr;
+}
+
+static OSStatus mac_monitor_overload(AudioObjectID, UInt32, const AudioObjectPropertyAddress *, void * ref) {
+    ((MacMonitor *)ref)->overloads++;
+    return noErr;
+}
+
+// (Re)sets the unit's input to the track rate: float32, stereo, non-interleaved.
+static bool mac_monitor_set_rate(MacMonitor & mm, int sr) {
+    if (mm.unit_sr) { AudioOutputUnitStop(mm.unit); AudioUnitUninitialize(mm.unit); }
+    mm.unit_sr = 0;
+    AudioStreamBasicDescription f = {};
+    f.mSampleRate       = sr;
+    f.mFormatID         = kAudioFormatLinearPCM;
+    f.mFormatFlags      = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved;
+    f.mBytesPerPacket   = (UInt32)sizeof(float);
+    f.mFramesPerPacket  = 1;
+    f.mBytesPerFrame    = (UInt32)sizeof(float);
+    f.mChannelsPerFrame = 2;
+    f.mBitsPerChannel   = 32;
+    OSStatus st = AudioUnitSetProperty(mm.unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &f, sizeof f);
+    if (st == noErr) st = AudioUnitInitialize(mm.unit);
+    if (st == noErr) st = AudioOutputUnitStart(mm.unit);
+    if (st != noErr) {
+        fprintf(stderr, "[monitor] CoreAudio: could not start at %d Hz (OSStatus %d)\n", sr, (int)st);
+        return false;
+    }
+    AudioStreamBasicDescription dev = {};
+    UInt32 sz = sizeof dev;
+    AudioUnitGetProperty(mm.unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &dev, &sz);
+    UInt32 max_frames = 0; sz = sizeof max_frames;
+    AudioUnitGetProperty(mm.unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &max_frames, &sz);
+    fprintf(stderr, "[monitor] CoreAudio: device %.0f Hz, track %d Hz%s, max %u frames per callback\n",
+            dev.mSampleRate, sr, (int)dev.mSampleRate == sr ? "" : " (converted by the output unit)", (unsigned)max_frames);
+    mm.unit_sr = sr;
+    return true;
+}
+
+// Main thread, every 50 ms. File reads and writes stay outside the lock, so
+// steady playback never waits on them.
+static bool mac_monitor_tick(void * ctx) {
+    auto & mm = *(MacMonitor *)ctx;
+    auto & ms = *mm.ms;
+
+    bool lat = false;
+    for (auto & p : ms.plugins) lat = lat || (p.paramHandler && p.paramHandler->latency_changed.load());
+    int64_t mtime = 0;
+    std::string text, status;
+    const bool control = monitor_read_control(ms.control_file, ms.control_mtime, mtime, text);
+    const bool want_status = !ms.status_file.empty() && ++mm.ticks % 4 == 0;  // ~200 ms
+    int sr;
+    bool running;
+    {
+        std::lock_guard<std::mutex> g(ms.lock);
+        if (lat) monitor_check_latency(ms);
+        if (control) monitor_apply_control(ms, text, mtime);
+        if (want_status) status = monitor_status_json(ms);
+        sr = ms.sr;
+        running = ms.running;
+    }
+    if (!status.empty()) monitor_write_status(ms.status_file, status);
+
+    // A track at a new rate: the plugins were re-prepared under the lock; now the unit.
+    if (running && sr != mm.unit_sr && !mac_monitor_set_rate(mm, sr)) {
+        std::lock_guard<std::mutex> g(ms.lock);
+        ms.running = running = false;
+    }
+
+    const int w = mm.waits.load(), o = mm.overloads.load();
+    if (w != mm.reported_waits || o != mm.reported_overloads) {
+        fprintf(stderr, "[monitor] CoreAudio: %d render wait(s) on the control lock, %d device overload(s) so far\n", w, o);
+        mm.reported_waits = w; mm.reported_overloads = o;
+    }
+    return running;
+}
+
+static int cmd_monitor(const char * chain_json_path, const char * input_path,
+                        const char * control_path, const char * status_path) {
+    init_host_context();
+
+    MonitorState ms;
+    ms.control_file = control_path ? control_path : "";
+    ms.status_file  = status_path  ? status_path  : "";
+    std::vector<std::string> titles;
+    if (!monitor_open(ms, chain_json_path, input_path, titles)) return 1;
+    ms.buf_L.resize(4096); ms.buf_R.resize(4096);  // no allocation on the render thread for usual slices
+
+    MacMonitor mm;
+    mm.ms = &ms;
+    AudioComponentDescription desc = { kAudioUnitType_Output, kAudioUnitSubType_DefaultOutput,
+                                       kAudioUnitManufacturer_Apple, 0, 0 };
+    AudioComponent comp = AudioComponentFindNext(nullptr, &desc);
+    if (!comp || AudioComponentInstanceNew(comp, &mm.unit) != noErr) {
+        fprintf(stderr, "[monitor] CoreAudio: no default output unit\n");
+        return 1;
+    }
+    AURenderCallbackStruct cb = { mac_monitor_render, &mm };
+    AudioUnitSetProperty(mm.unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof cb);
+    if (!mac_monitor_set_rate(mm, ms.sr)) { AudioComponentInstanceDispose(mm.unit); return 1; }
+    fprintf(stderr, "[lifecycle] device start\n");
+
+    // Overloads on the output device are the glitch record for this run.
+    const AudioObjectPropertyAddress overload_addr = { kAudioDeviceProcessorOverload,
+        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    UInt32 sz = sizeof mm.device;
+    if (AudioUnitGetProperty(mm.unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &mm.device, &sz) == noErr)
+        AudioObjectAddPropertyListener(mm.device, &overload_addr, mac_monitor_overload, &mm);
+
+    // Editors: created here, attached to windows by the .mm.
+    std::vector<IPlugView *> views;
+    std::vector<const char *> names;
+    for (size_t i = 0; i < ms.plugins.size(); i++) {
+        auto ctrl = ms.plugins[i].provider->getController();
+        IPlugView * view = ctrl ? ctrl->createView(ViewType::kEditor) : nullptr;
+        if (!view) continue;
+        views.push_back(view);
+        names.push_back(ms.plugins[i].lc_name.c_str());
+    }
+    fprintf(stderr, "[monitor] Playing... Close all plugin windows to stop.\n");
+    vst_gui_mac_monitor(views.data(), names.data(), (int)views.size(), 0.05, mac_monitor_tick, &mm);
+
+    // ── Cleanup ──
+    { std::lock_guard<std::mutex> g(ms.lock); ms.running = false; }
+    if (mm.device != kAudioObjectUnknown)
+        AudioObjectRemovePropertyListener(mm.device, &overload_addr, mac_monitor_overload, &mm);
+    AudioOutputUnitStop(mm.unit);
+    AudioUnitUninitialize(mm.unit);
+    AudioComponentInstanceDispose(mm.unit);
+    fprintf(stderr, "[lifecycle] device stop\n");
+    fprintf(stderr, "[monitor] CoreAudio: %d render wait(s) on the control lock, %d device overload(s) in total\n",
+            mm.waits.load(), mm.overloads.load());
+    for (auto * v : views) v->release();
+
+    monitor_save_states(ms);
+    if (ms.audio) free(ms.audio);
+    fprintf(stderr, "[monitor] Done.\n");
+    return 0;
+}
+#endif // _WIN32 / __APPLE__
+#endif // _WIN32 || __APPLE__
 
 // ── Usage + Main ─────────────────────────────────────────────────────────────
 
@@ -1749,14 +1979,14 @@ int main(int argc, char * argv[]) {
         return cmd_process_chain(chain, input, output);
     }
     else if (!strcmp(mode, "monitor")) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
         if (!chain || !input) {
             fprintf(stderr, "Error: --chain, --input required for monitor\n");
             return 1;
         }
         return cmd_monitor(chain, input, control, status);
 #else
-        fprintf(stderr, "Error: Monitor mode only supported on Windows\n");
+        fprintf(stderr, "Error: Monitor mode only supported on Windows and macOS\n");
         return 1;
 #endif
     }

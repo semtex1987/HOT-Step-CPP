@@ -322,7 +322,7 @@ let monitorProcess: ChildProcess | null = null;
 let monitorPaused = false;
 let monitorCurrentTrack = '';  // track path currently loaded in monitor
 let monitorPlugins: Pick<ChainEntry, 'uid' | 'name'>[] = [];
-const monitorSupported = process.platform === 'win32';
+const monitorSupported = process.platform === 'win32' || process.platform === 'darwin';
 const monitorControlFile = () => path.join(config.vst.statesDir, 'monitor_control.json');
 const monitorStatusFile  = () => path.join(config.vst.statesDir, 'monitor_status.json');
 
