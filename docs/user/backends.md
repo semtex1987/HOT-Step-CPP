@@ -502,9 +502,8 @@ stream at every re-noise step. StableStep refinement does not use seed breeding.
 This differs from ACE-Step, where a shared
 seed B with no blend sends no blend at all.
 
-STORM has Stable Audio 3 slot and Directed Drift code, but the Stable Audio 3 backend
-reports no streaming support, so with it active the sidebar hides STORM and opening
-`/storm` moves the app to Custom-Gen. See [STORM](studios/storm.md).
+STORM runs on Stable Audio 3: each slot is one complete synchronous render, and slots
+crossfade as on the other backends. There is no per-render preview. See [STORM](studios/storm.md).
 
 Models: the StableStep files in the Model Manager, which are a generation DiT
 (`sa3-dit-*.gguf`), the T5Gemma text encoder, the SAME encoder and decoder, and the
@@ -538,7 +537,7 @@ controls the UI shows for it. "?" means not yet confirmed.
 | Extend | Yes, in Song Builder | No | No | No |
 | Adapters at generation | DiT LoRA and LoKr, planner LM LoRA and LoKr | Planner LM LoRA and LoKr, runtime or merge, applied per render | AR and NAR LoRA and LoKr, merged at load; ComfyUI joint files via import | DoRA-rows in Cover Studio, plus Training Studio auditions |
 | Training in Training Studio | Yes | Yes | Yes | Yes |
-| Streaming playback | Continuous streaming in STORM; no per-render preview | Play While Rendering | Continuous streaming in STORM | STORM slots, with no sidebar entry |
+| Streaming playback | Continuous streaming in STORM; no per-render preview | Play While Rendering | Continuous streaming in STORM | Continuous streaming in STORM, one whole render per slot; no per-render preview |
 | STORM Directed Drift | Caption, seed, guidance, LSS, steps, BPM and duration | No | Caption, seed, CFG scale, ODE steps and NAR cache ratio | Caption, seed, guidance, steps and duration |
 | Lua plugins (solvers, schedulers, guidance) | Yes, plus postprocess plugins | Yes, opt-in and experimental; no postprocess plugins | No shared pickers; its own NAR solver and scheduler choices | Yes, opt-in; MD Pingpong Blend runs by default |
 | Lyric timestamps (LRC) | Yes, from the DiT | Yes, from the planner | Yes, forced alignment after the render | No |
