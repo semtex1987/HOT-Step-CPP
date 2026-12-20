@@ -44,6 +44,7 @@
 #include <vector>
 
 #include <cfloat>
+#include <limits>
 
 #include "dora-common.h"
 #include "train/mm3-dit-train-graph.h"
@@ -685,7 +686,10 @@ static bool mm3_attn_selftest_cpu(int64_t D, int64_t Nh, int64_t S, std::string 
     };
     *fwd_rel_out = rel(ex.o, fl.o);
     const double gq = rel(ex.dq, fl.dq), gk = rel(ex.dk, fl.dk), gv = rel(ex.dv, fl.dv);
-    *grad_rel_out = std::max({ gq, gk, gv });
+    // std::max drops a NaN depending on argument order, so one non-finite
+    // gradient makes the whole result non-finite and the gate fails.
+    *grad_rel_out = std::isfinite(gq) && std::isfinite(gk) && std::isfinite(gv)
+                        ? std::max({ gq, gk, gv }) : std::numeric_limits<double>::quiet_NaN();
     double en = 0.0;
     for (float v : ex.dq) en += (double) v * v;
     for (float v : ex.dk) en += (double) v * v;
@@ -696,6 +700,14 @@ static bool mm3_attn_selftest_cpu(int64_t D, int64_t Nh, int64_t S, std::string 
 
 static int mm3_train_dit_run(const MM3TrainArgs & a) {
     std::string err;
+
+    // --sign-check and --ckpt-verify each exit after their own check, which
+    // would skip the attention verification and still report success.
+    if (a.attn_verify && (a.sign_check || a.ckpt_verify)) {
+        fprintf(stderr, "[mm3-train] --attn-verify cannot be combined with --sign-check or --ckpt-verify; "
+                        "run each check on its own\n");
+        return 2;
+    }
 
     std::vector<MM3TrainSong> songs;
     if (!mm3_train_load_cache(a.cache_dir, a.only_song, &songs, &err)) {
@@ -1168,8 +1180,10 @@ static int mm3_train_dit_run(const MM3TrainArgs & a) {
         if (!mm3_attn_selftest_cpu(vc.head_dim, vc.head_count, a.crop + 1, &err, &selftest_fwd, &selftest_grad)) {
             fprintf(stderr, "[attn-verify] CPU f32 selftest: %s\n", err.c_str()); return 1;
         }
+        // Zero drift is a pass (identical arms); the selftest itself already
+        // refuses an all-zero reference gradient.
         const bool selftest_pass = std::isfinite(selftest_fwd) && std::isfinite(selftest_grad) &&
-                                   selftest_fwd <= 1e-4 && selftest_grad <= 1e-4 && selftest_grad > 0.0;
+                                   selftest_fwd <= 1e-4 && selftest_grad <= 1e-4;
         fprintf(stderr, "[attn-verify] CPU f32 exact-vs-flash selftest (D %d Nh %d S %lld): fwd rel %.3e grad rel %.3e -> %s\n",
                 (int) vc.head_dim, (int) vc.head_count, (long long) (a.crop + 1), selftest_fwd, selftest_grad,
                 selftest_pass ? "PASS" : "FAIL");
