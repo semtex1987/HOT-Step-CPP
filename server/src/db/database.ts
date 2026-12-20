@@ -498,6 +498,11 @@ export function initDb(): void {
       alter: `ALTER TABLE songs ADD COLUMN backend TEXT DEFAULT 'ace'`,
     },
     {
+      // Star rating 1-5 (#470). NULL = unrated; existing rows are left alone.
+      check: `SELECT COUNT(*) as c FROM pragma_table_info('songs') WHERE name='rating'`,
+      alter: `ALTER TABLE songs ADD COLUMN rating INTEGER`,
+    },
+    {
       // Optimistic revision for Song Builder projects: every project edit and
       // late render result goes through bumpRevision (services/workflows/revisions.ts).
       check: `SELECT COUNT(*) as c FROM pragma_table_info('builder_projects') WHERE name='revision'`,

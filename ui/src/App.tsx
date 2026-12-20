@@ -424,7 +424,7 @@ const AppContent: React.FC = () => {
   }, [discoMode, settings.discoKickExtract, t]);
 
   // Play a song from the library (used by SongList, RightSidebar)
-  const playSong = useCallback((song: Song) => {
+  const playSong = useCallback((song: Song, list?: Song[]) => {
     if (currentTrack?.id === song.id) {
       pbTogglePlay();
       return;
@@ -438,7 +438,10 @@ const AppContent: React.FC = () => {
       return;
     }
     setSelectedSong(song);
-    playFromList(songToTrack(song), songs.map(songToTrack), 'library');
+    // The list the user clicked in (filtered, sorted), so the queue plays what is on screen.
+    // Live renders have no file yet and stay out of it.
+    const queue = (list ?? songs).filter(s => !s.streamJobId);
+    playFromList(songToTrack(song), queue.map(songToTrack), 'library');
   }, [currentTrack?.id, songs]);
 
   // Notification click: open the finished song in the details panel.
@@ -637,6 +640,15 @@ const AppContent: React.FC = () => {
       showToast(`Rename failed: ${err.message}`, 'error');
     }
   }, [token, handleSongUpdate]);
+
+  const handleRate = useCallback(async (song: Song, rating: number | null) => {
+    try {
+      const { song: updated } = await songApi.update(song.id, { rating });
+      handleSongUpdate({ ...song, ...updated, rating: updated.rating });
+    } catch (err: any) {
+      showToast(`Rating failed: ${err.message}`, 'error');
+    }
+  }, [handleSongUpdate]);
 
   // ── Player Logic ──
   // All playback state and logic lives in playbackStore.
@@ -858,6 +870,7 @@ const AppContent: React.FC = () => {
               songs={songs.filter(s => getSongSource(s) === 'insta-gen')}
               currentSongId={currentSong?.id}
               onPlay={playSong}
+              onRate={handleRate}
               onDelete={handleDelete}
               onBulkDelete={handleBulkDelete}
               onSelect={setSelectedSong}
@@ -900,6 +913,7 @@ const AppContent: React.FC = () => {
               songs={songs}
               currentSongId={currentSong?.id}
               onPlay={playSong}
+              onRate={handleRate}
               onDelete={handleDelete}
               onBulkDelete={handleBulkDelete}
               onCompare={(ids) => { setPendingCompareSongs(ids); navigateTo('compare-studio'); }}
@@ -1024,6 +1038,7 @@ const AppContent: React.FC = () => {
             ]}
             currentSongId={currentSong?.id}
             onPlay={playSong}
+            onRate={handleRate}
             onDelete={handleDelete}
             onBulkDelete={handleBulkDelete}
             onSelect={setSelectedSong}

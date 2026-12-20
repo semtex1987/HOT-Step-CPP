@@ -81,6 +81,7 @@ export function normalizeSong(s: any): Song {
     generation_params: s.generation_params,
     generationParams: gp,
     metadata_overrides: s.metadata_overrides,
+    rating: s.rating ?? null,
     created_at: s.created_at,
     createdAt: s.created_at ? new Date(s.created_at) : undefined,
     masteredAudioUrl: s.mastered_audio_url || s.masteredAudioUrl || '',
