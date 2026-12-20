@@ -26,8 +26,7 @@ import { useGlobalParamsStore } from '@/stores/globalParamsStore';
 import { ModelManagerModal } from '@/components/model-manager/ModelManagerModal';
 import { VariantModelSelect } from './ModelSelect';
 import { splitModel } from './modelLabels';
-import type { Mm3DitRuntime } from './Mm3RendererRow';
-import { Mm3RendererRow } from './Mm3RendererRow';
+import { Mm3RendererRow, type Mm3DitRuntime } from './Mm3RendererRow';
 import { snapshotOptions } from '@/queries/cover-lyrics/reads';
 import type { Yue2CoverReadiness } from '@/services/yue2CoverApi';
 import { useSheetTranscriber, type SheetTranscriber } from '@/components/cover-studio/lyrics/sheetTranscriber';
@@ -186,6 +185,10 @@ export const BackendModelsDropdown: React.FC<{ backendId?: string }> = ({ backen
       {buckets.map(([bucket, options]) => {
         const current = String(catalogue.defaults?.[bucket] ?? '');
         const meta = catalogue.meta?.[bucket] ?? {};
+        const flash = activeBackendId === 'flash';
+        const flashQuant = (name: string) => meta[name]?.quant
+          || splitModel(name).quant.toUpperCase()
+          || t('globalBar.unknownQuant', 'Unknown');
         // Under Flash's YuE2 renderer the pack only renders: Flash's LM writes the music.
         const renderer = backendId === 'yue2' && bucket === 'lm';
         return (
@@ -205,6 +208,10 @@ export const BackendModelsDropdown: React.FC<{ backendId?: string }> = ({ backen
               value={current}
               onChange={(v) => void onPick(bucket, v)}
               options={options}
+              splitOption={flash ? (name) => ({
+                variant: meta[name]?.label ?? (name ? t('globalBar.customModel', '{{name}} (custom)', { name }) : ''),
+                quant: flashQuant(name),
+              }) : undefined}
               formatOf={(opt) => activeBackendId === 'yue2' && bucket === 'lm' && isConvRot(opt)
                 ? 'safetensors' : 'gguf'}
               // Short, fixed list — a filter box would be furniture.
@@ -217,9 +224,9 @@ export const BackendModelsDropdown: React.FC<{ backendId?: string }> = ({ backen
               variantLabel={(v) => v === '' ? t('globalBar.standardVariant', 'Standard')
                 : convRotLabel(v) ?? v}
               quantLabel={(opt) =>
-                `${splitModel(opt).quant || (isConvRot(opt) ? 'INT8' : opt)}${meta[opt]?.bytes ? ` — ${formatBytes(meta[opt].bytes)}` : ''}`}
+                `${flash ? flashQuant(opt) : splitModel(opt).quant || (isConvRot(opt) ? 'INT8' : opt)}${meta[opt]?.bytes ? ` — ${formatBytes(meta[opt].bytes)}` : ''}`}
             />
-            {meta[current]?.label && (
+            {!flash && meta[current]?.label && (
               <p className="text-[10px] text-zinc-500 mt-1.5 font-mono truncate">{meta[current].label}</p>
             )}
             {bucket === 'dit' && ditRuntime && (
@@ -259,9 +266,16 @@ export const BackendModelsDropdown: React.FC<{ backendId?: string }> = ({ backen
 
 /** Summary badge — the quant of each bucket currently in force. */
 export const BackendModelsBadge: React.FC = () => {
+  const { t } = useTranslation();
   const catalogue = useBackendStore(s => s.models[s.activeBackendId] ?? null);
   const parts = Object.keys(catalogue?.buckets ?? {})
-    .map(k => String(catalogue?.defaults?.[k] ?? ''))
+    .map(k => {
+      const selected = String(catalogue?.defaults?.[k] ?? '');
+      if (catalogue?.backend !== 'flash' || !selected) return selected;
+      const meta = catalogue.meta?.[k]?.[selected];
+      return meta?.label ? [meta.label, meta.quant].filter(isPresent).join(' ')
+        : t('globalBar.customModel', '{{name}} (custom)', { name: selected });
+    })
     .filter(isPresent);
   return (
     <span className="text-[10px] text-zinc-500 font-mono truncate">

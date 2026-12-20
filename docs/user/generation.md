@@ -123,6 +123,12 @@ engine falls back to BF16 and the generation log records the filename it loaded.
 | Text Encoder | Only shown when more than one text encoder is installed. |
 | Get More Models | Opens the Model Manager. |
 
+In ACE Music Flash, the Language Model, Flow DiT and Audio Decoder pickers show
+catalogue names such as King Balance and King Diverse. Each Quantization list
+shows the installed weights for that model. Files outside the catalogue appear
+with their filename and a custom label. Install more quants in Model Manager,
+then restart HOT-Step to refresh the Flash model list.
+
 YuE2 keeps its standard, legacy and four rs-x3 VAE choices visible. The rs-x3 decoders
 are Ruach Studio's YuE2-VAE-RS x3 releases (v1, v2, v3.1, v3.2; CC BY-NC 4.0, credit Ruach
 Studio). They remove Standard's 100 Hz ripple and the whistle at 6 and 12 kHz, decode the

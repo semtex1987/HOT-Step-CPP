@@ -313,6 +313,8 @@
     "globalBar.yue2SheetKeyMode": "Keys with modes (dorian, mixolydian, ...)",
     "globalBar.yue2SheetRefinedMissing": "Not installed: get yue2-sheetsage2-refined-f16 in Model Manager.",
     "globalBar.standardVariant": "Standard",
+    "globalBar.customModel": "{{name}} (custom)",
+    "globalBar.unknownQuant": "Unknown",
     "contentSection.heartmulaTags": "Tags",
     "contentSection.heartmulaTagsInfo": "Comma-separated genre, mood, instruments and vocal style for HeartMuLa. Lyrics go in the Lyrics field below.",
     "contentSection.heartmulaTagsLong": "Long text ({{count}} words). HeartMuLa sings nonsense on prose captions. Use short comma-separated tags (under {{limit}} words).",
