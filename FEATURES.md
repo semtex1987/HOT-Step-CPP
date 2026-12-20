@@ -217,7 +217,7 @@ AI-assisted lyric writing from a learned style profile, plus caption-based sound
 | Style profiles | An LLM profiles themes, tone and structure; rhyme, meter and vocabulary statistics are computed locally without one. |
 | Lyric generation | Streams new songs from a profile, with an optional subject and count, avoiding subjects, keys and titles used before. |
 | Write Lyrics | Local Ollama writes a complete song from a theme, style, structure or starter lines, without source songs or a learned profile, and saves it under Generated Lyrics. |
-| Refine | An LLM revises lyrics and title, saved as a linked new generation. |
+| Refine | An LLM revises lyrics and title, saved as a linked new generation. Defaults to the first available provider. |
 | Per-backend captions | ACE-Step/YuE2 caption, MiniMax-Music3 Structured Caption and YuE2 planner caption per song. |
 | Caption source picker | Borrow a caption from the album's captioned training tracks. |
 | Generate Audio | Queue a render through the active backend with the album's preset. |

@@ -216,6 +216,8 @@ both a username and a password or `UNSLOTH_KEYLESS=1` ("Keyless local Studio"
 in Settings). Ollama, LM Studio and llama.cpp are always listed, whether or not
 they are running. Three roles, Profiling, Generation and Refinement, each get an independent
 provider and model choice, all persisted locally in the browser.
+If you haven't saved a refinement selection, **Refine** and section
+**Regenerate** use the first available provider and its default model.
 
 Settings > AI Services > "LLM call timeout (ms)" sets `LLM_TIMEOUT_MS`, which
 defaults to 300000 ms, or 5 minutes. For streamed calls this limits the pause

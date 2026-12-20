@@ -16,9 +16,10 @@ export const SectionedLyricsEditor: React.FC<{
   lyrics: string;
   provider: string;
   model?: string;
+  loadingProvider?: boolean;
   onSave: (lyrics: string) => void | Promise<void>;
   showToast: (msg: string) => void;
-}> = ({ genId, lyrics, provider, model, onSave, showToast }) => {
+}> = ({ genId, lyrics, provider, model, loadingProvider, onSave, showToast }) => {
   const { t } = useTranslation();
   const [draft, setDraft] = useState<Draft | null>(null);
   const [busy, setBusy] = useState<number | null>(null);
@@ -69,7 +70,7 @@ export const SectionedLyricsEditor: React.FC<{
   };
 
   const regenerate = async (index: number) => {
-    if (locked) return;
+    if (locked || loadingProvider) return;
     if (!provider) {
       showToast(t('lyric.section.selectModel', 'Select a refinement model first.'));
       return;
@@ -110,7 +111,7 @@ export const SectionedLyricsEditor: React.FC<{
               </button>
               <HintButton label={regenerateLabel}
                 info={t('lyric.section.regenerateHint', 'Ask the lyric LLM to rewrite only this section')}
-                onClick={() => void regenerate(index)} disabled={locked}
+                onClick={() => void regenerate(index)} disabled={locked || loadingProvider}
                 className={actionClass + ' flex items-center gap-1.5 bg-purple-500/20 text-purple-800 hover:bg-purple-500/30 dark:text-purple-300'}>
                 {busy === index && !editing ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
                 {regenerateLabel}
