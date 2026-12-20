@@ -937,30 +937,39 @@ Studio parallel previews need a threshold above 13.1 GB with room for both; YuE2
 
 ## Flash ABC evaluation
 
-`tools/flash-abc-eval/eval.mjs` asks whether a Flash LM run moves the ABC scores the model
-writes towards the album. For the base model and a few checkpoints it samples scores with
-the render request's `score_only` flag (plan and score, no music), from the dataset songs'
-captions and lyrics, and compares them with the album's transcriptions and with every other
-album that has a scored Flash corpus. The transcriptions all come from the same transcriber,
-so the comparison is relative: a score has to sit nearer this album than the others.
+`tools/flash-abc-eval/eval.mjs` asks whether a Flash LM run moves the plans and ABC scores the
+model writes towards the album. For the base model and the run's checkpoints it samples plans
+and scores with the render request's `score_only` flag (no music), from the dataset songs'
+captions and lyrics, and compares the scores with the album's transcriptions and with the
+contrast set. `contrast.mjs` builds that set from every dataset with at least eight ABC
+sidecars (written to the training folder as `flash-abc-contrast.json`; copy it to evaluate on
+another PC), and an album is never contrasted with its own artist's other albums. The
+transcriptions all come from the same transcriber, so the measures are relative: a score has
+to sit nearer this album than the others.
 
-Per score it reads scale degrees (key-normalised), melodic intervals, note lengths and onset
-position in the beat, for the Vocal and Ins voices (`features.mjs`), and reports:
+Per score `features.mjs` reads scale degrees (key-normalised), melodic intervals, note lengths
+and onset position in the beat for the Vocal and Ins voices, and the chord symbols' roots
+(from the tonic), qualities and root movements. The report gives:
 
-- `llr`: the log-likelihood ratio per note of this album against the other albums pooled.
-  A featureless average of every album scores below the album's own songs, so a blander
-  score does not gain.
-- `closeness`: the mean distance to the other albums minus the distance to this one.
-- Both against the base, pairing each song and seed, with 95% bootstrap intervals.
+- `llr`: the log-likelihood ratio per note of this album against the other artists pooled,
+  and the same split into melody and chords. A featureless average of every album scores
+  below the album's own songs, so a blander score does not gain.
+- `closeness`: the mean distance to the other albums minus the distance to this one, and the
+  album's rank among all of them.
+- Each against the base, pairing each song and seed, with 95% bootstrap intervals.
 - `copy`: the longest run of note steps shared with a training transcription, against the
   same figure for the real songs among themselves.
+- The plan: planned tempo against the prompt song's (in octaves, and with octaves folded),
+  and how often the key mode and metre match.
 - Reference rows: the real transcriptions measured the same way, and the generic average.
 
-The prompt song's own transcription is left out of the album profile. With a hold-out run,
-`--songs holdout` (the default then) prompts only with songs the adapter never trained on.
-On the transcriptions themselves, leaving each song out, these features pick the right one of
-nine albums 47% of the time (chance 11%); separability differs widely by album, so read the
-intervals, not the point values. Samples are cached in `<run>/abc-eval/samples/`.
+`--given-plan` hands the engine each prompt song's real tempo, key, metre and duration, so the
+score is measured apart from the plan. The prompt song's own transcription is left out of the
+album profile, and with a hold-out run `--songs holdout` (the default then) prompts only with
+songs the adapter never trained on. Across 91 albums with sidecars, leaving each song out, the
+median album separates from 87 other artists at an AUC of 0.80, and separability differs
+widely by album, so read the intervals, not the point values. Samples are cached in
+`<run>/abc-eval/`.
 
 ## Flash LM Studio runs
 

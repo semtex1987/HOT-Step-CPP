@@ -29,3 +29,11 @@ test('longestShared finds a copied run; meanCI brackets the mean', () => {
   assert.equal(c.mean, 3);
   assert.ok(c.lo <= 3 && c.hi >= 3 && c.lo >= 1 && c.hi <= 5);
 });
+
+test('chords: Vocal-voice symbols give key-relative roots, qualities and movements', async () => {
+  const abc = 'X:1\nM:4/4\nL:1/8\nQ:1/4=100\nK:G\nV: Vocal\n"G"G4 "Em"E4|"C"c4 "D7"d4|"G"G4 "Em"E4|"C"c4 "D7"d4|\nV: Ins\n"F"F8|\n';
+  const { chords } = await import('./features.mjs').then((m) => ({ chords: m.chords }));
+  assert.deepEqual(chords(abc).slice(0, 4), [[7, 0], [4, 1], [0, 0], [2, 2]], 'the Ins voice chord is ignored');
+  const f = features(abc);
+  assert.ok(f.chd.root[0] > 0.2 && f.chd.quality[1] > 0.2 && f.chd.quality[2] > 0.2);
+});

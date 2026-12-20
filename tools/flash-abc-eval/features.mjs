@@ -8,8 +8,9 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const abcjs = createRequire(path.join(here, '../../server/package.json'))('abcjs');
 
 const PC = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
-export const VOICES = ['voc', 'ins'];
-export const KEYS = ['degree', 'interval', 'dur', 'pos'];
+/** voc and ins are the two melody voices; chd is the chord symbols. */
+export const VOICES = ['voc', 'ins', 'chd'];
+export const MELODY = ['voc', 'ins'];
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
 /** Tonic pitch class from the first K: line; C when absent or unreadable. */
@@ -41,12 +42,13 @@ export function parseVoices(abc) {
   return { voices, warnings: (tune.warnings ?? []).length };
 }
 
-/** Per voice with at least 8 notes: scale degree, melodic interval, note length and onset-in-beat histograms. */
+/** Per melody voice with at least 8 notes: scale degree, melodic interval, note length and onset-in-beat
+ *  histograms; and the chord features (chd). */
 export function features(abc) {
   const { voices, warnings } = parseVoices(abc);
   const k = tonic(abc);
   const f = { warnings, intervals: {}, tokens: {} };
-  for (const v of VOICES) {
+  for (const v of MELODY) {
     const notes = voices[v];
     f.intervals[v] = notes.slice(1).map((n, j) => n.p - notes[j].p);
     // Interval and length of each step, with repeats collapsed, for the copy check: a held or
@@ -60,7 +62,37 @@ export function features(abc) {
       pos: hist(notes.map((n) => Math.round((n.s % 1) * 4) % 4), 4),               // 16th position in the beat
     };
   }
+  f.chd = chordFeatures(abc, k);
   return f;
+}
+
+/** Chord symbols of the Vocal voice (the transcriber writes them there), as [root pitch class, quality]. */
+export function chords(abc) {
+  const out = [];
+  let inVocal = false;
+  for (const line of abc.split(/\r?\n/)) {
+    const v = /^V:\s*(\S+)/.exec(line);
+    if (v) { inVocal = /^vocal/i.test(v[1]); continue; }
+    if (!inVocal) continue;
+    for (const m of line.matchAll(/"([A-G])([#b]?)([^"]*)"/g)) {
+      const root = (PC[m[1]] + (m[2] === '#' ? 1 : m[2] === 'b' ? 11 : 0)) % 12, rest = m[3];
+      const quality = /^(maj|M)/.test(rest) || rest === '' || /^\d/.test(rest) && !/^7/.test(rest) ? 0 : /^m(?!aj)/.test(rest) ? 1 : /^7|^9|^13/.test(rest) ? 2 : 3;
+      out.push([root, quality]);
+    }
+  }
+  return out;
+}
+
+/** With at least 4 chords: root degree from the tonic, quality (major, minor, dominant, other) and root
+ *  movement between consecutive different chords. */
+function chordFeatures(abc, k) {
+  const list = chords(abc).filter((c, i, all) => i === 0 || c[0] !== all[i - 1][0] || c[1] !== all[i - 1][1]);
+  if (list.length < 4) return null;
+  return {
+    root: hist(list.map(([r]) => (((r - k) % 12) + 12) % 12), 12),
+    quality: hist(list.map(([, q]) => q), 4),
+    move: hist(list.slice(1).map(([r], i) => (((r - list[i][0]) % 12) + 12) % 12), 12),
+  };
 }
 
 export function js(p, q) {
@@ -79,16 +111,16 @@ export function profile(featureList) {
     const have = featureList.filter((f) => f[v]);
     if (!have.length) continue;
     out[v] = {};
-    for (const k of KEYS) out[v][k] = have[0][v][k].map((_, i) => have.reduce((a, f) => a + f[v][k][i], 0) / have.length);
+    for (const k of Object.keys(have[0][v])) out[v][k] = have[0][v][k].map((_, i) => have.reduce((a, f) => a + f[v][k][i], 0) / have.length);
   }
   return out;
 }
 
 /** Mean Jensen-Shannon divergence of a song's features from a profile, over the voices and features both have. */
-export function distance(f, prof) {
+export function distance(f, prof, voices = VOICES) {
   let s = 0, n = 0;
-  for (const v of VOICES) for (const k of KEYS) {
-    if (!f[v] || !prof[v]) continue;
+  for (const v of voices) for (const k of Object.keys(f[v] ?? {})) {
+    if (!prof[v]?.[k]) continue;
     s += js(f[v][k], prof[v][k]); n++;
   }
   return n ? s / n : NaN;
@@ -97,10 +129,10 @@ export function distance(f, prof) {
 /** Expected log-likelihood ratio per note, album against the other albums pooled, averaged over voices and
  *  features. Positive: the score's notes are more typical of the album than of the rest. A featureless
  *  average score lands below the album's own songs, so it does not reward a generic score. */
-export function llr(f, own, others) {
+export function llr(f, own, others, voices = VOICES) {
   let s = 0, n = 0;
-  for (const v of VOICES) for (const k of KEYS) {
-    if (!f[v] || !own[v] || !others[v]) continue;
+  for (const v of voices) for (const k of Object.keys(f[v] ?? {})) {
+    if (!own[v]?.[k] || !others[v]?.[k]) continue;
     s += f[v][k].reduce((a, h, i) => a + h * Math.log(own[v][k][i] / others[v][k][i]), 0); n++;
   }
   return n ? s / n : NaN;
