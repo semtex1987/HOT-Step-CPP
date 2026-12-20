@@ -1542,6 +1542,17 @@ static int run_impl(Config config, std::string * error) {
                          (double) config.planner_gate_epsilon, config.nar_extra_steps);
         bool audio_skip_warned = false;
         int64_t audio_skips = 0;  // every skip after the low-noise gate, warned or not
+        // Only the first skip warns, so the total says how much of the run trained
+        // without the audio term. A scope guard, so every exit reports it: the end,
+        // an early stop, a pause, a cancel or a failure.
+        struct AudioSkipReport {
+            const int64_t & n;
+            ~AudioSkipReport() {
+                if (n > 0)
+                    std::fprintf(stderr, "[yue2-audio] audio term skipped on %lld micro-steps that were eligible for it (see the first warning above)\n",
+                                 (long long) n);
+            }
+        } audio_skip_report{audio_skips};
         while (completed < end_step()) {
             if (yue2_aitk_cancel_requested()) {
                 if (completed > 0 && !save_checkpoint(completed)) { fail(error, "cancel checkpoint publication failed"); return 1; }
@@ -1951,11 +1962,6 @@ static int run_impl(Config config, std::string * error) {
                 return 0;
             }
         }
-        // Only the first skip warns, so the total says how much of the run
-        // trained without the audio term.
-        if (audio_skips > 0)
-            std::fprintf(stderr, "[yue2-audio] audio term skipped on %lld micro-steps that were eligible for it (see the first warning above)\n",
-                         (long long) audio_skips);
         if (completed > 0 && !save_checkpoint(completed)) { fail(error, "final checkpoint publication failed"); return 1; }
         // A decoder budget that ended before --steps is an early stop, and the
         // server validates the last checkpoint off this event.
