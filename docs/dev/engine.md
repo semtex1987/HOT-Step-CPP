@@ -565,12 +565,13 @@ is merged, so each write carries the whole state and a missing key means its def
 | `ab` | `"raw"` or `"chain"` (default) |
 | `bypass` | Bools indexed by position in the monitor's chain file. Session only |
 | `wetGainDb` | Fixed gain on the chain path, clamped to ±24 dB; level match, no AGC |
-| `save`, `saveSeq` | `true` plus a new `saveSeq` writes every plugin's state file once, without stopping. Queued editor edits are first handed to each plugin with a zero-sample `process()` (the VST3 parameter flush), so a save while paused keeps them. Each file goes to a sibling `.tmp` and replaces the old preset only after a clean close |
+| `save`, `saveSeq` | `true` plus a new `saveSeq` writes every plugin's state file once, without stopping. Queued editor edits are first handed to each plugin with a zero-sample `process()` (the VST3 parameter flush), so a save while paused keeps them; if the plugin rejects the flush, the edits stay queued and that file counts as failed. Each file goes to a sibling temp file named per process and per save (two writers of one preset never share it) and replaces the old preset only after a clean close |
 
 A seek is clamped into the effective loop range. The status file adds `loopIn` and
 `loopOut` (the effective range, seconds), `ab`, `dryDb` and `wetDb` (mean-square level of
 raw and of the chain before `wetGainDb`, over one loop pass capped at 10 s; `null` until a
-window completes, and again from a bypass change until a full window after its ramp), `latency` (seconds), `savedSeq` (advances only when every state file
+window completes, and again from a bypass change until a full window measured after its ramp
+and the latency of the stages after it; a jump during that wait does not shorten it), `latency` (seconds), `savedSeq` (advances only when every state file
 was written) and `saveError` (the paths that failed, or `null`). A plugin whose chain
 entry has an empty `state` is not saved. Exit still saves every state file.
 `engine/tests/test-monitor-chain.cpp` checks, with fake plugins: all-bypassed and A/B raw

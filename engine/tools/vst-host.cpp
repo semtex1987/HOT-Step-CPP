@@ -19,6 +19,9 @@
 #include <algorithm>
 #include <mutex>
 #include <atomic>
+#ifndef _WIN32
+#include <unistd.h>  // getpid
+#endif
 
 // Windows headers MUST come before VST3 SDK to avoid IConnectionPoint collision
 // (ocidl.h defines COM IConnectionPoint, VST3 has Steinberg::Vst::IConnectionPoint)
@@ -212,6 +215,21 @@ public:
         pending.clear();
     }
 
+    // Puts back edits a rejected parameter flush did not deliver. An edit made
+    // since then for the same parameter is newer and wins.
+    void requeue(IParameterChanges & src) {
+        std::lock_guard<std::mutex> lock(mtx);
+        for (int32 i = 0; i < src.getParameterCount(); i++) {
+            auto * q = src.getParameterData(i);
+            int32 offset = 0; ParamValue v = 0;
+            if (!q || q->getPointCount() < 1 || q->getPoint(q->getPointCount() - 1, offset, v) != kResultOk) continue;
+            const ParamID id = q->getParameterId();
+            bool newer = false;
+            for (auto & c : pending) newer = newer || c.id == id;
+            if (!newer) pending.push_back({ id, v });
+        }
+    }
+
 private:
     std::mutex mtx;
     std::vector<Change> pending;
@@ -326,7 +344,15 @@ static bool save_state(PluginInstance & inst, const std::string & state_path) {
 
     // Write a sibling temp file and replace the preset only after a clean close,
     // so a full disk or short write never truncates the previous state.
-    const std::string tmp = state_path + ".tmp";
+    // Unique per process and per save: the editor and the monitor can write the
+    // same preset at once, and a shared temp name would mix their bytes.
+    static std::atomic<unsigned> save_count { 0 };
+#ifdef _WIN32
+    const unsigned long pid = (unsigned long)GetCurrentProcessId();
+#else
+    const unsigned long pid = (unsigned long)getpid();
+#endif
+    const std::string tmp = state_path + "." + std::to_string(pid) + "-" + std::to_string(++save_count) + ".tmp";
     std::ofstream f(tmp, std::ios::binary);
     if (!f.is_open()) { stream->release(); return false; }
     f.write((const char *)stream->getData(), (std::streamsize)stream->getSize());
@@ -964,10 +990,13 @@ static void monitor_set_loop(MonitorState & ms, double in_s, double out_s) {
 // Hands queued GUI edits to the processor with a zero-sample process call (the
 // VST3 parameter flush), so getState sees them even while playback is paused
 // and no block has drained them. Buses carry valid pointers for strict plugins.
-static void monitor_flush_params(MonitorState & ms, PluginInstance & p) {
-    if (!p.processor || !p.active) return;
+// With nothing queued there is nothing to lose, so no call. If the plugin
+// rejects the flush, the edits go back in the queue and this returns false.
+static bool monitor_flush_params(MonitorState & ms, PluginInstance & p) {
+    if (!p.processor || !p.active || !p.paramHandler) return true;
     ParameterChanges changes;
-    if (p.paramHandler) p.paramHandler->drainInto(changes);
+    p.paramHandler->drainInto(changes);
+    if (changes.getParameterCount() == 0) return true;
     static float zero[2][1] = {};
     float * ch[2] = { zero[0], zero[1] };
     AudioBusBuffers bus; bus.numChannels = 2; bus.silenceFlags = 3; bus.channelBuffers32 = ch;
@@ -984,7 +1013,9 @@ static void monitor_flush_params(MonitorState & ms, PluginInstance & p) {
     pd.inputs = in_buses; pd.outputs = out_buses;
     pd.inputParameterChanges = &changes; pd.outputParameterChanges = nullptr;
     pd.inputEvents = nullptr; pd.outputEvents = nullptr; pd.processContext = &ctx;
-    p.processor->process(pd);
+    if (p.processor->process(pd) == kResultOk) return true;
+    p.paramHandler->requeue(changes);
+    return false;
 }
 
 // Writes every state file now. Returns the paths that failed, comma-separated.
@@ -992,7 +1023,12 @@ static std::string monitor_save_states(MonitorState & ms) {
     std::string failed;
     for (size_t i = 0; i < ms.plugins.size(); i++) {
         if (ms.state_paths[i].empty()) continue;  // the server gave no destination
-        monitor_flush_params(ms, ms.plugins[i]);
+        if (!monitor_flush_params(ms, ms.plugins[i])) {
+            // getState would miss the queued edits: report it rather than save stale settings
+            fprintf(stderr, "[monitor] State save FAILED (parameter flush rejected): %s\n", ms.state_paths[i].c_str());
+            failed += (failed.empty() ? "" : ", ") + ms.state_paths[i];
+            continue;
+        }
         if (save_state(ms.plugins[i], ms.state_paths[i])) {
             fprintf(stderr, "[monitor] State saved: %s\n", ms.state_paths[i].c_str());
         } else {

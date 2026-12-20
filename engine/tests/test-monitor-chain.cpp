@@ -331,7 +331,42 @@ static int run_meter_case() {
     ok = dropped && hold_ok && std::fabs(dsp.chain_db - dsp.raw_db) < 0.01f;
     printf("%s: bypass change drops the level at once=%d, next window after the ramp reads chain - raw %.3f dB "
            "(want 0)\n", ok ? "PASS" : "FAIL", dropped, dsp.chain_db - dsp.raw_db);
-    return f + (ok ? 0 : 1);
+    f += ok ? 0 : 1;
+
+    // A jump (meter reset) 100 frames into the ramp must not shorten the hold:
+    // the window still starts after the ramp. Without that it reads about +2 dB.
+    {
+        MonitorChainDsp d2;
+        d2.configure({ 0 }, 48000);
+        d2.meter_window = 4800;
+        d2.run(s.data(), s.data(), o.data(), o.data(), 4800, 4096, x2);
+        d2.set_bypass(0, true);
+        d2.run(s.data(), s.data(), o.data(), o.data(), 100, 4096, x2);
+        d2.reset_meter();
+        d2.run(s.data() + 100, s.data() + 100, o.data(), o.data(), 380, 4096, x2);
+        d2.run(s.data(), s.data(), o.data(), o.data(), 4800, 4096, x2);
+        ok = d2.has_level && std::fabs(d2.chain_db - d2.raw_db) < 0.01f;
+        printf("%s: meter reset during the bypass ramp keeps the hold, chain - raw %.3f dB (want 0)\n",
+               ok ? "PASS" : "FAIL", d2.has_level ? d2.chain_db - d2.raw_db : 99.0f);
+        f += ok ? 0 : 1;
+    }
+    // Bypass stage 0 with a 2400-frame stage after it: the change reaches the
+    // output 2400 frames later, so the hold is ramp + 2400. Without it, about +8.8 dB.
+    {
+        FakeChain fc({ 0, 2400 }, { 2.0f, 1.0f }, { 0.0f, 0.0f });
+        MonitorChainDsp d3;
+        d3.configure({ 0, 2400 }, 48000);
+        d3.meter_window = 4800;
+        for (int k = 0; k < 2; k++) d3.run(s.data(), s.data(), o.data(), o.data(), 4800, 4096, fc);  // fill delays
+        d3.set_bypass(0, true);
+        d3.run(s.data(), s.data(), o.data(), o.data(), 4800, 4096, fc);
+        d3.run(s.data(), s.data(), o.data(), o.data(), 480 + 2400, 4096, fc);  // hold + window = 7680
+        ok = d3.has_level && std::fabs(d3.chain_db - d3.raw_db) < 0.01f;
+        printf("%s: bypass ahead of a 2400-frame stage waits for it, chain - raw %.3f dB (want 0)\n",
+               ok ? "PASS" : "FAIL", d3.has_level ? d3.chain_db - d3.raw_db : 99.0f);
+        f += ok ? 0 : 1;
+    }
+    return f;
 }
 
 // Loop range arithmetic and the wrapping reader.

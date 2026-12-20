@@ -72,7 +72,7 @@ struct MonitorChainDsp {
     // Raw and chain (before gain) levels: mean square over meter_window frames,
     // published as dB when a window completes.
     int meter_window = 48000, meter_n = 0;
-    int meter_hold = 0;             // frames to skip before measuring (a bypass ramp)
+    int meter_hold = 0;             // frames to skip before measuring: a bypass ramp plus downstream latency
     double meter_raw = 0, meter_chain = 0;
     bool has_level = false;
     float raw_db = -120.0f, chain_db = -120.0f;
@@ -92,16 +92,21 @@ struct MonitorChainDsp {
     }
     int latency() const { int t = 0; for (int l : lat) t += l; return t; }
     void clear_history() { for (auto & d : byp) d.clear(); raw.clear(); reset_meter(); }
-    void reset_meter() { meter_n = 0; meter_raw = meter_chain = 0; has_level = false; meter_hold = 0; }
+    // Drops the current window. meter_hold survives: a jump during a bypass
+    // ramp must not let the next window start before the ramp has passed.
+    void reset_meter() { meter_n = 0; meter_raw = meter_chain = 0; has_level = false; }
 
     // A real mask change invalidates the chain level: drop it and start the next
-    // window once the ramp has finished, so Match never reads the old mask or a mix.
+    // window once the change has fully reached the output (the ramp, then the
+    // latency of the stages after k), so Match never reads the old mask or a mix.
     void set_bypass(size_t k, bool b) {
         const float t = b ? 0.0f : 1.0f;
         if (k >= mix.size() || mix[k].target == t) return;
         mix[k].set(t, ramp_len);
+        int down = 0;
+        for (size_t j = k + 1; j < lat.size(); j++) down += lat[j];
         reset_meter();
-        meter_hold = ramp_len;
+        meter_hold = std::max(meter_hold, ramp_len + down);
     }
     void set_ab(bool chain) { ab.set(chain ? 1.0f : 0.0f, ramp_len); }
     void set_gain_db(float db) { gain.set(std::pow(10.0f, db / 20.0f), ramp_len); }
