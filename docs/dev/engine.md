@@ -548,11 +548,14 @@ control, latency, save and status. The two share one lock, which the main thread
 to apply a changed control file or a latency restart. The render callback only try-locks
 it: when the lock is held, that callback outputs silence and is counted, so it never waits
 on the main thread. No file I/O happens under the lock. A new track is decoded before the
-lock is taken. A track at another rate stops the unit first, so no callback plays it at the
+lock is taken; if that fails, the old track keeps playing and the next control write tries
+again. A track at another rate stops the unit first, so no callback plays it at the
 old rate; the unit restarts at the new rate after the apply. The status reads the position
 and levels from atomics the callback updates. A save asks the render callback for the
-VST3 parameter flush, which also runs while paused, and waits for it; then `getState` and
-the file writes run on the main thread. The exit save does the same before the unit stops.
+VST3 parameter flush, which also runs while paused, and waits up to 1 s for it; then
+`getState` and the file writes run on the main thread. `process()` never runs on the main
+thread: with no answer, or the output stopped, the save fails, keeps the previous presets
+and is reported. The exit save does the same before the unit stops.
 The editors open in one NSWindow each (`tools/vst-host-gui-mac.mm`), and closing the last
 one stops the monitor, as on Windows. The log line `[monitor] CoreAudio: N callback(s)
 silenced while the control side held the lock, M device overload(s)` is the glitch record.

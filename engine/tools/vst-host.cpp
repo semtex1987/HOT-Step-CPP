@@ -929,6 +929,8 @@ struct MonitorState {
     int         preload_T = 0, preload_sr = 0;
     // macOS only: a new saveSeq is recorded here and saved by the shell outside the lock.
     bool        defer_save = false;
+    // macOS, once running: monitor_load_track never reads a file (it runs under the lock).
+    bool        preloaded_only = false;
     int64_t     save_request = 0;
 };
 
@@ -1065,9 +1067,11 @@ static bool monitor_load_track(MonitorState & ms, const std::string & path) {
     if (ms.preload_audio && ms.preload_path == path) {  // decoded outside the lock (macOS)
         audio = ms.preload_audio; T = ms.preload_T; sr = ms.preload_sr;
         ms.preload_audio = nullptr; ms.preload_path.clear();
-    } else {
+    } else if (!ms.preloaded_only) {
         audio = audio_io_read_wav(path.c_str(), &T, &sr);
     }
+    // macOS: no preload means the decode outside the lock failed. Keep the old
+    // track; the next control write tries the decode again, outside the lock.
     if (!audio || T <= 0) {
         fprintf(stderr, "[monitor] Failed to load: %s\n", path.c_str());
         return false;
@@ -1861,14 +1865,13 @@ static bool mac_monitor_set_rate(MacMonitor & mm, int sr) {
 }
 
 // Hands every plugin's queued edits to its processor on the processing thread
-// and waits up to 1 s for it. With the unit stopped nothing else processes, so
-// the flush runs here instead.
+// and waits up to 1 s for it. process() never runs on this thread: with the
+// unit stopped, or no callback in time, the flush fails, and the save keeps
+// the previous presets and reports the failure.
 static bool mac_monitor_flush(MacMonitor & mm) {
-    auto & ms = *mm.ms;
     if (!mm.unit_sr) {
-        for (size_t i = 0; i < ms.plugins.size(); i++) mm.flush_ok[i] = monitor_flush_params(ms, ms.plugins[i]);
-        fprintf(stderr, "[monitor] Parameter flush ran on the main thread (audio stopped)\n");
-        return true;
+        fprintf(stderr, "[monitor] Parameter flush: audio output stopped, no processing thread\n");
+        return false;
     }
     const int req = mm.flush_req.load(std::memory_order_relaxed) + 1;
     mm.flush_req.store(req, std::memory_order_release);
@@ -1883,12 +1886,10 @@ static bool mac_monitor_flush(MacMonitor & mm) {
 
 // Saves every state file outside the lock: flush on the processing thread,
 // then getState (a UI-thread call in VST3) and the file writes here. seq > 0
-// answers a control-file save; exiting allows stopping the unit if no
-// callback answers, so the exit save still gets its flush.
-static void mac_monitor_save(MacMonitor & mm, int64_t seq, bool exiting) {
+// answers a control-file save; 0 is the exit save.
+static void mac_monitor_save(MacMonitor & mm, int64_t seq) {
     auto & ms = *mm.ms;
-    bool flushed = mac_monitor_flush(mm);
-    if (!flushed && exiting) { mac_monitor_stop(mm); flushed = mac_monitor_flush(mm); }
+    const bool flushed = mac_monitor_flush(mm);
     ms.save_error = monitor_save_states(ms, [&](size_t i) { return flushed && mm.flush_ok[i]; });
     if (seq <= 0) return;
     if (ms.save_error.empty()) ms.saved_seq = seq;
@@ -1959,7 +1960,7 @@ static bool mac_monitor_tick(void * ctx) {
     if (ms.save_request > 0) {
         const int64_t seq = ms.save_request;
         ms.save_request = 0;
-        mac_monitor_save(mm, seq, false);
+        mac_monitor_save(mm, seq);
     }
     if (!ms.status_file.empty() && mm.ticks % 4 == 0) {  // ~200 ms
         const MonitorMeters m = { mm.pos.load(), mm.has_level.load(), mm.raw_db.load(), mm.chain_db.load() };
@@ -1984,6 +1985,7 @@ static int cmd_monitor(const char * chain_json_path, const char * input_path,
     ms.defer_save   = true;
     std::vector<std::string> titles;
     if (!monitor_open(ms, chain_json_path, input_path, titles)) return 1;
+    ms.preloaded_only = true;  // from here track loads run under the lock: decode before it
     ms.buf_L.resize(4096); ms.buf_R.resize(4096);  // no allocation on the render thread for usual slices
 
     MacMonitor mm;
@@ -2029,7 +2031,7 @@ static int cmd_monitor(const char * chain_json_path, const char * input_path,
 
     // ── Cleanup ──
     { std::lock_guard<std::mutex> g(ms.lock); ms.running = false; }  // callbacks output silence from here
-    mac_monitor_save(mm, 0, true);  // flush on the audio thread while the unit still runs
+    mac_monitor_save(mm, 0);  // flush on the audio thread while the unit still runs
     if (mm.device != kAudioObjectUnknown)
         AudioObjectRemovePropertyListener(mm.device, &overload_addr, mac_monitor_overload, &mm);
     mac_monitor_stop(mm);
