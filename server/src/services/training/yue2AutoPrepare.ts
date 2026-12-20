@@ -6,6 +6,7 @@ import { log } from './yue2TrainRunner.js';
 import { refreshYue2ManifestCaptions, runYue2AitkPrepareJob, type ResolvedYue2AitkPrepareOptions } from './yue2AitkPrepareRunner.js';
 import { assertYue2ManifestSize, YUE2_MANIFEST_LIMIT_ERROR } from './yue2ManifestLimit.js';
 import { FIXED_RECIPE_CAPTION_GRAMMAR } from './fixedRecipeCaption.js';
+import { ensureYue2ManifestScores } from './datasetScores.js';
 
 function stamp(file: string): unknown {
   const st = fs.statSync(file);
@@ -65,12 +66,15 @@ function outputFingerprint(manifest: string, captionGrammar?: 'fixed-recipe'): s
 
 /** One server-owned job covers preparation and training, including cancellation. */
 export async function ensureYue2PreparedDataset(job: TrainingJob, options: ResolvedYue2AitkPrepareOptions,
-  prepare = runYue2AitkPrepareJob): Promise<string | undefined> {
+  prepare = runYue2AitkPrepareJob, scores = ensureYue2ManifestScores): Promise<string | undefined> {
   if (isCancelled(job)) return;
   job.status = 'running'; job.startedAt ??= Date.now();
-  job.phase = 'preparing'; job.done = 0; job.total = 1; emitProgress(job);
   // Before the fingerprint: a refresh rewrites the manifest, which is exactly
   // what must invalidate a prepared dataset built from the stale captions.
+  // New ABC scores do the same.
+  await scores(job, options.legacyManifest);
+  if (isCancelled(job)) return;
+  job.phase = 'preparing'; job.done = 0; job.total = 1; emitProgress(job);
   await refreshYue2ManifestCaptions(job, options.legacyManifest);
   const fingerprint = preparationFingerprint(options);
   const index = path.join(path.dirname(options.legacyManifest), options.captionGrammar === 'fixed-recipe'

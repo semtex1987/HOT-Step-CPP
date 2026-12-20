@@ -20,6 +20,7 @@ import { browseOptions } from '@/queries/shell-queue/settings';
 import type { LmSize } from '@/services/trainingApi';
 import { pollWhile } from '@/queries/contract';
 import type { FlashReviewRow, FlashStatusResponse } from '../../../../server/src/contracts/flashTraining';
+import type { AbcScoresStatus } from '../../../../server/src/contracts/abcScores';
 import type { HeartmulaPreviewListResponse, HeartmulaStatusResponse } from '../../../../server/src/contracts/heartmulaTraining';
 
 /** One captioned track in a YuE2 source dataset. The caption a render
@@ -63,6 +64,7 @@ export const TD = {
   sampleMm3: 'training-data/sample-mm3',
   sampleYue2: 'training-data/sample-yue2',
   sampleAbc: 'training-data/sample-abc',
+  abcScores: 'training-data/abc-scores',
   lyricStudioPreview: 'training-data/lyric-studio-preview',
   yue2CaptionSource: 'training-data/yue2-caption-source',
   heartmulaStatus: 'training-data/heartmula-status',
@@ -171,6 +173,13 @@ export const trainingQueries = {
     queryKey: serverKey(TD.sampleAbc, { worker, id, filters: { sampleId } }),
     queryFn: ({ queryKey, signal }) => api.getSampleAbc(id, sampleId, { worker: workerOf(queryKey), signal }),
     staleTime: 0,
+  }),
+  /** The dataset's ABC scores step; polls while its job runs. */
+  abcScores: (worker: Worker, id: string, busy: boolean) => queryOptions({
+    queryKey: serverKey(TD.abcScores, { worker, id }),
+    queryFn: ({ queryKey, signal }) => api.getAbcScores(id, { worker: workerOf(queryKey), signal }),
+    staleTime: 0,
+    refetchInterval: pollWhile<AbcScoresStatus>(() => busy),
   }),
   /** This PC only (worker null), whatever "Train on" says. */
   lyricStudioPreview: (id: string) => queryOptions({

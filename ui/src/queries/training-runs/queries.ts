@@ -37,8 +37,6 @@ const TR = {
   optimise: 'training-runs/optimise',
   prepare: 'training-runs/prepare',
   jobs: 'training-runs/jobs',
-  sources: 'training-runs/sources',
-  source: 'training-runs/source',
   preparations: 'training-runs/preparations',
 } as const satisfies Record<string, Resource>;
 export const activeJob = (job: { status: string } | null | undefined) =>
@@ -156,14 +154,6 @@ export const runQueries = {
   jobs: (worker: Worker, id: string) => queryOptions({
     queryKey: serverKey(TR.jobs, { worker, id }),
     queryFn: ({ queryKey, signal }) => api.listJobs(id, { worker: scopeOf(queryKey)!.worker, signal }),
-  }),
-  sources: (worker: Worker, id: string) => queryOptions({
-    queryKey: serverKey(TR.sources, { worker, id }),
-    queryFn: ({ queryKey, signal }) => api.listYue2SheetSources(id, { worker: scopeOf(queryKey)!.worker, signal }),
-  }),
-  source: (worker: Worker, id: string, name: string) => queryOptions({
-    queryKey: serverKey(TR.source, { worker, id, filters: { name } }),
-    queryFn: ({ queryKey, signal }) => api.getYue2SheetSource(id, name, { worker: scopeOf(queryKey)!.worker, signal }),
   }),
   preparations: (id: string) => queryOptions({
     queryKey: serverKey(TR.preparations, { id }),

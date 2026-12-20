@@ -8,6 +8,7 @@
 import { create } from 'zustand';
 import * as trainingApi from '@/services/trainingApi';
 import type { FlashBatchRecipe, FlashPrepareRequest, FlashTrainRequest } from '../../../server/src/contracts/flashTraining';
+import type { AbcScoresRequest } from '../../../server/src/contracts/abcScores';
 import type { HeartmulaPrepareRequest, HeartmulaTrainRequest } from '../../../server/src/contracts/heartmulaTraining';
 import * as preparationApi from '@/services/trainingPreparationApi';
 import type { Yue2PreparationPayload } from '@/services/trainingPreparationApi';
@@ -204,7 +205,7 @@ export type TrainingPhase = 'dataset' | 'preprocess' | 'optimise' | 'train' | 'r
 interface TrainingState {
   // navigation
   phase: TrainingPhase;   // 'dataset' and 'preprocess' selectable
-  step: 'label' | 'review' | 'build';
+  step: 'label' | 'scores' | 'review' | 'build';
   selectedDatasetId: string | null;
 
   // data
@@ -377,6 +378,8 @@ interface TrainingState {
   loadTrainLmStatus(q?: { variantKey?: string; adapterName?: string; lmSize?: LmSize }): Promise<void>;
   startTrainLm(opts: TrainLmOptions): Promise<void>;
   startSa3Train(opts: trainingApi.StartSa3TrainingRequest): Promise<void>;
+  /** The dataset's ABC scores step: a lead sheet beside each track. */
+  startAbcScores(opts?: AbcScoresRequest): Promise<void>;
   /** Flash LM: labelled album -> music tokens (ace-train flash-prepare). */
   startFlashPrepare(opts?: FlashPrepareRequest): Promise<void>;
   /** Flash LM: a new adapter run, or `resumeRun` to continue a stopped one. */
@@ -405,7 +408,6 @@ interface TrainingState {
   /** YuE2 cache stage — lead sheets: the manifest's sources -> abc/abc_error,
    *  which `abcDropout` on both trainers reads. Independent of codes/stems/
    *  align: reads a source's own audio, not its codes or cursor spans. */
-  startYue2Sheet(opts?: trainingApi.Yue2SheetRequest): Promise<void>;
   /** YuE2 cache stage 3: lyrics forced-aligned against vocal stems ->
    *  cursor_words, which is what `cursorWeight` reads. */
   startYue2Stems(opts?: trainingApi.Yue2StemsRequest): Promise<void>;
@@ -877,6 +879,10 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     }));
   },
 
+  startAbcScores: async (opts) => {
+    await startJob(set, get, (id, target) => trainingApi.startAbcScores(id, opts, target));
+  },
+
   startFlashPrepare: async (opts) => {
     await startJob(set, get, (id, target) => trainingApi.startFlashPrepare(id, opts, target));
   },
@@ -939,7 +945,6 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   },
 
   startYue2Tokenize: async (opts) => { await startJob(set, get, (id, t) => trainingApi.startYue2Tokenize(id, opts ?? {}, t)); },
-  startYue2Sheet: async (opts) => { await startJob(set, get, (id, t) => trainingApi.startYue2Sheet(id, opts ?? {}, t)); },
   startYue2Stems: async (opts) => { await startJob(set, get, (id, t) => trainingApi.startYue2Stems(id, opts ?? {}, t)); },
   startYue2Align: async (opts) => { await startJob(set, get, (id, t) => trainingApi.startYue2Align(id, opts ?? {}, t)); },
 

@@ -52,7 +52,6 @@ use the canonical training-data job cache rather than a separate transport.
 | `MonitorPanel`, `Yue2BatchPanel` | Canonical training-data pipeline/batch/job queries; scoped store actions submit commands |
 | `Mm3RunsPanel`, `Yue2RunsList`, `Yue2ArRunsList` | Local Query run indexes, refreshed after job transitions |
 | `Yue2AitkTrainCard` | Query jobs, preparation defaults, local runs/previews, pipeline/job snapshots, GPU and worker lists |
-| `Yue2SheetPreview` | Worker-scoped Query source list/detail; selection and score/audio rendering stay local |
 | `Yue2TrainStages` | Local Query preparation records, including the server-owned chain started through the store |
 | `RefinePanel`, `Yue2LadderReview`, `ReviewPanel` | Local Query run/preview/review/score/album indexes; captured mutation refresh |
 | `Yue2OptimisePanel` | Worker-scoped Query optimise snapshot and job |
@@ -72,7 +71,6 @@ Other routes explicitly remain local.
 | Worker `jobs/:id` | 1.5 s while queued/running; stop on done/failed/cancelled |
 | Worker `pipelines` | 2 s while running/paused; stop when terminal |
 | Worker `yue2-batch` | 3 s while running/paused; stop when terminal |
-| Worker `datasets/:id/yue2-sheet` and source detail | List every 5 s while open and live; detail on selection |
 | Worker `datasets/:id/sa3-train` | Always fresh (`staleTime` 0); 1.5 s while its job is queued or running |
 | Worker `datasets/:id/sa3-previews?run=...` | 1.5 s while a cell is queued or rendering, or the training job is active; a render or retry invalidates that dataset's previews |
 | Local `datasets/:id/mm3-runs`, `yue2-runs`, `yue2-ar-runs` | 30 s freshness; job transitions invalidate |

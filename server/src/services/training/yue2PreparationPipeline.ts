@@ -189,7 +189,8 @@ export class Yue2PreparationPipeline {
     // never adds a preparation stage, so missing preparation is refused here.
     if (snapshot.payload.stages.length === 1 && snapshot.payload.stages[0] === 'joint') {
       const a = await this.adapter.artifacts(snapshot, workerUrl);
-      const needed: Yue2PreparationStage[] = snapshot.payload.lyricTiming ? ['latents', 'codes', 'sheet', 'stems', 'align'] : ['latents', 'codes', 'sheet'];
+      // Not the lead sheets: the training job transcribes the missing ones first (ensureYue2ManifestScores).
+      const needed: Yue2PreparationStage[] = snapshot.payload.lyricTiming ? ['latents', 'codes', 'stems', 'align'] : ['latents', 'codes'];
       // Loudness is not checked here: Start trains on the cache as cut.
       const missing = needed.filter(stage => !this.skip(stage, a)).map(stage => PREPARED_NAME[stage]);
       if (missing.length) throw new Yue2PreparationConflict(`Prepare this dataset before starting joint training: ${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} missing. Use Perform all stages or the Prepare page.`);

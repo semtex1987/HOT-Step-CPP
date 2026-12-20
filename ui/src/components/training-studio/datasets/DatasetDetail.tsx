@@ -1,16 +1,18 @@
-// DatasetDetail.tsx — sub-step router for one dataset: Label → Review → Build
+// DatasetDetail.tsx — sub-step router for one dataset: Label → ABC scores → Review → Build
 
 import React from 'react';
 import { ArrowLeft, Database } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useTrainingStore } from '@/stores/trainingStore';
+import { AbcScoresPanel } from '@/components/training-studio/panels/AbcScoresPanel';
 import { BuildPanel } from '@/components/training-studio/panels/BuildPanel';
 import { JobProgress } from '@/components/training-studio/panels/JobProgress';
 import { LabelPanel } from '@/components/training-studio/panels/LabelPanel';
 import { SampleGrid } from '@/components/training-studio/runs/SampleGrid';
 
-const STEPS: Array<{ id: 'label' | 'review' | 'build'; labelKey: string }> = [
+const STEPS: Array<{ id: 'label' | 'scores' | 'review' | 'build'; labelKey: string }> = [
   { id: 'label',  labelKey: 'trainingStudio.step.label' },
+  { id: 'scores', labelKey: 'trainingStudio.step.scores' },
   { id: 'review', labelKey: 'trainingStudio.step.review' },
   { id: 'build',  labelKey: 'trainingStudio.step.build' },
 ];
@@ -84,6 +86,7 @@ export const DatasetDetail: React.FC = () => {
       {step !== 'label' && <JobProgress />}
 
       {step === 'label' && <LabelPanel />}
+      {step === 'scores' && <AbcScoresPanel />}
       {step === 'review' && <SampleGrid />}
       {step === 'build' && <BuildPanel />}
     </div>

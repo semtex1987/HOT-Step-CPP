@@ -49,6 +49,7 @@ const PHASE_KEYS: Record<string, string> = {
   'train-dit:export': 'trainingStudio.job.phaseExportDit',
   // Flash Prepare runs its lead sheets beside the tokens when the card has room.
   'flash-prepare:transcribing-encoding': 'trainingStudio.job.phaseFlashSheetsAndTokens',
+  transcribing: 'trainingStudio.job.phaseTranscribing',
 };
 
 function formatEta(seconds: number): string {

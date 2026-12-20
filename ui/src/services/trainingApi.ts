@@ -25,6 +25,7 @@
 import { apiClient, type ReadOptions } from './httpClient';
 import type { CaptionReplaceRequest, CaptionReplacePreview } from '../../../server/src/contracts/captionReplace';
 import type { Sa3DatasetAssets } from '../../../server/src/contracts/training';
+import type { AbcScoresRequest, AbcScoresStatus } from '../../../server/src/contracts/abcScores';
 import type { Yue2TokenizerId } from '../../../server/src/contracts/preferences';
 import type {
   HeartmulaCheckpointNowRequest, HeartmulaDatasetAssets, HeartmulaPrepareRequest, HeartmulaPreviewListResponse, HeartmulaPreviewRenderRequest,
@@ -1153,33 +1154,6 @@ export interface Yue2SheetDefaults {
   fast: boolean;
 }
 
-/** GET /datasets/:id/yue2-sheet — one row of the Lead-sheet preview picker.
- *  `sampleId` is the same id `sampleAudioUrl` expects: this source's original
- *  audio is the existing sample-audio route, not a second endpoint. */
-export interface Yue2SheetSourceStatus {
-  name: string;
-  /** Carries a rendered lead sheet — the picker enables these. */
-  ok: boolean;
-  /** Non-empty `abc_error` — a soft failure; listed with the text, disabled. */
-  error: string;
-  /** Non-empty `abc_repaired` — the picker marks these with an amber note,
-   *  whether the source ended up `ok` or still `error`. */
-  repaired: string;
-  sampleId: string;
-}
-
-/** GET /datasets/:id/yue2-sheet/:name — one source's full lead-sheet row. */
-export interface Yue2SheetSourceDetail {
-  name: string;
-  abc: string;
-  abc_error: string;
-  /** engine/src/yue2/sheetsage-repair.h's own short description of what it
-   *  dropped en route to `abc`/`abc_error` above; "" when no repair fired. */
-  abc_repaired: string;
-  abc_windows: number;
-  abc_producer: string;
-  sampleId: string;
-}
 
 export interface Yue2AlignDefaults {
   only: string;
@@ -1360,18 +1334,6 @@ export interface Yue2AlignRequest {
   only?: string;
   limit?: number;
   cpu?: boolean;
-}
-
-/** POST /api/training/datasets/:id/yue2-sheet — the seventh cache stage,
- *  "Lead sheets". Independent of tokenize/align: SheetSage2 reads a source's
- *  own audio, not its codes or cursor spans. */
-export interface Yue2SheetRequest {
-  only?: string;
-  /** Re-transcribe sources that already carry abc/abc_error. Without it an
-   *  already-done source is skipped, which is what makes a resumed run cheap
-   *  — a single transcription can run minutes. */
-  force?: boolean;
-  fast?: boolean;
 }
 
 /** POST /api/training/datasets/:id/yue2-ar-train. No preset field: the NAR
@@ -2691,6 +2653,16 @@ export async function getSampleAbc(id: string, sampleId: string, reqOpts?: Train
   return request(`/datasets/${encodeURIComponent(id)}/samples/${encodeURIComponent(sampleId)}/abc`, undefined, reqOpts);
 }
 
+/** The dataset's ABC scores step: how many tracks have a score, and whether the transcriber is installed. */
+export function getAbcScores(id: string, reqOpts?: TrainingReadOptions): Promise<AbcScoresStatus> {
+  return request(`/datasets/${encodeURIComponent(id)}/abc-scores`, undefined, reqOpts);
+}
+
+/** Transcribe the tracks without a score (every track with `redo`). */
+export function startAbcScores(id: string, opts: AbcScoresRequest = {}, target?: TrainingTarget): Promise<{ jobId: string }> {
+  return request(`/datasets/${encodeURIComponent(id)}/abc-scores`, { method: 'POST', ...jsonBody(opts) }, target);
+}
+
 export async function saveSampleMm3(id: string, sampleId: string, text: string, reqOpts?: TrainingTarget): Promise<{ text: string }> {
   return request(
     `/datasets/${encodeURIComponent(id)}/samples/${encodeURIComponent(sampleId)}/mm3`,
@@ -3117,30 +3089,6 @@ export async function startYue2Align(
     `/datasets/${encodeURIComponent(id)}/yue2-align`,
     { method: 'POST', ...jsonBody(opts) }, reqOpts,
   );
-}
-
-/** Cache stage — lead sheets: the manifest's sources -> abc/abc_error,
- *  rewritten into the same manifest. Independent of tokenize/align: reads a
- *  source's own audio, not its codes or cursor spans. */
-export async function startYue2Sheet(
-  id: string, opts: Yue2SheetRequest = {}, reqOpts?: TrainingTarget,
-): Promise<{ jobId: string; kind: TrainingJobKind; manifest: string; sources: number;
-             sheetModel: string; license: string }> {
-  return request(
-    `/datasets/${encodeURIComponent(id)}/yue2-sheet`,
-    { method: 'POST', ...jsonBody(opts) }, reqOpts,
-  );
-}
-
-/** The Lead-sheet preview picker: every source the manifest names, and which
- *  ones have a lead sheet to show. */
-export async function listYue2SheetSources(id: string, reqOpts?: TrainingReadOptions): Promise<{ sources: Yue2SheetSourceStatus[] }> {
-  return request(`/datasets/${encodeURIComponent(id)}/yue2-sheet`, undefined, reqOpts);
-}
-
-/** One source's rendered lead sheet (or its `abc_error`), for the preview. */
-export async function getYue2SheetSource(id: string, name: string, reqOpts?: TrainingReadOptions): Promise<Yue2SheetSourceDetail> {
-  return request(`/datasets/${encodeURIComponent(id)}/yue2-sheet/${encodeURIComponent(name)}`, undefined, reqOpts);
 }
 
 /** POST /datasets/:id/yue2-stems — separate vocals for the aligner. */

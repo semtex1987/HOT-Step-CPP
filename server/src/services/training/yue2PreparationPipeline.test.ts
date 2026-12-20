@@ -226,13 +226,13 @@ test('joint alone trains on prepared inputs and refuses missing preparation befo
   const f = fixture();
   try {
     await assert.rejects(f.runner.start(snapshot(['joint'], 'train-after-preparation'), { joint: { steps: 7 } }),
-      /latent cache, codes, lead sheets, vocal stems, lyric cursor spans are missing/);
+      /latent cache, codes, vocal stems, lyric cursor spans are missing/);
     assert.equal(f.started.length, 0);
     assert.equal(f.runner.list('dataset').length, 0);
   } finally { f.cleanup(); }
   const ready = artifacts();
   ready.preprocess = { done: true, captionModeOk: true };
-  ready.tokenize.done = true; ready.sheet.done = true;
+  ready.tokenize.done = true;  // lead sheets are not needed: training transcribes them
   const g = fixture({ artifacts: ready });
   try {
     const timed = snapshot(['joint'], 'train-after-preparation', 'timed');

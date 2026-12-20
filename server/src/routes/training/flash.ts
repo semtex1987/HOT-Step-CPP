@@ -30,7 +30,7 @@ const bad = (error: string) => new TrainingOperationFailure(400, { error });
 const conflict = (error: string) => new TrainingOperationFailure(409, { error });
 
 /** Shared admission for the two starts; throws the reason, or returns. */
-function admit(ds: TrainingDatasetRow, need: 'prepare' | 'train' | 'sheet'): void {
+function admit(ds: TrainingDatasetRow, need: 'prepare' | 'train'): void {
   if (queue.activeJobForDataset(ds.id) || hasActivePipeline()) throw conflict('A job or pipeline is queued or running for this dataset.');
   if (queue.gpuPreviewReserved()) throw conflict('A checkpoint preview is rendering; training waits until it ends.');
   const t = flashTrainability();
@@ -75,12 +75,10 @@ export function mountFlashTrainingRoutes(router: Router): void {
     const b = object(req.body, 'Options');
     if (b.latentEncoderId !== undefined && (typeof b.latentEncoderId !== 'string' || !flashLatentEncoders().some(e => e.id === b.latentEncoderId && e.installed))) throw bad('Selected Flash latent encoder is not installed');
     if (b.modelWrittenPlans !== undefined && typeof b.modelWrittenPlans !== 'boolean') throw bad('modelWrittenPlans must be a boolean');
-    if (b.sheetOnly !== undefined && typeof b.sheetOnly !== 'boolean') throw bad('sheetOnly must be a boolean');
-    if (b.sheetOnly && (b.latentEncoderId !== undefined || b.modelWrittenPlans)) throw bad('sheetOnly cannot prepare tokens or plans');
     const opts: FlashPrepareJobOpts = {
-      gpuUuid: gpuUuidOf(b), latentEncoderId: b.latentEncoderId as string | undefined, modelWrittenPlans: b.modelWrittenPlans, sheetOnly: b.sheetOnly,
+      gpuUuid: gpuUuidOf(b), latentEncoderId: b.latentEncoderId as string | undefined, modelWrittenPlans: b.modelWrittenPlans,
     };
-    admit(ds, b.sheetOnly ? 'sheet' : 'prepare');
+    admit(ds, 'prepare');
     const job = queue.startFlashPrepareJob(ds.id, opts);
     res.status(202).json({ jobId: job.id, job: queue.toSummary(job) });
   }));

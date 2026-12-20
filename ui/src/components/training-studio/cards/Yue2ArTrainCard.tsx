@@ -1,15 +1,14 @@
 // Yue2ArTrainCard.tsx — Training Studio phase 3, the YuE2 AR half: stages 2,
 // 3, 5 and 7.
 //
-// Four of the seven YuE2 stages Yue2TrainStages.tsx renders in order: stage 2
-// (Yue2TokenizeCard, `codes/` — what the AR half predicts), stage 3
-// (Yue2SheetCard, `abc`/`abc_error` — the SheetSage2 lead sheet both trainers'
-// `--abc-dropout` reads), stage 5 (Yue2AlignCard, `cursor/` — what the
+// YuE2 stages Yue2TrainStages.tsx renders in order: stage 2
+// (Yue2TokenizeCard, `codes/` — what the AR half predicts), stage 5 (Yue2AlignCard, `cursor/` — what the
 // lyric-timing loss is measured against), and stage 7 (Yue2ArTrainStageCard,
 // the AR LoRA itself — the composer half, where artist likeness lives). All
-// four read `status` as a PROP from one useYue2ArStatus() call in
+// read `status` as a PROP from one useYue2ArStatus() call in
 // Yue2TrainStages, which also owns the loading gate and the status-fetch
-// error banner. Stage 2, 3 and 5 all write into the SAME
+// error banner. (Stage 3, the lead sheets, is now the dataset's ABC scores
+// step and runs before training on its own.) Stage 2 and 5 write into the SAME
 // yue2_preprocess.json that stage 1 (Yue2TrainCard.tsx) starts.
 //
 // THE DEFAULTS ARE NOT DUPLICATED HERE. Every number in the form is a view of
@@ -22,26 +21,20 @@
 // people to skip it.
 
 import { useQuery } from '@tanstack/react-query';
-import abcjs from 'abcjs';
-import 'abcjs/abcjs-audio.css';
 import {
-  AlertTriangle, Check, ChevronDown, ChevronRight, Download, FileText, Loader2, Mic2,
+  AlertTriangle, Check, ChevronDown, ChevronRight, Download, Loader2, Mic2,
   Package, PauseCircle, Play, Scissors, Waves,
 } from 'lucide-react';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { createScoreController, reportScorePlaybackError, scoreSynthOptions, withBundledScorePrograms } from '@/utils/abc/abcScorePlayback';
-import { pollWhile } from '@/queries/contract';
 import { useReload } from '@/queries/training-runs/hooks';
 import { runQueries } from '@/queries/training-runs/queries';
 import type { Yue2OptimOptions } from '@/services/trainingApi';
 import { assertRecipeWorker, resolveTrainingRecipe } from '@/services/trainingRecipesApi';
-import { followNoteInBox } from '@/utils/abc/abcFollow';
 import { Yue2OptimizerFields } from '@/components/training-studio/panels/Yue2OptimizerFields';
 
 import {
-  sampleAudioUrl,
-  type Yue2AlignRequest, type Yue2ArAttn, type Yue2ArLrScheduler, type Yue2ArStatus, type Yue2ArTarget, type Yue2ArTrainRequest, type Yue2SheetRequest,
+  type Yue2AlignRequest, type Yue2ArAttn, type Yue2ArLrScheduler, type Yue2ArStatus, type Yue2ArTarget, type Yue2ArTrainRequest,
   type Yue2StyleTemplate,
   type Yue2TokenizeRequest
 } from '@/services/trainingApi';
@@ -311,373 +304,6 @@ export const Yue2TokenizeCard: React.FC<{ datasetId: string; status: Yue2ArStatu
     </Yue2StageCard>
   );
 };
-
-// ── Stage: lead sheets ────────────────────────────────────────────────────
-//
-// Independent of codes/stems/align: SheetSage2 reads a source's own audio,
-// not its codes or cursor spans. What it produces feeds --abc-dropout on
-// both trainers (Yue2NarTrainCard, Yue2ArTrainStageCard), not this card.
-
-interface SheetForm {
-  only: string;
-  force: boolean;
-  fast: boolean;
-}
-
-export const Yue2SheetCard: React.FC<{ datasetId: string; status: Yue2ArStatus; onDone: () => void }> =
-    ({ datasetId, status, onDone }) => {
-  const { t } = useTranslation();
-  const activeJob = useActiveTrainingJob();
-  const startYue2Sheet = useTrainingStore(s => s.startYue2Sheet);
-  const [busy, setBusy] = useState(false);
-  const [advanced, setAdvanced] = useState(false);
-  const [edits, setEdits] = useStageEdits<SheetForm>('sheet', datasetId);
-
-  const stage = status.stages.sheet;
-  const d = stage.defaults;
-  const base: SheetForm = { only: d.only, force: d.force, fast: d.fast };
-  const form: SheetForm = { ...base, ...edits };
-  const set = <K extends keyof SheetForm>(k: K, v: SheetForm[K]) =>
-    setEdits(e => ({ ...e, [k]: v }));
-  const reset = <K extends keyof SheetForm>(k: K) =>
-    setEdits(e => { const rest = { ...e }; delete rest[k]; return rest; });
-
-  const jobRunning = activeJob?.status === 'queued' || activeJob?.status === 'running';
-  const mine = activeJob?.kind === 'yue2-sheet';
-  const abc = stage.status;
-  const needsLatents = !status.stages.preprocess.done;
-  const blocked = stage.missing.length > 0;
-
-  const run = async () => {
-    setBusy(true);
-    try {
-      const body: Yue2SheetRequest = {
-        ...(form.only.trim() ? { only: form.only.trim() } : {}),
-        force: form.force,
-        fast: form.fast,
-      };
-      await startYue2Sheet(body);
-    } finally {
-      setBusy(false);
-      onDone();
-    }
-  };
-
-  const action = blocked ? (
-    <div className="flex items-start gap-2 text-xs text-amber-600 dark:text-amber-400">
-      <AlertTriangle size={14} className="mt-0.5 flex-shrink-0" />
-      <span>
-        {t('trainingStudio.yue2ar.sheetMissing',
-          'Missing: {{files}}. Install it from the Model Manager (yue2-sheetsage2-f16) — nothing in '
-          + 'generation needs it, so a fresh install will not have it.',
-          { files: stage.missing.join(', ') })}
-      </span>
-    </div>
-  ) : (
-    <div className="flex items-center gap-3 flex-wrap">
-      <button onClick={() => void run()} disabled={busy || jobRunning || needsLatents}
-        className={BTN_STAGE}>
-        {busy ? <Loader2 size={12} className="animate-spin" /> : null}
-        {stage.done
-          ? t('trainingStudio.yue2ar.sheetReRun', 'Transcribe again')
-          : t('trainingStudio.yue2ar.sheetRun', 'Transcribe')}
-      </button>
-      {needsLatents && (
-        <span className="text-[11px] text-zinc-500">
-          {t('trainingStudio.yue2ar.needsLatents',
-            'Encode the latents first — this stage reads the manifest preprocess writes, not the '
-            + 'source folder.')}
-        </span>
-      )}
-    </div>
-  );
-
-  // The preview stays outside the fold: it is how you look at what the stage
-  // produced, and it has its own open/close already.
-  return (
-    <Yue2StageCard
-      icon={<FileText size={15} className="text-amber-500" />}
-      title={t('trainingStudio.yue2ar.sheetTitle', 'Lead sheets')}
-      done={stage.done}
-      action={action}
-      footer={<>
-        {mine && activeJob && (
-          <div className="mt-3 pt-3 border-t border-zinc-200 dark:border-white/10">
-            <JobProgress />
-          </div>
-        )}
-        {(mine && jobRunning || (abc && abc.sourcesWithAbc + abc.sourcesWithError > 0)) && (
-          <Yue2SheetPreview datasetId={datasetId} reloadKey={(abc?.sourcesWithAbc ?? 0) + (abc?.sourcesWithError ?? 0)}
-            live={mine && jobRunning} />
-        )}
-      </>}
-    >
-      {mine && jobRunning && (
-        <p className="text-[11px] text-amber-500 mb-2">
-          {t('trainingStudio.yue2ar.sheetLiveNote', 'Lead sheets appear here as each source finishes.')}
-        </p>
-      )}
-      <p className="text-[11px] text-zinc-500 leading-relaxed mb-3">
-        {t('trainingStudio.yue2ar.sheetBlurb',
-          'Transcribes each source\'s own audio into a SheetSage2 lead sheet (chords + melody), which '
-          + '--abc-dropout on both trainers reads to draw the cot=full conditioning instead of cot=off. '
-          + 'Optional: a source with no lead sheet simply always trains cot=off, same as before this '
-          + 'stage existed. Roughly 4% of real tracks decode fine but fail to render — that shows up as '
-          + '"soft-failed", not an error, and those sources also always train cot=off.')}
-      </p>
-
-      {!blocked && (
-        <>
-          <div className="text-[11px] text-zinc-500 leading-relaxed mb-3">
-            {abc && (abc.sourcesWithAbc + abc.sourcesWithError) > 0 ? (
-              <span className={stage.done ? 'text-emerald-500' : 'text-amber-500'}>
-                {t('trainingStudio.yue2ar.sheetHave',
-                  '{{done}} of {{total}} source(s) have a lead sheet, {{failed}} soft-failed (abc_error).',
-                  { done: abc.sourcesWithAbc, total: abc.sources, failed: abc.sourcesWithError })}
-                {abc.sourcesWithRepair > 0 && (
-                  <span className="text-amber-500">
-                    {' '}
-                    {t('trainingStudio.yue2ar.sheetRepaired',
-                      '{{count}} repaired.', { count: abc.sourcesWithRepair })}
-                  </span>
-                )}
-              </span>
-            ) : (
-              t('trainingStudio.yue2ar.sheetNone', 'No lead sheets cached yet.')
-            )}
-            {stage.sheetModelFile && ` · ${stage.sheetModelFile}`}
-          </div>
-
-          <button
-            onClick={() => setAdvanced(v => !v)}
-            className="flex items-center gap-1 text-[11px] text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300 transition-colors"
-          >
-            {advanced ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-            {t('trainingStudio.yue2ar.advanced', 'Advanced')}
-          </button>
-
-          {advanced && (
-            <div className="mt-3 pl-3 border-l-2 border-zinc-200 dark:border-white/10 grid grid-cols-2 md:grid-cols-4 gap-3">
-              <TextField label={t('trainingStudio.yue2ar.only', 'Name filter')}
-                value={form.only} onChange={v => set('only', v)}
-                defaultValue={base.only} onReset={() => reset('only')}
-                hint={t('trainingStudio.yue2ar.onlyHint',
-                  'Case-insensitive. Blank = every source.') as string} />
-              <CheckField className="col-span-2 md:col-span-1 self-end pb-1.5"
-                label={t('trainingStudio.yue2ar.sheetForce', 'Re-transcribe cached sources')}
-                checked={form.force} onChange={v => set('force', v)}
-                defaultValue={base.force} onReset={() => reset('force')}
-                hint={t('trainingStudio.yue2ar.sheetForceHint',
-                  'Off, lead sheets already beside the audio (the .abc files the Label step saves) or '
-                  + 'already in the cache are reused and only the missing ones are transcribed. On, every '
-                  + 'source is transcribed again and its .abc is replaced.') as string} />
-              <CheckField className="col-span-2 md:col-span-1 self-end pb-1.5"
-                label={t('trainingStudio.yue2ar.sheetFast', 'Fast (less precise)')}
-                checked={form.fast} onChange={v => set('fast', v)}
-                defaultValue={base.fast} onReset={() => reset('fast')}
-                hint={t('trainingStudio.yue2ar.sheetFastHint',
-                  'Skips the exact-load precision fix. Leave off unless you have measured that the '
-                  + 'default matters for your corpus.') as string} />
-            </div>
-          )}
-        </>
-      )}
-    </Yue2StageCard>
-  );
-};
-
-// ── Lead sheets: score + audio preview ──────────────────────────────────────
-//
-// A collapsible section under Yue2SheetCard, not its own card: nothing here
-// starts a job, it only reads what the stage already wrote. `reloadKey`
-// changes whenever the manifest's abc/abc_error counts do (a run or re-run
-// finished), which is the cue to refetch the picker list.
-
-function Yue2SheetPreview({ datasetId, reloadKey, live }: { datasetId: string; reloadKey: number; live: boolean }) {
-  const { t } = useTranslation();
-  const [open, setOpen] = useState(false);
-  const worker = useTrainingStore(s => s.trainingWorker);
-  const sourcesQuery = useQuery({ ...runQueries.sources(worker, datasetId), enabled: open,
-    refetchInterval: pollWhile(() => live, 5000) });
-  const sources = sourcesQuery.data?.sources ?? null;
-  const listError = sourcesQuery.error?.message ?? '';
-  const [selected, setSelected] = useState('');
-  const detailQuery = useQuery({ ...runQueries.source(worker, datasetId, selected), enabled: open && !!selected });
-  const detail = detailQuery.data ?? null;
-  const detailError = detailQuery.error?.message ?? '';
-  const loadingDetail = detailQuery.isPending;
-  useReload(runQueries.sources(worker, datasetId).queryKey, reloadKey);
-  // Two nested refs, not one. abcjs's `responsive: 'resize'` mode renders
-  // straight into whatever element it's given and reaches into that SAME
-  // element's inline style to install a padding-bottom aspect-ratio hack
-  // (abcjs/src/write/svg.js setResponsiveWidth: position/width/padding-bottom/
-  // overflow:hidden), so it was clobbering this component's own maxHeight +
-  // overflow-auto on that div and, independently, CSS max-height never
-  // constrains a percentage padding-bottom in the first place — the box just
-  // grew to the score's full aspect-ratio height with no scrollbar. scoreRef
-  // is the plain, unconstrained div abcjs is free to mutate; scoreOuterRef is
-  // the actual fixed-height scroll container, which abcjs never touches.
-  const scoreOuterRef = useRef<HTMLDivElement | null>(null);
-  const scoreRef = useRef<HTMLDivElement | null>(null);
-  const [renderNote, setRenderNote] = useState('');
-  const audioControlRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!sources) return;
-    setSelected(prev => sources.some(source => source.name === prev && source.ok)
-      ? prev : sources.find(source => source.ok)?.name ?? '');
-  }, [sources, worker, datasetId]);
-
-  // The fetch above never clears a stale `detail` synchronously on unmount of
-  // interest (that would be a setState-in-effect lint violation) — this
-  // guards the render instead, so switching tracks never shows the PREVIOUS
-  // track's score while the new one is still loading.
-  const showDetail = detail && detail.name === selected && !loadingDetail;
-
-  // Render the score and wire the transport once a lead sheet comes back.
-  // abcjs's SynthController builds its own play/pause/progress UI inside
-  // audioControlRef; the first Play click is the user gesture the browser
-  // needs before it lets an AudioContext make sound. It loads bundled samples
-  // on that click.
-  useEffect(() => {
-    // `open` too: collapsing the section keeps this component mounted, and the
-    // synth plays on its own AudioContext until it is told to stop.
-    if (!open || !showDetail || !detail?.abc || !scoreRef.current) return;
-    scoreRef.current.innerHTML = '';
-    let tunes: ReturnType<typeof abcjs.renderAbc> | undefined;
-    try {
-      tunes = abcjs.renderAbc(scoreRef.current, detail.abc, { responsive: 'resize', add_classes: true });
-    } catch (e) {
-      setRenderNote(`abcjs could not render this sheet: ${errorMessage(e)}`);
-      return;
-    }
-    if (!tunes) return;
-    const warnings = tunes[0]?.warnings;
-    setRenderNote(warnings && warnings.length ? `abcjs warnings: ${warnings.slice(0, 3).join(' | ')}` : '');
-    let synthControl: InstanceType<typeof abcjs.synth.SynthController> | null = null;
-    if (audioControlRef.current && abcjs.synth.supportsAudio() && tunes[0]) {
-      audioControlRef.current.innerHTML = '';
-      synthControl = createScoreController();
-      // Follow the playback: abcjs calls onEvent per note with the SVG
-      // elements it drew for it (add_classes above), so we tint those and
-      // keep them in view inside the scrolling paper.
-      const box = scoreOuterRef.current;
-      let lit: Element[] = [];
-      const cursorControl = {
-        onStart() { lit.forEach(el => el.classList.remove('abcjs-highlight')); lit = []; },
-        onEvent(ev: { elements?: Element[][] }) {
-          lit.forEach(el => el.classList.remove('abcjs-highlight'));
-          lit = (ev.elements ?? []).flat();
-          lit.forEach(el => el.classList.add('abcjs-highlight'));
-          followNoteInBox(lit[0], box);
-        },
-        onFinished() { lit.forEach(el => el.classList.remove('abcjs-highlight')); lit = []; },
-      };
-      synthControl.load(audioControlRef.current, cursorControl, {
-        displayLoop: false, displayRestart: true, displayPlay: true,
-        displayProgress: true, displayWarp: false,
-      });
-      void synthControl.setTune(withBundledScorePrograms(tunes[0]), false, scoreSynthOptions).catch(reportScorePlaybackError);
-    }
-    // Switching track, collapsing the preview or unmounting all land here.
-    return () => { try { synthControl?.pause(); } catch { /* nothing was playing */ } };
-  }, [detail, showDetail, open]);
-
-  return (
-    <div className="mt-3 pt-3 border-t border-zinc-200 dark:border-white/10">
-      <button
-        onClick={() => setOpen(v => !v)}
-        className="flex items-center gap-1 text-[11px] text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300 transition-colors"
-      >
-        {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-        {t('trainingStudio.yue2ar.sheetPreview', 'Preview a lead sheet')}
-      </button>
-
-      {open && (
-        <div className="mt-3 space-y-3">
-          {listError && (
-            <div className="flex items-start gap-2 text-xs text-amber-600 dark:text-amber-400">
-              <AlertTriangle size={14} className="mt-0.5 flex-shrink-0" />
-              <span>{listError}</span>
-            </div>
-          )}
-
-          {sources && (
-            <label className="flex flex-col gap-1">
-              <ParamLabel label={t('trainingStudio.yue2ar.sheetTrack', 'Track')} className={LABEL}
-                info={t('trainingStudio.yue2ar.sheetTrackInfo',
-                  'Chooses which source\'s lead sheet and original audio show below. It only picks what this '
-                  + 'preview shows — it starts no job and changes nothing that gets trained.')} />
-              <StyledSelect accent="amber" value={selected} onChange={setSelected}
-                placeholder={t('trainingStudio.yue2ar.sheetTrackPick', 'Choose a source…') as string}
-                options={sources.map(s => ({
-                  value: s.name,
-                  disabled: !s.ok,
-                  label: s.ok
-                    ? `${s.name}${s.repaired ? ` (${t('trainingStudio.yue2ar.sheetRepairedTag', 'repaired')})` : ''}`
-                    : `${s.name} — ${s.error || t('trainingStudio.yue2ar.sheetTrackNone', 'no lead sheet')}`,
-                }))} />
-            </label>
-          )}
-
-          {loadingDetail && (
-            <div className="flex items-center gap-2 text-[11px] text-zinc-500">
-              <Loader2 size={12} className="animate-spin" /> {t('trainingStudio.yue2ar.sheetLoading', 'Loading…')}
-            </div>
-          )}
-
-          {detailError && (
-            <div className="flex items-start gap-2 text-xs text-amber-600 dark:text-amber-400">
-              <AlertTriangle size={14} className="mt-0.5 flex-shrink-0" />
-              <span>{detailError}</span>
-            </div>
-          )}
-
-          {showDetail && detail && (
-            detail.abc_error ? (
-              <div className="text-[11px] text-amber-600 dark:text-amber-400 leading-relaxed">
-                {t('trainingStudio.yue2ar.sheetSoftFail',
-                  'This source soft-failed to render a lead sheet: {{error}}',
-                  { error: detail.abc_error })}
-                {detail.abc_repaired && (
-                  <div className="mt-1">
-                    {t('trainingStudio.yue2ar.sheetRepairedNote', 'repaired: {{repaired}}',
-                      { repaired: detail.abc_repaired })}
-                    {' '}
-                    {t('trainingStudio.yue2ar.sheetRepairedStillFailed',
-                      '(still failed after repair)')}
-                  </div>
-                )}
-              </div>
-            ) : detail.abc ? (
-              <div className="space-y-2">
-                <div ref={scoreOuterRef} style={{ maxHeight: 420 }} className="bg-white rounded-lg overflow-y-auto overflow-x-hidden">
-                  <div ref={scoreRef} className="text-black p-2 [&_svg]:fill-current [&_.abcjs-highlight]:fill-amber-500 [&_.abcjs-highlight]:stroke-amber-500" />
-                </div>
-                {renderNote && <div className="mt-1 text-[11px] text-amber-600 dark:text-amber-400 break-words">{renderNote}</div>}
-                {detail.abc_repaired && (
-                  <div className="mt-1 text-[11px] text-amber-600 dark:text-amber-400 break-words">
-                    {t('trainingStudio.yue2ar.sheetRepairedNote', 'repaired: {{repaired}}',
-                      { repaired: detail.abc_repaired })}
-                  </div>
-                )}
-                <div ref={audioControlRef} className="text-xs" />
-                <div className="flex flex-col gap-1">
-                  <span className={LABEL}>{t('trainingStudio.yue2ar.sheetOriginal', 'Original audio')}</span>
-                  <audio controls className="w-full h-8" src={sampleAudioUrl(datasetId, detail.sampleId)} />
-                </div>
-              </div>
-            ) : (
-              <span className="text-[11px] text-zinc-500">
-                {t('trainingStudio.yue2ar.sheetTrackNone', 'No lead sheet for this source.')}
-              </span>
-            )
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
 
 // ── Stage 2a: vocal stems ────────────────────────────────────────
 //

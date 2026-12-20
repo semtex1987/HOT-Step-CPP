@@ -13,7 +13,6 @@ import { queryManager } from '@/queries/invalidation';
 import { trainingQueries } from '@/queries/training-data/queries';
 import { useActiveTrainingJob } from '@/queries/training-runs/hooks';
 import { useTrainingStore } from '@/stores/trainingStore';
-import { useSheetTranscriber } from '@/components/cover-studio/lyrics/sheetTranscriber';
 import type { TrainingRenderContext } from '@/components/training-studio/lib/trainingPluginTypes';
 
 export interface FlashTrainingView {
@@ -58,14 +57,6 @@ export function useFlashController({ datasetId }: TrainingRenderContext): FlashT
     if (wasBusy.current && !busy) void queryManager.invalidate(client, key);
     wasBusy.current = busy;
   }, [busy, client, key]);
-  // The status names the lead-sheet transcriber and whether it is installed: read it again when the choice changes.
-  const { choice } = useSheetTranscriber();
-  const pick = `${choice.transcriber}:${choice.keyMode}`;
-  const lastPick = useRef(pick);
-  useEffect(() => {
-    if (lastPick.current !== pick) void queryManager.invalidate(client, key);
-    lastPick.current = pick;
-  }, [pick, client, key]);
   const refresh = () => queryManager.invalidate(client, key);
 
   const remote = worker !== null ? t('trainingStudio.flash.localOnly', 'Flash training runs on this PC only. Set Train on to this PC.') : undefined;

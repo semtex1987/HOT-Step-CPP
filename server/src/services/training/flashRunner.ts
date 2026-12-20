@@ -62,7 +62,7 @@ export async function runFlashPrepareJob(job: TrainingJob): Promise<void> {
     const ds = getDataset(job.datasetId);
     if (!ds) throw new Error('Dataset not found');
     const models = resolveFlashTrainModels();
-    const missing = opts.sheetOnly ? [] : missingFlashPrepareModels(models);
+    const missing = missingFlashPrepareModels(models);
     if (missing.length) throw new Error(`Flash training models are missing: ${missing.join(', ')}`);
     if (opts.latentEncoderId && !flashLatentEncoders().some(e => e.id === opts.latentEncoderId && e.installed)) throw new Error('Selected Flash latent encoder is not installed');
     if (opts.latentEncoderId === FLASH_DEFAULT_LATENT_ENCODER && !models.decoder) throw new Error('MS2 needs the Flash decoder, install flash-decoder-f16');
@@ -97,7 +97,6 @@ export async function runFlashPrepareJob(job: TrainingJob): Promise<void> {
         if (missingSheet.length) throw new Error(`The SheetSage2 transcriber is missing: ${missingSheet.join(', ')}`);
         seedAbcManifestFromSidecars(sheet.file);
       } else log(job, 'info', 'Lead sheets: every usable song already has a score.');
-      if (opts.sheetOnly && !sheet.count) { finishJob(job, 'done'); return; }
 
       // The bar counts every pass that is running or done, so it never jumps back when two run at once.
       const p = { sheets: 0, sheetTotal: sheet.count, tokens: 0, tokenTotal: 0, sheetsOn: false, tokensOn: false, counted: { sheets: false, tokens: false } };
@@ -162,7 +161,7 @@ export async function runFlashPrepareJob(job: TrainingJob): Promise<void> {
       engineStopped = true;
       if (!await stopEngineForJob(job, 'flash-prepare')) throw new Error('The engine did not shut down — Flash training needs its VRAM. Restart the app and try again.');
       if (isCancelled(job)) return;
-      const free = sheet.count && !opts.sheetOnly ? await selectedGpuFreeMB(opts.gpuUuid) : null;
+      const free = sheet.count ? await selectedGpuFreeMB(opts.gpuUuid) : null;
       if (free !== null && free >= FLASH_PREPARE_SIDE_BY_SIDE_MB) {
         log(job, 'info', `Lead sheets and music tokens run side by side (${(free / 1024).toFixed(1)} GB free).`);
         // A pass that fails stops the other: the job fails either way, and the card must not be left busy.
@@ -173,7 +172,7 @@ export async function runFlashPrepareJob(job: TrainingJob): Promise<void> {
       } else {
         if (free !== null) log(job, 'info', `Lead sheets first, then music tokens: ${(free / 1024).toFixed(1)} GB free, side by side needs ${FLASH_PREPARE_SIDE_BY_SIDE_MB / 1024} GB.`);
         await transcribe();
-        if (!stopped() && !opts.sheetOnly) await encode();
+        if (!stopped()) await encode();
       }
     } finally {
       if (engineStopped) await restartEngineForJob(job, 'flash-prepare');

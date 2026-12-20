@@ -2283,6 +2283,17 @@ export function startYue2SheetJob(datasetId: string, opts: unknown): TrainingJob
   return job;
 }
 
+/** The dataset's ABC scores step: the same `yue2-sheet` pass over the dataset's own
+ *  tracks, scores saved beside the audio (datasetScores.ts). */
+export function startAbcScoresJob(datasetId: string, opts: unknown): TrainingJob {
+  const job = createJob('yue2-sheet', datasetId, [], opts);
+  enqueue(job, async (j) => {
+    const { runAbcScoresJob } = await import('./datasetScores.js');
+    await runAbcScoresJob(j);
+  });
+  return job;
+}
+
 /**
  * YuE2 AR-half LoRA training — the composer, and the half that carries artist
  * likeness. Needs all three cache stages in the manifest; the runner refuses

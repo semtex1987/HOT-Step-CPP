@@ -7,7 +7,6 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { FlashPrepareCard } from '@/components/training-studio/cards/FlashPrepareCard';
-import { FlashSheetCard } from '@/components/training-studio/cards/FlashSheetCard';
 import { FlashTrainCard } from '@/components/training-studio/cards/FlashTrainCard';
 import { TrainingAllStagesCard } from '@/components/training-studio/cards/Yue2StageCard';
 import { useFlashController, type FlashTrainingView } from '@/components/training-studio/hooks/useFlashController';
@@ -25,7 +24,6 @@ import { flashLatentEncoderFor, type FlashReviewRow } from '../../../../../serve
 function FlashPage({ context }: { context: TrainingRenderContext }) {
   const { t } = useTranslation();
   const view: FlashTrainingView = useFlashController(context);
-  const worker = useTrainingStore(s => s.trainingWorker);
   const status = view.status;
   return <div className="flex flex-col gap-4">
     <div className="flex items-start gap-3">
@@ -41,13 +39,12 @@ function FlashPage({ context }: { context: TrainingRenderContext }) {
     {view.loading && !status && <div role="status" className="flex items-center justify-center py-20 text-zinc-500 text-sm"><Loader2 size={18} className="animate-spin mr-2" />{t('trainingStudio.flash.loading', 'Loading Flash training status…')}</div>}
     {status && (context.section === 'prepare'
         ? <>
-          <TrainingAllStagesCard description={t('trainingStudio.flash.allPrepare', 'Runs lead sheets, then prepares music tokens. Training is on the Train page.')}
+          <TrainingAllStagesCard description={t('trainingStudio.flash.allPrepare', 'Prepares music tokens, transcribing any missing ABC scores first. Training is on the Train page.')}
             disabled={view.busy || !!view.prepareBlockedReason}
             onRun={() => {
               const encoderId = flashLatentEncoderFor(status.latentEncoders);
               view.onPrepare({ modelWrittenPlans: true, ...(status.latentEncoders.some(e => e.id === encoderId && e.installed) ? { latentEncoderId: encoderId } : {}) });
             }} />
-          <FlashSheetCard datasetId={context.datasetId} status={status} busy={view.busy} remote={worker !== null} onPrepare={view.onPrepare} />
           <FlashPrepareCard key={view.scopeKey} datasetId={context.datasetId} status={status} busy={view.busy} preparing={view.preparing}
             blockedReason={view.prepareBlockedReason} onPrepare={view.onPrepare} />
         </>

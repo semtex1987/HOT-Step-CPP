@@ -38,7 +38,7 @@ import { Toggle } from '@/components/shared/controls/Toggle';
 import { Yue2AitkBatchWizard } from './Yue2AitkBatchWizard';
 import { Yue2AitkTrainCard } from '@/components/training-studio/cards/Yue2AitkTrainCard';
 import {
-  Yue2AlignCard, Yue2SheetCard,
+  Yue2AlignCard,
   Yue2StemsCard,
   Yue2TokenizeCard,
 } from '@/components/training-studio/cards/Yue2ArTrainCard';
@@ -309,7 +309,6 @@ export const Yue2TrainStages: React.FC<{ datasetId: string; trigger?: string; se
           </div>
           {yue2Status && <Yue2PreprocessCard datasetId={datasetId} status={yue2Status} done={!!arStatus?.stages.preprocess.done} onDone={reload} />}
           {arStatus && <Yue2TokenizeCard datasetId={datasetId} status={arStatus} onDone={reload} />}
-          {arStatus && <Yue2SheetCard datasetId={datasetId} status={arStatus} onDone={reload} />}
           <div className={CARD}>
             <Toggle
               accent="amber"

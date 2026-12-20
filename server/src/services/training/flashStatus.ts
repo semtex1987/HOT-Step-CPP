@@ -7,10 +7,7 @@ import {
 import { selectedGpuMemoryMB } from '../gpuDevices.js';
 import { aceTrainExe, engineGpuBackend, engineSupportsFlashTraining } from './aceTrain.js';
 import { buildSamples } from './datasetScan.js';
-import { flashPrepared, flashUsableSamples, readFlashCorpus } from './flashPrepare.js';
-import { readAbcSidecar } from './abcSidecar.js';
-import { missingYue2SheetModels, resolveYue2SheetModel } from './yue2Sheet.js';
-import path from 'node:path';
+import { flashPrepared, readFlashCorpus } from './flashPrepare.js';
 import { flashPreviewSongs } from './flashPreview.js';
 import { flashDatasetOnWorker, flashRunLiveOnWorker, flashRunSummary, listFlashRuns, type FlashRunInfo } from './flashRuns.js';
 import { flashLatentEncoders, flashTrainingLms, missingFlashPrepareModels, resolveFlashDitModel } from './flashTrain.js';
@@ -36,16 +33,12 @@ export async function flashStatus(ds: TrainingDatasetRow): Promise<FlashStatusRe
   const job = activeJobForDataset(ds.id);
   const live = job?.kind === 'flash-train' ? (job.opts as { run?: string } | undefined)?.run ?? null : null;
   const mb = vramMb();
-  const usable = flashUsableSamples(samples);
-  const scored = usable.filter(s => !!readAbcSidecar(s.audioPath)).length;
   const lmModels = flashTrainingLms().map(({ filename, name }) => ({ filename, name }));
   return {
     ...flashTrainability(),
     missingModels: [...missingFlashPrepareModels(), ...(lmModels.length ? [] : ['flash-lm-bf16'])],
     lmModels,
     latentEncoders: flashLatentEncoders(),
-    sheets: { total: usable.length, scored, missing: usable.length - scored,
-      model: path.basename(resolveYue2SheetModel()) || 'SheetSage2', missingModels: missingYue2SheetModels() },
     prepared: flashPrepared(ds.slug, samples, ds.customTag),
     defaults: FLASH_RECIPE_DEFAULTS,
     previewDefaults: FLASH_PREVIEW_DEFAULTS,

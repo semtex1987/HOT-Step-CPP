@@ -36,6 +36,7 @@ snapshots.
 | Scan preview | `training-data/scan-preview` | Worker-scoped; New dataset and each batch import row |
 | MM3 and YuE2 caption files | `training-data/sample-mm3`, `sample-yue2` | Seed the drawer's editors |
 | ABC lead sheet | `training-data/sample-abc` | Worker-scoped, read-only; the drawer's score view and playback |
+| ABC scores step | `training-data/abc-scores` | Worker-scoped; the dataset's score counts, polled while its job runs |
 | Lyric Studio export preview | `training-data/lyric-studio-preview` | Seeds the artist/album fields |
 | YuE2 caption source | `training-data/yue2-caption-source` | Fresh per handle (`dataset`, `lyricsSet` or `adapter`). Called by `utils/lyrics/yue2CaptionSource.ts`; the util keeps the error surface and its local cache |
 | SA3 training status | `training-data/sa3-status` | Worker-scoped; polls while a job is active. Built inline in `components/training-studio/cards/Sa3TrainCard.tsx`, not in `queries.ts` ([tanstack-query.md](../../../../docs/dev/tanstack-query.md) F4#17) |

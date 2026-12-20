@@ -31,22 +31,22 @@ function fixture() {
       ...(opts.captionGrammar ? { caption_grammar: FIXED_RECIPE_CAPTION_GRAMMAR, trigger: opts.trigger, style_template: 'bare' } : {}),
       recipe_version: 'aitk-yue2-2026-09-16', items: [{ latent_file: 'latent.bin', prefix_full_nocap_ids: [1], prefix_full_uncond_ids: [1] }] }));
   };
-  return { dir, o, job, prepare, calls: () => calls };
+  return { dir, o, job, prepare, scores: async () => {}, calls: () => calls };
 }
 
 test('automatic preparation reuses unchanged inputs, but invalidates changed settings, caches and models', async () => {
   const f = fixture();
-  const first = await ensureYue2PreparedDataset(f.job(), f.o, f.prepare);
-  assert.equal(await ensureYue2PreparedDataset(f.job(), f.o, f.prepare), first);
+  const first = await ensureYue2PreparedDataset(f.job(), f.o, f.prepare, f.scores);
+  assert.equal(await ensureYue2PreparedDataset(f.job(), f.o, f.prepare, f.scores), first);
   assert.equal(f.calls(), 1);
-  assert.notEqual(await ensureYue2PreparedDataset(f.job(), { ...f.o, trigger: 'artist_album' }, f.prepare), first);
-  assert.notEqual(await ensureYue2PreparedDataset(f.job(), { ...f.o, lyricTiming: false }, f.prepare), first);
+  assert.notEqual(await ensureYue2PreparedDataset(f.job(), { ...f.o, trigger: 'artist_album' }, f.prepare, f.scores), first);
+  assert.notEqual(await ensureYue2PreparedDataset(f.job(), { ...f.o, lyricTiming: false }, f.prepare, f.scores), first);
   fs.appendFileSync(path.join(f.dir, 'codes'), 'new');
-  await ensureYue2PreparedDataset(f.job(), { ...f.o, lyricTiming: false }, f.prepare);
+  await ensureYue2PreparedDataset(f.job(), { ...f.o, lyricTiming: false }, f.prepare, f.scores);
   fs.appendFileSync(f.o.checkpoint, 'changed');
-  await ensureYue2PreparedDataset(f.job(), { ...f.o, lyricTiming: false }, f.prepare);
+  await ensureYue2PreparedDataset(f.job(), { ...f.o, lyricTiming: false }, f.prepare, f.scores);
   fs.appendFileSync(f.o.legacyManifest, ' ');
-  await ensureYue2PreparedDataset(f.job(), { ...f.o, lyricTiming: false }, f.prepare);
+  await ensureYue2PreparedDataset(f.job(), { ...f.o, lyricTiming: false }, f.prepare, f.scores);
   assert.equal(f.calls(), 6);
 });
 
@@ -77,23 +77,23 @@ test('oversized legacy manifests are rejected before caption refresh or JSON par
     assert.throws(() => assertYue2ManifestSize(YUE2_MANIFEST_MAX_BYTES + 1), { message: YUE2_MANIFEST_LIMIT_ERROR });
     assert.equal(validateYue2AitkPrepareOptions(f.o), YUE2_MANIFEST_LIMIT_ERROR);
     assert.throws(() => preparationFingerprint(f.o), { message: YUE2_MANIFEST_LIMIT_ERROR });
-    await assert.rejects(ensureYue2PreparedDataset(f.job(), f.o, f.prepare), { message: YUE2_MANIFEST_LIMIT_ERROR });
+    await assert.rejects(ensureYue2PreparedDataset(f.job(), f.o, f.prepare, f.scores), { message: YUE2_MANIFEST_LIMIT_ERROR });
   } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
 });
 
 test('missing prepared payload is regenerated instead of reused', async () => {
   const f = fixture();
-  const first = await ensureYue2PreparedDataset(f.job(), f.o, f.prepare);
+  const first = await ensureYue2PreparedDataset(f.job(), f.o, f.prepare, f.scores);
   assert.ok(first);
   fs.unlinkSync(path.join(path.dirname(first), 'latent.bin'));
-  assert.notEqual(await ensureYue2PreparedDataset(f.job(), f.o, f.prepare), first);
+  assert.notEqual(await ensureYue2PreparedDataset(f.job(), f.o, f.prepare, f.scores), first);
   assert.equal(f.calls(), 2);
 });
 
 test('Fixed recipe automatically replaces the old grammar cache and then reuses the new one', async () => {
   const f = fixture();
   const options = { ...f.o, captionGrammar: 'fixed-recipe' as const, trigger: 'sample_slug', lyricTiming: false };
-  const first = await ensureYue2PreparedDataset(f.job(), options, f.prepare);
+  const first = await ensureYue2PreparedDataset(f.job(), options, f.prepare, f.scores);
   assert.ok(first);
   const manifest = JSON.parse(fs.readFileSync(first, 'utf8'));
   assert.equal(manifest.caption_grammar, 'fixed-recipe-v3');
@@ -108,18 +108,18 @@ test('Fixed recipe automatically replaces the old grammar cache and then reuses 
   index.outputFingerprint = createHash('sha256').update(oldText)
     .update(JSON.stringify([[path.resolve(latent), st.size, st.mtimeMs, st.ctimeMs]])).digest('hex');
   fs.writeFileSync(indexPath, JSON.stringify(index));
-  const second = await ensureYue2PreparedDataset(f.job(), options, f.prepare);
+  const second = await ensureYue2PreparedDataset(f.job(), options, f.prepare, f.scores);
   assert.notEqual(second, first);
-  assert.equal(await ensureYue2PreparedDataset(f.job(), options, f.prepare), second);
+  assert.equal(await ensureYue2PreparedDataset(f.job(), options, f.prepare, f.scores), second);
   assert.equal(f.calls(), 2);
-  assert.notEqual(await ensureYue2PreparedDataset(f.job(), { ...options, trigger: 'changed_tag' }, f.prepare), second);
+  assert.notEqual(await ensureYue2PreparedDataset(f.job(), { ...options, trigger: 'changed_tag' }, f.prepare, f.scores), second);
   assert.equal(f.calls(), 3);
 });
 
 test('a Fixed recipe dataset that does not record its trigger is regenerated', async () => {
   const f = fixture();
   const options = { ...f.o, captionGrammar: 'fixed-recipe' as const, trigger: 'sample_slug', lyricTiming: false };
-  const first = await ensureYue2PreparedDataset(f.job(), options, f.prepare);
+  const first = await ensureYue2PreparedDataset(f.job(), options, f.prepare, f.scores);
   assert.ok(first);
   const manifest = JSON.parse(fs.readFileSync(first, 'utf8'));
   delete manifest.trigger; delete manifest.style_template;
@@ -132,28 +132,28 @@ test('a Fixed recipe dataset that does not record its trigger is regenerated', a
   index.outputFingerprint = createHash('sha256').update(oldText)
     .update(JSON.stringify([[path.resolve(latent), st.size, st.mtimeMs, st.ctimeMs]])).digest('hex');
   fs.writeFileSync(indexPath, JSON.stringify(index));
-  assert.notEqual(await ensureYue2PreparedDataset(f.job(), options, f.prepare), first);
+  assert.notEqual(await ensureYue2PreparedDataset(f.job(), options, f.prepare, f.scores), first);
   assert.equal(f.calls(), 2);
 });
 
 test('a dataset prepared before trigger-only prefixes is regenerated, not reused', async () => {
   const f = fixture();
-  const first = await ensureYue2PreparedDataset(f.job(), f.o, f.prepare);
+  const first = await ensureYue2PreparedDataset(f.job(), f.o, f.prepare, f.scores);
   assert.ok(first);
   fs.writeFileSync(first, JSON.stringify({ schema_version: 1, recipe_version: 'aitk-yue2-2026-09-16', items: [{ latent_file: 'latent.bin' }] }));
-  assert.notEqual(await ensureYue2PreparedDataset(f.job(), f.o, f.prepare), first);
+  assert.notEqual(await ensureYue2PreparedDataset(f.job(), f.o, f.prepare, f.scores), first);
   assert.equal(f.calls(), 2);
 });
 
 test('cancelled or failed preparation cannot hand a dataset to training', async () => {
   const f = fixture();
   const cancelled = f.job(); cancelled.controller.abort();
-  assert.equal(await ensureYue2PreparedDataset(cancelled, f.o, f.prepare), undefined);
+  assert.equal(await ensureYue2PreparedDataset(cancelled, f.o, f.prepare, f.scores), undefined);
   assert.equal(f.calls(), 0);
   const during = f.job();
-  assert.equal(await ensureYue2PreparedDataset(during, f.o, async j => { j.controller.abort(); }), undefined);
+  assert.equal(await ensureYue2PreparedDataset(during, f.o, async j => { j.controller.abort(); }, f.scores), undefined);
   const failed = f.job();
-  assert.equal(await ensureYue2PreparedDataset(failed, f.o, async j => { j.status = 'failed'; }), undefined);
+  assert.equal(await ensureYue2PreparedDataset(failed, f.o, async j => { j.status = 'failed'; }, f.scores), undefined);
   assert.equal(fs.existsSync(path.join(f.dir, 'aitk-auto-prepare-v1.json')), false);
 });
 
@@ -161,7 +161,7 @@ test('source changes during preparation prevent handoff and cache publication', 
   const f = fixture();
   await assert.rejects(ensureYue2PreparedDataset(f.job(), f.o, async (j, o) => {
     await f.prepare(j, o); fs.appendFileSync(path.join(f.dir, 'words'), 'updated');
-  }), /changed during preparation/);
+  }, f.scores), /changed during preparation/);
   assert.equal(fs.existsSync(path.join(f.dir, 'aitk-auto-prepare-v1.json')), false);
 });
 
@@ -179,4 +179,20 @@ test('captions are stale when a .yue2.txt sidecar differs from the cut, or the c
   fs.unlinkSync(path.join(dir, 'track.yue2.txt'));
   write('ace', 'An ACE caption.'); assert.equal(yue2CaptionsStale(manifest), false);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('training transcribes missing ABC scores first, and new scores re-prepare the dataset', async () => {
+  const f = fixture();
+  let added = false;
+  const scores = async (_job: TrainingJob, manifest: string) => {
+    if (!added) return;
+    const legacy = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+    legacy.sources[0].abc = 'X:1\nK:C\nC4|';
+    fs.writeFileSync(manifest, JSON.stringify(legacy));
+  };
+  const first = await ensureYue2PreparedDataset(f.job(), f.o, f.prepare, scores);
+  assert.equal(await ensureYue2PreparedDataset(f.job(), f.o, f.prepare, scores), first);
+  added = true;
+  assert.notEqual(await ensureYue2PreparedDataset(f.job(), f.o, f.prepare, scores), first);
+  assert.equal(f.calls(), 2);
 });
