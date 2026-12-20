@@ -35,6 +35,7 @@ struct Request {
     uint64_t seed = 0;
     bool stream = false;  // render 768-frame windows while the LM writes the music
     bool compose_only = false;  // stop after the music tokens: no DiT, no decoder, no WAV
+    bool score_only = false;  // stop after the plan and score: no music tokens, no DiT, no WAV
     std::string lm, dit, decoder;  // model file names; empty takes the installed default (flash-server.h)
     StageSampling plan_sampling{1.0, 0.9, 1.0, 30, 0};
     StageSampling abc_sampling{0.7, 0.9, 1.005, 30, 100};
@@ -105,7 +106,7 @@ public:
     Result render(const Request & req, const char * lm_path, const char * dit_path, const char * decoder_path,
                   const Chunk & chunk = nullptr) {
         Result result;
-        if (req.compose_only) {
+        if (req.compose_only || req.score_only) {
             result.music = compose(req, lm_path, result);
             return result;
         }
@@ -377,6 +378,7 @@ private:
             end = score.find("</abc>");
             result.score = text_has_invalid_utf8(score) ? "" : end == std::string::npos ? recover_score(score) : score.substr(0, end);
         }
+        if (req.score_only) return {};
         const std::string music_prefix = result.score.empty()
             ? chat_prompt(later_caption, req.lyrics, false, req.plan_caption_prompt) + plan + "\n\n"
             : later_chat + plan + "\n<abc>\n" + (end == std::string::npos ? result.score + "\n</abc>" : score) + "\n\n";

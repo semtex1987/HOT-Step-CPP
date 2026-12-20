@@ -287,6 +287,11 @@ static Request parse_request(const std::string & body, MM3PluginSel * plugins = 
         request.compose_only = yyjson_get_bool(compose_only);
         if (request.compose_only && request.stream) throw std::runtime_error("Flash compose_only cannot stream");
     }
+    if (auto * score_only = yyjson_obj_get(root, "score_only")) {
+        if (!yyjson_is_bool(score_only)) throw std::runtime_error("Flash score_only must be true or false");
+        request.score_only = yyjson_get_bool(score_only);
+        if (request.score_only && request.stream) throw std::runtime_error("Flash score_only cannot stream");
+    }
     request.lm = request_text(root, "lm", 512);
     request.dit = request_text(root, "dit", 512);
     request.decoder = request_text(root, "decoder", 512);
@@ -304,6 +309,7 @@ static Request parse_request(const std::string & body, MM3PluginSel * plugins = 
         if (!yyjson_is_bool(abc)) throw std::runtime_error("Flash abc must be true or false");
         request.abc = yyjson_get_bool(abc);
     }
+    if (request.score_only && !request.abc) throw std::runtime_error("Flash score_only needs abc on");
     if (yyjson_obj_get(root, "score")) {
         request.score = request_text(root, "score", 32768);
         if (has_model_marker(request.score) || request.score.find("<abc>") != std::string::npos ||
@@ -377,7 +383,7 @@ static void run_job(const std::shared_ptr<Job> & job, const ModelPaths & paths, 
         }
         Result result = pipeline.render(request, lm.c_str(), dit.c_str(), decoder.c_str(), chunk);
         if (job->cancel) throw Cancelled{};
-        if (result.wav.empty() && !request.compose_only) throw std::runtime_error("Flash WAV encoding failed");
+        if (result.wav.empty() && !request.compose_only && !request.score_only) throw std::runtime_error("Flash WAV encoding failed");
 
         auto doc = std::unique_ptr<yyjson_mut_doc, decltype(&yyjson_mut_doc_free)>(yyjson_mut_doc_new(nullptr), yyjson_mut_doc_free);
         auto * plan = yyjson_mut_obj(doc.get());
