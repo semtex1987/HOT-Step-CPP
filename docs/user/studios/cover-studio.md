@@ -354,11 +354,13 @@ Cover Studio draft to resume the workflow.
    shows the same score as bar cards grouped by section: click a bar to play from
    it, click a chord to edit or clear it, use **+ chord** to add one at the start
    of a bar, and click the tempo to change it (20 to 300 BPM). Those edits count
-   as structure edits too. The lead sheet's player sounds the Vocal voice on a
-   choir patch so it stands apart from the piano Ins line. The installed app supplies
-   the samples for the score and bar click, so playback works offline. The notation and
-   section colours follow the app theme. The preview
-   plays other MIDI programs on piano and shows an error if a sample fails to load.
+   as structure edits too. The lead sheet plays offline through the installed MIDI Studio
+   SoundFont, such as GeneralUser GS. In Cover Studio, the Vocal voice uses Choir Aahs.
+   Other voices follow their ABC MIDI programs and default to piano.
+   Written drums and the optional bar click use MIDI percussion. If there is no
+   SoundFont, the preview uses the bundled piano, choir and percussion samples
+   and plays other MIDI programs on piano. The notation and section colours
+   follow the app theme.
    **MIDI**, beside the ABC/Chart
    switch, downloads the score as a MIDI file: the vocal and instrumental lines as
    separate tracks and the chord symbols as a comping track, at the score's tempo

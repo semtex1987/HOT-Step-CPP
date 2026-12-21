@@ -3,7 +3,8 @@ import abcjs from 'abcjs';
 import 'abcjs/abcjs-audio.css';
 import { followNoteInBox } from '@/utils/abc/abcFollow';
 import { abcSectionMarks, sectionAtChar, sectionColours, withBarNumbers } from '@/utils/abc/abcSections';
-import { createScoreController, reportScorePlaybackError, scoreSynthOptions, withBundledScorePrograms } from '@/utils/abc/abcScorePlayback';
+import { reportScorePlaybackError, scoreSynthOptions } from '@/utils/abc/abcScorePlayback';
+import { createLeadSheetController } from './leadSheetSoundFont';
 import { withChoirVocal } from '@/utils/abc/abcChoirVocal';
 import { barAtChar, barRanges } from '@/utils/abc/abcSectionMove';
 import { isSounding, startPlayer, stopPlayer, type AbcPlayer, type ScoreRange } from './prepareView';
@@ -250,6 +251,8 @@ export function useYue2LeadSheet({
         if (selected[0]) followNoteInBox(selected[0], box);
       };
       applyHighlightRef.current();
+      const audioHost = audioRef.current;
+      const audio = audioHost && abcjs.synth.supportsAudio() ? createLeadSheetController() : null;
       const events = new abcjs.TimingCallbacks(tunes[0], {}).noteTimings.filter(event => event.type === 'event');
       playBarRef.current = async bar => {
         // The first event, in time, in this bar or the nearest one after it.
@@ -266,10 +269,14 @@ export function useYue2LeadSheet({
       };
       // Hear score: play from the range's first bar and stop (or loop) when a note past its last bar begins.
       let range: ScoreRange | null = null;
+      let starting: Promise<void> | null = null;
+      let requestedSeek: { cancelled: boolean } | null = null;
       const player = () => control as unknown as AbcPlayer | null;
       // Stops whatever the player is doing, a range or the embedded player's own play.
       const endRange = () => {
         range = null;
+        if (requestedSeek) requestedSeek.cancelled = true;
+        audio?.setRangeEnd(Infinity);
         const current = player();
         if (current) void stopPlayer(current);
         onPlayingRef.current?.(false);
@@ -278,6 +285,8 @@ export function useYue2LeadSheet({
         const start = events.find(event => barOf(charOf(event)) === next.from)
           ?? events.find(event => (barOf(charOf(event)) ?? 0) > next.from);
         if (!start) return;
+        const end = events.slice(events.indexOf(start) + 1).find(event => (barOf(charOf(event)) ?? 0) > next.to);
+        audio?.setRangeEnd(end ? end.milliseconds / 1000 : Infinity);
         range = next;
         onPlayingRef.current?.(true);
         await seekTo(start, -1);
@@ -289,7 +298,15 @@ export function useYue2LeadSheet({
         const current = player();
         if (!current) return;
         // seek() only moves a player that is sounding; a stopped or paused one is started first.
-        await startPlayer(current);
+        const request = requestedSeek = { cancelled: false };
+        starting ??= startPlayer(current).finally(() => { starting = null; });
+        await starting;
+        if (player() !== current || requestedSeek !== request) return;
+        requestedSeek = null;
+        if (request.cancelled) {
+          endRange();
+          return;
+        }
         if (!isSounding(current)) {
           endRange();
           setPlayingBar(null);
@@ -297,12 +314,13 @@ export function useYue2LeadSheet({
         }
         current.seek(start.milliseconds / 1000, 'seconds');
       };
-      if (!audioRef.current || !abcjs.synth.supportsAudio()) return;
-      const synth = control = createScoreController();
+      if (!audioHost || !audio) return;
+      const { synth, dispose } = audio;
+      control = synth;
       // Report a section once, when playback crosses into it.
       const marks = abcSectionMarks(abc);
       let section = -1, playingNow: number | null = null;
-      synth.load(audioRef.current, {
+      synth.load(audioHost, {
         onStart() { lit.forEach(el => el.classList.remove('abcjs-highlight')); lit = []; onPlayingRef.current?.(true); },
         onEvent(ev: { elements?: Element[][]; startCharArray?: number[]; left?: number | null; top?: number | null; height?: number | null }) {
           const char = ev.startCharArray?.find(value => typeof value === 'number');
@@ -326,12 +344,12 @@ export function useYue2LeadSheet({
           if (range?.loop) void playRangeRef.current(range); else endRange();
         },
       }, { displayLoop: false, displayRestart: true, displayPlay: true, displayProgress: true, displayWarp: false });
-      void synth.setTune(withBundledScorePrograms(tunes[0]), false, {
+      void synth.setTune(tunes[0], false, {
         ...scoreSynthOptions, ...(click ? BAR_CLICK : {}),
       }).catch(reportScorePlaybackError);
       return () => {
         range = null;
-        try { synth.pause(); } catch { /* the player was never started */ }
+        dispose();
         control = null;
         onPlayingRef.current?.(false);
       };
