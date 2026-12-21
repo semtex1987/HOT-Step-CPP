@@ -935,6 +935,24 @@ before the next, so the render's peak is one stage's, not the three together. A 
 render should be smaller and a song near the 600-second cap larger; neither was measured.
 Studio parallel previews need a threshold above 13.1 GB with room for both; YuE2's is 28 GB.
 
+### Two-phase Flash runs
+
+An optional `recipe.planScore.enabled` starts Plan & score before music.
+The runner counts scored training songs after the id-ordered hold-out and uses
+the same cadence adjustment as the music pass calculation, without the music
+preset step clamp. The plan recipe uses rank 32, learning rate 8e-5,
+`--score-only --score-window 8192 --plan-every 4`, and saves every 50 steps
+and at the final step. It uses the Music recipe's window to admit the same
+songs and its depth and hold-out settings. The final checkpoint is the paired
+Plan adapter.
+
+The top-level `hotstep-run.json` records both phases, the fixed plan recipe
+and its final checkpoint step. The trainer claims `plan/` and `music/`
+independently under `flash-lm-adapters/<run>/`. A resume finishes any remaining
+plan steps before continuing Music. The rung ladder and reviews read music
+checkpoints, while preview renders also load the paired Plan adapter. Legacy
+manifests omit `phases` and keep their files directly in the run folder.
+
 ## Flash ABC evaluation
 
 `tools/flash-abc-eval/eval.mjs` asks whether a Flash LM run moves the plans and ABC scores the

@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { backendModelsOptions } from '@/queries/global-models/options';
 import { useBackendStore } from '@/stores/backendStore';
-import { useGlobalParamsStore } from '@/stores/globalParamsStore';
+import { setBackendParamsFor, useGlobalParamsStore } from '@/stores/globalParamsStore';
 import { ParamLabel } from '@/components/shared/controls/ParamLabel';
 import { StyledSelect } from '@/components/shared/controls/StyledSelect';
 import { Slider } from '@/components/shared/controls/Slider';
@@ -13,19 +13,23 @@ import { FileBrowserModal } from '@/components/shared/overlays/FileBrowserModal'
 import { flashLmMismatch } from '../../../../server/src/contracts/flashTraining';
 import { backendInputClasses, useBackendExtensions } from './BackendExtensionControls';
 
-const name = (value: string) => value.split(/[\\/]/).slice(-2).join('/');
+const name = (value: string) => {
+  const parts = value.split(/[\\/]/);
+  return parts.slice(parts.at(-2) === 'music' || parts.at(-2) === 'plan' ? -3 : -2).join('/');
+};
 const folderButton = 'px-2 rounded-xl border border-zinc-300 dark:border-white/10 text-zinc-500 '
   + 'hover:text-zinc-700 dark:hover:text-zinc-300 disabled:opacity-40';
 
 interface AdapterSlotProps {
-  slot: 'flashLmAdapter' | 'flashDitAdapter';
+  slot: 'flashLmAdapter' | 'flashDitAdapter' | 'flashPlanAdapter';
+  onPick?: (value: string) => void;
   paths: string[];
   savedFolder: string;
   disabled: boolean;
   mismatch?: string;
 }
 
-function FlashAdapterSlot({ slot, paths, savedFolder, disabled, mismatch }: AdapterSlotProps) {
+function FlashAdapterSlot({ slot, paths, savedFolder, disabled, mismatch, onPick }: AdapterSlotProps) {
   const { t } = useTranslation();
   const selectModels = useBackendStore(s => s.selectModels);
   const params = useGlobalParamsStore(s => s.backendParams);
@@ -38,7 +42,10 @@ function FlashAdapterSlot({ slot, paths, savedFolder, disabled, mismatch }: Adap
   useEffect(() => { setFolder(savedFolder); }, [savedFolder]);
 
   const lm = slot === 'flashLmAdapter';
-  const title = lm ? t('globalBar.flashAdapter', 'Flash LM adapter') : t('globalBar.flashDitAdapter', 'Flash DiT adapter');
+  const plan = slot === 'flashPlanAdapter';
+  const hasPlan = !!params?.flashPlanAdapter;
+  const title = lm ? t('globalBar.flashAdapter', 'Flash LM adapter')
+    : plan ? t('globalBar.flashPlanAdapter', 'Plan adapter') : t('globalBar.flashDitAdapter', 'Flash DiT adapter');
   const selected = String(params?.[slot] ?? '');
   const installed = paths.includes(selected);
   const missing = !!selected && !disabled && !installed;
@@ -78,14 +85,15 @@ function FlashAdapterSlot({ slot, paths, savedFolder, disabled, mismatch }: Adap
     <div className="space-y-1.5">
       <ParamLabel label={title} info={lm
         ? t('globalBar.flashAdapterInfo', 'Choose a Flash LM adapter for this generation. None uses the base model.')
+        : plan ? t('globalBar.flashPlanAdapterInfo', 'Writes the plan and ABC score. Picking an LM checkpoint from a two-phase run fills this slot automatically.')
         : t('globalBar.flashDitAdapterInfo', 'Choose a Flash DiT adapter for this generation. None uses the base model.')} />
-      <StyledSelect accent="emerald" className="w-full" value={selected} disabled={locked}
+      <StyledSelect accent="emerald" className="w-full" value={selected} disabled={locked} aria-label={title}
         options={[
           { value: '', label: t('globalBar.flashAdapterNone', 'None, base model') },
           ...(missing ? [{ value: selected, label: name(selected) + ' ' + t('globalBar.flashAdapterFileMissing', '(file not found)') }] : []),
           ...paths.map(value => ({ value, label: name(value) })),
         ]}
-        onChange={value => set(slot, value)} />
+        onChange={onPick ?? (value => set(slot, value))} />
       {mismatch && <p role="status" className="text-xs text-amber-600 dark:text-amber-400">{mismatch}</p>}
       {missing && <p className="text-xs text-amber-500">
         {t('globalBar.flashAdapterMissing', 'This adapter is no longer in the list. Check the folder, pick another adapter, or select None.')}
@@ -121,8 +129,9 @@ function FlashAdapterSlot({ slot, paths, savedFolder, disabled, mismatch }: Adap
     {installed && <>
       {dial('Scale', t('globalBar.flashAdapterStrength', 'Strength'),
         t('globalBar.flashAdapterStrengthInfo', 'Overall strength of this adapter. Zero uses the base model.'))}
-      {lm && dial('PlanScale', t('globalBar.flashAdapterPlanScale', 'Plan scale'),
+      {lm && !hasPlan && dial('PlanScale', t('globalBar.flashAdapterPlanScale', 'Plan scale'),
         t('globalBar.flashAdapterPlanScaleInfo', 'Multiplies LM adapter strength for the plan and ABC score only. Zero uses the base LM for both. One follows the LM strength dial.'))}
+      {!plan && <>
       {dial('ScaleAttn', t('globalBar.flashAdapterAttn', 'Attention'), groupInfo)}
       {dial('ScaleDelta', t('globalBar.flashAdapterDelta', 'Delta-net'), groupInfo)}
       {dial('ScaleMlp', t('globalBar.flashAdapterMlp', 'MLP'), groupInfo)}
@@ -137,6 +146,7 @@ function FlashAdapterSlot({ slot, paths, savedFolder, disabled, mismatch }: Adap
           {dial('ScaleLate', t('globalBar.flashAdapterLate', 'Late third'), depthInfo)}
         </div>
       </details>
+      </>}
     </>}
   </section>;
 }
@@ -161,7 +171,12 @@ export function FlashLmAdapterDropdown() {
   return <div className="space-y-4 divide-y divide-zinc-200 dark:divide-white/10 [&>section+section]:pt-4">
     {error && <QueryError error={error} onRetry={() => void refetch()} compact />}
     <FlashAdapterSlot slot="flashLmAdapter" paths={data?.lmAdapters ?? []} mismatch={mismatch}
-      savedFolder={String(data?.defaults?.flashLmAdapterFolder ?? '')} disabled={disabled} />
+      savedFolder={String(data?.defaults?.flashLmAdapterFolder ?? '')} disabled={disabled}
+      onPick={value => setBackendParamsFor('flash', {
+        flashLmAdapter: value, flashPlanAdapter: data?.lmAdapterMeta?.[value]?.planAdapter ?? '',
+      })} />
+    <FlashAdapterSlot slot="flashPlanAdapter" paths={data?.planAdapters ?? []}
+      savedFolder={String(data?.defaults?.flashPlanAdapterFolder ?? '')} disabled={disabled} />
     {!yue2Renders && <FlashAdapterSlot slot="flashDitAdapter" paths={data?.adapters ?? []}
       savedFolder={String(data?.defaults?.flashDitAdapterFolder ?? '')} disabled={disabled} />}
   </div>;

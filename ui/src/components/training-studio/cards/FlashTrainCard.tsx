@@ -81,7 +81,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
       try {
         const ev = JSON.parse(data) as TrainingStreamEvent & FlashStepStats;
         // Both independent trainers report "training"; the metric identifies the model.
-        if (ev.type === 'progress' && ev.phase !== 'training') {
+        if (ev.type === 'progress' && ev.phase !== 'training' && ev.phase !== 'music-training') {
           setFlashCharts(old => old.trainer ? { ...old, trainer: undefined } : old);
           return;
         }
@@ -152,7 +152,9 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const lmInstalled = lmModels.some(model => model.filename === lm);
   const lmMissing = !!lm && !lmInstalled;
   const canUseLm = lmInstalled || (!lm && (resuming || remote));
-  const canStart = canUseLm && (remote ? !dispatching : !busy && !view.trainBlockedReason) && ready && !problem && resumable && !jointUnavailable && (resuming || batch || !trainDit || !!status.prepared?.latentEncoderId);
+  const planEnabled = recipe.planScore?.enabled === true;
+  const planNeedsScores = planEnabled && !batch && !resuming && !status.prepared?.hasAbc;
+  const canStart = !planNeedsScores && canUseLm && (remote ? !dispatching : !busy && !view.trainBlockedReason) && ready && !problem && resumable && !jointUnavailable && (resuming || batch || !trainDit || !!status.prepared?.latentEncoderId);
   const setEdit = <K extends keyof FlashRecipe>(key: K, value: FlashRecipe[K]) => setEdits(previous => ({ ...previous, [key]: value }));
   const resetEdit = (key: keyof FlashRecipe) => setEdits(previous => { const next = { ...previous }; delete next[key]; return next; });
   const setPreview = (patch: PreviewEdits) => setPreviewEdits(previous => ({ ...previous, ...patch }));
@@ -219,6 +221,13 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
     if (phase === 'training' && flashCharts.trainer) {
       phaseLabel = flashCharts.trainer === 'dit' ? t('trainingStudio.assets.dit', 'DiT') : t('trainingStudio.assets.lm', 'LM');
     }
+  }
+  if (job && phase === 'plan-score') {
+    phaseLabel = t('trainingStudio.flash.planScore', 'Plan & score');
+    progress = job.total > 0 ? `${job.done}/${job.total}` : '';
+  } else if (job && phase === 'music-training') {
+    phaseLabel = t('trainingStudio.flash.musicPhase', 'Music');
+    progress = job.total > 0 ? `${job.done}/${job.total}` : '';
   }
   const ditRunName = ditRuns.some(r => r.run === ditRun) ? ditRun : (ditRuns.find(r => r.run === shownRun)?.run ?? ditRuns[0]?.run ?? '');
   const shownDit = ditRuns.find(r => r.run === ditRunName)?.dit;
@@ -321,6 +330,14 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
       </details>
 
       <div className="mt-4 space-y-1">
+        <Toggle accent="amber" disabled={recipeLocked || dispatching || (!batch && !status.prepared?.hasAbc && !planEnabled)}
+          checked={planEnabled} defaultValue={false} onChange={enabled => enabled ? setEdit('planScore', { enabled }) : resetEdit('planScore')}
+          label={t('trainingStudio.flash.planScore', 'Plan & score')}
+          aria-label={t('trainingStudio.flash.planScore', 'Plan & score')}
+          info={t('trainingStudio.flash.planScoreInfo', 'Train a separate plan and ABC score adapter before music. The dataset needs prepared ABC scores.')}/>
+        {planNeedsScores && <p role="alert" className="text-xs text-amber-600 dark:text-amber-400">
+          {t('trainingStudio.flash.planScoreNeedsScores', 'Prepare ABC scores or turn off Plan & score to start training.')}
+        </p>}
         <Toggle accent="amber" disabled={recipeLocked || dispatching} checked={alongsideSelected} defaultValue={true} onChange={setTrainDit}
           label={t('trainingStudio.flash.trainDit', 'Train DiT')} />
         {alongsideSelected && <PreviewField

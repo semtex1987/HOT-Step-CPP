@@ -23,7 +23,7 @@ export function relayFlashDitStep(job: TrainingJob, ev: Record<string, unknown>,
 
 interface DitState extends RelayState { loaded: boolean; pausedAt: number; resumeState: string }
 export interface FlashDitStageOptions {
-  out: string; corpus: string; dit: string; lm: string; lmAdapter: string; trigger?: string;
+  out: string; corpus: string; dit: string; lm: string; lmAdapter: string; planAdapter?: string; trigger?: string;
   prompt?: FlashPreviewPrompt; preview: FlashPreviewOptions; depth: number; gpuUuid?: string;
   recipe: Pick<FlashRecipe, 'steps' | 'saveEvery'>; target: number;
 }
@@ -44,7 +44,7 @@ export async function runFlashDitStage(job: TrainingJob, o: FlashDitStageOptions
     try {
       const take = await runOnGpuLane(async () => {
         await evictOtherFamilies('flash');
-        return renderFlashTake({ lm: path.basename(o.lm), prompt: o.prompt!, adapter: o.lmAdapter, ditAdapter: flashAdapterFile(o.out, step), step,
+        return renderFlashTake({ lm: path.basename(o.lm), prompt: o.prompt!, adapter: o.lmAdapter, planAdapter: o.planAdapter, ditAdapter: flashAdapterFile(o.out, step), step,
           seed: o.preview.seed, scale: o.preview.adapterScale, depth: o.depth, extra: false, signal: job.controller.signal });
       }, { label: 'flash DiT checkpoint preview', family: 'flash' });
       saveFlashTake(o.out, take);

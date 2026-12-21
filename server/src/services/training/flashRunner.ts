@@ -14,6 +14,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { config } from '../../config.js';
 import { buildGpuEnv, selectedGpuFreeMB } from '../gpuDevices.js';
@@ -25,17 +26,17 @@ import { getDataset } from './datasetsRepo.js';
 import { buildSamples } from './datasetScan.js';
 import { datasetDir } from './paths.js';
 import {
-  buildFlashPrepareArgs, buildFlashTrainArgs, flashAdapterFile, flashCorpusDir, flashStateFile, missingFlashPrepareModels, nextFlashPause,
+  buildFlashPrepareArgs, buildFlashTrainArgs, flashAdapterFile, flashCorpusDir, flashPlanRecipe, flashStateFile, missingFlashPrepareModels, nextFlashPause,
   FLASH_STOCK_LM, flashTrainingLms, resolveFlashTrainModels, flashLatentEncoders, flashRegistryPath, flashDitRunDir, resolveFlashDitModel, flashStepStats,
 } from './flashTrain.js';
 import { relayFlashDitStep, runFlashDitStage } from './flashDitRunner.js';
-import { mergeFlashCorpusScores, readFlashCorpusTrigger, writeFlashDatasetJson, writeFlashSource, writeFlashSheetManifest, saveFlashSheetSidecars } from './flashPrepare.js';
+import { flashScoredTrainingSongs, mergeFlashCorpusScores, readFlashCorpusTrigger, writeFlashDatasetJson, writeFlashSource, writeFlashSheetManifest, saveFlashSheetSidecars } from './flashPrepare.js';
 import { buildYue2SheetArgs, missingYue2SheetModels, readYue2AbcStatus, seedAbcManifestFromSidecars } from './yue2Sheet.js';
 import {
   flashTakeDone, renderFlashTake, resolveFlashPreviewPrompt, saveFlashTake, type FlashTake,
 } from './flashPreview.js';
 import {
-  flashAdapterSteps, flashStateSteps, lossAt, patchFlashManifest, readFlashLog, readFlashManifest, writeFlashManifest, type FlashPreviewPrompt, type FlashRunManifest,
+  flashAdapterSteps, flashMusicDir, flashPlanAdapter, flashStateSteps, lossAt, patchFlashManifest, readFlashLog, readFlashManifest, writeFlashManifest, type FlashPreviewPrompt, type FlashRunManifest,
 } from './flashRuns.js';
 import { log, restartEngineForJob, runYue2AceTrain, stopEngineForJob, YUE2_IDLE_MS, type RelayState } from './yue2TrainRunner.js';
 import { emitJob, emitProgress, finishJob, isCancelled, killJobChild, pushEvent, releaseJobCleanup, type TrainingJob } from './labelingQueue.js';
@@ -232,10 +233,22 @@ export function publishFlashVram(job: TrainingJob, usedMb: number, totalMb: numb
   pushEvent(job, { type: 'metric', metric: 'vram', ts: Date.now(), usedMb, totalMb });
 }
 
+/** Keep an interrupted folder if the trainer had yet to commit its first checkpoint. */
+function preserveUncheckpointedFlashStage(dir: string): void {
+  if (fs.existsSync(dir)) fs.renameSync(dir, dir + '.interrupted-' + randomUUID());
+}
+
 export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
   const opts = job.opts as FlashTrainJobOpts | undefined;
   if (!opts?.runDir || !opts.manifest) { finishJob(job, 'failed', 'flash-train job is missing its run'); return; }
   const dir = opts.runDir;
+  let manifest = opts.manifest;
+  const twoPhase = !!manifest.phases || (!opts.resume && manifest.recipe.planScore?.enabled === true);
+  const musicDir = flashMusicDir(dir, twoPhase);
+  let ownsRun = opts.resume;
+  const planDir = path.join(dir, 'plan');
+  let planAdapter: string | undefined;
+  let trainerDir = musicDir;
   const lm = opts.manifest.lm || FLASH_STOCK_LM;
   const recipe: FlashRecipe = opts.manifest.recipe;
   const preview: FlashPreviewOptions = opts.manifest.preview;
@@ -266,7 +279,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
   };
   const vramTimer = setInterval(sampleVram, 5000);
   job.cancelChild = () => {
-    requestFlashStop(job, dir);
+    requestFlashStop(job, trainerDir);
     // The save is 375 MB at rank 32; a trainer that has not exited by now is hung.
     killTimer ??= setTimeout(() => killJobChild(job), 120_000);
   };
@@ -282,8 +295,8 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
     try {
       const take = await runOnGpuLane(async () => {
         await evictOtherFamilies('flash');
-        return renderFlashTake({ lm, prompt: prompt!, adapter: flashAdapterFile(dir, step), ditAdapter, step, seed: preview.seed, scale: preview.adapterScale,
-          depth: recipe.depth, extra: false, loss: lossAt(readFlashLog(dir).loss, step), signal: job.controller.signal });
+        return renderFlashTake({ lm, prompt: prompt!, adapter: flashAdapterFile(musicDir, step), planAdapter, ditAdapter, step, seed: preview.seed, scale: preview.adapterScale,
+          depth: recipe.depth, extra: false, loss: lossAt(readFlashLog(musicDir).loss, step), signal: job.controller.signal });
       }, { label: 'flash checkpoint preview', family: 'flash' });
       saveFlashTake(previewDir, take);
       log(job, 'info', `Step ${step} preview rendered in ${(take.record.ms / 1000).toFixed(0)} s${take.record.endedOnItsOwn === false ? ' (the music hit a length limit)' : ''}.`);
@@ -293,7 +306,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
   };
 
   const onLine = (line: string, s: FlashState): void => {
-    consoleLog(dir, line);
+    consoleLog(musicDir, line);
     if (!line.startsWith('{')) {
       const m = /^(flash-lm-train|flash-dit-train):\s+(.+)$/.exec(line);
       if (m?.[1] === 'flash-lm-train') s.fatalMessage ||= m[2];
@@ -308,9 +321,12 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
       case 'load': {
         s.loaded = true; loaded.add(job.id);
         s.totalSteps = Number(ev.total) || recipe.steps;
-        job.phase = 'training'; job.total = s.totalSteps; job.done = step || 0; emitProgress(job);
+        job.phase = manifest.phases ? 'music-training' : 'training'; job.total = s.totalSteps; job.done = step || 0; emitProgress(job);
         // The trainer has made the folder: now the run is on disk and may say what it is.
-        if (!opts.resume && !readFlashManifest(dir)) writeFlashManifest(dir, { ...opts.manifest, lm, previewPrompt: prompt });
+        if (!twoPhase && !opts.resume && !readFlashManifest(dir)) {
+          ownsRun = true;
+          writeFlashManifest(dir, { ...opts.manifest, lm, previewPrompt: prompt });
+        }
         if (joint) patchFlashManifest(dir, { dit: { ...dit, state: 'running' } });
         if (pendingBase) { saveFlashTake(dir, pendingBase); pendingBase = undefined; }
         pushEvent(job, { type: 'metric', metric: 'data', ts: Date.now(), samples: Number(ev.songs) || undefined, totalSteps: s.totalSteps });
@@ -382,11 +398,81 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
 
     const ditModel = dit ? resolveFlashDitModel() : undefined;
     if (dit && !ditModel) throw new Error('The Flash DiT model is missing; install the Flash DiT Training Pack');
-    const lmSteps = opts.resume ? flashAdapterSteps(dir) : [];
-    let from = opts.resume ? flashStateSteps(dir).at(-1) ?? 0 : 0;
+    if (opts.resume && manifest.phases) {
+      manifest = patchFlashManifest(dir, { phases: { ...manifest.phases, music: { steps: recipe.steps } } }) ?? manifest;
+    } else if (!opts.resume && twoPhase) {
+      const scored = flashScoredTrainingSongs(corpus, recipe);
+      if (!scored) throw new Error('Plan & score needs a scored song outside the hold-out');
+      manifest = { ...manifest, previewMode: mode, previewPrompt: prompt,
+        phases: { plan: { recipe: flashPlanRecipe(scored, recipe) }, music: { steps: recipe.steps } } };
+      fs.mkdirSync(path.dirname(dir), { recursive: true });
+      fs.mkdirSync(dir);
+      ownsRun = true;
+      writeFlashManifest(dir, manifest);
+    }
+
+    const phases = manifest.phases;
+    if (phases) {
+      const plan = phases.plan.recipe;
+      planAdapter = flashPlanAdapter(dir, manifest);
+      const completed = { ...phases, plan: { ...phases.plan, checkpointStep: plan.steps } };
+      const finalState = flashStateFile(planDir, plan.steps);
+      if (!planAdapter && opts.resume && fs.existsSync(finalState)) {
+        planAdapter = flashPlanAdapter(dir, { phases: completed });
+        if (planAdapter) patchFlashManifest(dir, { phases: completed });
+      }
+      if (!planAdapter) {
+        trainerDir = planDir;
+        const from = flashStateSteps(planDir).at(-1);
+        if (opts.resume && from === undefined) preserveUncheckpointedFlashStage(planDir);
+        job.total = plan.steps; job.done = from ?? 0;
+        log(job, 'info', 'Training Plan & score before music.');
+        const state: RelayState = { fatalMessage: '', doneSeen: false, lastStep: 0, totalSteps: plan.steps };
+        const args = buildFlashTrainArgs({ lm: model.file, corpus, out: planDir, recipe: plan, trigger, planScore: true,
+          resumeState: from === undefined ? undefined : flashStateFile(planDir, from) });
+        await runYue2AceTrain(job, 'flash-train', args, YUE2_IDLE_MS, () => null, (line, s) => {
+          consoleLog(planDir, line);
+          if (!line.startsWith('{')) {
+            const fatal = /^flash-lm-train:\s+(.+)$/.exec(line)?.[1];
+            if (fatal && /^(?:cannot|no |failed|out of memory|--score-only)/i.test(fatal)) s.fatalMessage ||= fatal;
+            return;
+          }
+          const event = JSON.parse(line);
+          if (event.stage === 'load') {
+            loaded.add(job.id);
+            job.phase = 'plan-score';
+            emitProgress(job);
+          } else if (event.stage === 'plan' || event.stage === 'score') {
+            job.done = Number(event.step);
+            emitProgress(job);
+          } else if (event.stage === 'done') {
+            s.doneSeen = true;
+          }
+        }, state, gpuEnv(opts.gpuUuid), true, [0, 130], false);
+        loaded.delete(job.id);
+        if (isCancelled(job) || state.exitCode === 130) {
+          patchFlashManifest(dir, { outcome: 'stopped' });
+          return;
+        }
+        planAdapter = flashPlanAdapter(dir, { phases: completed });
+        if (!state.doneSeen || !planAdapter || !fs.existsSync(finalState)) {
+          throw new Error('Plan & score ended without a final checkpoint');
+        }
+        patchFlashManifest(dir, { phases: completed });
+      }
+      trainerDir = musicDir;
+      job.total = recipe.steps; job.done = 0;
+      log(job, 'info', 'Training Music.');
+    }
+    const lmSteps = opts.resume ? flashAdapterSteps(musicDir) : [];
+    let from = opts.resume ? flashStateSteps(musicDir).at(-1) ?? 0 : 0;
+    if (opts.resume && phases && !from && !lmSteps.length) {
+      preserveUncheckpointedFlashStage(musicDir);
+      if (joint) preserveUncheckpointedFlashStage(ditDir!);
+    }
     // DiT saves first. After an interruption it can have an extra rung beyond the latest committed LM state.
     const pairedSteps = joint && opts.resume ? new Set(flashAdapterSteps(ditDir!)) : undefined;
-    if (joint && opts.resume && (!from || !lmSteps.includes(from) || !pairedSteps?.has(from) || !fs.existsSync(flashStateFile(ditDir!, from)))) {
+    if (joint && opts.resume && (!phases || from > 0 || lmSteps.length > 0) && (!from || !lmSteps.includes(from) || !pairedSteps?.has(from) || !fs.existsSync(flashStateFile(ditDir!, from)))) {
       throw new Error(`The joint Flash run is missing a paired adapter or state at LM step ${from}`);
     }
     const resumableRungs = pairedSteps ? lmSteps.filter(step => step <= from && pairedSteps.has(step)) : lmSteps;
@@ -395,7 +481,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
       const ditManifest = { ...dit!, state: 'running' as const };
       patchFlashManifest(dir, { dit: ditManifest });
       const done = await runFlashDitStage(job, { out: ditDir!, corpus, dit: ditModel, lm: model.file,
-        lmAdapter: flashAdapterFile(dir, step), prompt, preview, depth: recipe.depth, gpuUuid: opts.gpuUuid, recipe, target: step, trigger });
+        lmAdapter: flashAdapterFile(musicDir, step), planAdapter, prompt, preview, depth: recipe.depth, gpuUuid: opts.gpuUuid, recipe, target: step, trigger });
       if (!done) patchFlashManifest(dir, { outcome: 'stopped', dit: { ...ditManifest, state: 'pending' } });
       return done;
     };
@@ -432,8 +518,8 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
         else await renderRung(step);
       }
     }
-    let resumeState = from ? flashStateFile(dir, from) : undefined;
-    if (opts.resume && (!resumeState || !fs.existsSync(resumeState))) throw new Error('The run has no saved state to resume from');
+    let resumeState = from ? flashStateFile(musicDir, from) : undefined;
+    if (opts.resume && (!phases || lmSteps.length) && (!resumeState || !fs.existsSync(resumeState))) throw new Error('The run has no saved state to resume from');
     if (independent && opts.resume) {
       for (const step of lmSteps.filter(s => s <= from)) {
         if (!await runDit(step)) return;
@@ -444,7 +530,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
       const pauseAt = independent || mode === 'pause' ? nextFlashPause(from, recipe.saveEvery, recipe.steps) : 0;
       st.loaded = false; st.pausedAt = 0; st.resumeState = ''; st.cancelledAt = 0; st.fatalMessage = ''; st.jointOutputError = undefined; loaded.delete(job.id);
       const jointArgs = joint ? { model: ditModel!, out: ditDir!, resumeState: from ? flashStateFile(ditDir!, from) : undefined } : undefined;
-      const args = buildFlashTrainArgs({ lm: model.file, corpus, out: dir, recipe, resumeState, pauseAt, trigger, jointDit: jointArgs });
+      const args = buildFlashTrainArgs({ lm: model.file, corpus, out: musicDir, recipe, resumeState, pauseAt, trigger, jointDit: jointArgs });
       await runYue2AceTrain(job, 'flash-train', args,
         YUE2_IDLE_MS, () => st.exitCode === 0 ? st.jointOutputError ?? null : null, onLine, st, gpuEnv(opts.gpuUuid), mode !== 'parallel', [0, 130], false);
       loaded.delete(job.id);
@@ -453,7 +539,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
         // The engine is back up (runYue2AceTrain's finally): render the rung, then the next segment stops it again.
         if (independent) { if (!await runDit(st.pausedAt)) return; }
         else await renderRung(st.pausedAt);
-        resumeState = st.resumeState || flashStateFile(dir, st.pausedAt);
+        resumeState = st.resumeState || flashStateFile(musicDir, st.pausedAt);
         from = st.pausedAt;
         continue;
       }
@@ -485,7 +571,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
     // Renders queued beside training are still writing into the run: let them land before the job is released,
     // or a late save could outlive a delete of the run.
     await previewChain.catch(() => undefined);
-    if (fs.existsSync(dir)) patchFlashManifest(dir, { outcome: isCancelled(job) ? 'stopped' : 'failed', ...(isCancelled(job) ? {} : { error: message }) });
+    if (ownsRun && fs.existsSync(dir)) patchFlashManifest(dir, { outcome: isCancelled(job) ? 'stopped' : 'failed', ...(isCancelled(job) ? {} : { error: message }) });
     if (!isCancelled(job)) finishJob(job, 'failed', message);
   } finally {
     active = false;

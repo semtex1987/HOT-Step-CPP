@@ -41,6 +41,9 @@ test('a run is its folder: state, log, blind letters, scores and cleanup', async
     const mine = runs.listFlashRuns('ds1');
     assert.deepEqual(mine.map(r => r.run), [run]);
     assert.deepEqual(mine[0].steps, [100, 200]);
+    assert.equal(mine[0].manifest.phases, undefined);
+    assert.equal(mine[0].musicDir, dir);
+    assert.equal(runs.flashPlanAdapter(dir, mine[0].manifest), undefined);
     fs.mkdirSync(train.flashRunDir('no-manifest-20261201-000000'), { recursive: true });
     const byDataset = runs.listFlashRunsByDataset();
     assert.equal(byDataset.size, 2);
@@ -78,6 +81,29 @@ test('a run is its folder: state, log, blind letters, scores and cleanup', async
     assert.equal(log.loss.length, 200); assert.deepEqual(log.holdout, [{ step: 100, loss: 4.5 }]);
     assert.ok(Math.abs(runs.lossAt(log.loss, 100)! - (5 - 0.895 - 0.0) ) < 0.2);
     assert.equal(runs.thin(log.loss, 50).length, 50); assert.equal(runs.thin(log.loss, 50).at(-1)!.step, 200);
+
+    const pairedRun = 'paired-20261215-101500';
+    const pairedDir = train.flashRunDir(pairedRun);
+    const musicDir = path.join(pairedDir, 'music');
+    const planDir = path.join(pairedDir, 'plan');
+    const planRecipe = train.flashPlanRecipe(3, recipe);
+    const planFile = train.flashAdapterFile(planDir, planRecipe.steps);
+    const musicFile = train.flashAdapterFile(musicDir, 100);
+    write(planFile);
+    const phases = { plan: { recipe: planRecipe }, music: { steps: recipe.steps } };
+    runs.writeFlashManifest(pairedDir, { ...runs.readFlashManifest(dir)!, run: pairedRun, phases, outcome: 'stopped' });
+    let paired = runs.readFlashRun(pairedRun)!;
+    assert.equal(runs.flashPlanAdapter(pairedDir, paired.manifest), undefined);
+    assert.equal(runs.flashRunSummary(paired, false).resumable, true);
+    runs.patchFlashManifest(pairedDir, { phases: { ...phases, plan: { recipe: planRecipe, checkpointStep: planRecipe.steps } } });
+    write(musicFile);
+    paired = runs.readFlashRun(pairedRun)!;
+    assert.deepEqual(paired.steps, [100]);
+    assert.equal(runs.flashPlanAdapter(pairedDir, paired.manifest), planFile);
+    const { flashAdapterLmMeta, flashOptions } = await import('../backends/flash/index.js');
+    assert.deepEqual(flashAdapterLmMeta([musicFile])[musicFile], { trainedLm: paired.manifest.lm, planAdapter: planFile });
+    assert.equal(flashOptions({ flashLmAdapter: musicFile, flashPlanAdapter: planFile, flashPlanAdapterScale: 0 }, [musicFile], [], [planFile]).flashPlanAdapterScale, 0);
+    assert.throws(() => flashOptions({ flashPlanAdapter: 'missing' }, [], [], [planFile]), /not installed/);
 
     // Blind letters: given once, kept in the manifest, never moved by a new rung.
     const first = runs.flashBlindLabels(dir, run, [100, 200]);

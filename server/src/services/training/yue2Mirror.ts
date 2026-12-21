@@ -529,7 +529,7 @@ function linkMirroredMm3Run(ds: { slug: string; lyricsSetId?: number }, dir: str
 // mirrored run never resumes here; it resumes on the worker, in its batch.
 
 const flashRecordsPath = () => path.join(trainingBaseDir, 'flash-mirror.json');
-const FLASH_MIRROR_REL = /^(?:dit\/)?(?:hotstep-run\.json|songs\.json|train_log\.jsonl|train-console\.log|adapter-step\d{6,}\.safetensors|previews\/[A-Za-z0-9][A-Za-z0-9._-]*\.wav(?:\.json)?)$/;
+const FLASH_MIRROR_REL = /^(?:(?:dit|plan|music)\/)?(?:hotstep-run\.json|songs\.json|train_log\.jsonl|train-console\.log|adapter-step\d{6,}\.safetensors|previews\/[A-Za-z0-9][A-Za-z0-9._-]*\.wav(?:\.json)?)$/;
 
 type BatchList = { batches?: Array<{ family?: string; status: string; items: Array<{ datasetId: string; status: string }> }> };
 

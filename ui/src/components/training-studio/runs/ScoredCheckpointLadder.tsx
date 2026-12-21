@@ -44,7 +44,7 @@ export interface ScoredLadderFamily<L extends ScoredLadder = ScoredLadder> {
   select: (dataset: Dataset, run: string, step: number) => Promise<{ ref: string; plan: Yue2CleanupPlan | null; presets?: number }>;
   cleanup: (dataset: Dataset, run: string, step: number, choice: Yue2CleanupChoice, blindLabel?: string) => Promise<{ freedBytes: number; done: string[] }>;
   /** What "use" does to the generation picker. */
-  onUsed: (ref: string) => void;
+  onUsed: (ref: string, ladder: L) => void;
   exportUrl?: (format: 'csv' | 'json') => string;
   useLabel: (t: TFunction) => string;
   hint: (t: TFunction) => string;
@@ -159,11 +159,11 @@ export const ScoredCheckpointLadder: React.FC<{
     mutationFn: async (step: number) => {
       const fresh = await family.fetch(datasetId, run);
       if (!fresh.checkpoints.some(c => c.step === step)) throw new Error('That checkpoint is no longer on disk. Reload the ladder.');
-      return { dataset: fresh.dataset, ...(await family.select(fresh.dataset, run, step)) };
+      return { ladder: fresh, dataset: fresh.dataset, ...(await family.select(fresh.dataset, run, step)) };
     },
     onMutate: () => { setError(''); setNote(''); setPickError(null); },
     onSuccess: (r, step) => {
-      family.onUsed(r.ref);
+      family.onUsed(r.ref, r.ladder);
       const name = blind ? rungName(step) : t('trainingStudio.refine.rungStep', 'Step {{step}}', { step });
       setNote(family.useNote(t, name, r));
       if (r.plan) setCleanup({ dataset: r.dataset, plan: r.plan, blind, blindLabel: blind ? label(step) : '' });

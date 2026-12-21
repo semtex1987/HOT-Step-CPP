@@ -28,7 +28,7 @@ const direction = (v: unknown): FlashTrainedDirection | null => v === 'under' ||
 const note = (v: unknown) => String(v).slice(0, 4000);
 
 /** A rung's score key: the adapter file, which is unique per run and step. */
-const rungKey = (run: Pick<FlashRunInfo, 'dir'>, step: number) => flashAdapterFile(run.dir, step);
+const rungKey = (run: Pick<FlashRunInfo, 'musicDir'>, step: number) => flashAdapterFile(run.musicDir, step);
 
 export function listFlashRungScores(datasetId: string, runName: string): FlashRungScore[] {
   return (getDb().prepare('SELECT * FROM flash_rung_scores WHERE dataset_id = ? AND run = ? ORDER BY step')
@@ -52,7 +52,7 @@ export function scoreFlashRung(ds: Ds, run: FlashRunInfo,
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(checkpoint_dir) DO UPDATE SET loss = excluded.loss, likeness = excluded.likeness, corruption = excluded.corruption,
       notes = excluded.notes, blind = excluded.blind, blind_label = excluded.blind_label, updated_at = datetime('now')`)
-    .run(key, ds.id, ds.slug, run.run, input.step, lossAt(readFlashLog(run.dir).loss, input.step) ?? null,
+    .run(key, ds.id, ds.slug, run.run, input.step, lossAt(readFlashLog(run.musicDir).loss, input.step) ?? null,
       input.likeness === undefined ? (was?.likeness ?? null) : clamp(input.likeness),
       input.corruption === undefined ? (was?.corruption ?? null) : clamp(input.corruption),
       input.notes === undefined ? (was?.notes ?? '') : note(input.notes),
@@ -92,11 +92,12 @@ const inside = (root: string, p: string): boolean => {
 function parts(run: FlashRunInfo, step: number) {
   if (!run.steps.includes(step)) throw new Error(`No checkpoint at step ${step}`);
   if (fs.lstatSync(run.dir).isSymbolicLink()) throw new Error(`Refusing to clean up a linked run folder: ${run.dir}`);
-  const files = (steps: number[]) => steps.flatMap(s => [flashAdapterFile(run.dir, s), flashStateFile(run.dir, s)]).filter(f => fs.existsSync(f));
+  if (fs.lstatSync(run.musicDir).isSymbolicLink()) throw new Error("Refusing to clean up a linked music folder");
+  const files = (steps: number[]) => steps.flatMap(s => [flashAdapterFile(run.musicDir, s), flashStateFile(run.musicDir, s)]).filter(f => fs.existsSync(f));
   const others = files(run.steps.filter(s => s !== step));
   // A state with no adapter of its own step (a pause that lost its adapter) is still another rung's.
-  const strayStates = run.stateSteps.filter(s => s !== step && !run.steps.includes(s)).map(s => flashStateFile(run.dir, s)).filter(f => fs.existsSync(f));
-  const resume = [flashStateFile(run.dir, step)].filter(f => fs.existsSync(f));
+  const strayStates = run.stateSteps.filter(s => s !== step && !run.steps.includes(s)).map(s => flashStateFile(run.musicDir, s)).filter(f => fs.existsSync(f));
+  const resume = [flashStateFile(run.musicDir, step)].filter(f => fs.existsSync(f));
   const previewsDir = flashPreviewDir(run.dir);
   const previews = listFlashPreviews(run.dir).filter(v => !v.base && v.step !== step && !v.pruned);
   for (const f of [...others, ...strayStates, ...resume, ...previews.map(v => path.join(previewsDir, v.file))]) {
@@ -110,7 +111,7 @@ const size = (files: string[]) => files.reduce((s, f) => { try { return s + fs.s
 export function planFlashCleanup(run: FlashRunInfo, step: number, otherRuns: Yue2CleanupItem): Yue2CleanupPlan {
   const { others, resume, previews, previewsDir } = parts(run, step);
   return {
-    run: run.run, step, keep: flashAdapterFile(run.dir, step),
+    run: run.run, step, keep: flashAdapterFile(run.musicDir, step),
     caches: { count: 0, bytes: 0 },
     otherCheckpoints: { count: others.length, bytes: size(others), detail: others.map(f => path.basename(f)) },
     otherRuns,

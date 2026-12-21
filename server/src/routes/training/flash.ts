@@ -104,7 +104,7 @@ export function mountFlashTrainingRoutes(router: Router): void {
         const lm = stored.manifest.lm || FLASH_STOCK_LM;
         if (b.lm !== undefined && b.lm !== lm) throw bad('A resumed run must keep its original Flash LM');
         if (!lms.some(model => model.filename === lm)) throw conflict(`Install ${lm} to resume this run`);
-        if (!stored.stateSteps.length) throw conflict('That run has no saved state to resume from');
+        if (!stored.stateSteps.length && (!stored.manifest.phases || stored.steps.length)) throw conflict('That run has no saved state to resume from');
         if (stored.manifest.dit && (!prepared || prepared.stale || prepared.latentEncoderId !== stored.manifest.dit.encoderId)) throw conflict('The prepared DiT latents changed; restore the original corpus before resuming');
         if (stored.manifest.dit && !resolveFlashDitModel()) throw conflict('Install the Flash DiT Training Pack first');
         if (stored.manifest.dit && fs.existsSync(flashDitRunDir(stored.run))) {

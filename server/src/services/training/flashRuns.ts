@@ -30,6 +30,10 @@ export interface FlashRunManifest {
   recipe: FlashRecipe;
   preview: FlashPreviewOptions;
   previewMode: 'parallel' | 'pause' | 'off';
+  phases?: {
+    plan: { recipe: FlashRecipe; checkpointStep?: number };
+    music: { steps: number };
+  };
   dit?: { encoderId: string; mode?: FlashDitMode; state: 'pending' | 'running' | 'finished' };
   previewPrompt?: FlashPreviewPrompt;
   /** The LM file the run trained on. */
@@ -139,9 +143,22 @@ export function flashBlindLabels(dir: string, run: string, steps: number[]): Rec
 
 // ── listing ──────────────────────────────────────────────────────────────
 
+export function flashMusicDir(dir: string, twoPhase: boolean): string {
+  return twoPhase ? path.join(dir, 'music') : dir;
+}
+
+export function flashPlanAdapter(dir: string, manifest: Pick<FlashRunManifest, 'phases'>): string | undefined {
+  const plan = manifest.phases?.plan;
+  const step = plan?.checkpointStep;
+  if (step === undefined || !Number.isSafeInteger(step) || step !== plan?.recipe?.steps || step < 1) return undefined;
+  const file = flashAdapterFile(path.join(dir, 'plan'), step);
+  return fs.statSync(file, { throwIfNoEntry: false })?.isFile() ? file : undefined;
+}
+
 export interface FlashRunInfo {
   run: string;
   dir: string;
+  musicDir: string;
   manifest: FlashRunManifest;
   steps: number[];
   stateSteps: number[];
@@ -155,7 +172,9 @@ export function readFlashRun(run: string): FlashRunInfo | null {
   if (!manifest) return null;
   let updatedAt = manifest.createdAt;
   try { updatedAt = Math.max(updatedAt, fs.statSync(dir).mtimeMs); } catch { /* keep */ }
-  return { run, dir, manifest, steps: flashAdapterSteps(dir), stateSteps: flashStateSteps(dir), updatedAt };
+  const musicDir = flashMusicDir(dir, !!manifest.phases);
+  try { updatedAt = Math.max(updatedAt, fs.statSync(musicDir).mtimeMs); } catch { /* no music yet */ }
+  return { run, dir, musicDir, manifest, steps: flashAdapterSteps(musicDir), stateSteps: flashStateSteps(musicDir), updatedAt };
 }
 
 function readAllFlashRuns(): FlashRunInfo[] {
@@ -202,7 +221,7 @@ export function flashRunSummary(r: FlashRunInfo, live: boolean): FlashRunSummary
   const step = r.steps[r.steps.length - 1] ?? 0;
   return {
     run: r.run, lm: r.manifest.lm, state, startedAt: r.manifest.createdAt, updatedAt: r.updatedAt, steps: r.manifest.recipe.steps, step,
-    resumable: !live && state !== 'finished' && r.stateSteps.length > 0, checkpoints: r.steps.length, recipe: r.manifest.recipe, preview: r.manifest.preview,
+    resumable: !live && state !== 'finished' && (r.stateSteps.length > 0 || !!r.manifest.phases && !step), checkpoints: r.steps.length, recipe: r.manifest.recipe, preview: r.manifest.preview,
     ...(r.manifest.dit ? { dit: { ...r.manifest.dit, checkpoints: flashAdapterSteps(flashDitRunDir(r.run)).map(step => {
       const dir = flashDitRunDir(r.run);
       const file = `step${String(step).padStart(6, '0')}.wav`;

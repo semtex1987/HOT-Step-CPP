@@ -217,6 +217,8 @@ export interface BackendModelCatalogue {
   buckets: Record<string, string[]>;
   adapters?: string[];
   lmAdapters?: string[];
+  /** Flash: files selectable for plan and ABC score generation. */
+  planAdapters?: string[];
   /** Optional per-entry detail for `lmAdapters`, keyed by the same reference
    *  the list carries. `trigger` is the load-bearing one: a YuE2 NAR adapter
    *  does nothing unless its trigger word leads the style prompt. */
@@ -234,6 +236,8 @@ export interface BackendModelCatalogue {
     mlp?: boolean;
     /** Flash: the LM filename recorded by the training run. */
     trainedLm?: string;
+    /** Flash: the finished plan checkpoint paired with this music adapter. */
+    planAdapter?: string;
     /** HeartMuLa: the variant the adapter was trained on (its home base for re-base). */
     variant?: string;
     dataset?: string;

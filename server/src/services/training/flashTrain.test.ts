@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB, FLASH_JOINT_TRAIN_MIN_VRAM_MB, flashJointTrainingFits, FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB, FLASH_RECIPE_DEFAULTS, flashPassesForSteps, flashSaveEveryFor, flashStepsForPasses } from '../../contracts/flashTraining.js';
 import {
-  buildFlashDitTrainArgs, buildFlashPrepareArgs, buildFlashTrainArgs, flashTrainingLms, flashPreviewMode, flashStepStats, nextFlashPause, resolveFlashPreview, resolveFlashRecipe, resumePreview, resumeRecipe,
+  buildFlashDitTrainArgs, buildFlashPrepareArgs, buildFlashTrainArgs, flashPlanRecipe, flashTrainingLms, flashPreviewMode, flashStepStats, nextFlashPause, resolveFlashPreview, resolveFlashRecipe, resumePreview, resumeRecipe,
 } from './flashTrain.js';
 
 test('Flash training lists installed LM files and prefers stock when present', () => {
@@ -78,6 +78,28 @@ test('every field is range checked; soft targets need the top-8 files; a hold-ou
   assert.equal(resolveFlashRecipe({}).holdout, 1, 'one song is held out by default');
   assert.equal(resolveFlashRecipe({}, { tokens: 1000, hasTopK: true, songs: 13 }).holdout, 1);
   assert.equal(resolveFlashRecipe({}, { tokens: 1000, hasTopK: true, songs: 4 }).holdout, 0, 'a small album trains on every song by default');
+});
+
+test('Plan & score budgets whole scores without changing the music recipe', () => {
+  const prepared = { tokens: 30_000, hasTopK: false, hasAbc: true, songs: 4 };
+  const legacy = resolveFlashRecipe({}, prepared);
+  assert.equal(legacy.planScore, undefined);
+  const { planScore, ...music } = resolveFlashRecipe({ planScore: { enabled: true } }, prepared);
+  assert.deepEqual(music, legacy);
+  assert.deepEqual(planScore, { enabled: true });
+  assert.throws(() => resolveFlashRecipe({ planScore }, { ...prepared, hasAbc: false }), /ABC scores/);
+  assert.throws(() => resolveFlashRecipe({ planScore: { enabled: 'yes' } }, prepared), /must be true or false/);
+  assert.equal(resumeRecipe(legacy, { planScore }).planScore, undefined);
+  const plan = flashPlanRecipe(3, music);
+  assert.equal(plan.steps - Math.floor(plan.steps / 4), 60);
+  assert.equal(plan.saveEvery, 50);
+  assert.equal(plan.rank, 32);
+  assert.equal(plan.learningRate, 8e-5);
+  const opts = { lm: 'lm.gguf', corpus: 'corpus', out: 'phase' };
+  const planArgs = buildFlashTrainArgs({ ...opts, recipe: plan, planScore: true });
+  assert.deepEqual(planArgs.slice(-5), ['--score-only', '--score-window', '8192', '--plan-every', '4']);
+  const musicArgs = buildFlashTrainArgs({ ...opts, recipe: { ...music, planScore } });
+  assert.deepEqual(musicArgs, buildFlashTrainArgs({ ...opts, recipe: legacy }));
 });
 
 test('preview options default on, in the safe range, with a fixed seed', () => {

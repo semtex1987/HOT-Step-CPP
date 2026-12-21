@@ -142,8 +142,16 @@ export function scopedKey(base: string, backendId: string = activeBackendId()): 
 /** setBackendParam for `backendId`'s bag, whichever backend is active: a
  *  training ladder's "Use this checkpoint" sets MM3's adapter from any mode. */
 export function setBackendParamFor(backendId: string, key: string, v: unknown): void {
-  if (activeBackendId() === backendId) { useGlobalParamsStore.getState().setBackendParam(key, v); return; }
-  writeKey(scopedKey('hs-backendParams', backendId), { ...readScoped<Record<string, unknown>>('hs-backendParams', {}, backendId), [key]: v });
+  setBackendParamsFor(backendId, { [key]: v });
+}
+
+export function setBackendParamsFor(backendId: string, values: Record<string, unknown>): void {
+  const active = activeBackendId() === backendId;
+  const current = active ? useGlobalParamsStore.getState().backendParams
+    : readScoped<Record<string, unknown>>('hs-backendParams', {}, backendId);
+  const next = { ...current, ...values };
+  if (active) useGlobalParamsStore.setState({ backendParams: next });
+  writeKey(scopedKey('hs-backendParams', backendId), next);
 }
 
 /** A supplied score and replay noise seed belong to the same Create draft. */

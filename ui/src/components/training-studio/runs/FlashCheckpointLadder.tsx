@@ -9,7 +9,7 @@ import { Yue2SplitChart } from '@/components/training-studio/charts/Yue2SplitCha
 import { runQueries } from '@/queries/training-runs/queries';
 import { deleteFlashRun, getFlashLadder, renderFlashLadderTake, setFlashReviewComplete } from '@/services/trainingApi';
 import { cleanupFlashRung, scoreFlashAlbum, scoreFlashRung, selectFlashRung } from '@/services/trainingReviewApi';
-import { setBackendParamFor } from '@/stores/globalParamsStore';
+import { setBackendParamsFor } from '@/stores/globalParamsStore';
 import { ScoredCheckpointLadder, type ScoredLadderFamily } from './ScoredCheckpointLadder';
 
 const FLASH_FAMILY: ScoredLadderFamily<FlashLadderResponse> = {
@@ -23,7 +23,7 @@ const FLASH_FAMILY: ScoredLadderFamily<FlashLadderResponse> = {
   album: scoreFlashAlbum,
   select: selectFlashRung,
   cleanup: cleanupFlashRung,
-  onUsed: ref => setBackendParamFor('flash', 'flashLmAdapter', ref),
+  onUsed: (ref, ladder) => setBackendParamsFor('flash', { flashLmAdapter: ref, flashPlanAdapter: ladder.planAdapter ?? '' }),
   showRungLoss: false,
   useLabel: t => t('trainingStudio.flash.useRung', 'Use this rung'),
   hint: t => t('trainingStudio.flash.ladderHint', "Every saved rung is a LoRA adapter. Its first take uses the run's preview seed and caption, so rungs compare like with like; Render more adds takes on a new random seed. The base take is the same song with no adapter. Score each rung as you listen: the training loss is shown as a curve only, because it has ranked rungs the wrong way round on real albums. Use this rung makes that adapter the Flash LM adapter in the generation panel, then offers to clean up around it; pick another rung to move it. Rendering and picking open once the run has finished."),

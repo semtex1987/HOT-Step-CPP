@@ -14,7 +14,7 @@ import { flashCodesPath, validFlashCodes } from './codes.js';
 import { flashYue2Options, renderWithYue2 } from './yue2Render.js';
 import type { RegistryFileEntry } from '../../../contracts/modelManager.js';
 import { flashRegistryPath } from '../../training/flashTrain.js';
-import { flashManifestPath, readFlashManifest } from '../../training/flashRuns.js';
+import { flashManifestPath, flashPlanAdapter, readFlashManifest } from '../../training/flashRuns.js';
 import { flashLmMismatch } from '../../../contracts/flashTraining.js';
 import type { GenerationJob } from '../../generation/jobTypes.js';
 import { runPostProcessingChain, scoreRawTracks, type TrackQualityScores } from '../../generation/postProcessing.js';
@@ -39,6 +39,7 @@ const ditAdapterRoot = () => path.join(config.aceServer.adapters, 'flash-dit-ada
 const ADAPTER_SLOTS = [
   { prefix: 'flashLmAdapter', wire: 'lora', label: 'LM', root: adapterRoot },
   { prefix: 'flashDitAdapter', wire: 'dit_lora', label: 'DiT', root: ditAdapterRoot },
+  { prefix: 'flashPlanAdapter', wire: 'plan_lora', label: 'Plan', root: adapterRoot },
 ] as const;
 type AdapterSlot = typeof ADAPTER_SLOTS[number];
 
@@ -47,7 +48,7 @@ const SCALE_DIALS = [
   ['Early', 'Early third'], ['Mid', 'Middle third'], ['Late', 'Late third'],
 ] as const;
 const adapterScales = ADAPTER_SLOTS.flatMap(slot => [
-  ...SCALE_DIALS.map(([suffix, label]) => ({
+  ...(slot.label === 'Plan' ? SCALE_DIALS.slice(0, 1) : SCALE_DIALS).map(([suffix, label]) => ({
     slot, key: slot.prefix + 'Scale' + suffix, label: slot.label + ' adapter ' + label.toLowerCase(),
     wireKey: slot.wire + '_scale' + (suffix ? '_' + suffix.toLowerCase() : ''), max: 2,
   })),
@@ -56,9 +57,11 @@ const adapterScales = ADAPTER_SLOTS.flatMap(slot => [
   }] : []),
 ]);
 
-function scanAdapterSlot(slot: AdapterSlot, folder = flashSettings()[slot.prefix + 'Folder']): string[] {
-  const installed = flashAdapters(slot.root());
-  return folder ? [...new Set([...installed, ...flashAdapters(folder)])].sort() : installed;
+function scanAdapterSlot(slot: AdapterSlot): string[] {
+  const settings = flashSettings();
+  const folders = [slot.root(), settings[slot.prefix + 'Folder']];
+  if (slot.label === 'Plan') folders.push(settings.flashLmAdapterFolder);
+  return [...new Set(folders.filter(Boolean).flatMap(folder => flashAdapters(folder)))].sort();
 }
 
 export function flashAdapters(root = adapterRoot()): string[] {
@@ -78,16 +81,22 @@ export function flashAdapters(root = adapterRoot()): string[] {
 
 /** Read each run's manifest once even when the catalogue includes several checkpoints. */
 export function flashAdapterLmMeta(adapters: readonly string[]): NonNullable<BackendModels['lmAdapterMeta']> {
-  const runLms = new Map<string, string | undefined>();
+  const manifests = new Map<string, ReturnType<typeof readFlashManifest>>();
   const metadata: NonNullable<BackendModels['lmAdapterMeta']> = {};
   for (const adapter of adapters) {
     const dir = path.dirname(adapter);
-    if (!runLms.has(dir)) {
-      const lm = fs.existsSync(flashManifestPath(dir)) ? readFlashManifest(dir)?.lm : undefined;
-      runLms.set(dir, typeof lm === 'string' && lm.trim() ? lm : undefined);
-    }
-    const trainedLm = runLms.get(dir);
-    if (trainedLm) metadata[adapter] = { trainedLm };
+    const read = (folder: string) => {
+      if (!manifests.has(folder)) {
+        manifests.set(folder, fs.existsSync(flashManifestPath(folder)) ? readFlashManifest(folder) : null);
+      }
+      return manifests.get(folder);
+    };
+    const phase = path.basename(dir);
+    const parent = phase === 'music' || phase === 'plan' ? read(path.dirname(dir)) : null;
+    const manifest = parent?.phases ? parent : read(dir);
+    const trainedLm = manifest?.lm;
+    const planAdapter = parent?.phases && phase === 'music' ? flashPlanAdapter(path.dirname(dir), parent) : undefined;
+    if (typeof trainedLm === 'string' && trainedLm.trim()) metadata[adapter] = { trainedLm, ...(planAdapter ? { planAdapter } : {}) };
   }
   return metadata;
 }
@@ -380,13 +389,16 @@ export function flashOptions(
   input: Readonly<Record<string, unknown>>,
   adapters = scanAdapterSlot(ADAPTER_SLOTS[0]),
   ditAdapters = scanAdapterSlot(ADAPTER_SLOTS[1]),
+  planAdapters = input.flashPlanAdapter ? scanAdapterSlot(ADAPTER_SLOTS[2]) : [],
 ): Record<string, unknown> {
   const renderer = input.flashRenderer ?? 'flash';
   if (renderer !== 'flash' && renderer !== 'yue2') throw new Error('Flash renderer must be flash or yue2');
   const adapter = input.flashLmAdapter ?? '';
+  const planAdapter = input.flashPlanAdapter ?? '';
   // YuE2 renders the music, so Flash's DiT never runs: drop its adapter and trigger word.
   const ditAdapter = renderer === 'yue2' ? '' : input.flashDitAdapter ?? '';
   if (typeof adapter !== 'string' || (adapter && !adapters.includes(adapter))) throw new Error('Flash LM adapter is not installed');
+  if (typeof planAdapter !== 'string' || (planAdapter && !planAdapters.includes(planAdapter))) throw new Error('Flash Plan adapter is not installed');
   if (typeof ditAdapter !== 'string' || (ditAdapter && !ditAdapters.includes(ditAdapter))) throw new Error('Flash DiT adapter is not installed');
   const scales = Object.fromEntries(adapterScales.map(({ key, label, max }) => {
     const value = input[key] === undefined ? 1 : input[key];
@@ -420,7 +432,7 @@ export function flashOptions(
     } : {}),
     ...(flashCover ? { flashCover } : {}),
     flashDepth: depth, flashStream: stream, flashSampler: sampler, flashSteps: knob(input, 'flashSteps'),
-    flashRedo: redo, flashAbc: flashCover ? true : abc, flashLmAdapter: adapter, flashDitAdapter: ditAdapter, ...scales,
+    flashRedo: redo, flashAbc: flashCover ? true : abc, flashLmAdapter: adapter, flashDitAdapter: ditAdapter, flashPlanAdapter: planAdapter, ...scales,
   };
   for (const [, name] of STAGES) {
     for (const [, fieldName] of FIELDS) options[samplingKey(name, fieldName)] = knob(input, samplingKey(name, fieldName));
@@ -728,11 +740,12 @@ export const flashBackend: EngineBackend = {
     const saved = flashSettings();
     const defaults = Object.fromEntries(ROLES.map(key => [key, flashModelDefault(key, saved[key], buckets[key])]));
     for (const key of FOLDER_KEYS) defaults[key] = saved[key];
-    const lmAdapters = scanAdapterSlot(ADAPTER_SLOTS[0], defaults.flashLmAdapterFolder);
+    const lmAdapters = scanAdapterSlot(ADAPTER_SLOTS[0]);
     return {
       buckets, defaults, meta: flashModelMeta(buckets),
+      planAdapters: scanAdapterSlot(ADAPTER_SLOTS[2]),
       lmAdapters, lmAdapterMeta: flashAdapterLmMeta(lmAdapters),
-      adapters: scanAdapterSlot(ADAPTER_SLOTS[1], defaults.flashDitAdapterFolder),
+      adapters: scanAdapterSlot(ADAPTER_SLOTS[1]),
     };
   },
   async selectModel(update) {

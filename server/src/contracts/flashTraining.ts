@@ -109,9 +109,11 @@ export interface FlashRecipe {
   /** Every n-th step trains a song's score text instead of its music; 0 = never. Absent on runs
    *  from before score training. The default for new runs is 5. */
   scoreEvery?: number;
+  /** Opt in to a separate plan and ABC score adapter before music training. */
+  planScore?: { enabled: boolean };
 }
 
-export const FLASH_RECIPE_DEFAULTS: Required<FlashRecipe> = {
+export const FLASH_RECIPE_DEFAULTS: Required<Omit<FlashRecipe, 'planScore'>> = {
   steps: 1000, saveEvery: 250, rank: 32, alpha: 32, learningRate: 8e-5, weightDecay: 0,
   adapterType: 'lora', lokrDim: 32, lokrFactor: 8,
   warmup: 25, window: 512, depth: 2, seed: 1, holdout: 1, targets: 'hard', abcDropout: 0.5, scoreEvery: 5,
@@ -140,9 +142,13 @@ export const FLASH_PRESET_HEARD: Record<FlashPresetId, boolean> = { 'hot-approve
 export function flashStepsForPasses(tokens: number, window: number, passes: number, scoreEvery = 0): number {
   const perPass = Math.max(1, tokens / Math.max(1, window));
   const musicSteps = Math.round(passes * perPass);
-  // The trainer schedules a score step at each multiple of scoreEvery.
-  const steps = scoreEvery >= 2 ? Math.floor(musicSteps * scoreEvery / (scoreEvery - 1)) : musicSteps;
+  const steps = flashStepsWithCadence(musicSteps, scoreEvery);
   return Math.min(FLASH_STEP_LIMITS.max, Math.max(FLASH_STEP_LIMITS.min, steps));
+}
+
+/** Add the steps reserved for a different target at each multiple of cadence. */
+export function flashStepsWithCadence(targetSteps: number, cadence: number): number {
+  return cadence >= 2 ? Math.floor(targetSteps * cadence / (cadence - 1)) : targetSteps;
 }
 
 /** Passes a step count is, for the label beside the field; null when nothing is prepared. */
@@ -392,6 +398,7 @@ export interface FlashLadderResponse {
   inUse: string | null;
   /** `ref` is the absolute adapter path the generation picker and `flashLmAdapter` carry. */
   checkpoints: Array<{ step: number; ref: string; loss?: number }>;
+  planAdapter?: string;
   previews: FlashLadderPreview[];
   /** Blind letter per checkpoint step. */
   blindLabels: Record<string, string>;

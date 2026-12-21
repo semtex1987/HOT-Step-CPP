@@ -158,6 +158,20 @@ exact: it trains the same steps to the same losses as an unbroken one. A single
 run trains on this PC only; a batch can run on a training worker, see
 [Run on a training worker](#run-on-a-training-worker).
 
+### Plan & score
+
+Turn on **Plan & score** to train a separate adapter before Music. The dataset
+must have prepared ABC scores and at least one scored song outside the hold-out.
+This phase trains the written plan and whole ABC scores, with a fixed budget of
+about 20 score passes per scored training song. Music then runs with the recipe
+shown on the card, including its score steps and ABC dropout. DiT training, when
+enabled, starts in the Music phase.
+
+Pick a Music checkpoint in the Flash LM adapter picker to fill the **Plan
+adapter** slot with the matching checkpoint. You can change or clear the Plan
+adapter there. With **Plan & score** off, training produces the single LM
+adapter used by existing runs and presets.
+
 ## Train multiple
 
 **Train multiple…** on the dataset list trains several albums one after another

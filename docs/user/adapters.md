@@ -377,7 +377,13 @@ the first, middle and last thirds of the model's layers. All seven dials run
 from 0 to 2 and default to 1. Set the master to 0 to disable the adapter for
 that slot.
 
-With an LM adapter selected, **Plan scale** multiplies the LM adapter strength
+The **Plan adapter** writes the plan and ABC score at its own strength. Choosing
+the LM checkpoint from a two-phase Flash run fills the slot from that run. You
+can also select a file or clear the slot yourself. The LM adapter writes the
+music. With a Plan adapter selected, its own strength controls both stages and
+the LM adapter's **Plan scale** has no effect.
+
+With an LM adapter selected and the Plan adapter slot empty, **Plan scale** multiplies the LM adapter strength
 while it writes the plan and ABC score. At 0 these stages use the base LM. At
 1 they use the full effect of the LM strength, group and depth settings. Music
 composition uses the master, group and depth settings directly.

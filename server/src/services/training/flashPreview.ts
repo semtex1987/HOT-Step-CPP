@@ -64,6 +64,7 @@ export interface FlashRenderInput {
   lm?: string;
   /** Rung adapter file; absent renders the base model. */
   adapter?: string;
+  planAdapter?: string;
   /** DiT rung used together with the fixed LM adapter. */
   ditAdapter?: string;
   step: number;
@@ -91,6 +92,7 @@ export async function renderFlashTake(input: FlashRenderInput): Promise<FlashTak
     body: JSON.stringify({
       caption: input.prompt.caption, lyrics: input.prompt.lyrics, seed: input.seed, depth: input.depth, stream: false,
       lm, dit, decoder, abc, ...(input.adapter ? { lora: input.adapter, lora_scale: input.scale } : {}),
+      ...(input.planAdapter ? { plan_lora: input.planAdapter, plan_lora_scale: input.scale } : {}),
       ...(input.ditAdapter ? { dit_lora: input.ditAdapter, dit_lora_scale: input.scale } : {}),
     }),
     signal: AbortSignal.timeout(10_000),

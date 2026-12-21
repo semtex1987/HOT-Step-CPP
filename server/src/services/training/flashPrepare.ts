@@ -8,7 +8,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import type { FlashPreparedCorpus } from '../../contracts/flashTraining.js';
+import type { FlashPreparedCorpus, FlashRecipe } from '../../contracts/flashTraining.js';
 import crypto from 'node:crypto';
 import { abcTempo, readAbcSidecar, withAbcTempo } from './abcSidecar.js';
 import { saveAbcManifestSidecars } from './yue2Sheet.js';
@@ -185,6 +185,19 @@ export function readFlashCorpus(slug: string): Omit<FlashPreparedCorpus, 'stale'
   if (!songs) return null;
   const preparedAt = readSource(slug)?.preparedAt ?? fs.statSync(path.join(dir, 'manifest.jsonl')).mtime.toISOString();
   return { songs, tokens, hasTopK: topk === songs, hasAbc: scoredSongs > 0, scoredSongs, preparedAt, ...(allLatents && latentEncoderId ? { latentEncoderId } : {}) };
+}
+
+/** Match the trainer's id-ordered hold-out before counting whole-score passes. */
+export function flashScoredTrainingSongs(dir: string, { holdout, window }: Pick<FlashRecipe, 'holdout' | 'window'>): number {
+  const songs = fs.readFileSync(path.join(dir, 'manifest.jsonl'), 'utf8').split('\n').flatMap(line => {
+    try {
+      const { id, abc, n_tokens } = JSON.parse(line) as { id?: string; abc?: string; n_tokens?: number };
+      return typeof id === 'string' && typeof n_tokens === 'number' && n_tokens + 1 >= window ? [{ id, abc }] : [];
+    } catch { return []; }
+  });
+  songs.sort((a, b) => Buffer.compare(Buffer.from(a.id), Buffer.from(b.id)));
+  return songs.slice(0, Math.max(0, songs.length - holdout))
+    .filter(song => typeof song.abc === 'string' && song.abc.trim()).length;
 }
 
 /** The corpus plus whether its source tracks or dataset trigger changed. */

@@ -194,6 +194,8 @@ export interface BackendModels {
   buckets: Record<string, string[]>;
   adapters?: string[];
   lmAdapters?: string[];
+  /** Flash: files selectable for plan and ABC score generation. */
+  planAdapters?: string[];
   /** Optional per-entry detail for `lmAdapters`, keyed by the SAME reference
    *  the list carries (YuE2: the absolute .safetensors path). Everything here
    *  is cosmetic — a picker with none of it still works — except `trigger`,
@@ -214,6 +216,8 @@ export interface BackendModels {
     mlp?: boolean;
     /** Flash: the LM filename recorded by the training run. */
     trainedLm?: string;
+    /** Flash: the finished plan checkpoint paired with this music adapter. */
+    planAdapter?: string;
     /** HeartMuLa: the variant the adapter was trained on (its home base for re-base). */
     variant?: string;
     dataset?: string;

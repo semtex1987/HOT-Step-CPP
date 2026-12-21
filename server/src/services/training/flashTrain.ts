@@ -11,7 +11,7 @@ import { config, PORTABLE_MODE, PROJECT_ROOT } from '../../config.js';
 import {
   FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB, type FlashDitMode,
   FLASH_ADAPTER_DIR, FLASH_LOKR_LIMIT, FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB, FLASH_PREVIEW_DEFAULTS, FLASH_RECIPE_DEFAULTS, flashHoldoutFor,
-  FLASH_LEGACY_ABC_SETTINGS, FLASH_PRESET_PASSES, flashLmFamily, flashSaveEveryFor, flashStepsForPasses,
+  FLASH_LEGACY_ABC_SETTINGS, FLASH_PRESET_PASSES, flashLmFamily, flashSaveEveryFor, flashStepsForPasses, flashStepsWithCadence,
   type FlashPreviewOptions, type FlashRecipe, type FlashTrainingLm,
 } from '../../contracts/flashTraining.js';
 import type { RegistryFileEntry } from '../../contracts/modelManager.js';
@@ -142,7 +142,15 @@ export function resolveFlashRecipe(input: unknown, prepared?: { tokens: number; 
   const lokrDim = adapterType === 'lokr' ? num(b, 'lokrDim', FLASH_RECIPE_DEFAULTS.lokrDim) : FLASH_RECIPE_DEFAULTS.lokrDim;
   const lokrFactor = adapterType === 'lokr' ? num(b, 'lokrFactor', FLASH_RECIPE_DEFAULTS.lokrFactor) : FLASH_RECIPE_DEFAULTS.lokrFactor;
   if (lokrFactor === 0) throw new Error('lokrFactor must be -1 or a positive whole number');
+  const planScore = b.planScore;
+  if (planScore !== undefined && (!planScore || typeof planScore !== 'object'
+      || typeof (planScore as FlashRecipe['planScore'])?.enabled !== 'boolean')) {
+    throw new Error('planScore.enabled must be true or false');
+  }
+  const planEnabled = (planScore as FlashRecipe['planScore'])?.enabled;
+  if (planEnabled && prepared && !prepared.hasAbc) throw new Error('Plan & score needs a prepared dataset with ABC scores');
   return {
+    ...(planScore === undefined ? {} : { planScore: { enabled: planEnabled! } }),
     steps, saveEvery, rank: adapterType === 'lokr' ? FLASH_RECIPE_DEFAULTS.rank : num(b, 'rank', FLASH_RECIPE_DEFAULTS.rank),
     alpha: num(b, 'alpha', FLASH_RECIPE_DEFAULTS.alpha), adapterType, lokrDim, lokrFactor,
     learningRate: num(b, 'learningRate', FLASH_RECIPE_DEFAULTS.learningRate), weightDecay: num(b, 'weightDecay', FLASH_RECIPE_DEFAULTS.weightDecay),
@@ -226,6 +234,7 @@ function flashAdapterArgs(recipe?: FlashAdapterRecipe): string[] {
 
 export function buildFlashTrainArgs(o: {
   lm: string; corpus: string; out: string; recipe: FlashRecipe; resumeState?: string; pauseAt?: number; trigger?: string;
+  planScore?: boolean;
   jointDit?: { model: string; out: string; resumeState?: string };
 }): string[] {
   const r = o.recipe;
@@ -243,8 +252,17 @@ export function buildFlashTrainArgs(o: {
     args.push('--dit', o.jointDit.model, '--dit-out', o.jointDit.out);
     if (o.jointDit.resumeState) args.push('--dit-resume', o.jointDit.resumeState);
   }
+  if (o.planScore) args.push('--score-only', '--score-window', '8192', '--plan-every', String(FLASH_PLAN_EVERY));
   if (o.pauseAt) args.push('--pause-at', String(o.pauseAt));
   return args;
+}
+
+const FLASH_PLAN_EVERY = 4;
+
+export function flashPlanRecipe(scoredSongs: number, music: FlashRecipe): FlashRecipe {
+  const steps = flashStepsWithCadence(20 * scoredSongs, FLASH_PLAN_EVERY);
+  return { ...FLASH_RECIPE_DEFAULTS, steps, saveEvery: Math.min(50, steps),
+    depth: music.depth, holdout: music.holdout, window: music.window };
 }
 
 export const FLASH_DIT_RECIPE = { rank: 16, alpha: 16, learningRate: 0.0001, weightDecay: 0, warmup: 50, steps: 2000, saveEvery: 250, window: 768, accum: 1, seed: 1 } as const;

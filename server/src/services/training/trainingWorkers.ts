@@ -397,6 +397,8 @@ function flashMirrorFiles(lmDir: string, ditDir: string): MirrorFile[] {
   // The manifest is read before any folder is listed: the runner marks a run finished only after
   // its last rung and take are written, so a listed manifest is never newer than the listed rungs.
   scan(lmDir, '', ['hotstep-run.json']);
+  scan(path.join(lmDir, 'plan'), 'plan/');
+  scan(path.join(lmDir, 'music'), 'music/');
   scan(ditDir, 'dit/');
   return out;
 }

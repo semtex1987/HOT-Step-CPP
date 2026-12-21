@@ -26,7 +26,7 @@ import { setYue2ReviewComplete, setYue2RunFinished, withYue2RunLock, yue2ReviewC
 import type { Yue2CleanupItem } from './yue2Cleanup.js';
 import { flashAdapterFile, flashAdapterRoot, flashDitRunDir } from './flashTrain.js';
 import {
-  flashBlindLabels, flashRunLiveOnWorker, lossAt, listFlashRuns, patchFlashManifest, readFlashLog, readFlashRun, thin, type FlashRunInfo,
+  flashBlindLabels, flashPlanAdapter, flashRunLiveOnWorker, lossAt, listFlashRuns, patchFlashManifest, readFlashLog, readFlashRun, thin, type FlashRunInfo,
 } from './flashRuns.js';
 import {
   extraSeed, flashPreviewDir, flashTakeDone, listFlashPreviews, renderFlashTake, resolveFlashPreviewPrompt, saveFlashTake,
@@ -87,13 +87,15 @@ const ditTakesDir = (run: FlashRunInfo): string | null => run.manifest.dit ? fla
 /** GET /datasets/:id/flash-previews?run= */
 export function flashLadder(datasetId: string, runName: string): FlashLadderResponse {
   const { ds, run, running } = runOf(datasetId, runName);
-  const log = readFlashLog(run.dir);
+  const log = readFlashLog(run.musicDir);
   const linked = flashLinkedRef(ds.id);
+  const planAdapter = flashPlanAdapter(run.dir, run.manifest);
   return {
+    ...(planAdapter ? { planAdapter } : {}),
     dataset: { id: ds.id, revision: ds.updatedAt }, datasetName: ds.name, run: run.run, running, createdAt: run.manifest.createdAt,
     reviewComplete: yue2ReviewComplete(run.dir),
-    inUse: linked && run.steps.some(s => sameRef(linked, flashAdapterFile(run.dir, s))) ? linked : null,
-    checkpoints: run.steps.map(step => ({ step, ref: flashAdapterFile(run.dir, step), loss: lossAt(log.loss, step) })),
+    inUse: linked && run.steps.some(s => sameRef(linked, flashAdapterFile(run.musicDir, s))) ? linked : null,
+    checkpoints: run.steps.map(step => ({ step, ref: flashAdapterFile(run.musicDir, step), loss: lossAt(log.loss, step) })),
     previews: [
       ...listFlashPreviews(run.dir).map(p => ({ ...p, audioUrl: p.pruned ? '' : flashPreviewUrl(run.run, p.file) })),
       ...(ditTakesDir(run) ? listFlashPreviews(ditTakesDir(run)!).filter(p => !p.base)
@@ -138,8 +140,9 @@ async function renderLocked(datasetId: string, runName: string, step: number): P
     const seed = extra ? extraSeed(preview.seed) : preview.seed;
     const take = await renderFlashTake({
       lm: run.manifest.lm,
-      prompt: prompt!, adapter: base ? undefined : flashAdapterFile(run.dir, step), ditAdapter, step, seed, scale: preview.adapterScale,
-      depth: recipe.depth, extra, loss: base ? undefined : lossAt(readFlashLog(run.dir).loss, step),
+      prompt: prompt!, adapter: base ? undefined : flashAdapterFile(run.musicDir, step),
+      planAdapter: base ? undefined : flashPlanAdapter(run.dir, run.manifest), ditAdapter, step, seed, scale: preview.adapterScale,
+      depth: recipe.depth, extra, loss: base ? undefined : lossAt(readFlashLog(run.musicDir).loss, step),
     });
     const saved = saveFlashTake(takeDir, take);
     return [{ ...saved, audioUrl: flashPreviewUrl(run.run, saved.file, ditAdapter ? 'dit' : 'lm') }];
@@ -170,7 +173,7 @@ function parse<T extends z.ZodType>(schema: T, body: unknown): z.infer<T> {
 /** The chosen rung's adapter file, or a 409 when it is gone. */
 function chosenRef(run: FlashRunInfo, step: number): string {
   if (!run.steps.includes(step)) throw fail(409, 'That checkpoint is no longer on disk; reload the ladder');
-  return flashAdapterFile(run.dir, step);
+  return flashAdapterFile(run.musicDir, step);
 }
 
 // ── the dataset's other runs ─────────────────────────────────────────────
@@ -181,7 +184,7 @@ function otherRuns(dsId: string, keep: string): FlashRunInfo[] {
   const live = liveFlashRun(dsId);
   const linked = flashLinkedRef(dsId);
   return listFlashRuns(dsId).filter(r => r.run !== keep && r.run !== live && !flashRunLiveOnWorker(r.run) && !yue2RunFinished(r.dir)
-    && !(linked && r.steps.some(s => sameRef(linked, flashAdapterFile(r.dir, s)))));
+    && !(linked && r.steps.some(s => sameRef(linked, flashAdapterFile(r.musicDir, s)))));
 }
 const otherRunsItem = (runs: FlashRunInfo[]): Yue2CleanupItem =>
   ({ count: runs.length, bytes: runs.reduce((s, r) => s + flashRunBytes(r), 0), detail: runs.map(r => r.run) });
@@ -211,7 +214,7 @@ export function deleteFlashRun(datasetId: string, runName: string): Promise<{ ru
   return withReviewMutation(datasetId, async () => {
     const { run } = runOf(datasetId, runName);
     const linked = flashLinkedRef(datasetId);
-    const unlinked = !!linked && run.steps.some(s => sameRef(linked, flashAdapterFile(run.dir, s)));
+    const unlinked = !!linked && run.steps.some(s => sameRef(linked, flashAdapterFile(run.musicDir, s)));
     await removeRunFolder(run.run, () => assertRemovable(datasetId, run.run));
     if (unlinked) setLink(datasetId, null);
     pointFlashPresetsAt({}, [run.dir], null);

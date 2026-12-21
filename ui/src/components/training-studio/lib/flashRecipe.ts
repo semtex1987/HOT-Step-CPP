@@ -7,7 +7,7 @@ import {
   type FlashPresetId, type FlashPreviewOptions, type FlashRecipe, type FlashStatusResponse, type FlashTrainRequest,
 } from '../../../../../server/src/contracts/flashTraining';
 
-export type FlashNumericKey = Exclude<keyof FlashRecipe, 'targets' | 'depth' | 'adapterType'>;
+export type FlashNumericKey = Exclude<keyof FlashRecipe, 'targets' | 'depth' | 'adapterType' | 'planScore'>;
 
 /** Every numeric flag `flash-lm-train` has. The server stays authoritative; these bounds only stop typos. */
 export const FLASH_FIELDS: ReadonlyArray<{ key: FlashNumericKey; label: string; info: string; min: number; max: number; step: number }> = [
@@ -114,7 +114,10 @@ function validLokr(dim: number, factor: number): boolean {
 /** Settings whose value differs from the defaults, in form order. */
 export function flashChanged(recipe: FlashRecipe, defaults: FlashRecipe): Array<[keyof FlashRecipe, unknown]> {
   const keys: Array<keyof FlashRecipe> = ['adapterType', ...FLASH_FIELDS.filter(f => adapterFieldApplies(recipe, f.key)).map(f => f.key), 'depth', 'targets'];
-  return keys.filter(key => recipe[key] !== undefined && recipe[key] !== defaults[key]).map(key => [key, recipe[key]]);
+  const changed: Array<[keyof FlashRecipe, unknown]> = keys
+    .filter(key => recipe[key] !== undefined && recipe[key] !== defaults[key]).map(key => [key, recipe[key]]);
+  if (recipe.planScore?.enabled) changed.push(['planScore', true]);
+  return changed;
 }
 
 function adapterFieldApplies(recipe: FlashRecipe, key: FlashNumericKey): boolean {
