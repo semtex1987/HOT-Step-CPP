@@ -32,6 +32,10 @@ type Tune = ReturnType<typeof abcjs.renderAbc>[number];
 /** abcjs's drum track: one wood-block hit at the start of every full bar, so a bar line off the song's downbeat is heard. */
 const BAR_CLICK = { drum: 'd 76 110', drumBars: 1, drumIntro: 0 };
 type TimingEvent = InstanceType<typeof abcjs.TimingCallbacks>['noteTimings'][number];
+/** The playback line: where the playing note sits (SVG units) and its ABC offset. */
+type Playhead = { x: number; top: number; height: number; char: number };
+/** A dropped marker within this many SVG units of the playback line lands on its note. */
+const PLAYHEAD_SNAP = 14;
 
 /** Colours each rendered note and bar by its score section and draws a
  *  labelled line where each section starts; clicking a label plays from it.
@@ -41,7 +45,7 @@ type TimingEvent = InstanceType<typeof abcjs.TimingCallbacks>['noteTimings'][num
  *  first timed event, the seek target, or null for a section with no notes.
  *  Without `onMove` (a locked score) a label only plays. */
 function markSections(tune: Tune, abc: string, host: HTMLElement, onPick: (index: number) => void,
-  onMove: ((index: number, bar: number) => void) | null): Array<TimingEvent | null> {
+  onMove: ((index: number, bar: number) => void) | null, playhead: { current: Playhead | null }): Array<TimingEvent | null> {
   const marks = abcSectionMarks(abc);
   if (!marks.length) return [];
   const colours = sectionColours(marks.map(mark => mark.label))
@@ -95,7 +99,10 @@ function markSections(tune: Tune, abc: string, host: HTMLElement, onPick: (index
         g.removeAttribute('transform');
         if (!dragging || !onMove) { onPick(index); return; }
         const at = toSvg(e);
-        const char = dropChar(events, x + at.x - origin.x, start.top! + start.height! / 2 + at.y - origin.y);
+        const dropX = x + at.x - origin.x, dropY = start.top! + start.height! / 2 + at.y - origin.y;
+        const head = playhead.current;
+        const snapped = head && Math.abs(dropX - head.x) <= PLAYHEAD_SNAP && dropY >= head.top - 10 && dropY <= head.top + head.height + 10;
+        const char = snapped ? head.char : dropChar(events, dropX, dropY);
         const bar = char === null ? null : barAtChar(abc, char);
         if (bar !== null) onMove(index, bar);
       };
@@ -202,8 +209,26 @@ export function useYue2LeadSheet({
         : ranges.find(range => char >= range.start && char <= range.end)?.bar ?? null;
       const charOf = (event: { startCharArray?: number[] }) => event.startCharArray?.find(value => typeof value === 'number');
       // A locked score cannot move a section marker (the click still plays from it).
+      const playhead: { current: Playhead | null } = { current: null };
       const starts = markSections(tunes[0], abc, scoreRef.current, index => void playFromRef.current(index),
-        onMoveRef.current ? (index, bar) => onMoveRef.current?.(index, bar) : null);
+        onMoveRef.current ? (index, bar) => onMoveRef.current?.(index, bar) : null, playhead);
+      // The playback line: a thin rule at the playing note, moved on every event.
+      const headLine = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+      headLine.setAttribute('stroke', '#f59e0b');
+      headLine.setAttribute('stroke-width', '2');
+      headLine.setAttribute('pointer-events', 'none');
+      headLine.style.display = 'none';
+      scoreRef.current.querySelector('svg')?.appendChild(headLine);
+      const moveHead = (ev: { left?: number | null; top?: number | null; height?: number | null; startCharArray?: number[] } | null) => {
+        const char = ev?.startCharArray?.find(value => typeof value === 'number');
+        if (!ev || ev.left == null || ev.top == null || ev.height == null || char === undefined) {
+          playhead.current = null; headLine.style.display = 'none'; return;
+        }
+        playhead.current = { x: ev.left - 3, top: ev.top, height: ev.height, char };
+        const at = { x1: ev.left - 3, x2: ev.left - 3, y1: ev.top, y2: ev.top + ev.height };
+        Object.entries(at).forEach(([key, value]) => headLine.setAttribute(key, String(value)));
+        headLine.style.display = '';
+      };
       // The nodes of each bar, for the Prepare strip's selection.
       type RenderedItem = { startChar?: number; abselem?: { elemset?: Array<SVGElement | null> } };
       const barNodes: Array<{ bar: number; nodes: SVGElement[] }> = [];
@@ -279,7 +304,7 @@ export function useYue2LeadSheet({
       let section = -1, playingNow: number | null = null;
       synth.load(audioRef.current, {
         onStart() { lit.forEach(el => el.classList.remove('abcjs-highlight')); lit = []; onPlayingRef.current?.(true); },
-        onEvent(ev: { elements?: Element[][]; startCharArray?: number[] }) {
+        onEvent(ev: { elements?: Element[][]; startCharArray?: number[]; left?: number | null; top?: number | null; height?: number | null }) {
           const char = ev.startCharArray?.find(value => typeof value === 'number');
           const index = char === undefined ? -1 : sectionAtChar(marks, char);
           if (index >= 0 && index !== section) onSectionRef.current?.(section = index);
@@ -289,6 +314,7 @@ export function useYue2LeadSheet({
             if (range.loop) void playRangeRef.current(range); else endRange();
             return;
           }
+          moveHead(ev);
           lit.forEach(el => el.classList.remove('abcjs-highlight'));
           lit = (ev.elements ?? []).flat();
           lit.forEach(el => el.classList.add('abcjs-highlight'));
@@ -296,6 +322,7 @@ export function useYue2LeadSheet({
         },
         onFinished() {
           lit.forEach(el => el.classList.remove('abcjs-highlight')); lit = [];
+          moveHead(null);
           if (range?.loop) void playRangeRef.current(range); else endRange();
         },
       }, { displayLoop: false, displayRestart: true, displayPlay: true, displayProgress: true, displayWarp: false });
@@ -319,7 +346,7 @@ export function useYue2LeadSheet({
     notation: (
       <div className={`${sourceAbc.trim() ? '' : 'hidden'} min-w-0 rounded-lg border border-zinc-200 bg-white overflow-y-auto dark:border-white/10 dark:bg-zinc-900`}
         style={{ height, maxHeight }}>
-        <div ref={scoreRef} className="p-2 text-black dark:text-zinc-200 [color-scheme:light] dark:[color-scheme:dark] [&_svg]:fill-current [&_.prep-selected]:fill-fuchsia-600 dark:[&_.prep-selected]:fill-fuchsia-300 [&_.abcjs-highlight]:fill-amber-500" />
+        <div ref={scoreRef} className="p-2 text-black dark:text-zinc-200 [color-scheme:light] dark:[color-scheme:dark] [&_svg]:fill-current [&_.prep-selected]:fill-fuchsia-600 dark:[&_.prep-selected]:fill-fuchsia-300 [&_.abcjs-highlight]:!fill-amber-500" />
       </div>
     ),
     audio: <div ref={audioRef} className={`min-w-0 text-xs ${previewValid ? '' : 'hidden'}`} />,
