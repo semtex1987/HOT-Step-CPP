@@ -383,10 +383,33 @@ static void flash_lm_set_lora_scales(FlashLM * m, const FlashAdapterScales & dia
     m->dec.built = false;
 }
 
+// Drop the loaded adapter, if any: every site off, its tensors freed, the decode graph rebuilt.
+static void flash_lm_unload_lora(FlashLM * m) {
+    for (int il = 0; il < m->n_layer; il++) {
+        std::fill(std::begin(m->layers[il].lora), std::end(m->layers[il].lora), FlashLoraPair{});
+    }
+    if (m->lora_buf) {
+        ggml_backend_buffer_free(m->lora_buf);
+    }
+    if (m->lora_ctx) {
+        ggml_free(m->lora_ctx);
+    }
+    m->lora_buf   = nullptr;
+    m->lora_ctx   = nullptr;
+    m->lora_base  = 0.0f;
+    m->lora_dials = {};
+    if (m->dec.graph.galloc || m->dec.graph.sched_allocated) {
+        static_graph_release(&m->dec.graph, m->sched);
+    }
+    m->dec.built = false;
+}
+
 // Load an adapter written by ace-train flash-lm-train (LoRA, DoRA or LoKr) and run it beside
 // the weights, scaled by its lora.scale (alpha / rank) times `multiplier`. Sites the file lacks
 // stay off. Runs in the graph rather than merging: W in bf16 would round away most of a delta.
+// Replaces any adapter already loaded; on failure none is left loaded.
 static bool flash_lm_load_lora(FlashLM * m, const char * path, float multiplier) {
+    flash_lm_unload_lora(m);
     STFile st = {};
     if (!st_open(&st, path)) {
         fprintf(stderr, "[Flash-LM] cannot open adapter %s\n", path);
@@ -440,7 +463,8 @@ static bool flash_lm_load_lora(FlashLM * m, const char * path, float multiplier)
     if (!m->lora_buf) {
         fprintf(stderr, "[Flash-LM] cannot allocate adapter %s\n", path);
         st_close(&st);
-        return false;  // flash_lm_free releases the context
+        flash_lm_unload_lora(m);
+        return false;
     }
     std::vector<FlashDoraJob> dora;
     for (const Want & w : want) {
@@ -457,6 +481,7 @@ static bool flash_lm_load_lora(FlashLM * m, const char * path, float multiplier)
     const bool dora_ok = flash_dora_factors(dora, m->lora_base, "Flash-LM-DoRA");
     st_close(&st);
     if (!dora_ok) {
+        flash_lm_unload_lora(m);
         return false;
     }
     for (int il = m->loop_start + m->loop_length; il < core_end && il < m->n_layer; il++) {

@@ -300,6 +300,8 @@ static Request parse_request(const std::string & body, MM3PluginSel * plugins = 
     if (request_number(root, "lora_scale", 0, 2, false, lora_scale)) request.lora_scale = (float) lora_scale;
     parse_adapter_dials(root, "lora_scale_", request.lora_dials);
     if (request_number(root, "lora_plan_scale", 0, 1, false, lora_scale)) request.lora_plan_scale = (float) lora_scale;
+    request.plan_lora = request_text(root, "plan_lora", 4096);
+    if (request_number(root, "plan_lora_scale", 0, 2, false, lora_scale)) request.plan_lora_scale = (float) lora_scale;
     request.dit_lora = request_text(root, "dit_lora", 4096);
     double dit_lora_scale;
     if (request_number(root, "dit_lora_scale", 0, 2, false, dit_lora_scale)) request.dit_lora_scale = (float) dit_lora_scale;

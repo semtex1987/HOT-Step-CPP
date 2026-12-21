@@ -48,6 +48,10 @@ struct Request {
     float lora_scale = 1.0f;  // master dial: times the adapter's own alpha / rank
     FlashAdapterScales lora_dials;  // LM group and third dials; its master is unused (lora_scale is the master)
     float lora_plan_scale = 1.0f;  // times the master for the plan and score stages: 0 writes them with the base LM
+    // Plan adapter: writes the plan and score at plan_lora_scale alone (lora_plan_scale is then unused);
+    // `lora` writes the music. Empty keeps the single-adapter path above.
+    std::string plan_lora;
+    float plan_lora_scale = 1.0f;
     std::string dit_lora;  // DiT adapter from ace-train flash-dit-train; empty runs the base DiT untouched
     float dit_lora_scale = 1.0f;
     FlashAdapterScales dit_lora_dials;  // DiT group and third dials; master unused, as above
@@ -321,11 +325,19 @@ private:
             delete model;
         });
         if (!flash_lm_load(lm.get(), path, capacity, req.depth)) throw std::runtime_error("Could not load Flash LM");
-        if (!req.lora.empty() && !flash_lm_load_lora(lm.get(), req.lora.c_str(), req.lora_scale)) {
-            throw std::runtime_error("Could not load the Flash LM adapter");
+        const bool plan_adapter = !req.plan_lora.empty();
+        if (plan_adapter) {
+            // The plan adapter's own strength, every group and third dial at 1. Swapped out before the music.
+            if (!flash_lm_load_lora(lm.get(), req.plan_lora.c_str(), req.plan_lora_scale)) {
+                throw std::runtime_error("Could not load the Flash LM plan adapter");
+            }
+        } else {
+            if (!req.lora.empty() && !flash_lm_load_lora(lm.get(), req.lora.c_str(), req.lora_scale)) {
+                throw std::runtime_error("Could not load the Flash LM adapter");
+            }
+            // The plan and score are written at the plan strength; the music below sets the full one. No reload.
+            flash_lm_set_lora_scales(lm.get(), req.lm_scales(req.lora_plan_scale));
         }
-        // The plan and score are written at the plan strength; the music below sets the full one. No reload.
-        flash_lm_set_lora_scales(lm.get(), req.lm_scales(req.lora_plan_scale));
         const int first = token_id("<|00000|>"), last = token_id("<|32767|>");
         const int eos = token_id("<|endoftext|>"), im_end = token_id("<|im_end|>");
         const auto recipe = [](const StageSampling & s, int allow_first, int allow_last, int block_first,
@@ -390,6 +402,14 @@ private:
             ? chat_prompt(later_caption, req.lyrics, false, req.plan_caption_prompt) + plan + "\n\n"
             : later_chat + plan + "\n<abc>\n" + (end == std::string::npos ? result.score + "\n</abc>" : score) + "\n\n";
 
+        if (plan_adapter) {
+            // Each sample() starts from a reset, so the music adapter prefills the prefix itself, as in training.
+            if (req.lora.empty()) {
+                flash_lm_unload_lora(lm.get());
+            } else if (!flash_lm_load_lora(lm.get(), req.lora.c_str(), req.lora_scale)) {
+                throw std::runtime_error("Could not load the Flash LM adapter");
+            }
+        }
         flash_lm_set_lora_scales(lm.get(), req.lm_scales());
         if (before_music) before_music();
         progress(Stage::Music, 0, limit);
