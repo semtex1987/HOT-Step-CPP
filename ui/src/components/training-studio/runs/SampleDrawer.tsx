@@ -75,12 +75,9 @@ export const SampleDrawer: React.FC<SampleDrawerProps> = ({ sampleId }) => {
   const area = `w-full rounded-lg px-3 py-2 text-sm bg-zinc-100 dark:bg-black/20 border border-zinc-300 dark:border-white/10 text-zinc-800 dark:text-zinc-200 placeholder-zinc-400 dark:placeholder-zinc-600 focus:outline-none focus:border-amber-500 disabled:opacity-50`;
 
   return (
-    // From xl up the drawer docks beside the grid (SampleGrid's flex row), so
-    // the list stays usable and a row click switches track. Narrower windows
-    // keep the full-height overlay over the grid.
-    <div className="fixed inset-0 z-[140] flex justify-end xl:sticky xl:inset-auto xl:top-4 xl:z-auto xl:block xl:flex-shrink-0 xl:self-start">
-      <div className="absolute inset-0 bg-black/30 dark:bg-black/60 backdrop-blur-sm xl:hidden" onClick={close} />
-      <div className="relative w-[560px] max-w-full h-full overflow-y-auto bg-white dark:bg-suno-card border-l border-zinc-200 dark:border-white/10 shadow-2xl flex flex-col gap-4 p-5 xl:w-[420px] xl:h-auto xl:max-h-[calc(100vh-10rem)] xl:rounded-xl xl:border xl:shadow-none">
+    <div className="fixed inset-0 z-[140] flex items-center justify-center p-3 sm:p-6">
+      <div className="absolute inset-0 bg-black/30 dark:bg-black/60 backdrop-blur-sm" onClick={close} />
+      <div className="relative w-full max-w-6xl max-h-full overflow-y-auto bg-white dark:bg-suno-card border border-zinc-200 dark:border-white/10 rounded-xl shadow-2xl flex flex-col gap-4 p-5">
         {/* Header */}
         <div className="flex items-center gap-2">
           <div className="flex-1 min-w-0">
@@ -120,6 +117,7 @@ export const SampleDrawer: React.FC<SampleDrawerProps> = ({ sampleId }) => {
 
         <SampleScore worker={worker} datasetId={datasetId} sampleId={sampleId} />
 
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
         {/* Caption */}
         <label className="flex flex-col gap-1.5">
           <ParamLabel
@@ -128,13 +126,14 @@ export const SampleDrawer: React.FC<SampleDrawerProps> = ({ sampleId }) => {
             className="text-xs font-semibold text-zinc-600 dark:text-zinc-400"
           />
           <textarea
-            rows={5}
+            rows={Math.max(5, sample.caption.split('\n').reduce((n, line) => n + Math.max(1, Math.ceil(line.length / 45)), 0))}
             value={sample.caption}
             disabled={readOnly}
             placeholder={t('trainingStudio.drawer.captionPlaceholder')}
             onChange={(e) => void editSample(sampleId, { caption: e.target.value })}
             onBlur={() => void flushSample(sampleId)}
             onKeyDown={(e) => { if (e.key === 'Escape') revertSampleField(sampleId, 'caption'); }}
+            style={{ fieldSizing: 'content' }}
             className={area}
           />
         </label>
@@ -158,13 +157,14 @@ export const SampleDrawer: React.FC<SampleDrawerProps> = ({ sampleId }) => {
                 <span className="text-[11px] text-zinc-500">{t('trainingStudio.drawer.mm3Missing')}</span>
               )}
               <textarea
-                rows={10}
+                rows={Math.max(10, mm3.split('\n').reduce((n, line) => n + Math.max(1, Math.ceil(line.length / 45)), 0))}
                 value={mm3}
                 disabled={readOnly}
                 placeholder={t('trainingStudio.drawer.mm3Placeholder')}
                 onChange={(e) => setMm3(e.target.value)}
                 onBlur={flushMm3}
                 onKeyDown={(e) => { if (e.key === 'Escape') setMm3(mm3SavedRef.current); }}
+                style={{ fieldSizing: 'content' }}
                 className={`${area} font-mono text-xs leading-relaxed`}
               />
               {mm3Error && (
@@ -193,13 +193,14 @@ export const SampleDrawer: React.FC<SampleDrawerProps> = ({ sampleId }) => {
                 <span className="text-[11px] text-zinc-500">{t('trainingStudio.drawer.yue2Missing', 'No YuE2 caption yet — run the caption step (or Enhance → YuE2 caption) to write one.')}</span>
               )}
               <textarea
-                rows={4}
+                rows={Math.max(5, yue2.split('\n').reduce((n, line) => n + Math.max(1, Math.ceil(line.length / 45)), 0))}
                 value={yue2}
                 disabled={readOnly}
                 placeholder={t('trainingStudio.drawer.yue2Placeholder', 'One sentence: language, genre, vocal, instruments, mood, production, BPM…')}
                 onChange={(e) => setYue2(e.target.value)}
                 onBlur={flushYue2}
                 onKeyDown={(e) => { if (e.key === 'Escape') setYue2(yue2SavedRef.current); }}
+                style={{ fieldSizing: 'content' }}
                 className={`${area} font-mono text-xs leading-relaxed`}
               />
               {yue2Error && (
@@ -209,6 +210,7 @@ export const SampleDrawer: React.FC<SampleDrawerProps> = ({ sampleId }) => {
           )}
         </label>
 
+        </div>
         {/* Instrumental */}
         <Toggle
           accent="amber"
@@ -227,13 +229,14 @@ export const SampleDrawer: React.FC<SampleDrawerProps> = ({ sampleId }) => {
             className="text-xs font-semibold text-zinc-600 dark:text-zinc-400"
           />
           <textarea
-            rows={16}
+            rows={Math.max(16, sample.lyrics.split('\n').reduce((n, line) => n + Math.max(1, Math.ceil(line.length / 80)), 0))}
             value={sample.lyrics}
             disabled={readOnly}
             placeholder={t('trainingStudio.drawer.lyricsPlaceholder')}
             onChange={(e) => void editSample(sampleId, { lyrics: e.target.value })}
             onBlur={() => void flushSample(sampleId)}
             onKeyDown={(e) => { if (e.key === 'Escape') revertSampleField(sampleId, 'lyrics'); }}
+            style={{ fieldSizing: 'content' }}
             className={`${area} font-mono text-xs leading-relaxed`}
           />
         </label>

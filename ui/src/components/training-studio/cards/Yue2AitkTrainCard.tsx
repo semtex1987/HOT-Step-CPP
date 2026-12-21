@@ -1312,7 +1312,7 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
           {batchDraft?.length
             ? t('trainingStudio.yue2.method.calibratedBatch', 'Updates are calculated for each dataset in the batch.')
             : calibrationEstimate
-              ? t('trainingStudio.yue2.method.calibratedEstimate', 'Estimated after calibration: {{steps}} updates, checkpoint every {{interval}}.', { steps: calibrationEstimate.steps, interval: calibrationEstimate.saveEvery })
+              ? t('trainingStudio.yue2.method.calibratedEstimate', 'After calibration: {{steps}} updates, effective save interval {{interval}}.', { steps: calibrationEstimate.steps, interval: calibrationEstimate.saveEvery })
               : calibrationDuration.isFetching
                 ? t('trainingStudio.yue2.method.calibratedMeasuring', 'Reading dataset audio duration...')
                 : t('trainingStudio.yue2.method.calibratedUnavailable', 'Enter valid settings and check that the dataset has readable audio to see the calibrated update count.')}
@@ -1398,7 +1398,7 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
           // Legacy: save by steps or by planner KL. In KL mode saveEvery stays
           // the step cadence for the decoder phase, where the KL is frozen.
           <label className="flex flex-col gap-1">
-            <ParamLabel label={t('trainingStudio.yue2.method.saveEvery', 'Save every')}
+            <ParamLabel label={t('trainingStudio.yue2.method.saveEvery', 'Save interval')}
               info={t('trainingStudio.yue2.method.saveEveryKlInfo', 'Steps saves a checkpoint every N steps. AR KL saves a rung each time the planner KL crosses the next multiple of the value, up to the KL target, with previews on each. Once the planner freezes at the target the KL stops moving, so the decoder phase saves (and previews) every {{steps}} steps.', { steps: form.saveEvery })}
               meta={form.klCheckpointEvery! > 0 ? t('trainingStudio.yue2.method.saveEveryKlMeta', 'default 0.15') : t('trainingStudio.yue2.method.saveEveryStepsMeta', 'default 25')}
               className="text-[10px] font-medium text-zinc-500 uppercase tracking-wider" />
@@ -1414,10 +1414,10 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
               : <input className={input} type="number" value={String(form.saveEvery ?? '')} disabled={fieldLocked('saveEvery')}
                   onChange={event => set('saveEvery', Number(event.target.value))} />}
           </label>
-        ) : field(t('trainingStudio.yue2.method.saveEvery', 'Save every'), 'saveEvery', 'number', form,
+        ) : field(t('trainingStudio.yue2.method.saveEvery', 'Save interval'), 'saveEvery', 'number', form,
           value => setForm(previous => ({ ...previous, saveEvery: Number(value), saveEveryIsDefault: false })),
           t('trainingStudio.yue2.method.saveEveryInfo', 'How many updates between checkpoints. Dataset-Calibrated Training scales the preset interval. If you edit this field, the run uses the interval you entered.'),
-          t('trainingStudio.yue2.method.saveEveryMeta', 'Balanced 20'))}
+          usesDefaultInterval(form) ? t('trainingStudio.yue2.method.intervalDefault', 'Preset default (DCT scales)') : t('trainingStudio.yue2.method.intervalCustom', 'Custom (kept)'))}
         {field(t('trainingStudio.yue2.method.seed', 'Seed'), 'seed', 'number', form, undefined,
           t('trainingStudio.yue2.method.seedInfo', 'The random seed for training (batch order, dropout, initial noise). Changing it gives a different run on the same data; keeping it fixed makes a rerun reproducible.'),
           t('trainingStudio.yue2.method.seedMeta', 'default 42'))}
@@ -1647,7 +1647,7 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
             {gate && <>
               <p className="mt-1 text-[11px] text-zinc-500">{t('trainingStudio.yue2.method.gateStarting', 'These are starting settings, not validated ones.')} {t('trainingStudio.yue2.method.gateCost', 'Each reading takes about 4 s for 5 held-out songs; checking every 10 updates adds about 25% to the joint phase.')}</p>
               <div className="grid grid-cols-3 md:grid-cols-6 gap-3 mt-2">
-                {gateNum('every', t('trainingStudio.yue2.method.gateEvery', 'Check every'),
+                {gateNum('every', t('trainingStudio.yue2.method.gateEvery', 'Gate check interval'),
                   t('trainingStudio.yue2.method.gateEveryInfo', 'Optimiser updates between held-out readings. Lower reacts sooner and costs more time.'), 'default 10')}
                 {gateNum('minEpochs', t('trainingStudio.yue2.method.gateMinEpochs', 'Min epochs'),
                   t('trainingStudio.yue2.method.gateMinEpochsInfo', 'The planner cannot freeze before this many passes over the training songs (the held-out ones do not count).'), 'default 5')}

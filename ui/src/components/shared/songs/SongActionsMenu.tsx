@@ -54,6 +54,7 @@ import { useRetranscribe } from '@/stores/retranscribeStore';
 import { BottomSheet, useIsMobile } from '@/components/shared/overlays/BottomSheet';
 import { YUE2_BACKEND_ID } from '@/utils/lyrics/yue2CaptionSource';
 import { useBackendStore } from '@/stores/backendStore';
+import { ConfirmDialog } from '@/components/shared/overlays/ConfirmDialog';
 import { MeasureMetadataDialog } from '@/components/library/MeasureMetadataDialog';
 import { errorMessage } from '@/utils/format/errorMessage';
 import { emit } from '@/utils/appEvents';
@@ -370,6 +371,7 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
 }) => {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [measureSongId, setMeasureSongId] = useState<string | null>(null);
   const [viewingScore, setViewingScore] = useState<string | null>(null);
   /** The word-placement editor is a modal of its own, opened from this menu.
@@ -608,32 +610,6 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
 
       {open && (
         <PortalMenu anchorRef={btnRef} onClose={close} sheet={isMobile} title={song.title}>
-          {/* Post-processing — the reason this menu exists. Deliberately first
-              and deliberately shown (disabled) rather than hidden when it can't
-              run, so "why can't I master this?" has an answer on hover. */}
-          <Item
-            icon={ppBusy ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
-            label={ppBusy ? (run?.stage || 'Post-processing...') : t('songActions.postProcess', 'Run Post-Processing')}
-            onClick={handlePostProcess}
-            disabled={!pp.enabled}
-            title={pp.enabled
-              ? t('songActions.postProcessHint',
-                  'Runs the full PP chain with your current settings, even if the global toggle is off')
-              : pp.reason}
-            tone="text-violet-400 hover:bg-violet-500/10"
-          />
-          {/* The way back out. Without it a single bad pass — wrong settings,
-              or a chain that was half-configured — locks the track out of
-              post-processing for good. */}
-          {hasMastered && (
-            <Item
-              icon={<Undo2 size={14} />}
-              label={t('songActions.removePostProcess', 'Remove Post-Processed Version')}
-              onClick={handleRevert}
-              title="Deletes the processed file so the chain can be run again. The raw render is untouched."
-              tone="text-amber-400 hover:bg-amber-500/10"
-            />
-          )}
           {viewableScore && (
             <Item
               icon={<FileMusic size={14} />}
@@ -642,28 +618,11 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
               title={t('songActions.viewScoreHint', 'Show and play the ABC score this track was written from')}
             />
           )}
-          {scoreAbc && (
-            <Item
-              icon={<FileMusic size={14} />}
-              label={t('songActions.downloadLeadSheet', 'Download ABC Lead Sheet')}
-              onClick={() => act(() => downloadScoreAbc(song, scoreAbc))}
-              title={t('songActions.downloadLeadSheetHint', 'The ABC score YuE2 planned this track from')}
-            />
-          )}
-          {ppFailed && (
-            <Item
-              icon={<AlertCircle size={14} />}
-              label="Dismiss PP error"
-              onClick={() => act(() => dismissRun(song.id))}
-              title={run?.error}
-              tone="text-red-400 hover:bg-red-500/10"
-            />
-          )}
 
           <Divider />
 
           {onReuse && (
-            <Item icon={<RotateCcw size={14} />} label={t('library.edit')} onClick={() => act(onReuse)} />
+            <Item icon={<RotateCcw size={14} />} label={t('songActions.sendToCustomGen', 'Send to Custom-Gen')} onClick={() => act(onReuse)} />
           )}
           {!!flashAbc.trim() && (
             <Item
@@ -684,11 +643,20 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
           {onReuse && hasStoredScore && (
             <Item
               icon={<FileMusic size={14} />}
-              label={t('songActions.reuseScore', 'Reuse score')}
+              label={t('songActions.reuseScore', 'Send score to Custom-Gen')}
               onClick={() => act(() => window.dispatchEvent(new CustomEvent('song-reuse-score', { detail: { song } })))}
               title={t('songActions.reuseScoreHint', 'Open Create with the ABC score of this track, so a new prompt, genre or singer keeps the same score')}
             />
           )}
+          {onSendToCover && (
+            <Item
+              icon={<Disc3 size={14} />}
+              label={t('library.sendToCover', 'Send to Cover Studio')}
+              onClick={() => act(onSendToCover)}
+              tone="text-cyan-400 hover:bg-cyan-500/10"
+            />
+          )}
+          <Divider />
           {onAddToPlaylist && (
             <Item
               icon={<ListPlus size={14} />}
@@ -697,8 +665,28 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
               tone="text-pink-400 hover:bg-pink-500/10"
             />
           )}
+          <Divider />
           {onDownload && (
-            <Item icon={<Download size={14} />} label={t('library.download')} onClick={() => act(onDownload)} />
+            <Item icon={<Download size={14} />} label={t('songActions.downloadTrack', 'Download track')} onClick={() => act(onDownload)} />
+          )}
+          {scoreAbc && (
+            <Item
+              icon={<FileMusic size={14} />}
+              label={t('songActions.downloadLeadSheet', 'Download ABC')}
+              onClick={() => act(() => downloadScoreAbc(song, scoreAbc))}
+              title={t('songActions.downloadLeadSheetHint', 'The ABC score YuE2 planned this track from')}
+            />
+          )}
+          {!compact && <Item icon={<Upload size={14} />} label={t('songActions.downloadParams', 'Download params')} onClick={() => act(() => exportParams(song))} />}
+          {!compact && hasSyncedLyrics && (
+            <Item
+              icon={<FileText size={14} />}
+              label={t('songActions.downloadLrc', 'Download .LRC')}
+              onClick={() => act(() => { void downloadLyricsLrc(song); })}
+              title={t('songActions.downloadLrcHint',
+                'Synced lyrics with timestamps — for external players, DAWs and datasets')}
+              tone="text-emerald-400 hover:bg-emerald-500/10"
+            />
           )}
           {canShowFileActions && (
             <Item icon={<FolderOpen size={14} />} label={revealLabel} onClick={() => act(() => { void handleRevealFile(); })} />
@@ -708,14 +696,6 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
               icon={<Clipboard size={14} />}
               label={t('songActions.copyFilePath', 'Copy file path')}
               onClick={() => act(() => { void handleCopyFilePath(); })}
-            />
-          )}
-          {onSendToCover && (
-            <Item
-              icon={<Disc3 size={14} />}
-              label={t('library.sendToCover', 'Send to Cover Studio')}
-              onClick={() => act(onSendToCover)}
-              tone="text-cyan-400 hover:bg-cyan-500/10"
             />
           )}
           {renaming ? (
@@ -764,14 +744,41 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
 
           {extraItems}
 
+          <Divider />
+          {/* Show why post-processing cannot run when it is disabled. */}
+          <Item
+            icon={ppBusy ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
+            label={ppBusy ? (run?.stage || 'Post-processing...') : t('songActions.postProcess', 'Run Post-Processing')}
+            onClick={handlePostProcess}
+            disabled={!pp.enabled}
+            title={pp.enabled
+              ? t('songActions.postProcessHint',
+                  'Runs the full PP chain with your current settings, even if the global toggle is off')
+              : pp.reason}
+            tone="text-violet-400 hover:bg-violet-500/10"
+          />
+
+          {hasMastered && (
+            <Item
+              icon={<Undo2 size={14} />}
+              label={t('songActions.removePostProcess', 'Remove Post-Processed Version')}
+              onClick={handleRevert}
+              title="Deletes the processed file so the chain can be run again. The raw render is untouched."
+              tone="text-amber-400 hover:bg-amber-500/10"
+            />
+          )}
+          {ppFailed && (
+            <Item
+              icon={<AlertCircle size={14} />}
+              label="Dismiss PP error"
+              onClick={() => act(() => dismissRun(song.id))}
+              title={run?.error}
+              tone="text-red-400 hover:bg-red-500/10"
+            />
+          )}
+
           {!compact && (
             <>
-              <Divider />
-              <Item
-                icon={<Upload size={14} />}
-                label={t('library.exportParams')}
-                onClick={() => act(() => exportParams(song))}
-              />
               <Item
                 icon={<AudioLines size={14} />}
                 label={t('songActions.editWordPlacement', 'Edit Word Placement')}
@@ -792,16 +799,6 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
                   : 'Creates the word-level timings the lyric editor needs. Enable Whisper Lyrics before a render to get them automatically, or run this on a track that already exists. Once the timings are written, Edit appears in the Lyrics strip so they can be placed by hand.'}
                 tone="text-sky-400 hover:bg-sky-500/10"
               />
-              {hasSyncedLyrics && (
-                <Item
-                  icon={<FileText size={14} />}
-                  label={t('songActions.downloadLrc', 'Download .LRC')}
-                  onClick={() => act(() => { void downloadLyricsLrc(song); })}
-                  title={t('songActions.downloadLrcHint',
-                    'Synced lyrics with timestamps — for external players, DAWs and datasets')}
-                  tone="text-emerald-400 hover:bg-emerald-500/10"
-                />
-              )}
               <Item
                 icon={<Image size={14} />}
                 label={song.coverUrl
@@ -837,13 +834,14 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
               <Item
                 icon={<Trash2 size={14} />}
                 label={t('library.delete')}
-                onClick={() => act(onDelete)}
+                onClick={() => { close(); setConfirmDelete(true); }}
                 tone="text-red-400 hover:bg-red-500/10"
               />
             </>
           )}
         </PortalMenu>
       )}
+      <ConfirmDialog isOpen={confirmDelete} title={t('songActions.deleteTitle', 'Delete track?')} message={t('songActions.deleteMessage', 'Delete “{{title}}”?', { title: song.title || t('songActions.untitled', 'Untitled track') })} confirmLabel={t('library.delete')} danger onCancel={() => setConfirmDelete(false)} onConfirm={() => { setConfirmDelete(false); onDelete?.(); }} />
       {viewingScore && <SongScoreModal title={song.title || t('songActions.viewScore', 'View ABC Score')} abc={viewingScore} onClose={() => setViewingScore(null)} />}
       {measureSongId && <MeasureMetadataDialog key={measureSongId} songId={measureSongId} onClose={() => setMeasureSongId(null)} />}
 
