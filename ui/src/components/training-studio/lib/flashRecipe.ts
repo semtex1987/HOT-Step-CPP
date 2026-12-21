@@ -138,7 +138,7 @@ export function flashRecipeError(recipe: FlashRecipe, preview: FlashPreviewOptio
   for (const f of FLASH_FIELDS) {
     if (!adapterFieldApplies(recipe, f.key)) continue;
     const v = recipe[f.key] ?? FLASH_RECIPE_DEFAULTS[f.key];
-    if (v === undefined || !Number.isFinite(v) || v < f.min || v > f.max || (f.step === 1 && !Number.isInteger(v))) return `${f.label}`;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < f.min || v > f.max || (f.step === 1 && !Number.isInteger(v))) return `${f.label}`;
   }
   if (recipe.scoreEvery === 1) return 'Score step every';
   if (![1, 2, 3].includes(recipe.depth)) return 'Depth';
