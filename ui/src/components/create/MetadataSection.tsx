@@ -17,7 +17,7 @@ import { useTranslation } from 'react-i18next';
 import { Slider } from '@/components/shared/controls/Slider';
 import { Toggle } from '@/components/shared/controls/Toggle';
 import { StyledSelect } from '@/components/shared/controls/StyledSelect';
-import { KEY_SIGNATURES, keyLabel, keyOption } from '@/utils/abc/keyScale';
+import { KEY_SIGNATURES, YUE2_KEY_SIGNATURES, keyLabel, keyOption, normalizeKeyScale } from '@/utils/abc/keyScale';
 import { ParamLabel } from '@/components/shared/controls/ParamLabel';
 import { VOCAL_LANGUAGES } from '@/constants/languages';
 import { useCapabilities } from '@/hooks/useCapabilities';
@@ -90,7 +90,7 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
   const yue2Mode = useBackendStore(s => s.activeBackendId) === 'yue2';
   const abc = useGlobalParamsStore((s: any) => s.backendParams?.yue2Abc ?? '');
   const cot = useGlobalParamsStore((s: any) => s.backendParams?.yue2Cot ?? 'full');
-  const mismatch = abcMismatch(typeof abc === 'string' ? abc : '', keyScale, bpm);
+  const mismatch = abcMismatch(typeof abc === 'string' ? abc : '', keyScale, bpm, yue2Mode);
   // Clamp to the active backend's manifest when it defines one (§4.2/§4.5) —
   // never a hardcoded ACE-only ceiling. capabilities?.core.duration.max is
   // undefined while loading, so DEFAULT_DURATION_MAX (the prior hardcoded
@@ -199,10 +199,10 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
           <StyledSelect
             accent="pink"
             size="sm"
-            value={keyOption(keyScale)}
+            value={yue2Mode ? normalizeKeyScale(keyScale).replace(/♯/g, '#').replace(/♭/g, 'b') : keyOption(keyScale)}
             onChange={value => flashMode ? setOption('flashPlanKey', value) : onSharedKeyChange(value)}
             className="w-full"
-            options={KEY_SIGNATURES.map(k => ({ value: k, label: keyLabel(k) || (flashMode ? planDecides : t('metadataSection.auto')) }))}
+            options={(yue2Mode ? YUE2_KEY_SIGNATURES : KEY_SIGNATURES).map(k => ({ value: k, label: (yue2Mode ? k : keyLabel(k)) || (flashMode ? planDecides : t('metadataSection.auto')) }))}
           />
         </div>
         )}

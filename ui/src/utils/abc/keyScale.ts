@@ -25,6 +25,9 @@ export function normalizeKeyScale(key?: string | null): string {
 /** Dropdown values retain the established request spelling; labels use common key names. */
 export const KEY_SIGNATURES = ['', ...['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'].flatMap(note => [`${note} major`, `${note} minor`])];
 
+/** YuE2 receives the spelling as text alongside the ABC score. */
+export const YUE2_KEY_SIGNATURES = ['', ...['C', 'C#', 'Db', 'D', 'D#', 'Eb', 'E', 'F', 'F#', 'Gb', 'G', 'G#', 'Ab', 'A', 'A#', 'Bb', 'B', 'Cb'].flatMap(note => [`${note} major`, `${note} minor`])];
+
 const FLATS: Record<string, string> = { 'C# major': 'Db major', 'D# major': 'Eb major', 'G# major': 'Ab major', 'A# major': 'Bb major', 'D# minor': 'Eb minor', 'A# minor': 'Bb minor' };
 export function keyLabel(value: string): string { return FLATS[value] ?? value; }
 

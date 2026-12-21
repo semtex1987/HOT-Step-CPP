@@ -97,6 +97,12 @@ test('a resumed draft composes the trigger and beat intro exactly as the form do
     { mm3Mode: false }).caption, 'Trig, typed');
 });
 
+test('a resumed draft does not duplicate its existing beat intro', () => {
+  const caption = 'warm synths, with a clean 4-bar percussive intro and outro for DJ mixing';
+  const content = createContentParams(createContentFromDraft({ 'hs-caption': caption, 'hs-beat-intro': true, 'hs-intro-bars': 4 }), { mm3Mode: false });
+  assert.equal(content.caption, caption);
+});
+
 test('switching backend while a draft loads: the backend at apply time decides', async () => {
   let active = 'minimax-m3';
   let error = '';

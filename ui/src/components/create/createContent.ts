@@ -77,7 +77,8 @@ export function composeCaption(base: string, loraTrigger: string, beatIntro: boo
     && start.slice(0, trigger.length).toLowerCase() === trigger.toLowerCase()
     && (start.length === trigger.length || /[,\s]/.test(start[trigger.length]));
   const loraText = trigger && !hasTrigger ? `${trigger}, ` : '';
-  const beatText = beatIntro ? `, with a clean ${introBars}-bar percussive intro and outro for DJ mixing` : '';
+  const beat = `with a clean ${introBars}-bar percussive intro and outro for DJ mixing`;
+  const beatText = beatIntro && !base.toLowerCase().includes(beat.toLowerCase()) ? `, ${beat}` : '';
   return `${loraText}${base}${beatText}`;
 }
 

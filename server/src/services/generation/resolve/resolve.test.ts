@@ -185,6 +185,7 @@ test('compose: trigger prepended once, as a whole word only; beat tail appended'
   assert.equal(composeCreateCaption('trig rock', { loraTrigger: 'trig' }), 'trig rock');
   assert.equal(composeCreateCaption('trigger rock', { loraTrigger: 'trig' }), 'trig, trigger rock');
   assert.equal(composeCreateCaption('rock', { beatIntro: true, introBars: 4 }), 'rock, with a clean 4-bar percussive intro and outro for DJ mixing');
+  assert.equal(composeCreateCaption('rock, with a clean 4-bar percussive intro and outro for DJ mixing', { beatIntro: true, introBars: 4 }), 'rock, with a clean 4-bar percussive intro and outro for DJ mixing');
   assert.equal(composeCreateCaption('rock', {}), 'rock');
 });
 

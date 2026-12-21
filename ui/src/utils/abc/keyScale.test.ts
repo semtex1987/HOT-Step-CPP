@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { KEY_SIGNATURES, keyLabel, keyOption } from './keyScale';
+import { KEY_SIGNATURES, YUE2_KEY_SIGNATURES, keyLabel, keyOption } from './keyScale';
+
+test('YuE2 exposes both spellings for each supported pair and mode', () => {
+  for (const note of ['C#', 'Db', 'D#', 'Eb', 'F#', 'Gb', 'G#', 'Ab', 'A#', 'Bb', 'B', 'Cb']) {
+    for (const mode of ['major', 'minor']) assert.ok(YUE2_KEY_SIGNATURES.includes(`${note} ${mode}`));
+  }
+});
 
 test('key options display conventional names and match saved and ABC keys', () => {
   assert.equal(KEY_SIGNATURES.length, 25);
