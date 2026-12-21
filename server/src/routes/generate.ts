@@ -768,23 +768,30 @@ router.post('/cancel/:id', (req, res) => {
   res.json({ success: true, jobId: req.params.id });
 });
 
-// POST /api/generate/cancel-all — cancel all running jobs
-router.post('/cancel-all', (req, res) => {
-  let cancelled = 0;
+/** Cancel every running and queued job. Returns the engine cancel requests, so
+ *  shutdown can let them land before it signals the engine (#485). */
+export function cancelAllGenerationJobs(): Promise<unknown>[] {
+  const sent: Promise<unknown>[] = [];
   for (const [, job] of jobs) {
     if (isActiveJob(job)) {
       markGenerationJobCancelled(job);
       if (job.aceJobId) {
         const aceJobId = job.aceJobId;
-        inWorkerScope(workerForJob(job), () => aceClient.cancelJob(aceJobId)).catch(() => {});
+        sent.push(inWorkerScope(workerForJob(job), () => aceClient.cancelJob(aceJobId)).catch(() => {}));
+      } else {
+        sent.push(Promise.resolve());
       }
       if ((job as any)._abort) {
         (job as any)._abort.abort();
       }
-      cancelled++;
     }
   }
-  res.json({ success: true, cancelled });
+  return sent;
+}
+
+// POST /api/generate/cancel-all — cancel all running jobs
+router.post('/cancel-all', (req, res) => {
+  res.json({ success: true, cancelled: cancelAllGenerationJobs().length });
 });
 
 // GET /api/generate/queue — queue health / status inspection

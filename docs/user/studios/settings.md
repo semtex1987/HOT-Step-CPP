@@ -191,7 +191,7 @@ they came from.
 
 The theme toggle in the sidebar switches the whole app between dark and light mode immediately; the choice persists across restarts.
 
-Restart and Quit each open a confirmation dialog before doing anything. Restart stops and relaunches the server and engine, and the UI reconnects on its own once they are back. Quit stops the engine and both servers and shows a screen titled "HOT-Step CPP has shut down" with the message "You may now close this browser tab." Nothing reconnects automatically after Quit.
+Restart and Quit each open a confirmation dialog before doing anything. Restart stops and relaunches the server and engine, and the UI reconnects on its own once they are back. Quit cancels every running and queued generation (the confirmation dialog is the only prompt), stops the engine and both servers, and shows a screen titled "HOT-Step CPP has shut down" with the message "You may now close this browser tab." Nothing reconnects automatically after Quit.
 
 ## Terminal
 

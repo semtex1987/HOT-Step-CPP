@@ -31,6 +31,7 @@ import { buildGpuEnv, listGpusSync } from './gpuDevices.js';
 import { currentWorker, engineWorkers, inWorkerScope, primaryWorker, workerById,
          type EngineWorker } from './engineWorkers.js';
 import { gpuLaneBusy, gpuLaneDepth, holdGpuLane } from './generation/gpuLane.js';
+import { claimEnginePort, describeOwner, findPortOwner } from './enginePort.js';
 
 /**
  * While the engine waits on an empty models folder, a model copied in by hand
@@ -56,6 +57,22 @@ export function engineCrashSeq(): number {
 
 /** Line ace-server prints before exiting 1 on an empty models folder (hot-step-server.cpp). */
 const NO_MODELS_LINE = "ERROR: no models found";
+/** Line ace-server prints when its port is taken ("[Server] FATAL: cannot bind host:port"). */
+const BIND_FAIL_LINE = "cannot bind";
+
+/** SIGTERM grace on shutdown, quit and update: long enough for an engine that
+ *  saw its job cancelled, short enough that Quit does not hang on a busy GPU. */
+export const SHUTDOWN_GRACE_MS = 5_000;
+
+/** Set once the server starts to exit: engine GETs (job polls, health probes)
+ *  then fail at once instead of retrying a port that is closing (#485). */
+let shuttingDown = false;
+export function beginEngineShutdown(): void { shuttingDown = true; }
+export function engineShuttingDown(): boolean { return shuttingDown; }
+/** "Cancelled" on purpose: pollUntilDone ends the job as cancelled, not as a retryable failure. */
+export function engineShutdownError(): Error & { status: number } {
+  return Object.assign(new Error('Cancelled: HOT-Step is shutting down'), { status: 503 });
+}
 
 /** How long restartAceServer() waits for /health after a respawn. */
 const RESTART_HEALTH_TIMEOUT_MS = 90_000;
@@ -213,6 +230,25 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
       return null;
     }
 
+    // A stale engine from an earlier session must never answer for this one
+    // (#483): replace an orphan, refuse anything else with its PID. Only for a
+    // real spawn; a test's fake child binds nothing.
+    if (testHooks.spawn === spawn) {
+      const claim = claimEnginePort(worker.port);
+      if (!claim.ok) {
+        leveledConsole.error(`${srv} ${claim.reason}`);
+        setReady(false, claim.reason);
+        setFailed(true);
+        gaveUp = true;
+        aceProcess = null;
+        worker.pid = null;
+        return null;
+      }
+      if (claim.replaced) {
+        leveledConsole.warn(`${srv} Stopped a stale ace-server an earlier session left on port ${worker.port}: ${describeOwner(claim.replaced)}`);
+      }
+    }
+
     const args = [
       '--models', config.aceServer.models,
       '--host', config.aceServer.host,
@@ -353,6 +389,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
       // Chunks are not lines: match on a rolling tail so a split marker still counts.
       errTail = (errTail + data.toString()).slice(-256);
       if (errTail.includes(NO_MODELS_LINE)) sawNoModels = true;
+      if (errTail.includes(BIND_FAIL_LINE)) sawBindFail = true;
       const lines = data.toString().split('\n').filter(Boolean);
       for (const line of lines) {
         if (!isNoise(line)) leveledConsole.log(`${tag} ${line}`);
@@ -363,6 +400,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
 
     const spawnEpoch = lifecycleEpoch;
     let sawNoModels = false;
+    let sawBindFail = false;
     let errTail = '';
 
     child.on('exit', (code, signal) => {
@@ -391,6 +429,17 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
         setReady(false, 'No models installed — download one in the Model Manager');
         gaveUp = true;
         watchForModels();
+        return;
+      }
+      if (sawBindFail) {
+        // Not a crash: the port is taken, and a respawn would fail the same
+        // way three times and then blame models or DLLs (#483).
+        const owner = findPortOwner(worker.port);
+        const reason = `Engine port ${worker.port} is already in use${owner ? ` by ${describeOwner(owner)}` : ''}`;
+        leveledConsole.error(`${tag} ${reason}; the engine could not listen. Close whatever holds the port, then restart HOT-Step.`);
+        setReady(false, reason);
+        setFailed(true);
+        gaveUp = true;
         return;
       }
       if (signal !== 'SIGTERM' && signal !== 'SIGINT' && code !== 0) {
@@ -509,7 +558,8 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
         if (!escalated && process.platform !== 'win32') {
           // SIGTERM can be ignored by an engine wedged in a CUDA/Vulkan sync.
           escalated = true;
-          leveledConsole.warn(`${srv} ace-server ignored SIGTERM — escalating to SIGKILL`);
+          leveledConsole.warn(`${srv} ace-server still running ${timeoutMs / 1000} s after SIGTERM ` +
+            '(it finishes the GPU work in flight before exiting) — escalating to SIGKILL');
           kill(true);
           timer.refresh();
           return;
@@ -569,6 +619,10 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
 
     const deadline = Date.now() + testHooks.restartHealthTimeoutMs;
     while (Date.now() < deadline) {
+      // Only this child counts. Once it has exited, whatever still answers
+      // /health on the port is someone else's engine (#483); the exit handler
+      // has already said why it is down.
+      if (aceProcess !== child || child.exitCode !== null || child.signalCode !== null) return false;
       if (await isReachable()) {
         leveledConsole.log(`${srv} ace-server is back up`);
         return restoreThenReady(child, epoch);
@@ -711,6 +765,17 @@ export async function stopAllEngines(reason = 'Engine stopped', timeoutMs = 15_0
                                      opts: { suspend?: boolean } = {}): Promise<boolean> {
   const exited = await Promise.all(engineWorkers().map(w => engineProcess(w).stop(reason, timeoutMs, opts)));
   return exited.every(Boolean);
+}
+
+/** Last resort on process exit: SIGKILL every engine still running, so none
+ *  outlives its server and holds the port against the next one (#483). */
+export function killEnginesNow(): void {
+  for (const p of processes.values()) {
+    const c = p.process();
+    if (c?.pid && c.exitCode === null && c.signalCode === null) {
+      try { c.kill('SIGKILL'); } catch { /* already gone */ }
+    }
+  }
 }
 
 /** Lane holds taken by suspendEngines(), handed back in order by resumeEngines(). */

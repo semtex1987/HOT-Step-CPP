@@ -34,7 +34,7 @@ import modelRoutes from './routes/models.js';
 import healthRoutes from './routes/health.js';
 import updatesRoutes, { updateDownloads } from './routes/updates.js';
 import { startUpdateCheck } from './services/updates/index.js';
-import shutdownRoutes, { exitForLauncher } from './routes/shutdown.js';
+import shutdownRoutes, { endWorkForShutdown, exitForLauncher } from './routes/shutdown.js';
 import masteringRoutes from './routes/mastering.js';
 import downloadRoutes from './routes/download.js';
 import adapterRoutes from './routes/adapters.js';
@@ -280,7 +280,7 @@ import { setEngineReady, engineReady, engineBootStatus, engineNoModels, engineFa
 import { restoreMm3Selection } from './services/backends/minimax/index.js';
 import { restoreYue2Selection } from './services/backends/yue2/index.js';
 import { aceClient } from './services/aceClient.js';
-import { bootAceServer, onEngineRestarted, retryIfGaveUp, startEngineWorkers, stopAceServer, stopEngineWorkers } from './services/aceEngineProcess.js';
+import { bootAceServer, killEnginesNow, onEngineRestarted, retryIfGaveUp, SHUTDOWN_GRACE_MS, startEngineWorkers, stopAllEngines } from './services/aceEngineProcess.js';
 import { engineWorkers } from './services/engineWorkers.js';
 import { setWorkerConcurrency } from './services/generation/gpuLane.js';
 import { killActiveChildren, recoverStaleJobs } from './services/training/labelingQueue.js';
@@ -558,7 +558,7 @@ const server = app.listen(config.server.port, config.server.host, () => {
 
 // Graceful shutdown
 let isShuttingDown = false;
-function shutdown() {
+async function shutdown() {
   if (isShuttingDown) return;
   isShuttingDown = true;
 
@@ -570,13 +570,13 @@ function shutdown() {
   // server starts — routine with tsx watch's SIGTERM during dev.
   try { killActiveChildren(); } catch (err) { leveledConsole.error('[Server] killActiveChildren failed:', err); }
 
-  // Kill ace-server child process — tree kill on Windows, SIGTERM elsewhere.
-  // `suspend: false` — a shutdown is not a preprocess suspension, so
-  // /api/generate must not answer with the "paused for training" message
-  // during the 1 s exit window.
-  // Fire-and-forget: the 1 s process.exit delay below covers the wait.
-  void stopAceServer('Server shutting down', undefined, { suspend: false });
-  void stopEngineWorkers('Server shutting down', undefined, { suspend: false });
+  // Cancel jobs and stop engine polling, then stop every engine — tree kill on
+  // Windows, SIGTERM with a short grace and then SIGKILL elsewhere. Awaited:
+  // exiting first left a busy engine running on its port for the next start
+  // (#483). `suspend: false` — a shutdown is not a preprocess suspension, so
+  // /api/generate must not answer with the "paused for training" message.
+  await endWorkForShutdown();
+  await stopAllEngines('Server shutting down', SHUTDOWN_GRACE_MS, { suspend: false });
 
   // Close HTTP server
   server.close(() => {
@@ -596,13 +596,15 @@ function shutdown() {
   }, 1000);
 }
 
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+process.on('SIGINT', () => void shutdown());
+process.on('SIGTERM', () => void shutdown());
+// Whatever path ends this process, no engine may outlive it on its port (#483).
+process.on('exit', killEnginesNow);
 if (LAUNCHER_PROTOCOL) {
   // The launcher stops a server through the updater shutdown path, and a
   // server whose launcher died stops rather than outlive it on the install.
   process.on('message', (m: any) => { if (m?.type === 'stop') void exitForLauncher(); });
-  process.on('disconnect', shutdown);
+  process.on('disconnect', () => void shutdown());
 }
 process.on('uncaughtException', (err) => {
   leveledConsole.error('[Server] Uncaught exception:', err);

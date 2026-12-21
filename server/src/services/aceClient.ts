@@ -8,7 +8,7 @@
 // requests. All fetch calls need generous timeouts to survive these stalls.
 
 import { config } from '../config.js';
-import { engineCrashSeq, isEngineSuspended, enginePausedError } from './aceEngineProcess.js';
+import { engineCrashSeq, isEngineSuspended, enginePausedError, engineShuttingDown, engineShutdownError } from './aceEngineProcess.js';
 
 /** SA3 adapter wire entry: name:scale, plus :attn:mlp group dials when either is off 1
  *  (sa3-dit-ggml.h). Leaving them off at 1/1 keeps the engine cache key unchanged. */
@@ -364,6 +364,9 @@ export interface PluginRegistry {
  *  retried for GET, where a duplicate is harmless. */
 async function aceFetch(url: string, init?: RequestInit): Promise<Response> {
   const method = (init?.method ?? 'GET').toUpperCase();
+  // Shutting down: polls and probes stop at once, so nothing hammers the
+  // closing port (#485). POSTs still go: shutdown sends job cancels.
+  if (engineShuttingDown() && method === 'GET') throw engineShutdownError();
   for (let attempt = 1; ; attempt++) {
     try {
       return await fetch(url, init);
@@ -373,6 +376,7 @@ async function aceFetch(url: string, init?: RequestInit): Promise<Response> {
       const reset = code === 'ECONNRESET' || code === 'UND_ERR_SOCKET';
       // Engine stopped on purpose (training pause): nothing will answer, so no retry and no warn.
       if (isEngineSuspended()) throw enginePausedError();
+      if (engineShuttingDown()) throw engineShutdownError();
       if (!(refused || (reset && method === 'GET')) || attempt >= 3) throw err;
       console.warn(`[aceClient] ${method} ${url}: ${code} (attempt ${attempt}/3, retrying)`);
       await new Promise(r => setTimeout(r, 500 * attempt));
@@ -407,7 +411,7 @@ async function drainWorker(crashSeqAtStart: number, retryMs = 1000): Promise<voi
       // Any other status (a 404 from an engine older than the route included)
       // proves nothing about the render, so keep holding.
     } catch { /* unreachable or timed out: not proof that it stopped */ }
-    if (engineCrashSeq() !== crashSeqAtStart) return;
+    if (engineCrashSeq() !== crashSeqAtStart || engineShuttingDown()) return;
     await new Promise(r => setTimeout(r, retryMs));
   }
 }

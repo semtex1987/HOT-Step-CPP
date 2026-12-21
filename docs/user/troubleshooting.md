@@ -119,11 +119,15 @@ or set a different port in `settings/.env` in the data folder (`SERVER_PORT=3002
 checkout without a data folder uses `.env` at its root) and open that address yourself; the
 launcher always opens 3001.
 
-If port 8085 is taken, `ace_engine.log` shows `[Server] FATAL: cannot bind 127.0.0.1:8085` and
-the engine exits without the usual restart messages. The most likely holder is an `ace-server`
-left over from an earlier session. Quit HOT-Step, end any remaining `ace-server` process, and
-start again. To use another port, change **Engine port** on the Environment tab of Settings
-(`ACESTEPCPP_PORT` in `settings/.env`) and restart.
+Before it starts the engine, the server checks who holds port 8085. An `ace-server` left over
+from an earlier session (its server is gone) is stopped and replaced, and `node_console.log`
+says `Stopped a stale ace-server an earlier session left on port 8085: PID <n>`. Anything else
+on the port is left alone: the engine does not start, and the banner at the top of the app reads
+`Engine unavailable. Port 8085 is in use by PID <n> (<program>)`. An `ace-server` that belongs to
+another copy of HOT-Step that is still running counts as anything else. Close that program, or
+change **Engine port** on the Environment tab of Settings (`ACESTEPCPP_PORT` in
+`settings/.env`) and restart. If the engine itself reports `[Server] FATAL: cannot bind
+127.0.0.1:8085`, the server says the port is in use and does not keep restarting it.
 
 ## No models found
 
