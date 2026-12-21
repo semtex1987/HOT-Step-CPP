@@ -172,9 +172,10 @@ export function FlashLmAdapterDropdown() {
     {error && <QueryError error={error} onRetry={() => void refetch()} compact />}
     <FlashAdapterSlot slot="flashLmAdapter" paths={data?.lmAdapters ?? []} mismatch={mismatch}
       savedFolder={String(data?.defaults?.flashLmAdapterFolder ?? '')} disabled={disabled}
-      onPick={value => setBackendParamsFor('flash', {
-        flashLmAdapter: value, flashPlanAdapter: data?.lmAdapterMeta?.[value]?.planAdapter ?? '',
-      })} />
+      onPick={value => {
+        const planAdapter = data?.lmAdapterMeta?.[value]?.planAdapter;
+        setBackendParamsFor('flash', { flashLmAdapter: value, ...(planAdapter ? { flashPlanAdapter: planAdapter } : {}) });
+      }} />
     <FlashAdapterSlot slot="flashPlanAdapter" paths={data?.planAdapters ?? []}
       savedFolder={String(data?.defaults?.flashPlanAdapterFolder ?? '')} disabled={disabled} />
     {!yue2Renders && <FlashAdapterSlot slot="flashDitAdapter" paths={data?.adapters ?? []}

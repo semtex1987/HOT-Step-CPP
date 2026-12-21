@@ -100,7 +100,10 @@ test('a run is its folder: state, log, blind letters, scores and cleanup', async
     paired = runs.readFlashRun(pairedRun)!;
     assert.deepEqual(paired.steps, [100]);
     assert.equal(runs.flashPlanAdapter(pairedDir, paired.manifest), planFile);
-    const { flashAdapterLmMeta, flashOptions } = await import('../backends/flash/index.js');
+    const { flashAdapters, flashAdapterLmMeta, flashOptions } = await import('../backends/flash/index.js');
+    assert.deepEqual(flashAdapters(pairedDir, { skipPlanCheckpoints: true }), [musicFile]);
+    assert.deepEqual(flashAdapters(planDir, { skipPlanCheckpoints: true }), []);
+    assert.ok(flashAdapters(pairedDir).includes(planFile));
     assert.deepEqual(flashAdapterLmMeta([musicFile])[musicFile], { trainedLm: paired.manifest.lm, planAdapter: planFile });
     assert.equal(flashOptions({ flashLmAdapter: musicFile, flashPlanAdapter: planFile, flashPlanAdapterScale: 0 }, [musicFile], [], [planFile]).flashPlanAdapterScale, 0);
     assert.throws(() => flashOptions({ flashPlanAdapter: 'missing' }, [], [], [planFile]), /not installed/);

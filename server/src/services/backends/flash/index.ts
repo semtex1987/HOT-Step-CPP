@@ -61,12 +61,17 @@ function scanAdapterSlot(slot: AdapterSlot): string[] {
   const settings = flashSettings();
   const folders = [slot.root(), settings[slot.prefix + 'Folder']];
   if (slot.label === 'Plan') folders.push(settings.flashLmAdapterFolder);
-  return [...new Set(folders.filter(Boolean).flatMap(folder => flashAdapters(folder)))].sort();
+  const options = { skipPlanCheckpoints: slot.label === 'LM' };
+  return [...new Set(folders.filter(Boolean).flatMap(folder => flashAdapters(folder, options)))].sort();
 }
 
-export function flashAdapters(root = adapterRoot()): string[] {
+export function flashAdapters(root = adapterRoot(), { skipPlanCheckpoints = false } = {}): string[] {
   const files: string[] = [];
   const scan = (dir: string, depth: number) => {
+    if (skipPlanCheckpoints && path.basename(dir).toLowerCase() === 'plan') {
+      const runDir = path.dirname(dir);
+      if (fs.existsSync(flashManifestPath(runDir)) && readFlashManifest(runDir)?.phases) return;
+    }
     let entries: fs.Dirent[];
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
