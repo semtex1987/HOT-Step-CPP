@@ -30,7 +30,7 @@ import {
   FLASH_STOCK_LM, flashTrainingLms, resolveFlashTrainModels, flashLatentEncoders, flashRegistryPath, flashDitRunDir, resolveFlashDitModel, flashStepStats,
 } from './flashTrain.js';
 import { relayFlashDitStep, runFlashDitStage } from './flashDitRunner.js';
-import { flashScoredTrainingSongs, mergeFlashCorpusScores, readFlashCorpusTrigger, writeFlashDatasetJson, writeFlashSource, writeFlashSheetManifest, saveFlashSheetSidecars } from './flashPrepare.js';
+import { flashScoredTrainingSongs, mergeFlashCorpusScores, saveFlashTrainingScores, readFlashCorpusTrigger, writeFlashDatasetJson, writeFlashSource, writeFlashSheetManifest, saveFlashSheetSidecars } from './flashPrepare.js';
 import { buildYue2SheetArgs, missingYue2SheetModels, readYue2AbcStatus, seedAbcManifestFromSidecars } from './yue2Sheet.js';
 import {
   flashTakeDone, renderFlashTake, resolveFlashPreviewPrompt, saveFlashTake, type FlashTake,
@@ -460,6 +460,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
         }
         patchFlashManifest(dir, { phases: completed });
       }
+      if (!saveFlashTrainingScores(corpus, planDir)) log(job, 'warn', 'Could not keep the training scores beside the Plan adapter; its renders will skip the copy guard.');
       trainerDir = musicDir;
       job.total = recipe.steps; job.done = 0;
       log(job, 'info', 'Training Music.');

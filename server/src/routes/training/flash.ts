@@ -12,7 +12,7 @@ import { buildSamples } from '../../services/training/datasetScan.js';
 import * as queue from '../../services/training/labelingQueue.js';
 import { hasActivePipeline } from '../../services/training/pipelineRunner.js';
 import { trainingOp, TrainingOperationFailure } from '../../services/training/operations.js';
-import { flashPrepared, readFlashCorpusTrigger } from '../../services/training/flashPrepare.js';
+import { flashPrepared, flashScoredTrainingSongs, readFlashCorpusTrigger } from '../../services/training/flashPrepare.js';
 import { deleteFlashRun, flashLadder, renderFlashLadderTake, setFlashReviewComplete } from '../../services/training/flashLadder.js';
 import { flashRunLiveOnWorker, flashRunSummary, listFlashRunsByDataset, readFlashRun } from '../../services/training/flashRuns.js';
 import { flashRunOrigin } from '../../services/training/yue2Mirror.js';
@@ -22,7 +22,7 @@ import type { FlashPrepareJobOpts } from '../../services/training/flashRunner.js
 import type { FlashTrainJobOpts } from '../../services/training/flashRunner.js';
 import {
   FLASH_STOCK_LM, flashPreviewMode, flashRunDir, flashTrainingLms, missingFlashPrepareModels, newFlashRunName, resolveFlashPreview, resolveFlashRecipe, resumePreview, resumeRecipe,
-  flashLatentEncoders, resolveFlashDitModel, flashDitRunDir,
+  flashCorpusDir, flashLatentEncoders, resolveFlashDitModel, flashDitRunDir,
 } from '../../services/training/flashTrain.js';
 import type { TrainingDatasetRow } from '../../services/training/types.js';
 
@@ -125,7 +125,7 @@ export function mountFlashTrainingRoutes(router: Router): void {
         if (b.trainDit !== undefined && typeof b.trainDit !== 'boolean') throw bad('trainDit must be true or false');
         if (b.trainDit && !prepared.latentEncoderId) throw bad('Prepare all songs with a latent encoder before training DiT');
         if (b.trainDit && !resolveFlashDitModel()) throw conflict('Install the Flash DiT Training Pack first');
-        const recipe = resolveFlashRecipe(b.recipe, prepared);
+        const recipe = resolveFlashRecipe(b.recipe, prepared, r => flashScoredTrainingSongs(flashCorpusDir(ds.slug), r));
         const preview = resolveFlashPreview(b.preview);
         const ditMode = b.trainDit ? b.ditMode ?? 'independent' : undefined;
         admitDitMode(ditMode, vramMb, false);

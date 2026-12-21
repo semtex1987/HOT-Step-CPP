@@ -111,12 +111,18 @@ function validLokr(dim: number, factor: number): boolean {
     && Number.isInteger(factor) && factor >= -1 && factor !== 0 && factor <= FLASH_LOKR_LIMIT;
 }
 
+/** Plan & score is on by default for a dataset with prepared ABC scores, and in a batch, where the
+ *  server decides per dataset. A run's own recipe says what it did, so a stored run defaults to off. */
+export function flashPlanScoreDefault(o: { batch: boolean; stored: boolean; hasAbc: boolean }): boolean {
+  return !o.stored && (o.batch || o.hasAbc);
+}
+
 /** Settings whose value differs from the defaults, in form order. */
 export function flashChanged(recipe: FlashRecipe, defaults: FlashRecipe): Array<[keyof FlashRecipe, unknown]> {
   const keys: Array<keyof FlashRecipe> = ['adapterType', ...FLASH_FIELDS.filter(f => adapterFieldApplies(recipe, f.key)).map(f => f.key), 'depth', 'targets'];
   const changed: Array<[keyof FlashRecipe, unknown]> = keys
     .filter(key => recipe[key] !== undefined && recipe[key] !== defaults[key]).map(key => [key, recipe[key]]);
-  if (recipe.planScore?.enabled) changed.push(['planScore', true]);
+  if (recipe.planScore && recipe.planScore.enabled !== (defaults.planScore?.enabled ?? false)) changed.push(['planScore', recipe.planScore.enabled]);
   return changed;
 }
 

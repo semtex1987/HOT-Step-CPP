@@ -160,9 +160,11 @@ run trains on this PC only; a batch can run on a training worker, see
 
 ### Plan & score
 
-Turn on **Plan & score** to train a separate adapter before Music. The dataset
-must have prepared ABC scores and at least one scored song outside the hold-out.
-This phase trains the written plan and whole ABC scores, with a fixed budget of
+**Plan & score** trains a separate adapter before Music. It is on by default
+when the dataset has prepared ABC scores and at least one scored song outside
+the hold-out, and off otherwise. In a batch, each dataset follows that rule
+unless you turn the toggle off, which turns it off for every dataset. A saved
+preset that turns it off keeps it off. This phase trains the written plan and whole ABC scores, with a fixed budget of
 about 20 score passes per scored training song. Music then runs with the recipe
 shown on the card, including its score steps and ABC dropout. DiT training, when
 enabled, starts in the Music phase.
@@ -171,6 +173,10 @@ Pick a Music checkpoint in the Flash LM adapter picker to fill the **Plan
 adapter** slot with the matching checkpoint. You can change or clear the Plan
 adapter there. With **Plan & score** off, training produces the single LM
 adapter used by existing runs and presets.
+
+The Plan adapter keeps a copy of the ABC scores it trained on in its folder
+(`training-scores.json`). A render that uses it checks the score it writes
+against them; see [Plan adapter copy guard](../adapters.md#plan-adapter-copy-guard).
 
 ## Train multiple
 

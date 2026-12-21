@@ -80,6 +80,18 @@ test('every field is range checked; soft targets need the top-8 files; a hold-ou
   assert.equal(resolveFlashRecipe({}, { tokens: 1000, hasTopK: true, songs: 4 }).holdout, 0, 'a small album trains on every song by default');
 });
 
+test('Plan & score defaults to on for a dataset with a scored training song; an explicit off is kept', () => {
+  const prepared = { tokens: 30_000, hasTopK: false, hasAbc: true, songs: 6 };
+  const asked: Array<{ holdout: number; window: number }> = [];
+  const scored = (n: number) => (r: { holdout: number; window: number }) => { asked.push(r); return n; };
+  assert.deepEqual(resolveFlashRecipe({}, prepared, scored(5)).planScore, { enabled: true });
+  assert.deepEqual(asked[0], { holdout: 1, window: 512 }, 'counted with the resolved hold-out and window');
+  assert.deepEqual(resolveFlashRecipe({ planScore: { enabled: false } }, prepared, scored(5)).planScore, { enabled: false });
+  assert.equal(resolveFlashRecipe({}, prepared, scored(0)).planScore, undefined, 'only the held-out song is scored');
+  assert.equal(resolveFlashRecipe({}, { ...prepared, hasAbc: false }, scored(5)).planScore, undefined, 'no ABC scores: off');
+  assert.equal(resolveFlashRecipe({}, prepared).planScore, undefined, 'nothing to count: off, as before');
+});
+
 test('Plan & score budgets whole scores without changing the music recipe', () => {
   const prepared = { tokens: 30_000, hasTopK: false, hasAbc: true, songs: 4 };
   const legacy = resolveFlashRecipe({}, prepared);

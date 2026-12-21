@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { FLASH_PREVIEW_DEFAULTS, FLASH_RECIPE_DEFAULTS, type FlashStatusResponse } from '../../../../../server/src/contracts/flashTraining';
 import {
-  flashActivePreset, flashAdapterBytes, flashChanged, flashDefaults, flashPassesForSteps, flashPresetEdits, flashPreviewMode, flashRecipeError, flashRecipeOf, flashTrainRequest,
+  flashActivePreset, flashAdapterBytes, flashChanged, flashDefaults, flashPassesForSteps, flashPlanScoreDefault, flashPresetEdits, flashPreviewMode, flashRecipeError, flashRecipeOf, flashTrainRequest,
 } from './flashRecipe';
 
 const prepared = { songs: 13, tokens: 50_897, hasTopK: true, hasAbc: false, preparedAt: 'T', stale: false };
@@ -51,6 +51,17 @@ test('a scored album budgets score steps and shows the music passes', () => {
 test('editing steps alone moves the save interval with it; an edited interval stays', () => {
   assert.equal(flashRecipeOf(status(), { steps: 2000 }).saveEvery, 500);
   assert.equal(flashRecipeOf(status(), { steps: 2000, saveEvery: 100 }).saveEvery, 100);
+});
+
+test('Plan & score is on by default for scored datasets and batches; only a change from that is listed', () => {
+  assert.equal(flashPlanScoreDefault({ batch: false, stored: false, hasAbc: true }), true);
+  assert.equal(flashPlanScoreDefault({ batch: false, stored: false, hasAbc: false }), false);
+  assert.equal(flashPlanScoreDefault({ batch: true, stored: false, hasAbc: false }), true, 'the server decides per dataset');
+  assert.equal(flashPlanScoreDefault({ batch: false, stored: true, hasAbc: true }), false, 'a run keeps its own recipe');
+  const on = { ...flashDefaults(status()), planScore: { enabled: true } };
+  assert.deepEqual(flashChanged(flashRecipeOf(status(), {}), on), [], 'the default is not sent, so a batch can decide per dataset');
+  assert.deepEqual(flashChanged(flashRecipeOf(status(), { planScore: { enabled: false } }), on), [['planScore', false]]);
+  assert.equal(flashRecipeOf(status(), { planScore: { enabled: false } }).planScore?.enabled, false, 'an explicit off is sent');
 });
 
 test('changed-from-defaults lists only what moved, in form order', () => {

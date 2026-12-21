@@ -389,7 +389,7 @@ function flashMirrorFiles(lmDir: string, ditDir: string): MirrorFile[] {
     };
     for (const n of before) add(n);
     const top = names('');
-    for (const n of ['songs.json', 'train_log.jsonl', 'train-console.log']) if (top.includes(n)) add(n);
+    for (const n of ['songs.json', 'training-scores.json', 'train_log.jsonl', 'train-console.log']) if (top.includes(n)) add(n);
     for (const n of top) { const m = FLASH_ADAPTER.exec(n); if (m && top.includes(`state-step${m[1]}.bin`)) add(n); }
     const previews = names('previews');
     for (const n of previews) if (n.endsWith('.wav.json') && previews.includes(n.slice(0, -5))) { add(`previews/${n.slice(0, -5)}`); add(`previews/${n}`); }

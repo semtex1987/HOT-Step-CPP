@@ -383,6 +383,24 @@ can also select a file or clear the slot yourself. The LM adapter writes the
 music. With a Plan adapter selected, its own strength controls both stages and
 the LM adapter's **Plan scale** has no effect.
 
+#### Plan adapter copy guard
+
+A Plan adapter can write a score that repeats a training melody note for note.
+With a Plan adapter selected and score writing on, Flash first writes the plan
+and score on their own and compares the score with the scores the adapter
+trained on. The measure is the longest run of melody note steps (interval and
+length) the score shares with any one of them, the `copy` figure of the ABC
+evaluation tool. Over 30 steps, the plan and score are written again on a new
+seed, up to 3 more times. The song then renders at the first clean seed, or at
+the attempt that shared the fewest steps, and the song's seed is that seed. The
+generation log has one `[Copy guard]` line per attempt.
+
+The check costs one plan and score pass per attempt before the music starts,
+about 15 to 30 seconds. A clean first attempt renders the same song the seed
+gives without the guard. The guard needs `training-scores.json` beside the Plan
+adapter, which a two-phase run writes when its plan phase finishes. Without it,
+or without a Plan adapter, nothing changes and the log says the guard is off.
+
 With an LM adapter selected and the Plan adapter slot empty, **Plan scale** multiplies the LM adapter strength
 while it writes the plan and ABC score. At 0 these stages use the base LM. At
 1 they use the full effect of the LM strength, group and depth settings. Music

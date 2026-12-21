@@ -953,6 +953,19 @@ plan steps before continuing Music. The rung ladder and reviews read music
 checkpoints, while preview renders also load the paired Plan adapter. Legacy
 manifests omit `phases` and keep their files directly in the run folder.
 
+Without an explicit `planScore`, the train route turns it on when the prepared
+corpus has a scored song outside the hold-out (`flashScoredTrainingSongs`), and
+the manifest records `planScore: { enabled: true }`; an explicit `false` is
+kept. The card and batch send `planScore` only when the user changed it, so a
+batch decides per dataset. When the plan phase finishes, the runner writes
+`plan/training-scores.json`: the corpus ABC of the songs in the trainer's own
+`plan/songs.json` train list, never overwritten, so a later Prepare cannot
+change what the render-side copy guard compares against. Workers mirror it with
+the run. The guard (`server/src/services/backends/flash/copyGuard.ts`) and
+`tools/flash-abc-eval` share the copy measure in `abcCopy.ts`; the tool imports
+the TypeScript file directly, which needs Node's built-in type stripping (Node
+22.18 or later).
+
 ## Flash ABC evaluation
 
 `tools/flash-abc-eval/eval.mjs` asks whether a Flash LM run moves the plans and ABC scores the

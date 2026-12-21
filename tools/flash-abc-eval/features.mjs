@@ -1,16 +1,13 @@
 // Melody and rhythm features of an ABC score, and the distances the evaluation uses.
 // Pure functions: eval.mjs does the sampling and the report, features.test.mjs checks these.
-import { createRequire } from 'node:module';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+// Note parsing and the copy measure live in the server, shared with the Flash render's copy guard.
+import { MELODY, copyTokens, longestShared, parseVoices } from '../../server/src/services/backends/flash/abcCopy.ts';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const abcjs = createRequire(path.join(here, '../../server/package.json'))('abcjs');
+export { MELODY, longestShared, parseVoices };
 
 const PC = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
 /** voc and ins are the two melody voices; chd is the chord symbols. */
 export const VOICES = ['voc', 'ins', 'chd'];
-export const MELODY = ['voc', 'ins'];
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
 /** Tonic pitch class from the first K: line; C when absent or unreadable. */
@@ -27,21 +24,6 @@ export function hist(values, bins) {
   return h.map((x) => x / sum);
 }
 
-/** Notes of each voice (Vocal, Ins) as {s, d, p}: start and length in quarter notes, MIDI pitch. */
-export function parseVoices(abc) {
-  const tune = abcjs.parseOnly(abc)[0];
-  if (!tune) throw new Error('unparsable');
-  const audio = tune.setUpAudio();
-  const ids = [...new Set([...abc.matchAll(/^V:\s*(\S+)/gm)].map((m) => m[1]))];
-  const voices = {};
-  for (const [name, re] of [['voc', /^vocal/i], ['ins', /^ins/i]]) {
-    const i = ids.findIndex((id) => re.test(id));
-    voices[name] = (i >= 0 ? audio.tracks[i] ?? [] : []).filter((n) => n.cmd === 'note')
-      .map((n) => ({ s: n.start * 4, d: n.duration * 4, p: n.pitch }));
-  }
-  return { voices, warnings: (tune.warnings ?? []).length };
-}
-
 /** Per melody voice with at least 8 notes: scale degree, melodic interval, note length and onset-in-beat
  *  histograms; and the chord features (chd). */
 export function features(abc) {
@@ -51,9 +33,7 @@ export function features(abc) {
   for (const v of MELODY) {
     const notes = voices[v];
     f.intervals[v] = notes.slice(1).map((n, j) => n.p - notes[j].p);
-    // Interval and length of each step, with repeats collapsed, for the copy check: a held or
-    // repeated note shared by every song is not a copied phrase.
-    f.tokens[v] = notes.slice(1).map((n, j) => `${f.intervals[v][j]}:${Math.round(Math.log2(n.d) * 2)}`).filter((t, j, all) => t !== all[j - 1]);
+    f.tokens[v] = copyTokens(notes);  // for the copy check
     if (notes.length < 8) { f[v] = null; continue; }
     f[v] = {
       degree: hist(notes.map((n) => (((n.p - k) % 12) + 12) % 12), 12),
@@ -136,18 +116,6 @@ export function llr(f, own, others, voices = VOICES) {
     s += f[v][k].reduce((a, h, i) => a + h * Math.log(own[v][k][i] / others[v][k][i]), 0); n++;
   }
   return n ? s / n : NaN;
-}
-
-/** Longest run of identical consecutive items two sequences share (a verbatim-copy signal). */
-export function longestShared(a, b) {
-  let best = 0;
-  let prev = new Array(b.length + 1).fill(0);
-  for (let i = 1; i <= a.length; i++) {
-    const cur = new Array(b.length + 1).fill(0);
-    for (let j = 1; j <= b.length; j++) if (a[i - 1] === b[j - 1]) { cur[j] = prev[j - 1] + 1; if (cur[j] > best) best = cur[j]; }
-    prev = cur;
-  }
-  return best;
 }
 
 /** Mean and 95% bootstrap interval of the mean. */

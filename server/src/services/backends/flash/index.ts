@@ -11,6 +11,7 @@ import { wavDurationSec } from '../../audioCrop.js';
 import { captionTitle, libraryAudioFilename } from '../../library/audioFilename.js';
 import { flashCoverInput } from './cover.js';
 import { flashCodesPath, validFlashCodes } from './codes.js';
+import { guardFlashScore, readFlashTrainingScores } from './copyGuard.js';
 import { flashYue2Options, renderWithYue2 } from './yue2Render.js';
 import type { RegistryFileEntry } from '../../../contracts/modelManager.js';
 import { flashRegistryPath } from '../../training/flashTrain.js';
@@ -582,23 +583,34 @@ async function generate(job: GenerationJob, ctx: GenerationContext): Promise<Gen
   logGenerationParams(job.id, wire);
   logGeneration(job.id, 'INFO', `Flash parameters: ${JSON.stringify(wire)}`);
   ctx.signal.throwIfAborted();
-  ctx.attempt.effective.seed = seed;
-  ctx.attempt.effective.flashStream = wire.stream;
   job.status = 'synth_running';
   job.stage = 'Starting ACE Music Flash';
   job.progress = 5;
-  const response = await fetch(config.aceServer.url + '/flash/synth', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(wire),
-    // Once submitted, record the job id even if cancellation arrives before the response.
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!response.ok) {
-    const body = await response.json().catch(() => null) as { error?: string } | null;
-    throw new Error(body?.error || 'Flash engine returned HTTP ' + response.status);
+  const planAdapter = adapters.plan_lora;
+  if (typeof planAdapter === 'string' && wire.abc !== false && !wire.score) {
+    const training = readFlashTrainingScores(planAdapter);
+    if (!training?.length) {
+      logGeneration(job.id, 'INFO', '[Copy guard] Off: the plan adapter has no training scores beside it.');
+    } else {
+      const pick = await guardFlashScore({
+        seed, training, log: (level, text) => logGeneration(job.id, level, text),
+        write: async attemptSeed => {
+          job.stage = 'Flash: checking the score';
+          const sub = await submitFlash({ ...wire, seed: attemptSeed, stream: false, compose_only: undefined, score_only: true });
+          job.aceJobId = sub.job_id;
+          ctx.attempt.engineJobIds.push(sub.job_id);
+          ctx.hooks.onEngineJob(sub.job_id);
+          await ctx.pollUntilDone(sub.job_id, job, ctx.signal, ctx.envelope.policy.timeoutMinutes);
+          return ((await aceClient.pollJob(sub.job_id)) as FlashStatus).abc ?? '';
+        },
+      });
+      wire.seed = pick.seed;
+      ctx.attempt.effective.flashCopyGuard = { notes: pick.notes, attempts: pick.attempts };
+    }
   }
-  const { job_id: engineJob, streaming } = await response.json() as { job_id: string; streaming?: boolean };
+  ctx.attempt.effective.seed = wire.seed;
+  ctx.attempt.effective.flashStream = wire.stream;
+  const { job_id: engineJob, streaming } = await submitFlash(wire);
   job.aceJobId = engineJob;
   // The live player (GET /api/generate/mm3/stream/:id) is shared with MM3 and keys on these.
   job.mm3Streaming = streaming === true;
@@ -607,6 +619,21 @@ async function generate(job: GenerationJob, ctx: GenerationContext): Promise<Gen
   ctx.attempt.engineJobIds.push(engineJob);
   ctx.hooks.onEngineJob(engineJob);
   return finishJob(job, ctx, engineJob, wire, knobs, inputTitle, started);
+}
+
+async function submitFlash(body: object): Promise<{ job_id: string; streaming?: boolean }> {
+  const response = await fetch(config.aceServer.url + '/flash/synth', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    // Once submitted, record the job id even if cancellation arrives before the response.
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!response.ok) {
+    const error = await response.json().catch(() => null) as { error?: string } | null;
+    throw new Error(error?.error || 'Flash engine returned HTTP ' + response.status);
+  }
+  return await response.json() as { job_id: string; streaming?: boolean };
 }
 
 async function finishJob(

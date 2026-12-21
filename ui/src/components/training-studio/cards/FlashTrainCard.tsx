@@ -17,7 +17,7 @@ import { Toggle } from '@/components/shared/controls/Toggle';
 import { Yue2SplitChart } from '@/components/training-studio/charts/Yue2SplitChart';
 import { TrainingEtaLine } from '@/components/training-studio/charts/TrainingEtaLine';
 import {
-  FLASH_FIELDS, flashActivePreset, flashAdapterBytes, flashChanged, flashDefaults, flashParallelNeedGb, flashPresetEdits, flashRecipeError,
+  FLASH_FIELDS, flashActivePreset, flashAdapterBytes, flashChanged, flashDefaults, flashPlanScoreDefault, flashParallelNeedGb, flashPresetEdits, flashRecipeError,
   flashRecipeOf, flashTrainRequest, type FlashEdits, type FlashNumericKey,
 } from '@/components/training-studio/lib/flashRecipe';
 import { trainingRunEta } from '@/components/training-studio/lib/trainingRunEta';
@@ -115,8 +115,9 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const resuming = !!saved;
   const jointResume = saved?.dit?.mode === 'together';
   const stored = active ?? saved;
-  const defaults = flashDefaults(status, stored ? stored.recipe.window : edits.window,
-    stored ? stored.recipe.scoreEvery ?? FLASH_LEGACY_ABC_SETTINGS.scoreEvery : edits.scoreEvery);
+  const planDefault = flashPlanScoreDefault({ batch, stored: !!stored, hasAbc: !!status.prepared?.hasAbc });
+  const defaults: FlashRecipe = { ...flashDefaults(status, stored ? stored.recipe.window : edits.window,
+    stored ? stored.recipe.scoreEvery ?? FLASH_LEGACY_ABC_SETTINGS.scoreEvery : edits.scoreEvery), planScore: { enabled: planDefault } };
   // Joint runs pin the step budget as soon as both trainers start.
   const recipe: FlashRecipe = active?.recipe ?? (resuming
     ? { ...saved.recipe, abcDropout: saved.recipe.abcDropout ?? FLASH_LEGACY_ABC_SETTINGS.abcDropout,
@@ -152,7 +153,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const lmInstalled = lmModels.some(model => model.filename === lm);
   const lmMissing = !!lm && !lmInstalled;
   const canUseLm = lmInstalled || (!lm && (resuming || remote));
-  const planEnabled = recipe.planScore?.enabled === true;
+  const planEnabled = recipe.planScore?.enabled ?? planDefault;
   const planNeedsScores = planEnabled && !batch && !resuming && !status.prepared?.hasAbc;
   const canStart = !planNeedsScores && canUseLm && (remote ? !dispatching : !busy && !view.trainBlockedReason) && ready && !problem && resumable && !jointUnavailable && (resuming || batch || !trainDit || !!status.prepared?.latentEncoderId);
   const setEdit = <K extends keyof FlashRecipe>(key: K, value: FlashRecipe[K]) => setEdits(previous => ({ ...previous, [key]: value }));
@@ -331,10 +332,11 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
 
       <div className="mt-4 space-y-1">
         <Toggle accent="amber" disabled={recipeLocked || dispatching || (!batch && !status.prepared?.hasAbc && !planEnabled)}
-          checked={planEnabled} defaultValue={false} onChange={enabled => enabled ? setEdit('planScore', { enabled }) : resetEdit('planScore')}
+          checked={planEnabled} defaultValue={planDefault}
+          onChange={enabled => enabled === planDefault ? resetEdit('planScore') : setEdit('planScore', { enabled })}
           label={t('trainingStudio.flash.planScore', 'Plan & score')}
           aria-label={t('trainingStudio.flash.planScore', 'Plan & score')}
-          info={t('trainingStudio.flash.planScoreInfo', 'Train a separate plan and ABC score adapter before music. The dataset needs prepared ABC scores.')}/>
+          info={t('trainingStudio.flash.planScoreInfo', 'Train a separate plan and ABC score adapter before music. On by default when the dataset has prepared ABC scores; a batch decides per dataset.')}/>
         {planNeedsScores && <p role="alert" className="text-xs text-amber-600 dark:text-amber-400">
           {t('trainingStudio.flash.planScoreNeedsScores', 'Prepare ABC scores or turn off Plan & score to start training.')}
         </p>}

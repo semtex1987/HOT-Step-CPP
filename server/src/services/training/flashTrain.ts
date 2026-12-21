@@ -117,8 +117,11 @@ function num(input: Record<string, unknown>, key: keyof typeof RANGES, fallback:
 }
 
 /** The request's recipe, validated, with the T2 defaults filled in. Steps default to ten passes over
- *  the prepared tokens (`tokens`), else the contract's flat default; saveEvery to a quarter of the steps. */
-export function resolveFlashRecipe(input: unknown, prepared?: { tokens: number; hasTopK: boolean; songs: number; hasAbc?: boolean } | null): FlashRecipe {
+ *  the prepared tokens (`tokens`), else the contract's flat default; saveEvery to a quarter of the steps.
+ *  Plan & score defaults to on when `scoredTrainingSongs` finds a scored song outside the hold-out;
+ *  an explicit `planScore` is kept as sent. */
+export function resolveFlashRecipe(input: unknown, prepared?: { tokens: number; hasTopK: boolean; songs: number; hasAbc?: boolean } | null,
+  scoredTrainingSongs?: (recipe: Pick<FlashRecipe, 'holdout' | 'window'>) => number): FlashRecipe {
   const b = (input && typeof input === 'object' && !Array.isArray(input) ? input : {}) as Record<string, unknown>;
   const window = num(b, 'window', FLASH_RECIPE_DEFAULTS.window);
   const scoreEvery = num(b, 'scoreEvery', FLASH_RECIPE_DEFAULTS.scoreEvery);
@@ -149,8 +152,9 @@ export function resolveFlashRecipe(input: unknown, prepared?: { tokens: number; 
   }
   const planEnabled = (planScore as FlashRecipe['planScore'])?.enabled;
   if (planEnabled && prepared && !prepared.hasAbc) throw new Error('Plan & score needs a prepared dataset with ABC scores');
+  const planDefault = planScore === undefined && !!prepared?.hasAbc && (scoredTrainingSongs?.({ holdout, window }) ?? 0) > 0;
   return {
-    ...(planScore === undefined ? {} : { planScore: { enabled: planEnabled! } }),
+    ...(planScore === undefined ? planDefault ? { planScore: { enabled: true } } : {} : { planScore: { enabled: planEnabled! } }),
     steps, saveEvery, rank: adapterType === 'lokr' ? FLASH_RECIPE_DEFAULTS.rank : num(b, 'rank', FLASH_RECIPE_DEFAULTS.rank),
     alpha: num(b, 'alpha', FLASH_RECIPE_DEFAULTS.alpha), adapterType, lokrDim, lokrFactor,
     learningRate: num(b, 'learningRate', FLASH_RECIPE_DEFAULTS.learningRate), weightDecay: num(b, 'weightDecay', FLASH_RECIPE_DEFAULTS.weightDecay),

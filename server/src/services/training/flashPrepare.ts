@@ -15,6 +15,7 @@ import { saveAbcManifestSidecars } from './yue2Sheet.js';
 import { normalizeKeyscale, normalizeTimeSignature } from './metadataVocab.js';
 import { datasetDir } from './paths.js';
 import { flashCorpusDir } from './flashTrain.js';
+import { FLASH_TRAINING_SCORES, type FlashTrainingScores } from '../backends/flash/copyGuard.js';
 import type { TrainingSample } from './types.js';
 
 /** Samples flash-prepare will use: not excluded, audio on disk, and some caption. */
@@ -198,6 +199,24 @@ export function flashScoredTrainingSongs(dir: string, { holdout, window }: Pick<
   songs.sort((a, b) => Buffer.compare(Buffer.from(a.id), Buffer.from(b.id)));
   return songs.slice(0, Math.max(0, songs.length - holdout))
     .filter(song => typeof song.abc === 'string' && song.abc.trim()).length;
+}
+
+/** Keep the ABC scores a finished plan phase trained on beside its adapters, for the render's copy
+ *  guard: Prepare rebuilds the corpus whenever the dataset changes, and the guard must check what the
+ *  adapter learned. Uses the trainer's own split (songs.json). Never overwrites; false when it cannot write. */
+export function saveFlashTrainingScores(corpus: string, planDir: string): boolean {
+  const file = path.join(planDir, FLASH_TRAINING_SCORES);
+  if (fs.existsSync(file)) return true;
+  let train: Set<string>;
+  try { train = new Set((JSON.parse(fs.readFileSync(path.join(planDir, 'songs.json'), 'utf8')) as { train?: string[] }).train ?? []); } catch { return false; }
+  const songs: FlashTrainingScores['songs'] = fs.readFileSync(path.join(corpus, 'manifest.jsonl'), 'utf8').split('\n').flatMap(line => {
+    try {
+      const { id, abc } = JSON.parse(line) as { id?: string; abc?: string };
+      return typeof id === 'string' && train.has(id) && typeof abc === 'string' && abc.trim() ? [{ id, abc }] : [];
+    } catch { return []; }
+  });
+  fs.writeFileSync(file, JSON.stringify({ songs } satisfies FlashTrainingScores));
+  return true;
 }
 
 /** The corpus plus whether its source tracks or dataset trigger changed. */
