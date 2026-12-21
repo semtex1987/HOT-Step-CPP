@@ -12,11 +12,12 @@ import {
   FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB, type FlashDitMode,
   FLASH_ADAPTER_DIR, FLASH_LOKR_LIMIT, FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB, FLASH_PREVIEW_DEFAULTS, FLASH_RECIPE_DEFAULTS, flashHoldoutFor,
   FLASH_LEGACY_ABC_SETTINGS, FLASH_PRESET_PASSES, flashLmFamily, flashSaveEveryFor, flashStepsForPasses, flashStepsWithCadence,
-  type FlashPreviewOptions, type FlashRecipe, type FlashTrainingLm,
+  type FlashPlanMeterPoint, type FlashPreviewOptions, type FlashRecipe, type FlashTrainingLm,
 } from '../../contracts/flashTraining.js';
 import type { RegistryFileEntry } from '../../contracts/modelManager.js';
 import { datasetDir } from './paths.js';
 import { resolveYue2TokenizerModel } from './yue2Tokenize.js';
+import { FLASH_COPY_LIMIT } from '../backends/flash/copyGuard.js';
 
 // ── models ───────────────────────────────────────────────────────────────
 
@@ -153,13 +154,15 @@ export function resolveFlashRecipe(input: unknown, prepared?: { tokens: number; 
   const planEnabled = (planScore as FlashRecipe['planScore'])?.enabled;
   if (planEnabled && prepared && !prepared.hasAbc) throw new Error('Plan & score needs a prepared dataset with ABC scores');
   const planDefault = planScore === undefined && !!prepared?.hasAbc && (scoredTrainingSongs?.({ holdout, window }) ?? 0) > 0;
+  const stopOn = b.stopOn === undefined ? FLASH_RECIPE_DEFAULTS.stopOn : b.stopOn;
+  if (stopOn !== 'budget' && stopOn !== 'target') throw new Error('stopOn must be budget or target');
   return {
     ...(planScore === undefined ? planDefault ? { planScore: { enabled: true } } : {} : { planScore: { enabled: planEnabled! } }),
     steps, saveEvery, rank: adapterType === 'lokr' ? FLASH_RECIPE_DEFAULTS.rank : num(b, 'rank', FLASH_RECIPE_DEFAULTS.rank),
     alpha: num(b, 'alpha', FLASH_RECIPE_DEFAULTS.alpha), adapterType, lokrDim, lokrFactor,
     learningRate: num(b, 'learningRate', FLASH_RECIPE_DEFAULTS.learningRate), weightDecay: num(b, 'weightDecay', FLASH_RECIPE_DEFAULTS.weightDecay),
     warmup: num(b, 'warmup', FLASH_RECIPE_DEFAULTS.warmup), window, depth, seed: num(b, 'seed', FLASH_RECIPE_DEFAULTS.seed), holdout, targets,
-    abcDropout: num(b, 'abcDropout', FLASH_RECIPE_DEFAULTS.abcDropout), scoreEvery,
+    abcDropout: num(b, 'abcDropout', FLASH_RECIPE_DEFAULTS.abcDropout), scoreEvery, stopOn,
   };
 }
 
@@ -214,6 +217,36 @@ export function nextFlashPause(from: number, saveEvery: number, steps: number): 
   return next < steps ? next : 0;
 }
 
+/** Maximum gain in paired ABC LLR since the candidate for a save to confirm it. */
+export const FLASH_PLAN_TARGET_GAIN_MARGIN = 0.015;
+
+/** Replay the curve in save order so a retry makes the same decision. Step 0 keeps the base plan. */
+export function chooseFlashPlanRung(curve: readonly FlashPlanMeterPoint[], budget: number): number | undefined {
+  const eligible: Array<{ step: number; score: number; se: number }> = [];
+  let best: (typeof eligible)[number] | undefined;
+  let candidate: number | undefined;
+  let confirmations = 0;
+  for (const point of curve) {
+    if (point.guard > FLASH_COPY_LIMIT) return eligible.at(-1)?.step ?? 0;
+    if (point.eligible && point.score !== null && Number.isFinite(point.score)
+        && point.se !== null && Number.isFinite(point.se) && point.se >= 0) {
+      const rung = { step: point.step, score: point.score, se: point.se };
+      eligible.push(rung);
+      if (!best || rung.score > best.score) best = rung;
+      const { score, se } = best;
+      const next = eligible.find(r => r.score >= score - se && score - r.score < FLASH_PLAN_TARGET_GAIN_MARGIN)!.step;
+      confirmations = next === candidate ? confirmations + 1 : 0;
+      candidate = next;
+      if (confirmations === 2) return candidate;
+    } else {
+      confirmations = 0;
+      candidate = undefined;
+    }
+    if (point.step === budget) return budget;
+  }
+  return undefined;
+}
+
 // ── argv ─────────────────────────────────────────────────────────────────
 
 export function buildFlashPrepareArgs(o: { dataset: string; out: string; mert: string; head: string; planLm?: string; latent?: { encoderId: string; registry: string; models: string; decoder?: string } }): string[] {
@@ -266,7 +299,7 @@ const FLASH_PLAN_EVERY = 4;
 export function flashPlanRecipe(scoredSongs: number, music: FlashRecipe): FlashRecipe {
   const steps = flashStepsWithCadence(20 * scoredSongs, FLASH_PLAN_EVERY);
   return { ...FLASH_RECIPE_DEFAULTS, steps, saveEvery: Math.min(50, steps),
-    depth: music.depth, holdout: music.holdout, window: music.window };
+    depth: music.depth, holdout: music.holdout, window: music.window, stopOn: music.stopOn ?? 'budget' };
 }
 
 export const FLASH_DIT_RECIPE = { rank: 16, alpha: 16, learningRate: 0.0001, weightDecay: 0, warmup: 50, steps: 2000, saveEvery: 250, window: 768, accum: 1, seed: 1 } as const;

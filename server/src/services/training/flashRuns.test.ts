@@ -24,7 +24,8 @@ test('a run is its folder: state, log, blind letters, scores and cleanup', async
     const run = 'albumx-20261215-101500';
     const dir = train.flashRunDir(run);
     assert.throws(() => train.flashRunDir('../escape'), /Bad run name/);
-    const recipe = { ...FLASH_RECIPE_DEFAULTS, steps: 300, saveEvery: 100 };
+    const { stopOn: _stopOn, ...legacyRecipe } = FLASH_RECIPE_DEFAULTS;
+    const recipe = { ...legacyRecipe, steps: 300, saveEvery: 100 };
     // The trainer makes a run's folder; writeFlashManifest never does, or the trainer's own claim of it would fail.
     assert.throws(() => runs.writeFlashManifest(dir, {} as never), /ENOENT/);
     fs.mkdirSync(dir, { recursive: true }); fs.mkdirSync(train.flashRunDir('other-20261201-000000'), { recursive: true });
@@ -42,6 +43,7 @@ test('a run is its folder: state, log, blind letters, scores and cleanup', async
     assert.deepEqual(mine.map(r => r.run), [run]);
     assert.deepEqual(mine[0].steps, [100, 200]);
     assert.equal(mine[0].manifest.phases, undefined);
+    assert.equal(mine[0].manifest.recipe.stopOn, undefined);
     assert.equal(mine[0].musicDir, dir);
     assert.equal(runs.flashPlanAdapter(dir, mine[0].manifest), undefined);
     fs.mkdirSync(train.flashRunDir('no-manifest-20261201-000000'), { recursive: true });
@@ -107,6 +109,22 @@ test('a run is its folder: state, log, blind letters, scores and cleanup', async
     assert.deepEqual(flashAdapterLmMeta([musicFile])[musicFile], { trainedLm: paired.manifest.lm, planAdapter: planFile });
     assert.equal(flashOptions({ flashLmAdapter: musicFile, flashPlanAdapter: planFile, flashPlanAdapterScale: 0 }, [musicFile], [], [planFile]).flashPlanAdapterScale, 0);
     assert.throws(() => flashOptions({ flashPlanAdapter: 'missing' }, [], [], [planFile]), /not installed/);
+    const chosen = 50;
+    const chosenFile = train.flashAdapterFile(planDir, chosen);
+    write(chosenFile);
+    const earlier = { ...phases, plan: { recipe: planRecipe, checkpointStep: chosen } };
+    assert.equal(runs.flashPlanAdapter(pairedDir, { phases: earlier }), undefined, 'budget mode still requires its final save');
+    const target = {
+      reference: { signature: 'corpus', prompts: [{ caption: 'Test', lyrics: 'Verse', songId: 'a02' }], base: [0, 0] },
+      curve: [{ step: chosen, score: 0.2, se: 0.02, guard: 3, eligible: true }],
+    };
+    const targetPhases = { ...earlier, plan: { ...earlier.plan, recipe: { ...planRecipe, stopOn: 'target' as const }, target } };
+    runs.patchFlashManifest(pairedDir, { phases: targetPhases });
+    paired = runs.readFlashRun(pairedRun)!;
+    assert.deepEqual(paired.manifest.phases, targetPhases);
+    assert.equal(runs.flashPlanAdapter(pairedDir, paired.manifest), chosenFile);
+    assert.equal(flashAdapterLmMeta([musicFile])[musicFile].planAdapter, chosenFile);
+    assert.equal(runs.flashPlanAdapter(pairedDir, { phases: { ...targetPhases, plan: { ...targetPhases.plan, checkpointStep: 0 } } }), undefined);
 
     // Blind letters: given once, kept in the manifest, never moved by a new rung.
     const first = runs.flashBlindLabels(dir, run, [100, 200]);

@@ -14,19 +14,24 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
+import { setTimeout as wait } from 'node:timers/promises';
+// @ts-expect-error The eval tool is untyped ESM. The release bundle includes these pure functions.
+import * as abcEval from '../../../../tools/flash-abc-eval/features.mjs';
 import { config } from '../../config.js';
 import { buildGpuEnv, selectedGpuFreeMB } from '../gpuDevices.js';
-import { FLASH_DEFAULT_LATENT_ENCODER, type FlashPrepareRequest, type FlashPreviewOptions, type FlashRecipe } from '../../contracts/flashTraining.js';
+import { FLASH_DEFAULT_LATENT_ENCODER, type FlashPlanMeterPoint, type FlashPrepareRequest, type FlashPreviewOptions, type FlashRecipe } from '../../contracts/flashTraining.js';
+import { aceClient, type AceJobStatus } from '../aceClient.js';
+import { MELODY, longestShared, type MelodyVoice } from '../backends/flash/abcCopy.js';
 import { flashBackend } from '../backends/flash/index.js';
 import { runOnGpuLane } from '../generation/gpuLane.js';
 import { evictOtherFamilies } from '../generation/residency.js';
-import { getDataset } from './datasetsRepo.js';
+import { getDataset, listDatasets } from './datasetsRepo.js';
 import { buildSamples } from './datasetScan.js';
 import { datasetDir } from './paths.js';
 import {
-  buildFlashPrepareArgs, buildFlashTrainArgs, flashAdapterFile, flashCorpusDir, flashPlanRecipe, flashStateFile, missingFlashPrepareModels, nextFlashPause,
+  buildFlashPrepareArgs, buildFlashTrainArgs, chooseFlashPlanRung, flashAdapterFile, flashCorpusDir, flashPlanRecipe, flashStateFile, missingFlashPrepareModels, nextFlashPause,
   FLASH_STOCK_LM, flashTrainingLms, resolveFlashTrainModels, flashLatentEncoders, flashRegistryPath, flashDitRunDir, resolveFlashDitModel, flashStepStats,
 } from './flashTrain.js';
 import { relayFlashDitStep, runFlashDitStage } from './flashDitRunner.js';
@@ -36,8 +41,11 @@ import {
   flashTakeDone, renderFlashTake, resolveFlashPreviewPrompt, saveFlashTake, type FlashTake,
 } from './flashPreview.js';
 import {
-  flashAdapterSteps, flashMusicDir, flashPlanAdapter, flashStateSteps, lossAt, patchFlashManifest, readFlashLog, readFlashManifest, writeFlashManifest, type FlashPreviewPrompt, type FlashRunManifest,
+  flashAdapterSteps, flashMusicDir, flashPlanAdapter, flashStateSteps, lossAt, patchFlashManifest, readFlashLog, readFlashManifest, writeFlashManifest,
+  type FlashPlanMeterPrompt, type FlashPlanPhase, type FlashPreviewPrompt, type FlashRunManifest,
 } from './flashRuns.js';
+import type { TrainingDatasetRow } from './types.js';
+import { datasetGenerationLyrics } from './yue2JointTrainRunner.js';
 import { log, restartEngineForJob, runYue2AceTrain, stopEngineForJob, YUE2_IDLE_MS, type RelayState } from './yue2TrainRunner.js';
 import { emitJob, emitProgress, finishJob, isCancelled, killJobChild, pushEvent, releaseJobCleanup, type TrainingJob } from './labelingQueue.js';
 
@@ -238,6 +246,160 @@ function preserveUncheckpointedFlashStage(dir: string): void {
   if (fs.existsSync(dir)) fs.renameSync(dir, dir + '.interrupted-' + randomUUID());
 }
 
+type AbcProfile = Partial<Record<MelodyVoice | 'chd', Record<string, number[]> | null>>;
+type AbcFeatures = AbcProfile & { tokens: Record<MelodyVoice, string[]> };
+const { features, profile, llr } = abcEval as {
+  features(abc: string): AbcFeatures;
+  profile(rows: readonly AbcProfile[]): AbcProfile;
+  llr(song: AbcFeatures, own: AbcProfile, others: AbcProfile): number;
+};
+
+interface PlanCorpusSong {
+  id: string;
+  caption: string;
+  lyrics?: string;
+  abc?: string;
+  plan_bpm?: string | number;
+}
+
+const readPlanSongs = (manifest: string): PlanCorpusSong[] => manifest.trim().split(/\r?\n/).map(line => JSON.parse(line));
+
+function planSongFeatures(abc: string | undefined): AbcFeatures | undefined {
+  if (abc) {
+    try { return features(abc); } catch { /* unreadable score */ }
+  }
+  return undefined;
+}
+
+/** Use the eval tool's contrast set where available, or pool the other prepared artists. */
+function flashPlanContrast(ds: TrainingDatasetRow): AbcProfile {
+  const artistKey = (d: { artistName?: string; defaultArtist: string; slug: string }) =>
+    (d.artistName || d.defaultArtist || d.slug.split('_')[0]).toLowerCase().replace(/[^a-z0-9]/g, '');
+  const file = path.join(config.training.dir, 'flash-abc-contrast.json');
+  if (fs.existsSync(file)) {
+    const { albums } = JSON.parse(fs.readFileSync(file, 'utf8')) as { albums: Array<{ slug: string; artist: string; songs: AbcProfile[] }> };
+    const artist = albums.find(a => a.slug === ds.slug)?.artist ?? artistKey(ds);
+    const songs = albums.filter(a => a.slug !== ds.slug && a.artist !== artist).flatMap(a => a.songs);
+    if (songs.length) return profile(songs);
+  }
+  const artist = artistKey(ds);
+  return profile(listDatasets().filter(a => a.id !== ds.id && artistKey(a) !== artist).flatMap(a => {
+    const manifest = path.join(flashCorpusDir(a.slug), 'manifest.jsonl');
+    if (!fs.existsSync(manifest)) return [];
+    return readPlanSongs(fs.readFileSync(manifest, 'utf8')).flatMap(song => {
+      const f = planSongFeatures(song.abc);
+      return f ? [f] : [];
+    });
+  }));
+}
+
+const FLASH_PLAN_METER_SEEDS = [1000, 1001];
+
+function flashPlanMeter(corpus: string, planDir: string, ds: TrainingDatasetRow, prior: FlashPlanPhase['target']) {
+  const manifest = fs.readFileSync(path.join(corpus, 'manifest.jsonl'), 'utf8');
+  const songs = readPlanSongs(manifest);
+  const split = JSON.parse(fs.readFileSync(path.join(planDir, 'songs.json'), 'utf8')) as { train: string[]; holdout: string[] };
+  const scored = songs.flatMap(song => {
+    const f = planSongFeatures(song.abc);
+    return f ? [{ id: song.id, f }] : [];
+  });
+  const contrast = flashPlanContrast(ds);
+  if (!Object.keys(contrast).length) throw new Error('Flash target needs ABC scores from another artist for comparison');
+  const trained = new Set(split.train);
+  const training = scored.filter(s => trained.has(s.id)).map(s => s.f.tokens);
+  if (!training.length) throw new Error('Flash target needs readable training scores for the copy guard');
+  const tempos = songs.map(s => Number(s.plan_bpm)).filter(n => Number.isFinite(n) && n > 0).sort((a, b) => a - b);
+  if (!tempos.length) throw new Error('Flash target needs reference tempos in the prepared album');
+  const bpm = tempos[Math.floor(tempos.length / 2)];
+  const signature = createHash('sha256').update(manifest).update(JSON.stringify({ split, contrast })).digest('hex');
+  if (prior && prior.reference.signature !== signature) throw new Error('Flash target references changed. Restore the original corpus and contrast set to resume');
+
+  const heldOut = split.holdout.flatMap(id => songs.find(song => song.id === id) ?? []).filter(song => song.caption).slice(0, 3);
+  const prompts: FlashPlanMeterPrompt[] = prior?.reference.prompts ?? heldOut.map(s => ({ songId: s.id, caption: s.caption, lyrics: s.lyrics ?? '' }));
+  if (!prior) {
+    const lyrics = datasetGenerationLyrics(ds)?.lyrics;
+    const source = heldOut[0] ?? songs.find(s => s.caption);
+    if (lyrics && source) prompts.push({ songId: source.id, caption: source.caption, lyrics });
+  }
+  if (!prompts.length) throw new Error('Flash target needs a held-out song or Lyric Studio lyrics');
+  const cases = prompts.flatMap(prompt => {
+    const own = profile(scored.filter(s => s.id !== prompt.songId).map(s => s.f));
+    if (!Object.keys(own).length) throw new Error('Flash target needs a scored reference song besides the prompt');
+    return FLASH_PLAN_METER_SEEDS.map(seed => ({ prompt, own, seed }));
+  });
+  return { signature, prompts, cases, contrast, training, bpm };
+}
+
+interface FlashPlanResult extends AceJobStatus {
+  abc?: string;
+  flash_plan?: { bpm?: number | string; keyscale?: string; timesignature?: string };
+}
+
+async function renderFlashPlan(lm: string, depth: number, prompt: FlashPlanMeterPrompt, seed: number,
+  adapter: string | undefined, signal: AbortSignal): Promise<FlashPlanResult | undefined> {
+  signal.throwIfAborted();
+  const response = await fetch(config.aceServer.url + '/flash/synth', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(10_000),
+    body: JSON.stringify({ lm, depth, caption: prompt.caption, lyrics: prompt.lyrics, seed, abc: true, score_only: true,
+      stream: false, ...(adapter ? { plan_lora: adapter, plan_lora_scale: 1 } : {}) }),
+  });
+  if (!response.ok) throw new Error('Flash plan evaluation engine returned HTTP ' + response.status);
+  const { job_id: id } = await response.json() as { job_id?: string };
+  if (!id) throw new Error('Flash plan evaluation returned no engine job ID');
+  const deadline = Date.now() + 180_000;
+  let settled = false;
+  try {
+    while (Date.now() < deadline) {
+      signal.throwIfAborted();
+      const status = await aceClient.pollJob(id) as FlashPlanResult;
+      if (status.status === 'done' || status.status === 'failed') {
+        settled = true;
+        return status.status === 'done' ? status : undefined;
+      }
+      if (status.status === 'cancelled') { settled = true; throw new Error('Flash plan evaluation was cancelled'); }
+      await wait(400, undefined, { signal });
+    }
+    throw new Error('Flash plan evaluation timed out');
+  } finally {
+    if (!settled) await aceClient.cancelJob(id).catch(() => undefined);
+  }
+}
+
+async function measureFlashPlan(job: TrainingJob, meter: ReturnType<typeof flashPlanMeter>, lm: string, depth: number, adapter?: string) {
+  const signal = job.controller.signal;
+  return runOnGpuLane(async () => {
+    signal.throwIfAborted();
+    await evictOtherFamilies('flash');
+    const scores: number[] = [];
+    let guard = 0, eligible = true;
+    for (const { prompt, own, seed } of meter.cases) {
+      const result = await renderFlashPlan(lm, depth, prompt, seed, adapter, signal);
+      const f = planSongFeatures(result?.abc);
+      scores.push(f && (f.voc || f.ins) ? llr(f, own, meter.contrast) : NaN);
+      if (adapter && f) for (const song of meter.training) for (const v of MELODY) {
+        guard = Math.max(guard, longestShared(f.tokens[v], song[v]));
+      }
+      const plan = result?.flash_plan;
+      const bpm = Number(plan?.bpm);
+      const octaves = Math.log2(bpm / meter.bpm);
+      // Treat half/double time alike. Within a quarter octave of the album's median tempo.
+      eligible &&= !!plan?.keyscale && !!plan.timesignature && Number.isFinite(octaves)
+        && Math.abs(octaves - Math.round(octaves)) <= 0.25;
+    }
+    return { scores, guard, eligible };
+  }, { label: 'flash plan target evaluation', family: 'flash', priority: 'training-preview' });
+}
+
+function flashPlanMeterPoint(step: number, measured: Awaited<ReturnType<typeof measureFlashPlan>>, base: number[]): FlashPlanMeterPoint {
+  const pairs = measured.scores.map((score, i) => score - base[i]);
+  if (pairs.length !== base.length || !pairs.every(Number.isFinite)) {
+    return { step, score: null, se: null, guard: measured.guard, eligible: false };
+  }
+  const score = pairs.reduce((sum, x) => sum + x, 0) / pairs.length;
+  const se = Math.sqrt(pairs.reduce((sum, x) => sum + (x - score) ** 2, 0) / (pairs.length * (pairs.length - 1)));
+  return { step, score, se, guard: measured.guard, eligible: measured.eligible };
+}
+
 export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
   const opts = job.opts as FlashTrainJobOpts | undefined;
   if (!opts?.runDir || !opts.manifest) { finishJob(job, 'failed', 'flash-train job is missing its run'); return; }
@@ -413,54 +575,123 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
 
     const phases = manifest.phases;
     if (phases) {
-      const plan = phases.plan.recipe;
+      let planPhase = phases.plan;
+      const plan = planPhase.recipe;
+      const targetMode = plan.stopOn === 'target';
+      const savePlan = (next: FlashPlanPhase) => {
+        const updated = patchFlashManifest(dir, { phases: { ...phases, plan: next } });
+        if (!updated) throw new Error('The Flash run record is missing');
+        planPhase = next;
+        manifest = updated;
+      };
       planAdapter = flashPlanAdapter(dir, manifest);
       const completed = { ...phases, plan: { ...phases.plan, checkpointStep: plan.steps } };
       const finalState = flashStateFile(planDir, plan.steps);
-      if (!planAdapter && opts.resume && fs.existsSync(finalState)) {
+      if (!targetMode && !planAdapter && opts.resume && fs.existsSync(finalState)) {
         planAdapter = flashPlanAdapter(dir, { phases: completed });
-        if (planAdapter) patchFlashManifest(dir, { phases: completed });
+        if (planAdapter) savePlan(completed.plan);
       }
-      if (!planAdapter) {
+      const keptBase = targetMode && planPhase.checkpointStep === 0;
+      if (!planAdapter && !keptBase) {
+        if (planPhase.checkpointStep !== undefined) throw new Error('The chosen Plan & score checkpoint is missing');
         trainerDir = planDir;
-        const from = flashStateSteps(planDir).at(-1);
-        if (opts.resume && from === undefined) preserveUncheckpointedFlashStage(planDir);
-        job.total = plan.steps; job.done = from ?? 0;
+        let from = flashStateSteps(planDir).at(-1) ?? 0;
+        if (opts.resume && !from) preserveUncheckpointedFlashStage(planDir);
+        job.total = plan.steps; job.done = from;
         log(job, 'info', 'Training Plan & score before music.');
-        const state: RelayState = { fatalMessage: '', doneSeen: false, lastStep: 0, totalSteps: plan.steps };
-        const args = buildFlashTrainArgs({ lm: model.file, corpus, out: planDir, recipe: plan, trigger, planScore: true,
-          resumeState: from === undefined ? undefined : flashStateFile(planDir, from) });
-        await runYue2AceTrain(job, 'flash-train', args, YUE2_IDLE_MS, () => null, (line, s) => {
-          consoleLog(planDir, line);
-          if (!line.startsWith('{')) {
-            const fatal = /^flash-lm-train:\s+(.+)$/.exec(line)?.[1];
-            if (fatal && /^(?:cannot|no |failed|out of memory|--score-only)/i.test(fatal)) s.fatalMessage ||= fatal;
+
+        let meter: ReturnType<typeof flashPlanMeter> | undefined;
+        const evaluate = async (step: number) => {
+          job.phase = 'plan-score'; emitProgress(job);
+          log(job, 'info', `Measuring Plan & score likeness at step ${step}.`);
+          const adapter = flashAdapterFile(planDir, step);
+          if (!fs.existsSync(adapter)) throw new Error(`Plan & score is missing its step ${step} adapter`);
+          meter ??= flashPlanMeter(corpus, planDir, ds, planPhase.target);
+          let target = planPhase.target;
+          if (!target) {
+            const { scores: base } = await measureFlashPlan(job, meter, lm, plan.depth);
+            if (isCancelled(job)) return;
+            if (!base.every(Number.isFinite)) throw new Error('Flash target could not score every base prompt');
+            target = { reference: { signature: meter.signature, prompts: meter.prompts, base }, curve: [] };
+            savePlan({ ...planPhase, target });
+          }
+          const measured = await measureFlashPlan(job, meter, lm, plan.depth, adapter);
+          if (isCancelled(job)) return;
+          const point = flashPlanMeterPoint(step, measured, target.reference.base);
+          const curve = [...target.curve, point];
+          const checkpointStep = chooseFlashPlanRung(curve, plan.steps);
+          if (checkpointStep) {
+            if (!fs.existsSync(flashAdapterFile(planDir, checkpointStep)) || !fs.existsSync(flashStateFile(planDir, checkpointStep))) {
+              throw new Error(`The chosen Plan & score step ${checkpointStep} is missing its adapter or state`);
+            }
+            if (!saveFlashTrainingScores(corpus, planDir)) throw new Error('Could not retain the Plan adapter training scores for the copy guard');
+          }
+          savePlan({ ...planPhase, checkpointStep, target: { ...target, curve } });
+          if (checkpointStep !== undefined) {
+            log(job, 'info', `Plan & score keeps ${checkpointStep ? 'step ' + checkpointStep : 'the base plan'} after evaluating step ${step}.`);
+          }
+        };
+
+        while (planPhase.checkpointStep === undefined) {
+          // A stop can write a state between saves. Only the scheduled rungs count toward confirmation.
+          if (targetMode && from > 0 && (from === plan.steps || from % plan.saveEvery === 0)
+              && !planPhase.target?.curve.some(point => point.step === from)) {
+            await evaluate(from);
+          }
+          if (isCancelled(job)) { patchFlashManifest(dir, { outcome: 'stopped' }); return; }
+          if (planPhase.checkpointStep !== undefined) break;
+
+          const pauseAt = targetMode ? nextFlashPause(from, plan.saveEvery, plan.steps) : 0;
+          const state: RelayState & { pausedAt?: number } = { fatalMessage: '', doneSeen: false, lastStep: 0, totalSteps: plan.steps };
+          const args = buildFlashTrainArgs({ lm: model.file, corpus, out: planDir, recipe: plan, trigger, planScore: true, pauseAt,
+            resumeState: from ? flashStateFile(planDir, from) : undefined });
+          await runYue2AceTrain(job, 'flash-train', args, YUE2_IDLE_MS, () => null, (line, s) => {
+            consoleLog(planDir, line);
+            if (!line.startsWith('{')) {
+              const fatal = /^flash-lm-train:\s+(.+)$/.exec(line)?.[1];
+              if (fatal && /^(?:cannot|no |failed|out of memory|--score-only)/i.test(fatal)) s.fatalMessage ||= fatal;
+              return;
+            }
+            const event = JSON.parse(line);
+            if (event.stage === 'load') {
+              loaded.add(job.id);
+              job.phase = 'plan-score';
+              emitProgress(job);
+            } else if (event.stage === 'plan' || event.stage === 'score') {
+              job.done = Number(event.step);
+              emitProgress(job);
+            } else if (event.stage === 'paused') {
+              s.pausedAt = Number(event.step);
+            } else if (event.stage === 'done') {
+              s.doneSeen = true;
+            }
+          }, state, gpuEnv(opts.gpuUuid), true, [0, 130], false);
+          loaded.delete(job.id);
+          if (isCancelled(job) || state.exitCode === 130) {
+            patchFlashManifest(dir, { outcome: 'stopped' });
             return;
           }
-          const event = JSON.parse(line);
-          if (event.stage === 'load') {
-            loaded.add(job.id);
-            job.phase = 'plan-score';
-            emitProgress(job);
-          } else if (event.stage === 'plan' || event.stage === 'score') {
-            job.done = Number(event.step);
-            emitProgress(job);
-          } else if (event.stage === 'done') {
-            s.doneSeen = true;
+          const saved = pauseAt || plan.steps;
+          if ((pauseAt ? state.pausedAt !== saved : !state.doneSeen)
+              || !fs.existsSync(flashStateFile(planDir, saved)) || !fs.existsSync(flashAdapterFile(planDir, saved))) {
+            throw new Error(`Plan & score ended without its step ${saved} checkpoint`);
           }
-        }, state, gpuEnv(opts.gpuUuid), true, [0, 130], false);
-        loaded.delete(job.id);
-        if (isCancelled(job) || state.exitCode === 130) {
-          patchFlashManifest(dir, { outcome: 'stopped' });
-          return;
+          if (targetMode) from = saved;  // The engine is back up. Score this save before starting the next segment.
+          else savePlan(completed.plan);
         }
-        planAdapter = flashPlanAdapter(dir, { phases: completed });
-        if (!state.doneSeen || !planAdapter || !fs.existsSync(finalState)) {
-          throw new Error('Plan & score ended without a final checkpoint');
-        }
-        patchFlashManifest(dir, { phases: completed });
+        planAdapter = flashPlanAdapter(dir, manifest);
       }
-      if (!saveFlashTrainingScores(corpus, planDir)) log(job, 'warn', 'Could not keep the training scores beside the Plan adapter; its renders will skip the copy guard.');
+      if (targetMode) {
+        // The choice is on disk first. A retry can finish cleanup without rescoring or changing it.
+        const chosen = planPhase.checkpointStep;
+        for (const step of flashAdapterSteps(planDir)) {
+          if (step !== chosen) fs.rmSync(flashAdapterFile(planDir, step), { force: true });
+        }
+        for (const step of flashStateSteps(planDir)) {
+          if (step !== chosen) fs.rmSync(flashStateFile(planDir, step), { force: true });
+        }
+      }
+      if (planAdapter && !saveFlashTrainingScores(corpus, planDir)) log(job, 'warn', 'Could not keep the training scores beside the Plan adapter; its renders will skip the copy guard.');
       trainerDir = musicDir;
       job.total = recipe.steps; job.done = 0;
       log(job, 'info', 'Training Music.');

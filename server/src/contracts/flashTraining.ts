@@ -111,13 +111,25 @@ export interface FlashRecipe {
   scoreEvery?: number;
   /** Opt in to a separate plan and ABC score adapter before music training. */
   planScore?: { enabled: boolean };
+  /** Plan & score stopping rule. Absent on runs and presets saved before target mode. */
+  stopOn?: 'budget' | 'target';
 }
 
 export const FLASH_RECIPE_DEFAULTS: Required<Omit<FlashRecipe, 'planScore'>> = {
   steps: 1000, saveEvery: 250, rank: 32, alpha: 32, learningRate: 8e-5, weightDecay: 0,
   adapterType: 'lora', lokrDim: 32, lokrFactor: 8,
-  warmup: 25, window: 512, depth: 2, seed: 1, holdout: 1, targets: 'hard', abcDropout: 0.5, scoreEvery: 5,
+  warmup: 25, window: 512, depth: 2, seed: 1, holdout: 1, targets: 'hard', abcDropout: 0.5, scoreEvery: 5, stopOn: 'budget',
 };
+
+export interface FlashPlanMeterPoint {
+  step: number;
+  /** Paired likeness gain (LLR against the same prompts and seeds at base). */
+  score: number | null;
+  se: number | null;
+  /** Longest sequence of note steps shared with any training score. */
+  guard: number;
+  eligible: boolean;
+}
 
 /** Smaller albums train on every song by default: one held out would cost too large a share of them. */
 export const FLASH_HOLDOUT_MIN_SONGS = 5;

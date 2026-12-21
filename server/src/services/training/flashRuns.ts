@@ -9,7 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
-  FlashDitMode, FlashLossPoint, FlashPreviewOptions, FlashRecipe, FlashRunState, FlashRunSummary,
+  FlashDitMode, FlashLossPoint, FlashPlanMeterPoint, FlashPreviewOptions, FlashRecipe, FlashRunState, FlashRunSummary,
 } from '../../contracts/flashTraining.js';
 import { flashAdapterRoot, flashRunDir, flashDitRunDir, flashAdapterFile } from './flashTrain.js';
 import { withBlindLabels } from './yue2AitkRuns.js';
@@ -19,6 +19,18 @@ import { withBlindLabels } from './yue2AitkRuns.js';
 export interface FlashPreviewPrompt { songId: string; title: string; caption: string; lyrics: string; generationId?: number }
 
 export type FlashOutcome = 'finished' | 'stopped' | 'failed';
+
+export interface FlashPlanMeterPrompt { caption: string; lyrics: string; songId: string }
+
+export interface FlashPlanPhase {
+  recipe: FlashRecipe;
+  /** Step 0 in target mode keeps the base plan without an adapter. */
+  checkpointStep?: number;
+  target?: {
+    curve: FlashPlanMeterPoint[];
+    reference: { signature: string; prompts: FlashPlanMeterPrompt[]; base: number[] };
+  };
+}
 
 export interface FlashRunManifest {
   version: 1;
@@ -31,7 +43,7 @@ export interface FlashRunManifest {
   preview: FlashPreviewOptions;
   previewMode: 'parallel' | 'pause' | 'off';
   phases?: {
-    plan: { recipe: FlashRecipe; checkpointStep?: number };
+    plan: FlashPlanPhase;
     music: { steps: number };
   };
   dit?: { encoderId: string; mode?: FlashDitMode; state: 'pending' | 'running' | 'finished' };
@@ -150,7 +162,8 @@ export function flashMusicDir(dir: string, twoPhase: boolean): string {
 export function flashPlanAdapter(dir: string, manifest: Pick<FlashRunManifest, 'phases'>): string | undefined {
   const plan = manifest.phases?.plan;
   const step = plan?.checkpointStep;
-  if (step === undefined || !Number.isSafeInteger(step) || step !== plan?.recipe?.steps || step < 1) return undefined;
+  if (!plan?.recipe || step === undefined || !Number.isSafeInteger(step) || step < 1 || step > plan.recipe.steps) return undefined;
+  if (plan.recipe.stopOn !== 'target' && step !== plan.recipe.steps) return undefined;
   const file = flashAdapterFile(path.join(dir, 'plan'), step);
   return fs.statSync(file, { throwIfNoEntry: false })?.isFile() ? file : undefined;
 }

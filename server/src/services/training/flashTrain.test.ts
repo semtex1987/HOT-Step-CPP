@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB, FLASH_JOINT_TRAIN_MIN_VRAM_MB, flashJointTrainingFits, FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB, FLASH_RECIPE_DEFAULTS, flashPassesForSteps, flashSaveEveryFor, flashStepsForPasses } from '../../contracts/flashTraining.js';
 import {
-  buildFlashDitTrainArgs, buildFlashPrepareArgs, buildFlashTrainArgs, flashPlanRecipe, flashTrainingLms, flashPreviewMode, flashStepStats, nextFlashPause, resolveFlashPreview, resolveFlashRecipe, resumePreview, resumeRecipe,
+  buildFlashDitTrainArgs, buildFlashPrepareArgs, buildFlashTrainArgs, chooseFlashPlanRung, flashPlanRecipe, flashTrainingLms, flashPreviewMode, flashStepStats, nextFlashPause, resolveFlashPreview, resolveFlashRecipe, resumePreview, resumeRecipe,
 } from './flashTrain.js';
 
 test('Flash training lists installed LM files and prefers stock when present', () => {
@@ -167,6 +167,61 @@ test('a resume may change steps and the save cadence and nothing else', () => {
   assert.deepEqual(resumeRecipe(stored, { steps: 800, saveEvery: 200, rank: 64, learningRate: 1 }), { ...stored, steps: 800, saveEvery: 200 });
   assert.throws(() => resumeRecipe(stored, { saveEvery: 600 }), /saveEvery/);
   assert.throws(() => resumeRecipe(stored, { steps: 0 }), /steps/);
+});
+
+test('stopOn defaults to budget and a resume keeps the recorded mode', () => {
+  assert.equal(resolveFlashRecipe({}).stopOn, 'budget');
+  const target = resolveFlashRecipe({ stopOn: 'target' });
+  assert.equal(target.stopOn, 'target');
+  assert.equal(flashPlanRecipe(10, target).stopOn, 'target');
+  assert.equal(resumeRecipe(target, { stopOn: 'budget' }).stopOn, 'target');
+  assert.throws(() => resolveFlashRecipe({ stopOn: 'loss' }), /stopOn/);
+  assert.throws(() => resolveFlashRecipe({ stopOn: null }), /stopOn/);
+});
+
+test('a recipe without stopOn builds the original trainer argv byte for byte', () => {
+  const { stopOn: _stopOn, ...legacy } = FLASH_RECIPE_DEFAULTS;
+  const options = { lm: 'lm.gguf', corpus: 'corpus', out: 'run', recipe: legacy };
+  const budget = [
+    'flash-lm-train', '--lm', 'lm.gguf', '--corpus', 'corpus', '--out', 'run',
+    '--holdout', '1', '--rank', '32', '--alpha', '32', '--lr', '0.00008', '--wd', '0',
+    '--warmup', '25', '--steps', '1000', '--save-every', '250', '--window', '512', '--depth', '2', '--seed', '1',
+    '--abc-dropout', '0.5', '--score-every', '5', '--stats-every', '10', '--adapter-type', 'lora',
+  ];
+  const pause = ['--pause-at', '250'];
+  const jointDit = { model: 'dit.gguf', out: 'dit run' };
+  for (const recipe of [legacy, resolveFlashRecipe({}), resolveFlashRecipe({ stopOn: 'budget' })]) {
+    assert.deepEqual(buildFlashTrainArgs({ ...options, recipe }), budget);
+    assert.deepEqual(buildFlashTrainArgs({ ...options, recipe, pauseAt: 250 }), [...budget, ...pause]);
+    assert.deepEqual(buildFlashTrainArgs({ ...options, recipe, jointDit, pauseAt: 250 }),
+      [...budget, '--dit', 'dit.gguf', '--dit-out', 'dit run', ...pause]);
+    assert.deepEqual(buildFlashTrainArgs({ ...options, recipe, planScore: true }),
+      [...budget, '--score-only', '--score-window', '8192', '--plan-every', '4']);
+  }
+});
+
+test('the Plan & score target confirms a knee with two subsequent saves', () => {
+  const rung = (step: number, score: number, se = 0.06, guard = 30, eligible = true) => ({ step, score, se, guard, eligible });
+  const knee = [rung(50, 0.5), rung(100, 0.51), rung(150, 0.505)];
+  assert.equal(chooseFlashPlanRung(knee.slice(0, 2), 300), undefined);
+  assert.equal(chooseFlashPlanRung(knee, 300), 50);
+  const noise = [rung(50, 0.4), rung(100, 0.408), rung(150, 0.7), rung(200, 0.65), rung(250, 0.68)];
+  assert.equal(chooseFlashPlanRung(noise.slice(0, 4), 300), undefined, 'a higher peak resets confirmation');
+  assert.equal(chooseFlashPlanRung(noise, 300), 150);
+  const invalid = [knee[0], rung(100, 0.505, 0.06, 30, false), knee[2]];
+  assert.equal(chooseFlashPlanRung(invalid, 300), undefined, 'a failed plan or tempo gate cannot confirm');
+  const rising = [rung(50, 0.10, 0.03), rung(100, 0.11, 0.03), rung(150, 0.12, 0.03)];
+  assert.equal(chooseFlashPlanRung(rising, 300), undefined, 'rising scores inside one SE still exceed the gain margin');
+  assert.equal(chooseFlashPlanRung(rising, 150), 150, 'the budget is the hard ceiling');
+  assert.equal(chooseFlashPlanRung(knee.slice(0, 2), 100), 100, 'an unconfirmed candidate loses to the budget rung');
+  for (const se of [null, NaN, Infinity]) {
+    const badSe = [knee[0], { ...knee[1], se }, knee[2]];
+    assert.equal(chooseFlashPlanRung(badSe, 300), undefined, 'a rung with no finite paired SE cannot confirm');
+    assert.equal(chooseFlashPlanRung([{ ...knee[0], se }, ...knee.slice(1), rung(200, 0.505)], 300), 100,
+      'a rung with no finite paired SE cannot become a candidate');
+  }
+  assert.equal(chooseFlashPlanRung([...knee.slice(0, 2), rung(150, 1, 0.06, 31)], 300), 100, 'the guard caps at the previous safe rung');
+  assert.equal(chooseFlashPlanRung([rung(50, 1, 0.06, 31)], 300), 0, 'a first-save guard keeps base');
 });
 
 test('argv carries every recipe flag, soft targets, the resume state and the pause step', () => {
