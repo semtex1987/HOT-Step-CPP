@@ -414,6 +414,20 @@ export function mapYue2Params(params: any, pick: Yue2PersistedSelection = yue2Re
   }
   if (params.yue2TempoSource === 'score' && !scoreBpm) notes.push('Score tempo unavailable — using the UI/preset BPM.');
   notes.push(...styled.notes);
+  const resolution = params.yue2MismatchResolution;
+  if (['ABC', 'Song Info'].includes(resolution?.side) && params.yue2CaptionBpmKey !== false) {
+    const split = splitYue2Tail(styled.style);
+    const bpm = Number(params.bpm) > 0 ? Math.round(Number(params.bpm)) : split.bpm;
+    const key = String(params.keyScale || split.key || '').trim();
+    styled.style = applyYue2StyleTemplate({ caption: stripYue2Bpm(split.caption).caption, bpm, key });
+  }
+  if (resolution && ['ABC', 'Song Info', 'mismatch allowed'].includes(resolution.side) && params.yue2Cot !== 'off' && typeof params.yue2Abc === 'string' && params.yue2Abc.trim()) {
+    const key = /^\s*K:\s*([^\s%]+)/m.exec(params.yue2Abc)?.[1] ?? '?';
+    const tempo = /^\s*Q:\s*([^\r\n]+)/m.exec(params.yue2Abc.split(/^\s*K:/m, 1)[0])?.[1]?.trim() ?? '?';
+    const finalTail = splitYue2Tail(styled.style);
+    const shift = Number.isInteger(resolution.semitones) ? resolution.semitones : 0;
+    notes.push(`ABC mismatch: ${resolution.side}; transpose ${shift} semitones; final K:${key}, Q:${tempo}; style ${finalTail.key || 'unspecified'}, ${finalTail.bpm || 'unspecified'} BPM.`);
+  }
 
   const lyricsRaw: string = params.instrumental ? '' : (params.lyrics || '');
   // Section tags with no words (#430: "[Intro] [Verse] [Chorus] [Outro]") plan

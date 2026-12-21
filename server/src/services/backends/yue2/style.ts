@@ -164,7 +164,8 @@ export function applyYue2StyleTemplate(parts: Yue2StyleParts): string {
 
   let cap = squash(str(parts.caption));
   const opener = squash(head(trigger, upstream));
-  if (opener && cap.toLowerCase().startsWith(opener.toLowerCase())) {
+  const hasOpener = !!opener && cap.toLowerCase().startsWith(opener.toLowerCase());
+  if (hasOpener) {
     cap = squash(cap.slice(opener.length));
   }
   if (upstream) {
@@ -174,7 +175,10 @@ export function applyYue2StyleTemplate(parts: Yue2StyleParts): string {
     }
   }
 
-  return yue2StyleString({ ...parts, caption: cap });
+  const alreadyStartsWithTrigger = !hasOpener && !!trigger
+    && cap.slice(0, trigger.length).toLowerCase() === trigger.toLowerCase()
+    && (cap.length === trigger.length || /^[,.]$/.test(cap[trigger.length]));
+  return yue2StyleString({ ...parts, trigger: alreadyStartsWithTrigger ? '' : trigger, caption: cap });
 }
 
 /**

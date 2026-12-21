@@ -8,8 +8,13 @@ test('branch table still matches the engine', () => {
 
 // #238 is fixed at the origin (the create path no longer prefixes the trigger for
 // YuE2), so a bare "<trigger>, " is caption content and must survive.
-test('a first genre equal to the trigger word is kept', () => {
-  assert.equal(applyYue2StyleTemplate({ trigger: 'rock', caption: 'rock, pop' }), 'rock, in the style of rock. rock, pop');
+test('a first genre equal to the trigger word is kept without adding an opener', () => {
+  assert.equal(applyYue2StyleTemplate({ trigger: 'rock', caption: 'rock, pop' }), 'rock, pop');
+});
+
+test('a trigger already at the start is not prefixed', () => {
+  assert.equal(applyYue2StyleTemplate({ trigger: 'tag', caption: 'TAG, synths', bpm: 100 }), 'TAG, synths 100 BPM.');
+  assert.equal(applyYue2StyleTemplate({ trigger: 'tag', caption: 'tagged synths' }), 'tag, in the style of tag. tagged synths');
 });
 
 test('an already composed caption keeps a first genre equal to the trigger word', () => {

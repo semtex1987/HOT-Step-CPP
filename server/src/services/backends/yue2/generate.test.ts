@@ -7,6 +7,17 @@ import { yue2Seed, yue2SeedPlus } from './client.js';
 import type { GenerationJob } from '../../generation/jobTypes.js';
 import type { Yue2PersistedSelection } from './index.js';
 
+test('ABC resolution rewrites the actual style tail and records the choice', () => {
+  const abc = 'X:1\nQ:1/4=90\nK:C#\nC|';
+  const result = mapYue2Params({ caption: 'synths 120 BPM, key of Db major.', lyrics: 'words',
+    yue2Abc: abc, bpm: 90, keyScale: 'C# major', yue2MismatchResolution: { side: 'ABC', semitones: 0 } }, pick);
+  assert.equal(result.req.style, 'synths 90 BPM, key of C# major.');
+  assert.ok(result.notes.some(n => n.includes('ABC mismatch: ABC; transpose 0 semitones; final K:C#, Q:1/4=90')));
+  const allowed = mapYue2Params({ caption: 'synths', yue2Abc: abc, bpm: 100, keyScale: 'Db major',
+    yue2MismatchResolution: { side: 'mismatch allowed', semitones: 0 } }, pick);
+  assert.ok(allowed.notes.some(n => n.includes('mismatch allowed') && n.includes('K:C#') && n.includes('Db major') && n.includes('100 BPM')));
+});
+
 test('adapter notes explain missing style template and full caption dropout', async () => {
   const fs = await import('node:fs');
   const os = await import('node:os');

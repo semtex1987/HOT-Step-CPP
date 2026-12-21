@@ -23,7 +23,6 @@ import { VOCAL_LANGUAGES } from '@/constants/languages';
 import { useCapabilities } from '@/hooks/useCapabilities';
 import { useBackendStore } from '@/stores/backendStore';
 import { useGlobalParamsStore } from '@/stores/globalParamsStore';
-import { abcMismatch } from './abcMismatch';
 
 /** UI-side ceiling, unchanged from before capability gating existed. Used
  *  whenever the active backend's manifest hasn't defined a duration max yet
@@ -56,6 +55,7 @@ interface MetadataSectionProps {
   onVocalGenderChange: (v: string) => void;
   /** MM3 with the caption composer available: the only case the field has an effect (its Vocal Details line). */
   vocalGenderAvailable: boolean;
+  mismatch?: { differs: boolean; modeChange: boolean; songUnavailable: boolean; allowed: boolean; onAllow: (v: boolean) => void; onAbc: () => void; onSong: () => void };
 }
 
 // Every cell is a 24px label row over a 34px control row (a small select's
@@ -67,7 +67,7 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
   timeSignature: sharedMetre, onTimeSignatureChange: onSharedMetreChange,
   duration, onDurationChange,
   vocalLanguage: sharedLanguage, onVocalLanguageChange: onSharedLanguageChange,
-  vocalGender, onVocalGenderChange, vocalGenderAvailable,
+  vocalGender, onVocalGenderChange, vocalGenderAvailable, mismatch,
 }) => {
   const { t } = useTranslation();
   const { capabilities } = useCapabilities();
@@ -88,9 +88,6 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
   // place in the trained style sentence, so they are dead knobs there. BPM and
   // Key stay: they compose into that sentence's trained tail.
   const yue2Mode = useBackendStore(s => s.activeBackendId) === 'yue2';
-  const abc = useGlobalParamsStore((s: any) => s.backendParams?.yue2Abc ?? '');
-  const cot = useGlobalParamsStore((s: any) => s.backendParams?.yue2Cot ?? 'full');
-  const mismatch = abcMismatch(typeof abc === 'string' ? abc : '', keyScale, bpm, yue2Mode);
   // Clamp to the active backend's manifest when it defines one (§4.2/§4.5) —
   // never a hardcoded ACE-only ceiling. capabilities?.core.duration.max is
   // undefined while loading, so DEFAULT_DURATION_MAX (the prior hardcoded
@@ -123,13 +120,19 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
     <div className="space-y-3 pt-3 border-t border-zinc-200 dark:border-white/5">
       <h4 className="text-xs font-semibold text-zinc-500 uppercase tracking-wider">{t('metadataSection.musicParameters')}</h4>
 
-      {yue2Mode && cot !== 'off' && (mismatch.keyDiffers || mismatch.bpmDiffers) && (
+      {yue2Mode && mismatch?.differs && (
         <div className="text-xs text-amber-700 dark:text-amber-300" role="status">
-          {t('metadataSection.abcMismatch', 'The lead sheet key or tempo differs from Song Info.')} {' '}
-          <button type="button" className="underline hover:no-underline" onClick={() => {
-            if (mismatch.scoreKey) onSharedKeyChange(mismatch.scoreKey);
-            if (mismatch.scoreBpm) onBpmChange(mismatch.scoreBpm);
-          }}>{t('metadataSection.useAbcMetadata', 'Use ABC key/BPM')}</button>
+          {t('metadataSection.abcMismatchStyle', 'The lead sheet key or tempo differs from Song Info or the style tail.')} {' '}
+          <button type="button" className="underline hover:no-underline mr-2" onClick={mismatch.onAbc}>{t('metadataSection.useAbcMetadata', 'Use ABC key/BPM')}</button>
+          <button type="button" className="underline hover:no-underline disabled:opacity-50" disabled={mismatch.modeChange || mismatch.songUnavailable}
+            title={mismatch.modeChange ? t('metadataSection.modeChange', 'A change between major and minor needs a new lead sheet: re-plan or use the ABC key.')
+              : mismatch.songUnavailable ? t('metadataSection.songInfoMissing', 'Set the missing key or BPM in Song Info first.') : undefined}
+            onClick={mismatch.onSong}>{t('metadataSection.useSongInfo', 'Use Song Info')}</button>
+          <details className="mt-2"><summary>{t('metadataSection.advanced', 'Advanced')}</summary>
+            <Toggle size="sm" checked={mismatch.allowed} onChange={mismatch.onAllow}
+              label={t('metadataSection.allowMismatch', 'Allow mismatched key/BPM (for testing)')}
+              info={t('metadataSection.allowMismatchInfo', 'Allow this lead sheet and style to disagree for this test.')} />
+          </details>
         </div>
       )}
       <div className="grid grid-cols-[repeat(auto-fit,minmax(min(150px,100%),1fr))] gap-3">

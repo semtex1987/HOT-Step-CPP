@@ -21,6 +21,7 @@ import { FlashCodesChip } from './FlashCodesChip';
 import type { Yue2Continuation as ContinuationSection } from '../../../../server/src/contracts/yue2Continuation';
 import { Fold } from '@/components/shared/controls/Fold';
 import { MetadataSection } from './MetadataSection';
+import { useSongInfo, yue2Mismatch } from './abcMismatch';
 import { LatentImport } from '@/components/shared/songs/LatentImport';
 import { CoverArtSubjectSection } from '@/components/shared/songs/CoverArtSubjectSection';
 import { AiGenerateModal, type AiGenerateResult } from './AiGenerateModal';
@@ -399,6 +400,9 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
   }, [yue2Ds.datasetId, setMm3Composition]);
   const yue2PreviewScore = useGlobalParamsStore((s: any) => !!s.backendParams?.yue2PreviewScore);
   const yue2AbcSupplied = useGlobalParamsStore((s: any) => typeof s.backendParams?.yue2Abc === 'string' && !!s.backendParams.yue2Abc.trim());
+  const yue2Abc = useGlobalParamsStore((s: any) => typeof s.backendParams?.yue2Abc === 'string' ? s.backendParams.yue2Abc as string : '');
+  const yue2IncludeTail = useGlobalParamsStore((s: any) => s.backendParams?.yue2CaptionBpmKey !== false);
+  const yue2ScoreTempo = useGlobalParamsStore((s: any) => s.backendParams?.yue2TempoSource === 'score');
   const yue2CotOff = useGlobalParamsStore((s: any) => s.backendParams?.yue2Cot === 'off');
   const yue2FlashCodes = useGlobalParamsStore((s: any) => typeof s.backendParams?.yue2FlashCodes === 'string' ? s.backendParams.yue2FlashCodes as string : '');
   const [scorePreview, setScorePreview] = useState<{ open: boolean; params: Partial<GenerationParams> | null; data: Yue2ScorePreviewData | null; error: string | null }>(
@@ -608,6 +612,36 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
   // YuE2 hides auto-expand, the LoRA trigger and Beat I/O (its adapters
   // carry their trigger), so stored values must not ride along unseen.
   const yue2Ui = activeBackendId === YUE2_BACKEND_ID;
+  const [allowedMismatch, setAllowedMismatch] = useState('');
+  const [scoreResolution, setScoreResolution] = useState<{ abc: string; key: string; bpm: number; side: string; semitones: number } | null>(null);
+  const checkedCaption = yue2Resolved?.caption ?? effectiveCaption;
+  const resolutionCurrent = !!scoreResolution && scoreResolution.abc === yue2Abc && scoreResolution.key === keyScale && scoreResolution.bpm === bpm;
+  const mismatch = yue2Mismatch(yue2Abc, keyScale, bpm, checkedCaption, yue2IncludeTail, yue2ScoreTempo, resolutionCurrent);
+  const mismatchActive = yue2Ui && !yue2CotOff && !yue2FlashCodes && !!yue2Abc.trim() && mismatch.differs;
+  const mismatchFingerprint = JSON.stringify([yue2Abc, keyScale, bpm, checkedCaption, yue2IncludeTail, yue2ScoreTempo]);
+  const mismatchAllowed = mismatchActive && allowedMismatch === mismatchFingerprint;
+  const modeChange = !!mismatch.scoreKey && !!keyScale && mismatch.scoreKey.toLowerCase().endsWith('minor') !== keyScale.toLowerCase().endsWith('minor');
+  const songUnavailable = (mismatch.styleKeyDiffers && !keyScale) || (mismatch.styleBpmDiffers && bpm <= 0);
+  const useAbcValues = () => {
+    const nextKey = mismatch.scoreKey || keyScale;
+    const nextBpm = mismatch.scoreBpm || bpm;
+    // Automatic dataset captions can change with BPM. That automatic change
+    // belongs to this resolution, so it must not clear the supplied score.
+    if (yue2CaptionLocked && yue2SourcesActive) {
+      const next = resolveYue2Caption(yue2Selection.customCaption ?? caption, nextBpm, yue2Tracks, yue2Selection);
+      scoreDraft = { caption: next.caption, lyrics };
+    }
+    setKeyScale(nextKey); setBpm(nextBpm);
+    setScoreResolution({ abc: yue2Abc, key: nextKey, bpm: nextBpm, side: 'ABC', semitones: 0 });
+  };
+  const useSongValues = () => {
+    try {
+      const result = useSongInfo(yue2Abc, keyScale, bpm);
+      setYue2ScoreInputs(result.abc);
+      setKeyScale(result.key);
+      setScoreResolution({ abc: result.abc, key: result.key, bpm, side: 'Song Info', semitones: result.semitones });
+    } catch (error) { toast.error(errorMessage(error)); }
+  };
   const coreCaps = useBackendStore(s => s.capabilities[s.activeBackendId]?.core);
   const vocalsAvailable = coreCaps?.vocals !== false;
   const compose = yue2Ui || activeBackendId === 'heartmula'
@@ -630,11 +664,19 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
     }, { mm3Mode, yue2Active: activeBackendId === YUE2_BACKEND_ID,
       durationMax: useBackendStore.getState().capabilities[activeBackendId]?.core.duration.max,
       resolvedCaption, resolvedLyrics });
+    if (yue2Ui && !yue2CotOff && yue2Abc.trim()) {
+      const choice = mismatchAllowed ? { side: 'mismatch allowed', semitones: 0 }
+        : scoreResolution && scoreResolution.abc === yue2Abc && scoreResolution.key === keyScale
+          && scoreResolution.bpm === bpm ? scoreResolution : undefined;
+      if (choice) Object.assign(params, { yue2MismatchResolution: { side: choice.side, semitones: choice.semitones,
+        abcKey: mismatch.scoreKey, abcBpm: mismatch.scoreBpm, styleKey: mismatch.styleKey, styleBpm: mismatch.styleBpm } });
+    }
     return params;
   };
   if (paramsRef) paramsRef.current = assembleParams;
 
   const handleGenerate = () => {
+    if (mismatchActive && !mismatchAllowed) return;
     const params = assembleParams();
     // A pasted lead sheet (#181) is the score; previewing would plan a new one
     // and throw it away.
@@ -891,6 +933,8 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
           vocalLanguage={vocalLanguage} onVocalLanguageChange={setVocalLanguage}
           vocalGender={vocalGender} onVocalGenderChange={setVocalGender}
           vocalGenderAvailable={mm3Mode && !mm3CaptionLocked}
+          mismatch={{ differs: mismatchActive, modeChange, songUnavailable, allowed: mismatchAllowed,
+            onAllow: v => setAllowedMismatch(v ? mismatchFingerprint : ''), onAbc: useAbcValues, onSong: useSongValues }}
         />
 
         {/* Latent import — only ACE-Step reads a source latent */}
@@ -938,10 +982,10 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
         <button
           className="w-full flex items-center justify-center gap-2 py-3 rounded-xl font-semibold text-sm transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed bg-gradient-to-r from-pink-600 to-purple-600 hover:from-pink-500 hover:to-purple-500 hover:shadow-lg hover:shadow-pink-500/20 text-white"
           onClick={handleGenerate}
-          disabled={yue2Ui ? !!continuation && (!continuation.sourceAudioUrl || !Number.isFinite(continuation.start)
+          disabled={mismatchActive && !mismatchAllowed || (yue2Ui ? !!continuation && (!continuation.sourceAudioUrl || !Number.isFinite(continuation.start)
             || !Number.isFinite(continuation.end) || continuation.start < 0 || continuation.end <= continuation.start
             || continuation.end - continuation.start > 30 || Math.floor(continuation.end * 25) <= Math.floor(continuation.start * 25))
-            : !caption.trim() && (!vocalsAvailable || (!lyrics.trim() && !instrumental))}
+            : !caption.trim() && (!vocalsAvailable || (!lyrics.trim() && !instrumental)))}
         >
           {activeJobCount > 0 ? (
             <>
@@ -985,6 +1029,18 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
         onRetry={seed => { if (scorePreview.params) void planScore(scorePreview.params, true, seed); }}
         onContinue={() => {
           const { params, data } = scorePreview;
+          if (params && data && yue2Mismatch(data.abc, keyScale, bpm, checkedCaption, yue2IncludeTail, yue2ScoreTempo).differs) {
+            const approvedLyrics = params.lyrics ?? '';
+            scoreDraft = { caption, lyrics: approvedLyrics };
+            setLyrics(approvedLyrics);
+            setYue2ScoreInputs(data.abc);
+            useGlobalParamsStore.getState().setSeed(data.seed);
+            useGlobalParamsStore.getState().setRandomSeed(false);
+            setScoreMin(false);
+            setScorePreview({ open: false, params: null, data: null, error: null });
+            toast.info(t('createPanel.resolveScoreMismatch', 'Choose how to resolve the lead sheet mismatch before generating.'));
+            return;
+          }
           setScoreMin(false);
           setScorePreview({ open: false, params: null, data: null, error: null });
           if (!params || !data) return;
