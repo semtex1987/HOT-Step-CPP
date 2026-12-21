@@ -265,9 +265,10 @@ export const flashExtensions: BackendExtensionParam[] = [
     hint: 'How many of the overlap frames each streaming window denoises again before it crossfades into '
       + 'the previous one (25 frames a second). More can smooth a seam.',
   },
-  { key: 'flashDepth', group: 'lm', label: 'LM depth', type: 'slider', default: 2, min: 1, max: 3, step: 1,
+  { key: 'flashDepth', group: 'lm', label: 'LM depth', type: 'slider', default: 2, min: 1, max: 8, step: 1,
     hint: 'How many times the LM runs its looped core layers. Upstream reports 3 scores slightly higher on '
-      + 'SongBench but follows the prompt less closely than 1; 2 is its default.' },
+      + 'SongBench but follows the prompt less closely than 1; 2 is its default. The model was trained for '
+      + '1 to 3: above 3 is experimental, and each extra pass adds about a quarter to the LM time.' },
   { key: 'flashAbc', group: 'lm', label: 'Write a score', type: 'toggle', default: true,
     hint: 'Have the LM write an ABC score (melody and chords) between the plan and the music. Off skips it, '
       + 'which starts the music sooner.' },
@@ -414,7 +415,7 @@ export function flashOptions(
     return [key, value];
   }));
   const depth = input.flashDepth ?? 2;
-  if (depth !== 1 && depth !== 2 && depth !== 3) throw new Error('Flash depth must be 1, 2 or 3');
+  if (typeof depth !== 'number' || !Number.isInteger(depth) || depth < 1 || depth > 8) throw new Error('Flash depth must be 1 to 8');
   const stream = input.flashStream ?? true;
   if (typeof stream !== 'boolean') throw new Error('Flash streaming must be on or off');
   const sampler = input.flashSampler ?? DEFAULT_SAMPLER;

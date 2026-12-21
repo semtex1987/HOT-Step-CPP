@@ -273,8 +273,8 @@ static Request parse_request(const std::string & body, MM3PluginSel * plugins = 
         }
     }
     if (auto * depth = yyjson_obj_get(root, "depth")) {
-        if (!yyjson_is_uint(depth) || yyjson_get_uint(depth) < 1 || yyjson_get_uint(depth) > 3) {
-            throw std::runtime_error("Flash depth must be 1, 2 or 3");
+        if (!yyjson_is_uint(depth) || yyjson_get_uint(depth) < 1 || yyjson_get_uint(depth) > FLASH_LM_MAX_VISITS) {
+            throw std::runtime_error("Flash depth must be 1 to " + std::to_string(FLASH_LM_MAX_VISITS));
         }
         request.depth = (int) yyjson_get_uint(depth);
     }

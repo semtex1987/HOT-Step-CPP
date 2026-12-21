@@ -342,6 +342,11 @@ int main(int argc, char ** argv) {
 
     pass &= placement(&m, 512);
     pass &= placement(&m, 1);
+    // Visits past the stored loop_depth keep their cache in a separate buffer: it must stay on the backend too.
+    if (!flash_lm_set_visits(&m, FLASH_LM_MAX_VISITS)) return 1;
+    pass &= placement(&m, 512);
+    pass &= placement(&m, 1);
+    if (!flash_lm_set_visits(&m, 2)) return 1;
 
     if (!skip_logits) {
         for (int d : { 2, 1, 3 }) {

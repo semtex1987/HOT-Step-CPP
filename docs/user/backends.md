@@ -680,9 +680,12 @@ The **Generation** dropdown:
 
 The **LM** dropdown:
 
-- **LM depth** (1 to 3, default 2) is how many times the language model runs its
-  looped middle block. More passes cost time. Upstream reports that 3 scores slightly
-  higher on its benchmark but follows the prompt less closely than 1.
+- **LM depth** (1 to 8, default 2) is how many times the language model runs its
+  looped middle block. Each extra pass adds about a quarter of the depth-2 LM time
+  and a little VRAM for its cache (about 115 MB at the longest songs). Upstream
+  reports that 3 scores slightly higher on its benchmark but follows the prompt less
+  closely than 1. The model was trained for 1 to 3 passes, so 4 and above are
+  experimental: they reuse the same weights for more passes than it ever saw.
 - **Write a score** (on by default) has the LM write an ABC score between the plan
   and the music. Off skips it, so the music starts sooner.
   King Balance and King Diverse were post-trained and evaluated with this stage

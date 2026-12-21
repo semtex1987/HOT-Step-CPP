@@ -3,7 +3,8 @@
 //
 // The graph follows llama.cpp's qwen35.cpp with ACE Music's llama.patch
 // (ACE-Music-V1-Flash at dd00bae, Copyright ACE Music, Apache-2.0): a prelude of
-// loop_start layers, a core of loop_length layers visited 1 to 3 times, then a coda.
+// loop_start layers, a core of loop_length layers visited 1 to FLASH_LM_MAX_VISITS times, then a
+// coda. The GGUF stores loop_depth (3) visits; visits past that run beyond the trained range.
 // Three of every four layers are gated delta nets, every fourth is full attention.
 // The first core visit starts from a learned per-position state; the prelude's output
 // enters every visit through one projected write vector, with the part of the decayed
@@ -11,6 +12,7 @@
 //
 // Every executed layer keeps its own cache slot (KV, or conv and delta state), indexed
 // by its layer number in the GGUF, so later visits of the core have their own state.
+// Visits past loop_depth take slots n_layer and up, after the coda, allocated per depth.
 // One sequence per model. The head scores only the rows of the stage's range.
 
 #include <string>  // backend.h uses std::wstring without including it
@@ -25,12 +27,14 @@
 #include "../static-graph.h"
 #include "gguf.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
 #include <vector>
 
-#define FLASH_LM_MAX_LAYERS 64
+#define FLASH_LM_MAX_LAYERS 96
+#define FLASH_LM_MAX_VISITS 8
 #define FLASH_LM_NODES      16384
 
 // Adapter (ace-train flash-lm-train): LoRA, DoRA or LoKr on GGUF tensors (flash-adapter-sites.h),
@@ -94,7 +98,7 @@ struct FlashLM {
     int   d_conv, d_state, n_group, dt_rank, d_inner;
     int   loop_start, loop_length, loop_depth;
     float ortho_eps;
-    int   visits;  // core visits used now, 1..loop_depth
+    int   visits;  // core visits used now, 1..FLASH_LM_MAX_VISITS
 
     FlashLMLayer  layers[FLASH_LM_MAX_LAYERS];  // later core visits alias the first visit's weights
     ggml_tensor * tok_embd, *output_norm, *loop_proj, *loop_scale, *loop_decay, *loop_initial;
@@ -109,6 +113,9 @@ struct FlashLM {
     ggml_backend_buffer_t state_buf;
     ggml_tensor *         k_cache[FLASH_LM_MAX_LAYERS], *v_cache[FLASH_LM_MAX_LAYERS];
     ggml_tensor *         conv_state[FLASH_LM_MAX_LAYERS], *ssm_state[FLASH_LM_MAX_LAYERS];
+    int                   extra_slots;  // slots from n_layer on, for visits past loop_depth
+    ggml_context *        extra_ctx;
+    ggml_backend_buffer_t extra_buf;
 
     GraphArena    arena_prefill, arena_decode;
     FlashLMDecode dec;
@@ -123,23 +130,66 @@ static int flash_lm_conv_channels(const FlashLM * m) {
     return 2 * m->n_group * m->d_state + m->d_inner;
 }
 
-// Layer numbers in execution order for the current visit count. The coda stays at its
-// GGUF numbers when fewer visits than stored slots are used.
+// Every slot a core visit can alias: the GGUF's layers plus room for visits past loop_depth.
+static int flash_lm_n_slots(const FlashLM * m) {
+    return m->n_layer + m->loop_length * std::max(0, FLASH_LM_MAX_VISITS - m->loop_depth);
+}
+
+// The GGUF block whose weights slot il runs.
+static int flash_lm_owner(const FlashLM * m, int il) {
+    const int stored_end = m->loop_start + m->loop_length * m->loop_depth;
+    if (il >= m->n_layer) {
+        return m->loop_start + (il - m->n_layer) % m->loop_length;
+    }
+    return il >= m->loop_start + m->loop_length && il < stored_end ? m->loop_start + (il - m->loop_start) % m->loop_length :
+                                                                    il;
+}
+
+// Slot il opens a core visit (the injection runs before it).
+static bool flash_lm_visit_start(const FlashLM * m, int il) {
+    if (il >= m->n_layer) {
+        return (il - m->n_layer) % m->loop_length == 0;
+    }
+    return il >= m->loop_start && il < m->loop_start + m->loop_length * m->loop_depth &&
+           (il - m->loop_start) % m->loop_length == 0;
+}
+
+// Slot numbers in execution order for the current visit count: prelude and the stored visits at
+// their GGUF numbers, visits past loop_depth at n_layer and up, then the coda at its GGUF numbers.
 static std::vector<int> flash_lm_schedule(const FlashLM * m) {
-    const int        active_end = m->loop_start + m->loop_length * m->visits;
+    const int        active_end = m->loop_start + m->loop_length * std::min(m->visits, m->loop_depth);
     const int        stored_end = m->loop_start + m->loop_length * m->loop_depth;
     std::vector<int> order;
-    for (int il = 0; il < m->n_layer; il++) {
-        if (il < active_end || il >= stored_end) {
-            order.push_back(il);
-        }
+    for (int il = 0; il < active_end; il++) {
+        order.push_back(il);
+    }
+    for (int il = m->n_layer; il < m->n_layer + m->extra_slots; il++) {
+        order.push_back(il);
+    }
+    for (int il = stored_end; il < m->n_layer; il++) {
+        order.push_back(il);
     }
     return order;
 }
 
+static void flash_lm_free_extra(FlashLM * m) {
+    for (int il = m->n_layer; il < FLASH_LM_MAX_LAYERS; il++) {
+        m->k_cache[il] = m->v_cache[il] = m->conv_state[il] = m->ssm_state[il] = nullptr;
+    }
+    if (m->extra_buf) {
+        ggml_backend_buffer_free(m->extra_buf);
+    }
+    if (m->extra_ctx) {
+        ggml_free(m->extra_ctx);
+    }
+    m->extra_buf   = nullptr;
+    m->extra_ctx   = nullptr;
+    m->extra_slots = 0;
+}
+
 static bool flash_lm_set_visits(FlashLM * m, int visits) {
-    if (visits < 1 || visits > m->loop_depth) {
-        fprintf(stderr, "[Flash-LM] depth %d outside 1..%d\n", visits, m->loop_depth);
+    if (visits < 1 || visits > FLASH_LM_MAX_VISITS) {
+        fprintf(stderr, "[Flash-LM] depth %d outside 1..%d\n", visits, FLASH_LM_MAX_VISITS);
         return false;
     }
     // New visits would have no state for the prefix, and the coda's was built at the old depth.
@@ -151,7 +201,37 @@ static bool flash_lm_set_visits(FlashLM * m, int visits) {
         static_graph_release(&m->dec.graph, m->sched);
     }
     m->dec.built = false;
-    m->visits    = visits;
+    // Visits past the stored ones get their own cache slots after the coda, sized for this depth.
+    const int need = m->loop_length * std::max(0, visits - m->loop_depth);
+    if (need != m->extra_slots) {
+        flash_lm_free_extra(m);
+        if (need > 0) {
+            ggml_init_params sp = { (size_t) 4 * need * ggml_tensor_overhead() + 1024, nullptr, true };
+            m->extra_ctx        = ggml_init(sp);
+            const int conv_ch   = flash_lm_conv_channels(m);
+            for (int il = m->n_layer; il < m->n_layer + need; il++) {
+                if (m->layers[il].recurrent) {
+                    m->conv_state[il] = ggml_new_tensor_2d(m->extra_ctx, GGML_TYPE_F32, m->d_conv - 1, conv_ch);
+                    m->ssm_state[il]  = ggml_new_tensor_1d(m->extra_ctx, GGML_TYPE_F32,
+                                                           (int64_t) m->d_state * m->d_state * m->dt_rank);
+                } else {
+                    m->k_cache[il] = ggml_new_tensor_3d(m->extra_ctx, GGML_TYPE_F16, m->head_dim, m->max_ctx, m->n_head_kv);
+                    m->v_cache[il] = ggml_new_tensor_3d(m->extra_ctx, GGML_TYPE_F16, m->head_dim, m->max_ctx, m->n_head_kv);
+                }
+            }
+            m->extra_buf = ggml_backend_alloc_ctx_tensors(m->extra_ctx, m->backend);
+            if (!m->extra_buf) {
+                fprintf(stderr, "[Flash-LM] cannot allocate the cache for depth %d\n", visits);
+                flash_lm_free_extra(m);
+                return false;
+            }
+            ggml_backend_buffer_clear(m->extra_buf, 0);  // masked KV columns must still hold finite values
+            m->extra_slots = need;
+            fprintf(stderr, "[Flash-LM] depth %d is past the %d visits the model was trained for; cache +%.1f MB\n",
+                    visits, m->loop_depth, ggml_backend_buffer_get_size(m->extra_buf) / 1048576.0);
+        }
+    }
+    m->visits = visits;
     return true;
 }
 
@@ -161,6 +241,7 @@ static void flash_lm_free(FlashLM * m) {
     }
     graph_arena_free(&m->arena_prefill);
     graph_arena_free(&m->arena_decode);
+    flash_lm_free_extra(m);
     if (m->lora_buf) {
         ggml_backend_buffer_free(m->lora_buf);
     }
@@ -187,7 +268,7 @@ static void flash_lm_free(FlashLM * m) {
 // Clear the sequence: position 0, zero recurrent state. KV past n_past is masked.
 static void flash_lm_reset(FlashLM * m) {
     m->n_past = 0;
-    for (int il = 0; il < m->n_layer; il++) {
+    for (int il = 0; il < m->n_layer + m->extra_slots; il++) {
         if (m->conv_state[il]) {
             ggml_backend_tensor_memset(m->conv_state[il], 0, 0, ggml_nbytes(m->conv_state[il]));
             ggml_backend_tensor_memset(m->ssm_state[il], 0, 0, ggml_nbytes(m->ssm_state[il]));
@@ -232,7 +313,8 @@ static bool flash_lm_load(FlashLM * m, const char * path, int max_ctx, int visit
 
     int64_t sec = gguf_find_key(g.gguf, "qwen35.rope.dimension_sections");
     int64_t rec = gguf_find_key(g.gguf, "qwen35.attention.recurrent_layers");
-    if (m->loop_depth < 1 || m->n_layer > FLASH_LM_MAX_LAYERS || sec < 0 || rec < 0 ||
+    if (m->loop_depth < 1 || m->loop_length < 1 ||
+        m->n_layer + m->loop_length * std::max(0, FLASH_LM_MAX_VISITS - m->loop_depth) > FLASH_LM_MAX_LAYERS || sec < 0 || rec < 0 ||
         gguf_get_arr_n(g.gguf, sec) != 4 || (int) gguf_get_arr_n(g.gguf, rec) < m->n_layer ||
         m->d_inner != m->dt_rank * m->d_state || m->head_dim * m->n_head != m->n_embd || max_ctx > m->n_ctx_train) {
         fprintf(stderr, "[Flash-LM] unsupported loop or layer metadata in %s\n", path);
@@ -304,6 +386,9 @@ static bool flash_lm_load(FlashLM * m, const char * path, int max_ctx, int visit
         flash_lm_free(m);
         return false;
     }
+    for (int il = m->n_layer; il < flash_lm_n_slots(m); il++) {
+        m->layers[il] = m->layers[flash_lm_owner(m, il)];  // visits past loop_depth alias the core too
+    }
     m->n_vocab = (int) m->tok_embd->ne[1];
     if (!wctx_alloc(&m->wctx, m->backend)) {
         flash_lm_free(m);
@@ -354,11 +439,9 @@ static ggml_tensor * flash_lm_lora_base(const FlashLMLayer & L, int slot) {
 // Fill every pair's strength from the dials: master x group x third, where the third is the owning
 // block's ordinal among the blocks that own pairs (the later core visits alias their first visit).
 static void flash_lm_fill_lora_scales(FlashLM * m) {
-    const int core_end = m->loop_start + m->loop_length * m->loop_depth;
     const int n_owners = m->n_layer - m->loop_length * (m->loop_depth - 1);
-    for (int il = 0; il < m->n_layer; il++) {
-        const bool visit = il >= m->loop_start + m->loop_length && il < core_end;
-        const int  owner = visit ? m->loop_start + (il - m->loop_start) % m->loop_length : il;
+    for (int il = 0; il < flash_lm_n_slots(m); il++) {
+        const int  owner = flash_lm_owner(m, il);
         const int  ord   = owner < m->loop_start + m->loop_length ? owner : owner - m->loop_length * (m->loop_depth - 1);
         for (int s = 0; s < FLASH_LORA_SLOTS; s++) {
             FlashLoraPair & p = m->layers[il].lora[s];
@@ -385,7 +468,7 @@ static void flash_lm_set_lora_scales(FlashLM * m, const FlashAdapterScales & dia
 
 // Drop the loaded adapter, if any: every site off, its tensors freed, the decode graph rebuilt.
 static void flash_lm_unload_lora(FlashLM * m) {
-    for (int il = 0; il < m->n_layer; il++) {
+    for (int il = 0; il < flash_lm_n_slots(m); il++) {
         std::fill(std::begin(m->layers[il].lora), std::end(m->layers[il].lora), FlashLoraPair{});
     }
     if (m->lora_buf) {
@@ -484,9 +567,11 @@ static bool flash_lm_load_lora(FlashLM * m, const char * path, float multiplier)
         flash_lm_unload_lora(m);
         return false;
     }
-    for (int il = m->loop_start + m->loop_length; il < core_end && il < m->n_layer; il++) {
-        memcpy(m->layers[il].lora, m->layers[m->loop_start + (il - m->loop_start) % m->loop_length].lora,
-               sizeof(m->layers[il].lora));
+    for (int il = m->loop_start + m->loop_length; il < flash_lm_n_slots(m); il++) {
+        const int owner = flash_lm_owner(m, il);
+        if (owner != il) {
+            memcpy(m->layers[il].lora, m->layers[owner].lora, sizeof(m->layers[il].lora));
+        }
     }
     flash_lm_fill_lora_scales(m);
     if (m->dec.graph.galloc || m->dec.graph.sched_allocated) {
@@ -619,8 +704,7 @@ static ggml_tensor * flash_lm_build(FlashLM * m, ggml_context * ctx, ggml_cgraph
     ggml_tensor * h     = ggml_get_rows(ctx, m->tok_embd, in->tok);
     ggml_tensor * write = nullptr;
     for (int il : flash_lm_schedule(m)) {
-        if (il >= m->loop_start && il < m->loop_start + m->loop_length * m->loop_depth &&
-            (il - m->loop_start) % m->loop_length == 0) {
+        if (flash_lm_visit_start(m, il)) {
             if (il == m->loop_start) {
                 write = ggml_mul(ctx, ggml_mul_mat(ctx, m->loop_proj, h), m->loop_scale);
                 h     = ggml_get_rows(ctx, m->loop_initial, ggml_view_1d(ctx, in->pos, n, 0));
