@@ -174,7 +174,8 @@ export function FlashLmAdapterDropdown() {
       savedFolder={String(data?.defaults?.flashLmAdapterFolder ?? '')} disabled={disabled}
       onPick={value => {
         const planAdapter = data?.lmAdapterMeta?.[value]?.planAdapter;
-        setBackendParamsFor('flash', { flashLmAdapter: value, ...(planAdapter ? { flashPlanAdapter: planAdapter } : {}) });
+        // The plan adapter belongs to the run, so an LM without one clears the slot.
+        setBackendParamsFor('flash', { flashLmAdapter: value, flashPlanAdapter: planAdapter ?? '' });
       }} />
     <FlashAdapterSlot slot="flashPlanAdapter" paths={data?.planAdapters ?? []}
       savedFolder={String(data?.defaults?.flashPlanAdapterFolder ?? '')} disabled={disabled} />
