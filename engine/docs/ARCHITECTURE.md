@@ -1471,7 +1471,7 @@ backend that passes its `supports_op` probe.
 | `--score-every <n>` | 5 | Every nth step trains a window of a song's score (through `</abc>`, whole-vocabulary cross-entropy) instead of its music; 0 is off, 1 is refused. Needs songs with a score |
 | `--score-window <n>` | 256 | Score tokens per score step; one at least as long as a score trains it whole |
 | `--score-only` | off | Every step that is not a plan step is a score step: no music steps, songs without a score are not drawn |
-| `--plan-every <n>` | 0 | Every nth step trains a song's plan (after the chat prompt, through `</think>`, whole-vocabulary cross-entropy) with its `caption:` line left out of the loss; 0 is off, 1 is refused; takes precedence over a score step |
+| `--plan-every <n>` | 0 | Every nth step trains a song's plan (after the chat prompt, through `</think>`, whole-vocabulary cross-entropy, every token including the caption line); 0 is off, 1 is refused; takes precedence over a score step |
 
 Held-out cross-entropy prints at step 0 and every save and goes into `train_log.jsonl`.
 Every save also writes `state-stepNNNNNN.bin` (about 375 MB at rank 32): the adapter, both

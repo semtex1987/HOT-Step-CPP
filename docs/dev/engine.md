@@ -311,9 +311,10 @@ and the loss average follows the score loss). A `--score-window` at least as lon
 trains it whole from its first token. `--plan-every N` (0 is off, 1 is refused) makes every Nth
 step a plan step, ahead of a score step on the same step: one training song's plan, as compose()
 writes it after the chat prompt (`use_abc` on, as the plan stage samples it), cross-entropy over
-the whole vocabulary through `</think>`. The plan's `caption:` line, which the base LM wrote when
-the corpus was prepared, stays an input but is left out of the loss; the reported loss is the
-mean over the trained tokens (about 30 of 160 to 200 on a plan with a long caption). Plan steps
+the whole vocabulary through `</think>`, every token trained, the `caption:` line the base LM
+wrote at prepare time included. (Leaving the caption out with zero label rows broke plan writing
+from the first rung: the cross-entropy backward is softmax minus the labels, so a zero row pushes
+that position's whole distribution down, and the adapter wrote noise after `bpm:`.) Plan steps
 draw their song from their own hash stream and print and log as `plan` / `plan_loss`;
 held-out songs add `plan_ce`. Neither flag changes a run that does not set it, and both enter
 the state's identity line only when set.

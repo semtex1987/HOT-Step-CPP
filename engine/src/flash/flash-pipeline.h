@@ -100,6 +100,8 @@ public:
 
     // Called as each warning fires (a repeat-guard recovery), before the render ends either way.
     std::function<void(const std::string &)> on_warning;
+    // Debugging (ace-train flash-plan-sample): each plan attempt write_plan rejects, with the reason.
+    std::function<void(int, const std::string &, const char *)> on_plan_reject;
 
     // With req.stream, `chunk` receives the final audio in order as each window is decoded, and
     // the WAV holds the same samples.
@@ -156,8 +158,11 @@ public:
             std::string plan = compose_rule || bpm == given.end() ? "" : "<think>\nbpm: " + bpm->second + "\n";
             sample(lm, chat + plan, planner, Stage::Plan, &plan, "</think>", plan_limit, s);
             fields.clear();
+            const auto reject = [&](const char * why) {
+                if (on_plan_reject) on_plan_reject(attempt, plan, why);
+            };
             if (compose_rule) {
-                if (!plan_fields(plan, fields)) continue;
+                if (!plan_fields(plan, fields)) { reject("no plan fields"); continue; }
                 if (!desired.empty() && metadata_value(fields, "duration") != desired) {
                     size_t cut = plan.find("</think>");
                     for (const char * field : {"duration", "keyscale", "language", "timesignature"}) {
@@ -171,7 +176,7 @@ public:
                     plan += "duration: " + desired + "\n";
                     sample(lm, chat + plan, planner, Stage::Plan, &plan, "</think>", plan_limit, s);
                     fields.clear();
-                    if (!plan_fields(plan, fields)) continue;
+                    if (!plan_fields(plan, fields)) { reject("no plan fields after the duration"); continue; }
                 }
             } else {
                 // Each round settles a later field in order, so a plan still being cut after every
@@ -192,9 +197,11 @@ public:
                         sample(lm, chat + plan, planner, Stage::Plan, &plan, "</think>", plan_limit, s);
                     }
                 }
-                if (!settled || !plan_fields(plan, fields)) continue;
+                if (!settled) { reject(plan.find("</think>") == std::string::npos ? "no </think>" : "given fields never settled"); continue; }
+                if (!plan_fields(plan, fields)) { reject("no plan fields"); continue; }
             }
             if (!text_has_invalid_utf8(plan) && parse_plan(fields, parsed)) return plan;
+            reject(text_has_invalid_utf8(plan) ? "invalid UTF-8" : "parse_plan: no readable duration");
         }
         throw std::runtime_error("Flash could not write a complete plan in five attempts");
     }

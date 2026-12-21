@@ -31,16 +31,18 @@
 // Plans: every --plan-every-th step (0, the default, never; else at least 2; it takes the step
 // from a score step) is a plan step: a training song's plan as compose() writes it, after the
 // chat prompt (use_abc: true, as the plan stage samples it) as detached prefix, cross-entropy over
-// the whole vocabulary on every plan token through </think> except the caption line's, which the
-// base LM wrote when the corpus was prepared; those tokens stay inputs. The reported loss is the
-// mean over the trained tokens. Without the flag nothing is drawn or trained differently.
+// the whole vocabulary on every plan token through </think>, the caption line (the base LM's own
+// text from prepare) included. No token is left out: a zero label row is not a masked row here,
+// since the loss's backward takes softmax minus the labels, so it would push that position's
+// whole distribution down and the plan stage writes noise from there. Without the flag nothing is
+// drawn or trained differently.
 //
 // Held-out loss: before the first step and at every save, the held-out songs run forward
 // only, every music token once in --window windows after their prefix without a score,
 // against the same labels as training (soft with --soft). Printed and logged beside the
 // training loss. Held-out songs with a score also print their music without and with it, and
 // their score's own cross-entropy. With --plan-every, every held-out song's plan
-// cross-entropy too (the trained tokens only).
+// cross-entropy too.
 //
 // The music prefix is rebuilt from the manifest as compose() in flash-pipeline.h lays it out:
 // chat prompt, plan, "\n<abc>\n", score, "</abc>\n\n". A manifest line with plan_text
@@ -128,10 +130,9 @@ struct FlashTrainSong {
     // </abc>. Both empty for a song without one.
     std::vector<int32_t> seq_abc, score;
     int                  n_prefix_abc = 0, n_score_prefix = 0;
-    // --plan-every: the chat prompt then the plan, and its targets (FLASH_TRAIN_IGNORE on the
-    // caption line); n_plan_targets counts the trained ones.
-    std::vector<int32_t> plan, plan_tgt;
-    int                  n_plan_prefix = 0, n_plan_targets = 0;
+    // --plan-every: the chat prompt, then the plan through </think>.
+    std::vector<int32_t> plan;
+    int                  n_plan_prefix = 0;
 };
 
 // The data bytes of a .npy file whose dtype is `descr` ("'<i4'" or "'<f4'"), as flash-corpus
@@ -244,26 +245,6 @@ static std::string flash_train_plan(yyjson_val * o) {
         plan += "</think>";
     }
     return plan;
-}
-
-// The caption line of a plan, [*b, *e): from "caption:" at a line start to the next line that
-// starts with another field or </think> (a long caption may wrap). False when there is none.
-static bool flash_train_plan_caption(const std::string & plan, size_t * b, size_t * e) {
-    const size_t c = plan.find("\ncaption:");
-    if (c == std::string::npos) {
-        return false;
-    }
-    *b = c + 1;
-    for (size_t p = plan.find('\n', *b); p != std::string::npos; p = plan.find('\n', p + 1)) {
-        for (const char * k : { "bpm:", "duration:", "keyscale:", "language:", "timesignature:", "</think>" }) {
-            if (!plan.compare(p + 1, strlen(k), k)) {
-                *e = p + 1;
-                return true;
-            }
-        }
-    }
-    *e = plan.size();
-    return true;
 }
 
 // The score stage's prefix: what compose() samples the score after.
@@ -489,7 +470,7 @@ static void flash_train_usage() {
             "  vocabulary, as the score stage samples it. --score-only makes every step (but plan steps) a score\n"
             "  step; a --score-window as long as a score trains it whole.\n"
             "  --plan-every N (0 = never, else at least 2) makes every Nth step a plan step: the plan after\n"
-            "  the chat prompt, over the whole vocabulary, its caption line left out of the loss.\n"
+            "  the chat prompt through </think>, over the whole vocabulary.\n"
             "  --device picks a ggml device (CUDA0, Vulkan0, MTL0, CPU); default the best one.\n"
             "  --pause-at N saves at step N and exits 0. --resume continues from a saved state with the\n"
             "  same recipe and songs; --out defaults to the state's folder. <out>/STOP or Ctrl+C saves\n"
@@ -822,23 +803,13 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
                             }
                             if (g.plan_every) {
                                 // The plan stage samples after the chat prompt (use_abc on, the default).
-                                const std::string plan = flash_train_plan(o);
-                                size_t            cb = plan.size(), ce = plan.size();
-                                flash_train_plan_caption(plan, &cb, &ce);
                                 for (int id : flash_tokenizer_encode(&tok, flash::chat_prompt(flash_train_str(o, "caption"),
                                                                                               flash_train_str(o, "lyrics"), true))) {
                                     s.plan.push_back(id);
                                 }
                                 s.n_plan_prefix = (int) s.plan.size();
-                                s.plan_tgt      = s.plan;
-                                // Tokenised in three pieces at line starts, so the caption's tokens are known.
-                                const std::string piece[3] = { plan.substr(0, cb), plan.substr(cb, ce - cb), plan.substr(ce) };
-                                for (int k = 0; k < 3; k++) {
-                                    for (int id : flash_tokenizer_encode(&tok, piece[k])) {
-                                        s.plan.push_back(id);
-                                        s.plan_tgt.push_back(k == 1 ? FLASH_TRAIN_IGNORE : id);
-                                        s.n_plan_targets += k != 1;
-                                    }
+                                for (int id : flash_tokenizer_encode(&tok, flash_train_plan(o))) {
+                                    s.plan.push_back(id);
                                 }
                             }
                             songs.push_back(std::move(s));
@@ -1030,7 +1001,6 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
             }
             if (g.plan_every) {
                 hash(s.plan.data(), s.plan.size() * 4);
-                hash(s.plan_tgt.data(), s.plan_tgt.size() * 4);
             }
         }
         Timer    t;
@@ -1129,12 +1099,10 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
     };
     // A window's labels: token n_pre + o of seq onwards (music token o, or score token o), hard,
     // or soft from the song's music labels.
-    // tgt: the targets, when they are not seq itself (a plan's, with ignored tokens).
     auto set_window = [&](FlashTrainWindow * w, const FlashTrainSong & s, const int32_t * seq, int n_pre, int o,
-                          bool soft, const int32_t * tgt = nullptr) {
+                          bool soft) {
         const int P = n_pre - 1 + o;  // the window's first input predicts token o
-        return flash_train_window_set(w, &m, seq + P, (tgt ? tgt : seq) + P + 1,
-                                      soft ? s.soft_id.data() + (size_t) o * soft_k : nullptr,
+        return flash_train_window_set(w, &m, seq + P, seq + P + 1, soft ? s.soft_id.data() + (size_t) o * soft_k : nullptr,
                                       soft ? s.soft_p.data() + (size_t) o * soft_k : nullptr, soft_k);
     };
     // The detached prefix seq[0, P), chunk by chunk; each chunk leaves its state in the next
@@ -1166,9 +1134,8 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
     // then windows of `window` tokens, each window's state the next one's prefix. A music pass
     // scores the head's rows (soft labels with --soft); a score pass (hd null) every row, and its
     // windows need gradient buffers to get labels.
-    // With tgt, ignored targets add nothing and are not counted.
     auto pass_ce = [&](const FlashTrainSong & s, const int32_t * seq, int n_pre, int M, int window,
-                       const FlashTrainHead * hd, double * sum, size_t * n, const int32_t * tgt = nullptr) {
+                       const FlashTrainHead * hd, double * sum, size_t * n) {
         FlashTrainWindow cur;
         bool ok = flash_train_window_init(&cur, &m, be, std::min(window, M), n_pre - 1, false, !hd, hd) &&
                   run_prefix(seq, n_pre - 1, &cur);
@@ -1179,7 +1146,7 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
             float            l    = 0;
             ok = (last || flash_train_window_init(&nw, &m, be, std::min(window, M - o - c), n_pre - 1 + o + c, false, !hd,
                                                   hd)) &&
-                 set_window(&cur, s, seq, n_pre, o, hd && g.soft, tgt) &&
+                 set_window(&cur, s, seq, n_pre, o, hd && g.soft) &&
                  flash_train_forward(&x, &m, &a, &cur, last ? nullptr : &nw) && flash_train_window_loss(&x, &m, &cur, &l);
             flash_train_window_free(&cur);
             if (!ok) {
@@ -1187,8 +1154,7 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
                 break;
             }
             *sum += (double) l * c;
-            *n += tgt ? (size_t) std::count_if(tgt + n_pre + o, tgt + n_pre + o + c,
-                                               [](int32_t t) { return t != FLASH_TRAIN_IGNORE; }) : (size_t) c;
+            *n += c;
             o += c;
             cur = nw;  // takes ownership (empty after the last window)
         }
@@ -1226,7 +1192,7 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
                 }
             }
             if (g.plan_every && !pass_ce(s, s.plan.data(), s.n_plan_prefix, (int) s.plan.size() - s.n_plan_prefix,
-                                         (int) s.plan.size(), nullptr, &pl, &n_pl, s.plan_tgt.data())) {
+                                         (int) s.plan.size(), nullptr, &pl, &n_pl)) {
                 return false;
             }
         }
@@ -1361,7 +1327,7 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
 
         FlashTrainWindow win;
         if (!flash_train_window_init(&win, &m, be, W, P, true, true, music ? &head : nullptr) ||
-            !set_window(&win, s, seq, n_pre, o, music && g.soft, plan_step ? s.plan_tgt.data() : nullptr)) {
+            !set_window(&win, s, seq, n_pre, o, music && g.soft)) {
             return 1;
         }
         float loss = 0;
@@ -1376,9 +1342,6 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         if (!std::isfinite(loss)) {
             fprintf(stderr, "flash-lm-train: step %d loss is not finite; stopping\n", step);
             return 1;
-        }
-        if (plan_step) {
-            loss *= (float) W / (float) std::max(1, s.n_plan_targets);  // the mean over the trained tokens
         }
 
         const float lr     = g.lr * std::min(1.0f, (float) step / (float) std::max(1, g.warmup));
@@ -1417,8 +1380,8 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         const double ms = t.ms();
         flash_train_prof_step(plan_step ? "plan" : score_step ? "score" : "music", ms, step > start + 1);
         if (plan_step) {
-            printf("plan step %d/%d loss %.4f lr %.2e song %s, %d of %d tokens trained %.0f ms\n", step, g.steps, loss, lr,
-                   s.id.c_str(), s.n_plan_targets, W, ms);
+            printf("plan step %d/%d loss %.4f lr %.2e song %s, %d tokens %.0f ms\n", step, g.steps, loss, lr, s.id.c_str(), W,
+                   ms);
             printf("{\"stage\":\"plan\",\"step\":%d,\"total\":%d,\"loss\":%.6f,\"lr\":%.3e,\"step_ms\":%.0f%s}\n", step,
                    g.steps, loss, lr, ms, ev);
             if (logf) {

@@ -441,6 +441,9 @@ static void print_usage(void) {
             "                [--latent-encoder <id> --model-registry <json> --models <dir>\n"
             "                 [--decoder <flash-decoder.gguf>: required by MS2] [--no-bass-patch: MS2 trunk only]]\n"
             "                [--plan-lm <flash-lm.gguf> [--plan-depth 2]: the base LM writes each plan].\n"
+            "  flash-plan-sample  Debugging: write Flash plans as compose() does, with an optional LM adapter,\n"
+            "                and print every attempt write_plan rejects. --lm <lm.gguf> --caption <text> [--lora]\n"
+            "                [--lyrics] [--bpm] [--duration] [--keyscale] [--timesignature] [--seed] [--takes].\n"
             "  flash-lm-train  ACE Music Flash LM LoRA on flash-corpus songs (exact music tokens).\n"
             "                --lm <lm.gguf> --corpus <dir> --out <dir> [--match <caption text>] [--holdout 3]\n"
             "                [--rank 16] [--alpha 16] [--lr 1e-4] [--steps 2000] [--save-every 250]\n"
@@ -4985,6 +4988,77 @@ static int cmd_heartmula_prepare(int argc, char ** argv) {
     }
 }
 
+// ─── flash-plan-sample ──────────────────────────────────────────────────────
+//
+// Debugging: the plan stage as compose() runs it (chat prompt with use_abc on, write_plan with the
+// given fields), with an optional LM adapter; prints every attempt write_plan rejects and why, then
+// the plan it accepts.
+static int cmd_flash_plan_sample(int argc, char ** argv) {
+    std::string lm_path, lora, caption, lyrics, bpm, duration, keyscale, timesig;
+    uint64_t    seed = 1;
+    int         depth = 2, takes = 1;
+    for (int i = 1; i < argc; i++) {
+        const char * k = argv[i];
+        const char * v = i + 1 < argc ? argv[i + 1] : nullptr;
+        if (!v) { fprintf(stderr, "ace-train flash-plan-sample: %s needs a value\n", k); return 2; }
+        if (!strcmp(k, "--lm")) lm_path = v;
+        else if (!strcmp(k, "--lora")) lora = v;
+        else if (!strcmp(k, "--caption")) caption = v;
+        else if (!strcmp(k, "--lyrics")) lyrics = v;
+        else if (!strcmp(k, "--bpm")) bpm = v;
+        else if (!strcmp(k, "--duration")) duration = v;
+        else if (!strcmp(k, "--keyscale")) keyscale = v;
+        else if (!strcmp(k, "--timesignature")) timesig = v;
+        else if (!strcmp(k, "--seed")) seed = strtoull(v, nullptr, 10);
+        else if (!strcmp(k, "--depth")) depth = atoi(v);
+        else if (!strcmp(k, "--takes")) takes = atoi(v);
+        else { fprintf(stderr, "ace-train flash-plan-sample: unknown option %s\n", k); return 2; }
+        i++;
+    }
+    if (lm_path.empty() || caption.empty()) {
+        fprintf(stderr, "usage: ace-train flash-plan-sample --lm <lm.gguf> --caption <text> [--lyrics <text>] [--lora <adapter>]\n"
+                        "         [--bpm N] [--duration S] [--keyscale K] [--timesignature T] [--seed 1] [--takes 1] [--depth 2]\n");
+        return 2;
+    }
+    FlashTokenizer tokenizer;
+    if (!flash_tokenizer_load(&tokenizer, lm_path.c_str())) { fprintf(stderr, "cannot read the tokenizer\n"); return 1; }
+    FlashLM lm{};
+    if (!flash_lm_load(&lm, lm_path.c_str(), (int) GGML_PAD(flash::plan_limit + 4608, 256), depth) ||
+        (!lora.empty() && !flash_lm_load_lora(&lm, lora.c_str(), 1.0f))) {
+        fprintf(stderr, "cannot load the LM or the adapter\n");
+        return 1;
+    }
+    std::atomic<bool>   cancel{ false };
+    flash::SongPipeline pipeline(tokenizer, cancel, [](flash::Stage, int, int) {});
+    pipeline.on_plan_reject = [](int attempt, const std::string & plan, const char * why) {
+        printf("--- attempt %d rejected: %s\n%s\n", attempt, why, plan.c_str());
+    };
+    std::map<std::string, std::string> given;
+    if (!bpm.empty()) given["bpm"] = bpm;
+    if (!duration.empty()) given["duration"] = duration;
+    if (!keyscale.empty()) given["keyscale"] = flash::quoted_plan_text(keyscale);
+    if (!timesig.empty()) given["timesignature"] = flash::quoted_plan_text(timesig);
+    const bool compose_rule = given.size() == (duration.empty() ? 0u : 1u);
+    const std::string chat = flash::chat_prompt(caption, lyrics, true);
+    int ok = 0;
+    for (int t = 0; t < takes; t++) {
+        std::map<std::string, flash::PlanField> fields;
+        flash::Plan plan;
+        try {
+            const std::string text = pipeline.write_plan(lm, chat, pipeline.plan_recipe(flash::Request{}.plan_sampling), given,
+                                                         seed + t, fields, plan, compose_rule);
+            printf("=== take %d accepted (bpm %s, key %s, metre %s, duration %g):\n%s\n", t, plan.bpm.c_str(), plan.key.c_str(),
+                   plan.metre.c_str(), plan.duration, text.c_str());
+            ok++;
+        } catch (const std::exception & e) {
+            printf("=== take %d failed: %s\n", t, e.what());
+        }
+    }
+    printf("plans: %d of %d complete\n", ok, takes);
+    flash_lm_free(&lm);
+    return ok == takes ? 0 : 1;
+}
+
 // ─── flash-prepare ──────────────────────────────────────────────────────────
 //
 // Album folder -> Flash LM/DiT training songs (flash/flash-prepare-run.h). TF32 off first, before any
@@ -7136,6 +7210,9 @@ static int ace_train_main(int argc, char ** argv) {
     }
     if (!strcmp(argv[1], "flash-prepare")) {
         return cmd_flash_prepare(argc - 1, argv + 1);
+    }
+    if (!strcmp(argv[1], "flash-plan-sample")) {
+        return cmd_flash_plan_sample(argc - 1, argv + 1);
     }
     if (!strcmp(argv[1], "flash-lm-train")) {
         return cmd_flash_lm_train(argc - 1, argv + 1);
