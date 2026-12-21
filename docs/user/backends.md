@@ -681,7 +681,7 @@ The **Generation** dropdown:
 The **LM** dropdown:
 
 - **LM depth** (1 to 8, default 2) is how many times the language model runs its
-  looped middle block. Each extra pass adds about a quarter of the depth-2 LM time
+  looped middle block. Each extra pass adds about a fifth of the depth-2 LM time
   and a little VRAM for its cache (about 115 MB at the longest songs). Upstream
   reports that 3 scores slightly higher on its benchmark but follows the prompt less
   closely than 1. The model was trained for 1 to 3 passes, so 4 and above are

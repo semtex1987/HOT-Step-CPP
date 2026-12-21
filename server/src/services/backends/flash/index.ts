@@ -268,7 +268,7 @@ export const flashExtensions: BackendExtensionParam[] = [
   { key: 'flashDepth', group: 'lm', label: 'LM depth', type: 'slider', default: 2, min: 1, max: 8, step: 1,
     hint: 'How many times the LM runs its looped core layers. Upstream reports 3 scores slightly higher on '
       + 'SongBench but follows the prompt less closely than 1; 2 is its default. The model was trained for '
-      + '1 to 3: above 3 is experimental, and each extra pass adds about a quarter to the LM time.' },
+      + '1 to 3: above 3 is experimental, and each extra pass adds about a fifth to the LM time.' },
   { key: 'flashAbc', group: 'lm', label: 'Write a score', type: 'toggle', default: true,
     hint: 'Have the LM write an ABC score (melody and chords) between the plan and the music. Off skips it, '
       + 'which starts the music sooner.' },
