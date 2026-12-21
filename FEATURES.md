@@ -253,7 +253,7 @@ Details: [Cover Studio](docs/user/studios/cover-studio.md)
 |---|---|
 | Source upload | MP3, WAV, FLAC, OGG, M4A, Opus or AAC, or send a track from the Library. A source over 100 MB is converted to a cached MP3 for transcription, stems and alignment. |
 | Latent import (ACE-Step) | Use a `.latent` or `.hslat` file and its embedded lyrics, caption, BPM and key. |
-| Essentia analysis | Local BPM and key detection, cached per browser. |
+| Essentia analysis | Local BPM and key detection, cached per browser. The app shows which job paused the engine when it is unavailable for training or preparation. |
 | BPM and key fixes | Halve, double or type the source tempo and override its key; optionally ignore automatic BPM/key results, in which case a new source resets to 120 BPM / C major. Key help explains ACE conditioning and YuE2 score behavior. |
 | Genius lyrics search | Find the source's lyrics, paste your own, or go instrumental. |
 | Target artist (ACE-Step) | Fills the style description from an artist profile, or drafts one with an LLM, and loads a matching album adapter preset. |
@@ -396,7 +396,7 @@ Build datasets from your own audio, export them as ZIP files, and train adapters
 | Review grid | Spreadsheet editing of every track with bulk actions and scoped re-labels. |
 | Dataset build | Writes a Side-Step-compatible `dataset.json` with trigger placement and genre ratio. |
 | Checkpoint previews | MiniMax-Music3 and YuE2 keep **Rendering...** visible when you switch tabs. Compare any two playable ladder takes with **A/B compare takes**. YuE2 ladder renders can take the planner (AR) from another rung, and the ladder marks the best AR rung. [Details](docs/user/studios/training-studio.md#tips-and-limits) |
-| Training backend | The active global backend drives the phase tabs, dataset chips, Train page and checkpoint previews; a running job keeps its target. [Details](docs/user/studios/training-studio.md) |
+| Training backend | The engine picker drives the training pages until a job pins its target. The header shows the training engine, and Import multiple opens the ACE-Step batch monitor with DiT and LM training off by default. [Details](docs/user/studios/training-studio.md) |
 | Preprocess and codes | Encodes audio for ACE-Step, or RVQ codes for MiniMax-Music3 with an optional cover-laundering pass. |
 | ACE-Step adapters | Planner LM adapters (0.6B, 1.7B, 4B) and DiT adapters, as LoRA or LoKr. The DiT card renders checkpoint previews: the base, every N steps and the saved adapter, pausing training and resuming it exactly. [Details](docs/user/training/ace-step.md#checkpoint-previews) |
 | MiniMax-Music3 adapters | Planner LM LoRA trained from RVQ codes, at a BF16 training precision about 2.6x faster than FP32 by default. |

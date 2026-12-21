@@ -21,18 +21,18 @@ const LEGACY_VISIBLE: Record<string, TrainingPhase[]> = {
 const LEGACY_LABEL: Record<string, string | undefined> = {
   ace: undefined, 'minimax-m3': 'trainingStudio.phase.prepare', yue2: 'trainingStudio.phase.prepare',
 };
-const legacyFallback = (backendId: string, phase: TrainingPhase): TrainingPhase =>
-  (backendId === 'yue2' && phase === 'monitor') || (backendId !== 'yue2' && phase === 'optimise')
+const expectedFallback = (backendId: string, phase: TrainingPhase): TrainingPhase =>
+  (backendId !== 'yue2' && phase === 'optimise')
   || (backendId === 'minimax-m3' && phase === 'refine') ? 'train' : phase;
 
 for (const backend of ['ace', 'minimax-m3', 'yue2']) {
-  test(`${backend}, target=active: visible phases, labels and fallbacks match the pre-shell behaviour`, () => {
+  test(`${backend}, target=active: visible phases, labels and fallbacks`, () => {
     const target = resolveTrainingTarget({ activeBackendId: backend });
     assert.equal(target, backend);
     const spec = TRAINING_TARGETS[target];
     assert.deepEqual(spec.phases, LEGACY_VISIBLE[backend]);
     assert.equal(spec.phaseLabels.preprocess?.key, LEGACY_LABEL[backend]);
-    for (const p of ALL_PHASES) assert.equal(resolvePhase(target, p), legacyFallback(backend, p), `${backend}/${p}`);
+    for (const p of ALL_PHASES) assert.equal(resolvePhase(target, p), expectedFallback(backend, p), `${backend}/${p}`);
   });
 }
 
@@ -81,18 +81,18 @@ test('SA3 has no Preprocess, Optimise or Monitor tab and shows Dataset and Train
   assert.equal(sa3.previewSource, 'sa3-previews');
 });
 
-test('switching tabs: every phase SA3 cannot stand on falls back to Train, the rest stay', () => {
+test('SA3 can open the batch monitor without adding a Monitor tab', () => {
   for (const p of ALL_PHASES) {
-    assert.equal(resolvePhase('sa3', p), p === 'dataset' || p === 'train' ? p : 'train', p);
+    assert.equal(resolvePhase('sa3', p), ['dataset', 'train', 'monitor'].includes(p) ? p : 'train', p);
   }
 });
 
-test('switching the backend from ACE to SA3 moves a user off Preprocess and Monitor', () => {
+test('switching the backend from ACE to SA3 moves a user off Preprocess and keeps Monitor open', () => {
   const before = resolveTrainingTarget({ activeBackendId: 'ace' });
   const after = resolveTrainingTarget({ activeBackendId: 'sa3' });
   assert.equal(resolvePhase(before, 'preprocess'), 'preprocess');
   assert.equal(resolvePhase(after, 'preprocess'), 'train');
-  assert.equal(resolvePhase(after, 'monitor'), 'train');
+  assert.equal(resolvePhase(after, 'monitor'), 'monitor');
   // And back: Train stays Train, Dataset stays Dataset.
   assert.equal(resolvePhase(before, 'train'), 'train');
   assert.equal(resolvePhase(before, 'dataset'), 'dataset');

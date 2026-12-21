@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { engineNotice, noModelsRefetchInterval, NO_MODELS_POLL_MS } from './noModelsPoll';
+import { engineNotice, enginePauseReason, noModelsRefetchInterval, NO_MODELS_POLL_MS } from './noModelsPoll';
 
 const snap = (ready: boolean, noModels: boolean) => ({
   state: { data: { engine: { ready, bootStatus: '', noModels } }, status: 'success', errorUpdateCount: 0 },
@@ -25,4 +25,11 @@ test('keeps polling through failure and recovery', () => {
   assert.equal(noModelsRefetchInterval(query), NO_MODELS_POLL_MS);
   query.state.data.engine.failed = false;
   assert.equal(noModelsRefetchInterval(query), NO_MODELS_POLL_MS);
+});
+
+test('shows the shared pause reason only while the engine is down', () => {
+  assert.equal(enginePauseReason({ ready: false, bootStatus: 'Paused for DiT training' }), 'DiT training');
+  assert.equal(enginePauseReason({ ready: false, bootStatus: 'Paused for MM3 source preparation' }), 'MM3 source preparation');
+  assert.equal(enginePauseReason({ ready: false, bootStatus: 'Restarting engine...' }), undefined);
+  assert.equal(enginePauseReason({ ready: true, bootStatus: 'Ready' }), undefined);
 });

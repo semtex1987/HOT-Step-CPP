@@ -890,6 +890,7 @@ its value has moved from the default; click it to snap that one field back.
 - For ACE-Step and YuE2, splitting into stems is step one of two. The split by itself does not change the
   render; the mixer is where muting or lowering a stem actually removes it from
   the cover.
+- When training pauses the engine, the banner names the job holding it. Retry engine-dependent work when the job finishes.
 - For ACE-Step, BPM/key detection depends on the bundled Essentia analyzer. If it returns a
   wrong value, use the tempo-fix and key-fix controls above to correct it. If it
   fails outright, the source loads with no detected-BPM/key panel at all and

@@ -67,12 +67,11 @@ export const TRAINING_TARGETS: Record<TrainingTargetId, TrainingTargetSpec> = {
     previewSource: 'none',
   },
   // YuE2's tabs, less Optimise; the codes export is the Prepare stage. Refine
-  // is YuE2's KL ladder, so it is not reachable here. Monitor has no tab but
-  // stays reachable: Import multiple opens it to follow its pipeline.
+  // is YuE2's KL ladder, so it is not reachable here.
   'minimax-m3': {
     id: 'minimax-m3',
     phases: ['dataset', 'preprocess', 'train', 'review'],
-    reachablePhases: ['dataset', 'preprocess', 'train', 'review', 'monitor'],
+    reachablePhases: ['dataset', 'preprocess', 'train', 'review'],
     phaseLabels: { preprocess: PREPARE_LABEL },
     prepareStages: [stage('codes', 'trainingStudio.assets.codes', 'Codes')],
     trainStages: [stage('lm', 'trainingStudio.assets.lmAdapter', 'LM adapter')],
@@ -142,5 +141,7 @@ export const TRAINING_TARGETS: Record<TrainingTargetId, TrainingTargetSpec> = {
 
 /** A phase the target cannot stand on lands on Train. */
 export function resolvePhase(target: TrainingTargetId, phase: TrainingPhase): TrainingPhase {
+  // Import multiple opens the ACE-Step batch monitor under any selected backend.
+  if (phase === 'monitor') return phase;
   return TRAINING_TARGETS[target].reachablePhases.includes(phase) ? phase : 'train';
 }

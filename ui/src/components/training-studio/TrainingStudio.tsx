@@ -73,19 +73,14 @@ export const TrainingStudio: React.FC = () => {
   const loadDatasets = useTrainingStore(s => s.loadDatasets);
   const openDataset = useTrainingStore(s => s.openDataset);
   const closeDataset = useTrainingStore(s => s.closeDataset);
-  // WHICH BACKEND THIS STUDIO IS TRAINING FOR. It was invisible, and the phases
-  // change shape with it (ACE preprocesses a tensor cache, MM3 exports RVQ
-  // codes), so a user could reasonably read ACE variants as MM3's and wonder
-  // why nothing matched. The chip below is not decoration.
   const backends = useBackendStore(s => s.backends);
-  const activeBackendId = useBackendStore(s => s.activeBackendId);
   const fetchBackends = useBackendStore(s => s.fetchBackends);
-  const activeBackend = backends.find(b => b.id === activeBackendId);
-  // The ONE effective target (active backend; a running
-  // job pins it). Everything below follows it: chips, preparation, train, previews.
+  // Import multiple submits the ACE-Step pipeline regardless of the picker.
+  // Elsewhere the job target and training pages already agree.
   const { target } = useTrainingTarget();
+  const headerTarget = phase === 'monitor' ? 'ace' : target;
+  const trainingBackend = backends.find(b => b.id === headerTarget);
   const plugin = getTrainingPlugin(target);
-  const multiBackend = backends.length > 1;
 
   const setPhase = useTrainingStore(s => s.setPhase);
 
@@ -176,14 +171,13 @@ export const TrainingStudio: React.FC = () => {
           <div>
             <div className="flex items-center gap-2 flex-wrap">
               <h1 className="text-xl font-bold text-zinc-900 dark:text-white">{t('trainingStudio.title')}</h1>
-              {multiBackend && activeBackend && (
+              {trainingBackend && (
                 <span
-                  title={t('trainingStudio.backendHint',
-                    'Training follows the active generation backend. Switch it with the engine picker at the top of the sidebar.') as string}
+                  title={t('trainingStudio.backendHint', 'Engine for the current training view.')}
                   className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold border border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400"
                 >
                   <Layers size={11} />
-                  {activeBackend.displayName}
+                  {trainingBackend.displayName}
                 </span>
               )}
             </div>

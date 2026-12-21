@@ -52,10 +52,8 @@ const STAGE_INFO_KEYS: Record<PipelineStage, string> = {
   'lyric-studio': 'trainingStudio.batch.stageLyricStudioInfo',
 };
 
-// Every stage is on by default EXCEPT train-lm: planner-LM adapters have been
-// hurting more than helping next to a trained DiT adapter, so a bulk run no
-// longer trains one unless it is ticked back on.
-const STAGES_OFF_BY_DEFAULT: PipelineStage[] = ['train-lm'];
+// Importing folders should never start training without an explicit opt-in.
+const STAGES_OFF_BY_DEFAULT: PipelineStage[] = ['train-dit', 'train-lm'];
 
 function defaultStages(): Record<PipelineStage, boolean> {
   return Object.fromEntries(
