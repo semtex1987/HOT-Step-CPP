@@ -66,6 +66,11 @@ export const IGNORED_URL_PATTERNS: RegExp[] = [
 
 const UNAUTHORIZED_COOLDOWN_MS = 30_000;
 let lastUnauthorizedAt = 0;
+/** A failed re-login must not leave the cooldown running: the next 401 has to
+ *  be able to try again (the server may still have been booting). */
+export function resetUnauthorizedCooldown(): void {
+  lastUnauthorizedAt = 0;
+}
 
 /** One translation key per status the app branches on; any other status gets
  *  the generic line. The keys are flat `api.error.*` names in the locale
@@ -80,7 +85,9 @@ const STATUS_MESSAGE_KEYS: Partial<Record<number, string>> = {
 
 function messageFor(status: number, body: any): string {
   if (!status) return i18n.t('api.error.unreachable');
-  const server = typeof body?.error === 'string' ? body.error : undefined;
+  // A 401 always reads as "session expired": the server's bare "Unauthorized"
+  // looked like a permanent failure after a server restart.
+  const server = status !== HttpStatus.unauthorized && typeof body?.error === 'string' ? body.error : undefined;
   if (server) return server;
   const key = STATUS_MESSAGE_KEYS[status];
   return key ? i18n.t(key) : i18n.t('api.error.serverError');

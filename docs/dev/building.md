@@ -199,7 +199,7 @@ launchers below are the end-user path.
 
 | Command | Mode | What starts |
 |---|---|---|
-| `LAUNCH.bat` | Production (Windows) | Builds `ui/dist` if it is missing, then runs `npx tsx src/index.ts` in `server/` in a restart loop. Open `http://localhost:3001`. End-user path — agents use `dev.bat` |
+| `LAUNCH.bat` | Production (Windows) | Set `HOTSTEP_NO_BROWSER=1` to skip the browser tab (`launch.sh` and `dev.bat` honour it too). Builds `ui/dist` if it is missing, then runs `npx tsx src/index.ts` in `server/` in a restart loop. Open `http://localhost:3001`. End-user path — agents use `dev.bat` |
 | `dev.bat` | Development (Windows) | Two minimised windows: the server through `server/restart-loop.cmd` (`npx tsx watch src/index.ts`, with `HOT_STEP_DEV=1`), and Vite with `npx vite --port 3000 --host`. Then `open-browser-if-needed.mjs` opens `http://localhost:3000` unless a tab is already connected; `dev.bat --no-browser` (what `tools/detach.ps1` passes) skips it |
 | `launch.sh` | Production (macOS, Linux) | The Node server in a restart loop, using a bundled, Homebrew or system Node in that order. Installs server dependencies if missing, and builds `ui/dist` if missing when UI dependencies are installed |
 | `dev.sh` | Development (macOS, Linux) | Vite with `npx vite --port 3000 --host` and the server with `tsx watch src/index.ts` (`HOT_STEP_DEV=1`), in a restart loop like `dev.bat`'s. Installs missing dependencies and rebuilds `better-sqlite3` when it does not load under the current Node. Open `http://localhost:3000` |

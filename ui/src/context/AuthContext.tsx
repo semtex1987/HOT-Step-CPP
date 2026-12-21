@@ -6,7 +6,7 @@ import React, { createContext, useContext, useEffect, useState } from 'react';
 import { authApi } from '@/services/api';
 import { queryClient } from '@/queries/client';
 import { getSessionEpoch, startAuthSession } from '@/queries/keys';
-import { setAuthToken, setOnUnauthorized } from '@/services/axiosClient';
+import { getAuthToken, resetUnauthorizedCooldown, setAuthToken, setOnUnauthorized } from '@/services/axiosClient';
 import type { User } from '@/types';
 
 interface AuthContextValue {
@@ -53,12 +53,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         // Before the token reaches any consumer, so no render pairs the new
         // token with the old session's keys. The transport reads the same
         // accessor (axiosClient.ts), updated here at the same site.
+        const relogin = getAuthToken() !== null;
         setAuthToken(token);
         setSessionEpoch(startAuthSession(queryClient, token));
         setUser(user);
         setToken(token);
+        // A re-login after a server restart: reads that already failed with a
+        // 401 and are not keyed by the session epoch must refetch too.
+        if (relogin) void queryClient.invalidateQueries();
       })
-      .catch(err => console.error('[Auth] Auto-login failed:', err))
+      .catch(err => { console.error('[Auth] Auto-login failed:', err); resetUnauthorizedCooldown(); })
       .finally(() => { if (active) setIsLoading(false); });
 
     login();
