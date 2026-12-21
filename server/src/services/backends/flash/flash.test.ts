@@ -4,12 +4,65 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { engineBootStatus, engineReady, setEngineReady } from '../../../engineState.js';
+import type { GenerationJob } from '../../generation/jobTypes.js';
+import type { GenerationContext } from '../types.js';
 import { flashAdapterLmMeta, flashAdapters, flashBackend, flashExtensions, flashLmScore, flashModelDefault, flashModelMeta, flashOptions, flashTriggerCaptions } from './index.js';
 import { flashLmMismatch } from '../../../contracts/flashTraining.js';
 import { flashCodesPath, validFlashCodes } from './codes.js';
 import { flashYue2Settings } from './yue2Render.js';
 
 const header = fs.readFileSync(fileURLToPath(new URL('../../../../../engine/src/flash/flash-pipeline.h', import.meta.url)), 'utf8');
+
+test('Flash checks the worker VRAM before submitting a streaming render', async t => {
+  const previousReady = engineReady;
+  const previousStatus = engineBootStatus;
+  setEngineReady(true, 'Flash test');
+  t.after(() => setEngineReady(previousReady, previousStatus));
+
+  const cases = [
+    { name: 'reported 8 GiB crash', free: 7179, total: 7848, stream: false, fallback: true },
+    { name: 'busy larger card', free: 10239, total: 16384, stream: false, fallback: true },
+    { name: 'enough memory', free: 10240, total: 16384, stream: true },
+    { name: 'no free memory', free: 0, total: 16384, stream: false, fallback: true },
+    { name: 'unmeasured backend', free: 0, total: 0, stream: true },
+    { name: 'probe unavailable', stream: true },
+    { name: 'explicitly sequential', knobs: { flashStream: false }, stream: false },
+    { name: 'YuE2 renderer', knobs: { flashRenderer: 'yue2' }, stream: false },
+  ];
+  for (const scenario of cases) {
+    await t.test(scenario.name, async t => {
+      const routes: string[] = [];
+      let submittedStream: boolean | undefined;
+      t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+        const route = new URL(url).pathname;
+        routes.push(route);
+        if (route === '/flash/props') return Response.json({ lm: ['lm.gguf'], dit: ['dit.gguf'], decoder: ['decoder.gguf'] });
+        if (route === '/vram') return scenario.total === undefined
+          ? new Response(null, { status: 503 })
+          : Response.json({ free_mb: scenario.free, total_mb: scenario.total });
+        if (route === '/flash/synth') {
+          submittedStream = JSON.parse(String(init?.body)).stream;
+          return Response.json({ error: 'Stop after submission' }, { status: 400 });
+        }
+        assert.fail(`Unexpected engine request ${route}`);
+      });
+      const effective: GenerationContext['attempt']['effective'] = { models: {} };
+      const ctx = {
+        envelope: { common: { caption: 'Piano', lyrics: '', seed: 42 }, models: {}, options: { flash: scenario.knobs } },
+        attempt: { effective },
+        signal: new AbortController().signal,
+      } as unknown as GenerationContext;
+      const job = { id: 'flash-stream-test' } as GenerationJob;
+      await assert.rejects(flashBackend.generate(job, ctx), /Stop after submission/);
+      assert.equal(submittedStream, scenario.stream);
+      assert.deepEqual(routes, scenario.knobs ? ['/flash/props', '/flash/synth'] : ['/flash/props', '/vram', '/flash/synth']);
+      assert.equal(effective.flashStream, scenario.stream);
+      if (scenario.fallback) assert.match(String(effective.flashStreamNote), /sequential rendering.*free VRAM/);
+      else assert.equal(effective.flashStreamNote, undefined);
+    });
+  }
+});
 
 test('Flash adapter manifests warn across LM families and match across precision variants', () => {
   const root = fs.mkdtempSync(path.resolve('.test-flash-adapter-lm-'));

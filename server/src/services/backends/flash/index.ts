@@ -30,6 +30,9 @@ import type {
 
 const MAX_DURATION = 600;
 const MIN_DURATION = 2 / 25;
+// GH #477 reports ~4432 MiB of weights and KV cache, then OOM with ~7179 MiB free.
+// Require 10 GiB free to leave room for the DiT and decoder compute graphs.
+const FLASH_STREAM_MIN_FREE_MIB = 10 * 1024;
 const adapterRoot = () => path.join(config.aceServer.adapters, 'flash-lm-adapters');
 const ditAdapterRoot = () => path.join(config.aceServer.adapters, 'flash-dit-adapters');
 
@@ -147,6 +150,23 @@ async function props(): Promise<FlashProps | null> {
   }
 }
 
+async function flashFreeVramMiB(signal: AbortSignal): Promise<number | undefined> {
+  try {
+    const response = await fetch(config.aceServer.url + '/vram', {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(1500)]),
+    });
+    if (!response.ok) return;
+    const { free_mb, total_mb } = await response.json() as { free_mb?: number; total_mb?: number };
+    // The engine reports zero total when it cannot measure VRAM.
+    if (typeof total_mb === 'number' && Number.isFinite(total_mb) && total_mb > 0
+        && typeof free_mb === 'number' && Number.isFinite(free_mb) && free_mb >= 0 && free_mb <= total_mb) {
+      return free_mb;
+    }
+  } catch {
+    // Keep the requested mode if the probe is unavailable.
+  }
+}
+
 // LM sampling per stage. The engine's defaults, which are upstream's evaluated recipe
 // (acemusic/options.py); the ranges are upstream's too.
 type Stage = 'plan' | 'abc' | 'music';
@@ -221,7 +241,7 @@ export const flashExtensions: BackendExtensionParam[] = [
     hint: 'Start listening while the language model is still writing the song. Flash renders it in '
       + '30-second windows that overlap by 10 seconds, so audio starts after the first window. '
       + 'Off renders the whole song in one pass; the two give slightly different audio for the same seed. '
-      + 'Streaming keeps all three models loaded at once.',
+      + 'Streaming keeps all three models loaded at once. Flash renders sequentially when free GPU memory is low.',
   },
   {
     key: 'flashRedo', label: 'Seam redo', type: 'select', default: '16',
@@ -495,7 +515,7 @@ async function generate(job: GenerationJob, ctx: GenerationContext): Promise<Gen
   const depth = knobs.flashDepth;
   // Renderer YuE2: Flash only composes; YuE2 renders once the music is written.
   const yue2Renders = knobs.flashRenderer === 'yue2';
-  const stream = !yue2Renders && knobs.flashStream !== false;
+  const streamRequested = !yue2Renders && knobs.flashStream !== false;
   const seed = requestedSeed ?? randomInt(2 ** 32);
   // A chosen file deleted since falls back to the default, as the picker shows it.
   const listed = await props();
@@ -509,6 +529,11 @@ async function generate(job: GenerationJob, ctx: GenerationContext): Promise<Gen
     FIELDS.map(([field, fieldName]) => [field, knobs[samplingKey(name, fieldName)]]))]));
   const { prompt, plan, words } = flashTriggerCaptions(caption,
     typeof knobs.flashPlanCaption === 'string' ? knobs.flashPlanCaption : undefined, adapterPaths);
+  const freeVram = streamRequested ? await flashFreeVramMiB(ctx.signal) : undefined;
+  const streamNote = freeVram !== undefined && freeVram < FLASH_STREAM_MIN_FREE_MIB
+    ? `Flash switched to sequential rendering because only ${freeVram} MiB of VRAM is free. Play While Rendering needs ${FLASH_STREAM_MIN_FREE_MIB} MiB of free VRAM.`
+    : undefined;
+  const stream = streamRequested && !streamNote;
   const wire = {
     caption: prompt.caption, lyrics, duration, seed, depth, stream, lm, dit, decoder, sampling,
     score, abc,
@@ -523,6 +548,10 @@ async function generate(job: GenerationJob, ctx: GenerationContext): Promise<Gen
     compose_only: yue2Renders || undefined,
   };
   startGenerationLog(job.id, 'flash');
+  if (streamNote) {
+    logGeneration(job.id, 'WARNING', streamNote);
+    ctx.attempt.effective.flashStreamNote = streamNote;
+  }
   const lmAdapter = adapters.lora;
   const trainedLm = typeof lmAdapter === 'string' ? flashAdapterLmMeta([lmAdapter])[lmAdapter]?.trainedLm : undefined;
   if (flashLmMismatch(trainedLm, lm)) {
@@ -537,6 +566,7 @@ async function generate(job: GenerationJob, ctx: GenerationContext): Promise<Gen
   logGeneration(job.id, 'INFO', `Flash parameters: ${JSON.stringify(wire)}`);
   ctx.signal.throwIfAborted();
   ctx.attempt.effective.seed = seed;
+  ctx.attempt.effective.flashStream = wire.stream;
   job.status = 'synth_running';
   job.stage = 'Starting ACE Music Flash';
   job.progress = 5;
