@@ -107,7 +107,7 @@ at `dd00bae` (Apache-2.0); each header names its reference file.
 |---|---|
 | `gguf.h` | Tells a Flash GGUF from other Qwen3.5 files by its 32,768 music tokens, even in the unlooped `lm-24` intermediate. The model registry files these as `Flash ...` and keeps them out of the ACE-Step lists |
 | `tokenizer.h` | Qwen BPE from the vocabulary, merges and token types stored in the LM GGUF. The same ids feed the DiT's text tower |
-| `lm.h` | The looped Qwen3.5 LM. A prelude of `loop_start` layers, a core of `loop_length` layers visited 1 to 3 times, then a coda; three of every four layers are gated delta nets. Each executed layer keeps its own cache slot (KV, or conv and delta state), so later visits of the core do not share state. One sequence per model. The head scores only the rows of the current stage's token range. `flash_lm_load_lora` adds an adapter from `ace-train flash-lm-train` (LoRA, DoRA or LoKr) beside the weights rather than merging it, because bf16 weights would round away most of a LoRA delta; with no adapter the graph is unchanged |
+| `lm.h` | The looped Qwen3.5 LM. A prelude of `loop_start` layers, a core of `loop_length` layers visited 1 to 3 times, then a coda; three of every four layers are gated delta nets. Each executed layer keeps its own cache slot (KV, or conv and delta state), so later visits of the core do not share state. One sequence per model. The head scores only the rows of the current stage's token range. `flash_lm_load_lora` adds an adapter from `ace-train flash-lm-train` (LoRA, DoRA or LoKr) beside the weights rather than merging it, because bf16 weights would round away most of a LoRA delta; with no adapter the graph is unchanged. A second call replaces the loaded adapter (`flash_lm_unload_lora` runs first), and a failed load leaves none loaded |
 | `sampler.h` | `distribution()` and `pick()` from upstream's `acemusic-lm.cpp`, reading a logits window that starts at the stage's first token. The uniform draw comes from `mt19937_64` bits, so one seed gives one song on every standard library |
 | `flash-contract.h` | The stage protocol: plan, optional ABC score, then music tokens, with the conditioning text and the token ranges of each stage |
 | `dit.h`, `dit-generate.h` | The 2B DiT (a Qwen3.5-style tower plus a text tower) and its flow solver: 16 midpoint steps by default, 32 evaluations per window. AB3 and Euler are also available. Conditional only (no APG or CFG). `dit_load_lora` runs a backbone adapter from `ace-train flash-dit-train` beside the weights (a merge would round away most of the delta in F16 or quantized weights). `dit_frame_condition` and `dit_encode_condition` build the source, mask, time marks and text encodings that inference, the trainer and `flash-dit-base-loss` all use |
@@ -325,6 +325,16 @@ seeds. A base render is bit-identical across runs. The corpus tool uses AB3 at 1
 and records the solver and step count in the manifest recipe.
 A DiT adapter renders the same way through `dit_lora` and `dit_lora_scale`; with the LM adapter
 left off, the LM writes the same tokens, so the base and every DiT rung differ only in the DiT.
+
+A Flash render request can carry a second LM adapter for the plan and score: `plan_lora`, at
+`plan_lora_scale` (0 to 2, the group and third dials at 1). compose() loads it for the plan and
+score stages, then unloads it and loads `lora` (or nothing) before the music stage, so one
+adapter is resident at a time. Every stage starts from a reset, so the music adapter prefills
+the plan and score itself, as `flash-lm-train` runs the prefix under the adapter it trains.
+With `plan_lora` set, `lora_plan_scale` is ignored; a saved 0 must not switch the plan adapter
+off. LoRA, DoRA and LoKr mix freely across the two. Without `plan_lora`, renders are
+byte-identical to the single-adapter path, and the same file in both slots gives the same
+music tokens as that file alone. Field reference: [ARCHITECTURE.md](../../engine/docs/ARCHITECTURE.md).
 
 ### Flash DiT LoRA training
 
