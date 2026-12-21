@@ -1089,6 +1089,8 @@ export function retryFailedInAudioQueue(): number {
 
 /** Add a pre-built item to the queue (no Lireek API calls, no preset lookup). */
 export function addManualQueueItem(opts: {
+  /** The studio that started the job; its nav item carries the badge. */
+  studio?: 'cover-studio' | 'repaint' | 'insta-gen';
   title: string;
   artistName?: string;
   caption?: string;
@@ -1097,7 +1099,7 @@ export function addManualQueueItem(opts: {
   const item: AudioQueueItem = {
     id,
     generation: {
-      id: 0, profile_id: 0, provider: 'cover-studio', model: '',
+      id: 0, profile_id: 0, provider: opts.studio ?? 'cover-studio', model: '',
       title: opts.title, caption: opts.caption || '', lyrics: '',
       created_at: new Date().toISOString(),
     },

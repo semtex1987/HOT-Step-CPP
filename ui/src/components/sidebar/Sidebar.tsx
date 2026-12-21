@@ -82,6 +82,9 @@ const SidebarNav: React.FC<SidebarNavProps> = ({
 }) => {
   const { t } = useTranslation();
   const jobBadge = useJobBadge();
+  const coverBadge = useJobBadge('cover-studio');
+  const repaintBadge = useJobBadge('repaint');
+  const instaBadge = useJobBadge('insta-gen');
   const available = useStudioAvailable();
   return (
     <nav className="flex-1 flex flex-col min-h-0 w-full min-w-0">
@@ -101,6 +104,7 @@ const SidebarNav: React.FC<SidebarNavProps> = ({
         active={activeView === 'insta-gen'}
         onClick={() => onNav('insta-gen')}
         isExpanded={isExpanded}
+        badge={instaBadge}
       />
       <NavItem
         icon={<Disc size={20} />}
@@ -134,6 +138,7 @@ const SidebarNav: React.FC<SidebarNavProps> = ({
         active={activeView === 'cover-studio'}
         onClick={() => onNav('cover-studio')}
         isExpanded={isExpanded}
+        badge={coverBadge}
       />}
 
       {available('repaint') && <NavItem
@@ -142,6 +147,7 @@ const SidebarNav: React.FC<SidebarNavProps> = ({
         active={activeView === 'repaint'}
         onClick={() => onNav('repaint')}
         isExpanded={isExpanded}
+        badge={repaintBadge}
       />}
 
       <NavItem

@@ -26,9 +26,16 @@ export async function requestNotifyPermissionFromGesture(force = false): Promise
 }
 
 /** Badge text ("2 · 43%") for the sidebar / mobile header, or null when idle. */
-export function useJobBadge(): string | null {
+const STUDIO_PROVIDERS = ['cover-studio', 'repaint', 'insta-gen'];
+
+/** `studio` limits the count to jobs that studio started; Custom-Gen (no
+ *  `studio`) takes every job no studio claims. */
+export function useJobBadge(studio?: string): string | null {
   const key = useAudioGenQueueSelector(s => {
-    const sum = summarizeJobs(s.items);
+    const sum = summarizeJobs(s.items.filter(i => {
+      const provider = (i.generation as { provider?: string } | undefined)?.provider ?? '';
+      return studio ? provider === studio : !STUDIO_PROVIDERS.includes(provider);
+    }));
     return `${sum.running}|${sum.activePct ?? ''}`;
   });
   const [r, p] = key.split('|');

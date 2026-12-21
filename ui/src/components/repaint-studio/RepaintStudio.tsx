@@ -143,7 +143,7 @@ export const RepaintStudio: React.FC = () => {
         const { job } = await workflowApi.get(id);
         if (!mounted) return;
         const captured = job.input as { sourceName?: string; styleCaption?: string };
-        const qId = addManualQueueItem({ title: captured.sourceName ? `${captured.sourceName} (Repaint)` : 'Repaint',
+        const qId = addManualQueueItem({ studio: 'repaint', title: captured.sourceName ? `${captured.sourceName} (Repaint)` : 'Repaint',
           artistName: '', caption: captured.styleCaption || '' });
         const audio = result.audio || {};
         completeManualQueueItem(qId, { audioUrl: audio.audioUrls?.[0] || '', songId: audio.songIds?.[0],
@@ -256,6 +256,7 @@ export const RepaintStudio: React.FC = () => {
       localStorage.setItem('hs-repaint-workflowJob', job.id);
       showToast('Repaint generation started!');
       const qId = addManualQueueItem({
+        studio: 'repaint',
         title: sourceName ? `${sourceName} (Repaint)` : 'Repaint',
         artistName: sourceSong?.artistName || '',
         caption: styleCaption || String(engineParams.style || ''),

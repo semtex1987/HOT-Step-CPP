@@ -766,6 +766,8 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
       : s.lmCodesStrength;
 
     const backendParams = { ...(s.backendParams || {}) };
+    // A cover marker is per job, never a setting: an older Reuse stored one here and every Custom-Gen render became a cover (#478).
+    delete backendParams.yue2Cover;
     const mm3Selected = backendState.activeBackendId === 'minimax-m3'
       && typeof backendParams.mm3LmAdapter === 'string' && !!backendParams.mm3LmAdapter
       && !/(^|[\\/])artist_token\.safetensors$/i.test(backendParams.mm3LmAdapter);

@@ -257,7 +257,7 @@ export const InstaGenPanel: React.FC<InstaGenPanelProps> = ({ onSongCreated, act
         revision = document.revision;
       }
       const { job } = await instaWorkflowApi.approve(previewDocument.id, revision);
-      const queueId = addManualQueueItem({ title: inspireResult.title || editedCaption || 'Auto-Gen', caption: editedCaption });
+      const queueId = addManualQueueItem({ studio: 'insta-gen', title: inspireResult.title || editedCaption || 'Auto-Gen', caption: editedCaption });
       void trackRender(job.id, queueId, token);
       localStorage.removeItem('hs-instagen-preview-document');
       setPhase('input'); setInspireResult(null); setPreviewDocument(null);
@@ -270,7 +270,7 @@ export const InstaGenPanel: React.FC<InstaGenPanelProps> = ({ onSongCreated, act
     setError('');
     try {
       const { job } = await instaWorkflowApi.direct(input);
-      const queueId = addManualQueueItem({ title: input.caption || 'Auto-Gen', caption: input.caption });
+      const queueId = addManualQueueItem({ studio: 'insta-gen', title: input.caption || 'Auto-Gen', caption: input.caption });
       void trackRender(job.id, queueId, token);
     } catch (err: any) { setError(err.message || 'Generation failed'); }
   }, [canSubmit, token, captureInput, trackRender]);

@@ -142,6 +142,11 @@ test('Create Edit restores a continuation without passing it to shared controls 
   assert.equal(createYue2Replay({ yue2Cot: 'full' }).continuation, undefined);
 });
 
+test('Create Edit of a cover keeps the cover marker out of Custom-Gen (#478)', () => {
+  const replay = createYue2Replay({ yue2Cot: 'full', yue2Abc: 'abc', yue2Cover: { sourceId: 'cover-source' } });
+  assert.equal('yue2Cover' in replay.shared, false);
+});
+
 test('Create Edit does not carry a Build session marker into one-shot Generate', () => {
   const replay = createYue2Replay({ yue2Build: { session: 'abc' }, yue2Cot: 'full' });
   assert.deepEqual(replay.shared, { yue2Cot: 'full' });
