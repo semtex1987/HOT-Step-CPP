@@ -26,7 +26,7 @@ import { setYue2ReviewComplete, setYue2RunFinished, withYue2RunLock, yue2ReviewC
 import type { Yue2CleanupItem } from './yue2Cleanup.js';
 import { flashAdapterFile, flashAdapterRoot, flashDitRunDir } from './flashTrain.js';
 import {
-  flashBlindLabels, flashPlanAdapter, flashRunLiveOnWorker, lossAt, listFlashRuns, patchFlashManifest, readFlashLog, readFlashRun, thin, type FlashRunInfo,
+  flashBlindLabels, flashDitAdapterAt, flashPlanAdapter, flashRunLiveOnWorker, lossAt, listFlashRuns, patchFlashManifest, readFlashLog, readFlashRun, thin, type FlashRunInfo,
 } from './flashRuns.js';
 import {
   extraSeed, flashPreviewDir, flashTakeDone, listFlashPreviews, renderFlashTake, resolveFlashPreviewPrompt, saveFlashTake,
@@ -131,7 +131,8 @@ async function renderLocked(datasetId: string, runName: string, step: number): P
   const base = step === 0;
   // A rung of a run that trained DiT alongside is heard as its rungs were, LM and DiT together.
   const ditDir = ditTakesDir(run);
-  const ditAdapter = !base && ditDir && fs.existsSync(flashAdapterFile(ditDir, step)) ? flashAdapterFile(ditDir, step) : undefined;
+  // A rung past the DiT's stop is heard with the DiT's last adapter, as its automatic preview was.
+  const ditAdapter = !base && ditDir ? flashDitAdapterAt(ditDir, step) : undefined;
   const takeDir = ditAdapter ? ditDir! : run.dir;
   const extra = flashTakeDone(takeDir, step, base, preview.seed);
   if (!reserveGpuForPreview()) throw fail(409, 'The GPU is busy with a training job or another preview; previews wait until it ends.');

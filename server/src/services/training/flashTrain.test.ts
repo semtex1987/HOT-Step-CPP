@@ -382,3 +382,12 @@ test('independent DiT stage args take the DiT step count and its own save interv
   const value = (flag: string) => args[args.indexOf(flag) + 1];
   assert.deepEqual(['--steps', '--save-every'].map(value), ['600', '100']);
 });
+
+test('a joint DiT stop off the save cadence is a pause point of its own', () => {
+  assert.equal(nextFlashPause(20, 10, 40, 25), 25);
+  assert.equal(nextFlashPause(25, 10, 40, 25), 30, 'past the stop, the cadence again');
+  assert.equal(nextFlashPause(0, 10, 40, 5), 5);
+  assert.equal(nextFlashPause(20, 10, 40, 30), 30, 'a stop on the cadence is the same save');
+  assert.equal(nextFlashPause(20, 10, 40, 40), 30, 'a stop at the last step adds nothing');
+  assert.equal(nextFlashPause(20, 10, 40), 30);
+});

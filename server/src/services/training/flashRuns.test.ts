@@ -207,3 +207,28 @@ test('VRAM replay keeps only the latest reading without dropping steps', async (
   assert.equal((job.events[1] as { usedMb?: number }).usedMb, 2099);
   assert.equal(frames.length, 2100);
 });
+
+test('a DiT run keeps the adapter paired with an LM step and sets aside files the LM never reached', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'flash-dit-pair-'));
+  process.env.DATA_DIR = root;
+  process.env.TRAINING_DIR = path.join(root, 'training');
+  process.env.ACESTEPCPP_ADAPTERS = path.join(root, 'adapters');
+  const runs = await import('./flashRuns.js');
+  const { flashAdapterFile, flashStateFile } = await import('./flashTrain.js');
+  try {
+    const dir = path.join(root, 'dit');
+    fs.mkdirSync(dir);
+    for (const step of [10, 20, 30]) { fs.writeFileSync(flashAdapterFile(dir, step), 'a'); fs.writeFileSync(flashStateFile(dir, step), 's'); }
+    assert.equal(runs.flashDitAdapterAt(dir, 5), undefined);
+    assert.equal(runs.flashDitAdapterAt(dir, 20), flashAdapterFile(dir, 20));
+    assert.equal(runs.flashDitAdapterAt(dir, 25), flashAdapterFile(dir, 20), 'an off-save LM step hears the last DiT save before it');
+    assert.equal(runs.flashDitAdapterAt(dir, 40), flashAdapterFile(dir, 30));
+    // The LM state is at 20 and the DiT stops there: its step-30 save is an orphan.
+    assert.equal(runs.quarantineFlashFutureSteps(dir, 20, 'x'), 2);
+    assert.deepEqual(runs.flashAdapterSteps(dir), [10, 20]);
+    assert.deepEqual(runs.flashStateSteps(dir), [10, 20]);
+    assert.equal(runs.flashDitAdapterAt(dir, 30), flashAdapterFile(dir, 20), 'the orphan no longer pairs with step 30');
+    assert.ok(fs.existsSync(path.join(dir, 'orphaned-x', path.basename(flashAdapterFile(dir, 30)))));
+    assert.equal(runs.quarantineFlashFutureSteps(dir, 20, 'y'), 0);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

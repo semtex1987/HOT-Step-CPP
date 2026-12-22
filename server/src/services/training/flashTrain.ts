@@ -236,9 +236,11 @@ export function flashPreviewMode(preview: Pick<FlashPreviewOptions, 'enabled' | 
   return preview.parallel && vramMB !== null && vramMB >= minVramMb ? 'parallel' : 'pause';
 }
 
-/** The next save a pause-mode segment stops at, after `from`; 0 when the run reaches its last step first. */
-export function nextFlashPause(from: number, saveEvery: number, steps: number): number {
-  const next = (Math.floor(from / saveEvery) + 1) * saveEvery;
+/** The next save a pause-mode segment stops at, after `from`; 0 when the run reaches its last step first.
+ *  `ditStop` is a joint DiT's last step, which saves off the cadence and so is a stop of its own. */
+export function nextFlashPause(from: number, saveEvery: number, steps: number, ditStop = 0): number {
+  const cadence = (Math.floor(from / saveEvery) + 1) * saveEvery;
+  const next = ditStop > from && ditStop < cadence ? ditStop : cadence;
   return next < steps ? next : 0;
 }
 

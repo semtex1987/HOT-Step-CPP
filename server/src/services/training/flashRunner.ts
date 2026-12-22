@@ -41,7 +41,7 @@ import {
   flashTakeDone, renderFlashTake, resolveFlashPreviewPrompt, saveFlashTake, type FlashTake,
 } from './flashPreview.js';
 import {
-  flashAdapterSteps, flashMusicDir, flashPlanAdapter, flashStateSteps, lossAt, patchFlashManifest, readFlashLog, readFlashManifest, writeFlashManifest,
+  flashAdapterSteps, flashDitAdapterAt, flashMusicDir, flashPlanAdapter, flashStateSteps, lossAt, quarantineFlashFutureSteps, patchFlashManifest, readFlashLog, readFlashManifest, writeFlashManifest,
   type FlashPlanMeterPrompt, type FlashPlanPhase, type FlashPreviewPrompt, type FlashRunManifest,
 } from './flashRuns.js';
 import type { TrainingDatasetRow } from './types.js';
@@ -423,7 +423,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
   /** The DiT state a joint segment resumes from at LM step `step`: the newest at or before it (the DiT's last when it had stopped). */
   const ditStateAt = (step: number) => step ? flashStateSteps(ditDir!).filter(s => s <= step).at(-1) ?? 0 : 0;
   /** The DiT adapter paired with LM step `step`: its own, or the last it saved once it had stopped. */
-  const ditAdapterFor = (step: number) => flashAdapterFile(ditDir!, flashAdapterSteps(ditDir!).filter(s => s <= step).at(-1) ?? step);
+  const ditAdapterFor = (step: number) => flashDitAdapterAt(ditDir!, step) ?? flashAdapterFile(ditDir!, step);
   const mode = independent ? (preview.enabled ? 'pause' : 'off') : opts.previewMode;
   let prompt: FlashPreviewPrompt | undefined = opts.manifest.previewPrompt;
   const st: FlashState = { fatalMessage: '', doneSeen: false, lastStep: 0, totalSteps: recipe.steps, loaded: false, pausedAt: 0, resumeState: '', cancelledAt: 0 };
@@ -708,7 +708,11 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
       preserveUncheckpointedFlashStage(musicDir);
       if (joint) preserveUncheckpointedFlashStage(ditDir!);
     }
-    // DiT saves first. After an interruption it can have an extra rung beyond the latest committed LM state.
+    // DiT saves first. After an interruption it can have an extra rung beyond the latest committed LM state: set it aside,
+    // so a resume that stops the DiT sooner cannot pick it up once the LM catches up.
+    if (joint && opts.resume && from > 0 && quarantineFlashFutureSteps(ditDir!, from, randomUUID())) {
+      log(job, 'warn', `The DiT had saved past LM step ${from}; those files are set aside and the DiT resumes from its state at or before ${from}.`);
+    }
     const pairedSteps = joint && opts.resume ? new Set(flashAdapterSteps(ditDir!)) : undefined;
     // The DiT's state sits at the LM's step, or at its own last step once it had stopped (ditSteps may only fall after that).
     const ditFrom = joint && opts.resume ? ditStateAt(from) : 0;
@@ -772,7 +776,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
     }
     for (;;) {
       if (isCancelled(job)) break;
-      const pauseAt = independent || mode === 'pause' ? nextFlashPause(from, recipe.saveEvery, recipe.steps) : 0;
+      const pauseAt = independent || mode === 'pause' ? nextFlashPause(from, recipe.saveEvery, recipe.steps, joint ? ditStop : 0) : 0;
       st.loaded = false; st.pausedAt = 0; st.resumeState = ''; st.cancelledAt = 0; st.fatalMessage = ''; st.jointOutputError = undefined; loaded.delete(job.id);
       const jointArgs = joint ? { model: ditModel!, out: ditDir!, resumeState: from ? flashStateFile(ditDir!, ditStateAt(from)) : undefined } : undefined;
       const args = buildFlashTrainArgs({ lm: model.file, corpus, out: musicDir, recipe, resumeState, pauseAt, trigger, jointDit: jointArgs });

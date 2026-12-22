@@ -101,6 +101,27 @@ function stepsOf(dir: string, re: RegExp): number[] {
 export const flashAdapterSteps = (dir: string): number[] => stepsOf(dir, ADAPTER_RE);
 export const flashStateSteps = (dir: string): number[] => stepsOf(dir, STATE_RE);
 
+/** The DiT adapter heard with LM step `step`: its own, or the last it saved before it stopped. Undefined before its first save. */
+export function flashDitAdapterAt(ditDir: string, step: number): string | undefined {
+  const at = flashAdapterSteps(ditDir).filter(s => s <= step).at(-1);
+  return at === undefined ? undefined : flashAdapterFile(ditDir, at);
+}
+
+/** Move the adapter and state files saved after `from` into `<dir>/orphaned-<tag>`, and return how many moved. The DiT
+ *  saves before the LM, so an interruption can leave a DiT rung the LM never reached; a resume that stops the DiT
+ *  sooner would otherwise pick it up as its newest state once the LM catches up. */
+export function quarantineFlashFutureSteps(dir: string, from: number, tag: string): number {
+  let moved = 0;
+  for (const name of fs.readdirSync(dir)) {
+    const m = ADAPTER_RE.exec(name) ?? STATE_RE.exec(name);
+    if (!m || Number(m[1]) <= from) continue;
+    const to = path.join(dir, `orphaned-${tag}`);
+    fs.mkdirSync(to, { recursive: true });
+    fs.renameSync(path.join(dir, name), path.join(to, name));
+    moved++;
+  }
+  return moved;
+}
 // ── the trainer's log ────────────────────────────────────────────────────
 
 export interface FlashLog { loss: FlashLossPoint[]; holdout: FlashLossPoint[] }
