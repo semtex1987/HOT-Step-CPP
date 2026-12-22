@@ -48,7 +48,7 @@ export const coverWorkflowApi = {
   stems: (separationId: string, controls: { index: number; volume: number; muted: boolean }[]) =>
     workflowApi.submit('cover-stems', newId(), { separationId, controls }),
   /** Save song of a YuE2 Build session: the server renders the kept takes from the session's own params. */
-  buildSave: (sessionId: string) => workflowApi.submit('cover-build-save', newId(), { sessionId }),
+  buildSave: (sessionId: string) => workflowApi.submitAudio('cover-build-save', newId(), { sessionId }),
   source: (documentId: string, revision: number, leadSheetSource: CoverLeadSheetSource, assetId?: string) =>
     workflowApi.submit('cover-source', newId(), { documentId, revision, leadSheetSource, assetId }),
   transcribe: (documentId: string, revision: number, force: boolean, dettatoRepair?: boolean) =>
@@ -58,7 +58,7 @@ export const coverWorkflowApi = {
     workflowApi.submit('cover-caption', newId(),
       { documentId, revision, artistId, provider, model, force }),
   render: (input: Record<string, unknown>) =>
-    workflowApi.submit('cover-render', newId(), input),
+    workflowApi.submitAudio('cover-render', newId(), input),
   approveScore: async (documentId: string, revision: number, abc: string) => {
     const data = await apiClient.post<{ document: { id: string; revision: number }; sourceId: string; sourceLabel: string; abc: string }>(
       `/yue2-cover/drafts/${encodeURIComponent(documentId)}/approve-score`, { revision, abc });

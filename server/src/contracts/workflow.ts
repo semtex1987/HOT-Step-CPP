@@ -15,6 +15,7 @@ export const submitWorkflowJobSchema = z.object({
    *  same input returns the existing job; with a different input it is a 409. */
   idempotencyKey: z.string().min(1).max(200),
   input: z.record(z.string(), z.unknown()),
+  generationTimeoutMinutes: z.number().optional(),
 });
 export type SubmitWorkflowJob = z.infer<typeof submitWorkflowJobSchema>;
 

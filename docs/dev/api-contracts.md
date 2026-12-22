@@ -73,8 +73,10 @@ is captured before intent resolution when dev capture is enabled.
   - A written song from Lyric Studio (`_executeItem`, `ui/src/stores/audioGenQueueStore.ts:1382-1613`) builds
     its body from the album preset and sets `taskType: "text2music"` and
     `source: "lyric-studio"`.
-- `withTimeout` in `ui/src/services/api.ts:208-211` adds `generationTimeoutMinutes` from Settings when the caller
-  did not set it.
+- The app sends `generationTimeoutMinutes` from Settings with generation requests. For audio workflows it
+  sends the timeout alongside the workflow input, and the server carries it forward into generated queue
+  requests that lack an explicit timeout. The generation envelope captures the timeout at enqueue and
+  clamps it to 5–360 minutes.
 - The server, not the body, chooses the backend: the active backend from `/api/backends`
   (`buildEnvelope` in `server/src/services/generation/envelope.ts`). `backend` in the body is
   log-only; a mismatch is recorded on the job as `submittedBackendMismatch`.

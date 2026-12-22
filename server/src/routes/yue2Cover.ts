@@ -261,7 +261,7 @@ export function createYue2CoverRouter(service: CoverService = yue2CoverService, 
     const userId = authenticate(req)!;
     return takes(res, () => generateBuildTakes(String(req.params.id), userId, req.body?.to, req.body?.count, req.body?.revision,
       req.body?.caption, params => buildRequest(params, userId).style, req.body?.newChords,
-      params => yue2AdapterWire(yue2PlanStackFrom(yue2ResolvePick(params).adapters))));
+      params => yue2AdapterWire(yue2PlanStackFrom(yue2ResolvePick(params).adapters)), req.body?.generationTimeoutMinutes));
   });
   router.post('/build/:id/cancel', (req: Request, res: Response) =>
     takes(res, () => cancelBuildTakes(String(req.params.id), authenticate(req)!)));
@@ -275,7 +275,7 @@ export function createYue2CoverRouter(service: CoverService = yue2CoverService, 
     takes(res, () => cropBuildTake(String(req.params.id), authenticate(req)!, String(req.body?.take ?? ''), req.body?.revision, req.body?.frame, req.body?.mode)));
   // Renders everything kept so far once, for Play build (takes hold only their own part).
   router.post('/build/:id/preview', (req: Request, res: Response) =>
-    takes(res, () => renderBuildPreview(String(req.params.id), authenticate(req)!)));
+    takes(res, () => renderBuildPreview(String(req.params.id), authenticate(req)!, req.body?.generationTimeoutMinutes)));
   // Where Save song starts the song: seconds into a first-section take, or null for the top.
   router.post('/build/:id/trim', (req: Request, res: Response) =>
     takes(res, () => setBuildTrim(String(req.params.id), authenticate(req)!, String(req.body?.take ?? ''), req.body?.revision, req.body?.seconds ?? null)));

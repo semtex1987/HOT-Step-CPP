@@ -1189,7 +1189,6 @@ export function mm3TakeLogLine(o: {
 export async function runMinimaxGeneration(job: GenerationJob, deps: MinimaxGenerationDeps): Promise<void> {
   const pipelineStart = performance.now();
   const timing: StageTiming[] = [];
-  const timeoutMinutes: number | undefined = job.params.generationTimeoutMinutes;
   const log = (level: 'INFO' | 'DEBUG' | 'WARNING' | 'ERROR', msg: string) => logGeneration(job.id, level, msg);
 
   if (job.status === 'cancelled') return;
@@ -1403,7 +1402,7 @@ export async function runMinimaxGeneration(job: GenerationJob, deps: MinimaxGene
     detailTimer.unref?.();
 
     try {
-      await deps.pollUntilDone(sub.job_id, job, deps.signal, timeoutMinutes);
+      await deps.pollUntilDone(sub.job_id, job, deps.signal);
     } catch (err) {
       if (!deps.signal.aborted) {
         const detail = await mm3JobDetail(sub.job_id).catch(() => undefined);

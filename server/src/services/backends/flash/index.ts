@@ -601,7 +601,7 @@ async function generate(job: GenerationJob, ctx: GenerationContext): Promise<Gen
           job.aceJobId = sub.job_id;
           ctx.attempt.engineJobIds.push(sub.job_id);
           ctx.hooks.onEngineJob(sub.job_id);
-          await ctx.pollUntilDone(sub.job_id, job, ctx.signal, ctx.envelope.policy.timeoutMinutes);
+          await ctx.pollUntilDone(sub.job_id, job, ctx.signal);
           return ((await aceClient.pollJob(sub.job_id)) as FlashStatus).abc ?? '';
         },
       });
@@ -652,7 +652,7 @@ async function finishJob(
     job.progress = stage[1];
   }, 250);
   try {
-    await ctx.pollUntilDone(engineJob, job, ctx.signal, ctx.envelope.policy.timeoutMinutes);
+    await ctx.pollUntilDone(engineJob, job, ctx.signal);
   } catch (error) {
     if (!ctx.signal.aborted) {
       const status = await aceClient.pollJob(engineJob).catch(() => null) as FlashStatus | null;

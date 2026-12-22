@@ -16,7 +16,7 @@ export interface RenderResult {
 
 export async function submitStudioRender(kind: 'repaint-render' | 'layer-render',
   input: RepaintCapture | LayerCapture, idempotencyKey = newId()) {
-  return workflowApi.submit(kind, idempotencyKey, input as unknown as Record<string, unknown>);
+  return workflowApi.submitAudio(kind, idempotencyKey, input as unknown as Record<string, unknown>);
 }
 
 export async function followStudioRender(jobId: string,

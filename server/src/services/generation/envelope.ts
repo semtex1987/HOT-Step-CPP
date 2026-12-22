@@ -2,6 +2,7 @@
 
 import { getActiveBackendId, getBackend } from '../backends/registry.js';
 import { GENERATION_ENVELOPE_VERSION } from '../backends/types.js';
+import { generationTimeoutMinutes } from './timeout.js';
 import { readBackendOverride } from '../../contracts/generation.js';
 import type {
   GenerationEnvelope,
@@ -149,7 +150,9 @@ export function buildEnvelope(
     common: resolved.common,
     models: resolved.models,
     options: { [backendId]: resolved.options },
-    policy: resolved.policy,
+    policy: typeof body.generationTimeoutMinutes === 'number' && Number.isFinite(body.generationTimeoutMinutes)
+      ? { ...resolved.policy, timeoutMinutes: generationTimeoutMinutes(body.generationTimeoutMinutes) }
+      : resolved.policy,
     enqueuedAt,
     ...(mismatch === undefined ? {} : { submittedBackendMismatch: mismatch }),
   };

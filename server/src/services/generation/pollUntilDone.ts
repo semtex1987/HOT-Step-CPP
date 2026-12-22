@@ -1,6 +1,7 @@
 import { aceClient } from '../aceClient.js';
 import { engineCrashSeq } from '../aceEngineProcess.js';
 import { currentWorker } from '../engineWorkers.js';
+import { generationTimeoutMinutes } from './timeout.js';
 import type { GenerationJob } from './jobTypes.js';
 
 export interface PollWatchdogOptions {
@@ -18,8 +19,7 @@ export interface PollWatchdogOptions {
  *  wedged generation from blocking the entire queue for 45 minutes. */
 export async function pollUntilDone(aceJobId: string, job: GenerationJob, signal: AbortSignal, timeoutMinutes?: number, options: PollWatchdogOptions = {}): Promise<void> {
   const POLL_INTERVAL = 500;          // ms — 500ms is tight enough for UI, avoids hammering
-  // User-configurable wall-clock timeout, clamped to [5, 120] min. Default 45 min.
-  const clampedTimeout = Math.max(5, Math.min(360, timeoutMinutes || 45));
+  const clampedTimeout = generationTimeoutMinutes(timeoutMinutes ?? job.envelope?.policy?.timeoutMinutes);
   const MAX_WALL_MS = clampedTimeout * 60 * 1000;
   const STALE_TIMEOUT_MS = 120_000;   // 2 min with no progress = stalled
   // VAE decode reports once per tile and nothing in between, so its quiet

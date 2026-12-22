@@ -49,7 +49,7 @@ export async function renderWithYue2(job: GenerationJob, ctx: GenerationContext,
   job.aceJobId = sub.job_id;
   ctx.attempt.engineJobIds.push(sub.job_id);
   ctx.hooks.onEngineJob(sub.job_id);
-  await ctx.pollUntilDone(sub.job_id, job, ctx.signal, ctx.envelope.policy.timeoutMinutes);
+  await ctx.pollUntilDone(sub.job_id, job, ctx.signal);
   const response = await aceClient.getJobResult(sub.job_id);
   if (!response.ok) throw new Error('Could not download the YuE2 render');
   const body = Buffer.from(await response.arrayBuffer());

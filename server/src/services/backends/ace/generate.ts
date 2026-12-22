@@ -60,7 +60,6 @@ export async function runAceGeneration(
   const timing: StageTiming[] = [];
 
   // User-configurable timeout from settings (passed via request body)
-  const timeoutMinutes: number | undefined = job.params.generationTimeoutMinutes;
 
   /** Time a synchronous or async block and record its duration. */
   async function timed<T>(name: string, fn: () => T | Promise<T>): Promise<T> {
@@ -179,7 +178,7 @@ export async function runAceGeneration(
         const runPass = async (body: AceRequest | AceRequest[]): Promise<AceRequest[]> => {
           const lmJobId = await aceClient.submitLm(body, undefined, coResident);
           job.aceJobId = lmJobId;
-          await pollUntilDone(lmJobId, job, deps.signal, timeoutMinutes);
+          await pollUntilDone(lmJobId, job, deps.signal);
           const out = await (await aceClient.getJobResult(lmJobId)).json() as AceRequest[];
           return Array.isArray(out) ? out : [];
         };
@@ -294,7 +293,7 @@ export async function runAceGeneration(
             for (const pass of planLmPasses(retryReq, bad.length, aceLmSongsPerPass(coResident))) {
               const retryJobId = await aceClient.submitLm(pass, undefined, coResident);
               job.aceJobId = retryJobId;
-              await pollUntilDone(retryJobId, job, deps.signal, timeoutMinutes);
+              await pollUntilDone(retryJobId, job, deps.signal);
               const retryRes = await aceClient.getJobResult(retryJobId);
               const out = await retryRes.json() as AceRequest[];
               if (Array.isArray(out)) retryOut.push(...out);
@@ -884,7 +883,7 @@ export async function runAceGeneration(
       }
       job.aceJobId = synthJobId;
 
-      await pollUntilDone(synthJobId, job, deps.signal, timeoutMinutes);
+      await pollUntilDone(synthJobId, job, deps.signal);
       } catch (err) {
         if (synthFiniteError) throw new Error(`Generation failed: ${synthFiniteError}`);
         throw err;
@@ -1111,7 +1110,7 @@ export async function runAceGeneration(
             refJobId = await aceClient.submitSynth(refReq, 'wav16', coResident);
           }
           job.aceJobId = refJobId;
-          await pollUntilDone(refJobId, job, deps.signal, timeoutMinutes);
+          await pollUntilDone(refJobId, job, deps.signal);
 
           const refRes = await aceClient.getJobResult(refJobId);
           const refBuffer = Buffer.from(await refRes.arrayBuffer());

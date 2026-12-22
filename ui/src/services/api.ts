@@ -159,16 +159,7 @@ export const songApi = {
 
 // ── Generation ──────────────────────────────────────────────
 
-/** Stamp the user's configured generation timeout onto an outbound request.
- *
- *  The server clamps `generationTimeoutMinutes` and falls back to 45 min when
- *  the field is absent (routes/generate.ts pollUntilDone). Only the Create
- *  queue used to set it, so Cover Studio, Repaint Studio, InstaGen and Song
- *  Builder all silently ran on the 45 min default no matter what Settings said
- *  (issue #97). Stamping it here means every caller of submit() gets it, and a
- *  new studio can't reintroduce the same gap.
- *
- *  A caller that already set the field keeps its own value. */
+/** Supply the Settings timeout when a generation request has no explicit value. */
 function withTimeout(params: GenerationParams): GenerationParams {
   if (typeof (params as any).generationTimeoutMinutes === 'number') return params;
   return { ...params, generationTimeoutMinutes: getGenerationTimeoutMinutes() } as GenerationParams;

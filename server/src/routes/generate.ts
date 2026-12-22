@@ -27,6 +27,7 @@ import {
 } from '../services/generation/gpuLane.js';
 import { inWorkerScope, workerForJob } from '../services/engineWorkers.js';
 import { isActiveJob, type GenerationJob } from '../services/generation/jobTypes.js';
+import { generationTimeoutMinutes } from '../services/generation/timeout.js';
 import { pollUntilDone } from '../services/generation/pollUntilDone.js';
 import { dropYue2BatchMember } from '../services/backends/yue2/generate.js';
 import { yue2Synth, splitMultipartMixed } from '../services/backends/yue2/client.js';
@@ -928,8 +929,6 @@ function stopStream(streamId: string): void {
 }
 
 /** Per-slot render watchdog — a slot stuck past this is cancelled. */
-const STREAM_SLOT_TIMEOUT_MS = 30 * 60 * 1000;
-
 // POST /api/generate/storm/stream — start a continuous stream
 router.post('/storm/stream', async (req, res) => {
   if (!engineReady) {
@@ -945,6 +944,7 @@ router.post('/storm/stream', async (req, res) => {
   }
 
   const baseParams = req.body as Record<string, unknown>;
+  const slotTimeoutMs = generationTimeoutMinutes(baseParams.generationTimeoutMinutes, 30) * 60_000;
   const streamId = typeof baseParams.streamId === 'string' ? baseParams.streamId : 'default';
 
   streamRunning.set(streamId, true);
@@ -1069,7 +1069,7 @@ router.post('/storm/stream', async (req, res) => {
             isRunning: () => streamRunning.get(streamId) === true,
             onTimeout: () => streamRunning.set(streamId, false),
             engineCrashSeq,
-            timeoutMs: STREAM_SLOT_TIMEOUT_MS,
+            timeoutMs: slotTimeoutMs,
             log: msg => leveledConsole.warn(`[STORM ${streamId}] slot ${slotIdx}: ${msg}`),
           });
         } finally {

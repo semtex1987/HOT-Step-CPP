@@ -479,10 +479,14 @@ test('source replacement makes a late transcription fail its revision guard', as
 test('approved ACE render uses the captured asset and returns the audio result', async () => {
   const s = setup();
   const opened = await s.open();
-  const job = s.submit('cover-render', 'render-success', { ...input, ...opened }).job;
+  const job = s.jobs.submit({
+    kind: 'cover-render', idempotencyKey: 'render-success',
+    input: { ...input, ...opened }, generationTimeoutMinutes: 180,
+  }, 'owner').job;
   await s.jobs.settled();
   const result = s.jobs.get(job.id).result as any;
   assert.equal(result.audioIntentId, 'audio-1');
+  assert.equal(s.items.get(result.audioIntentId)?.request.generationTimeoutMinutes, 180);
   assert.deepEqual(result.audio.songIds, ['song-1']);
   assert.equal(result.request.sourceAudioUrl, '/references/source.wav');
   assert.equal(result.request.expectedBackend, 'ace');

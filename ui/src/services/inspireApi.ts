@@ -174,9 +174,9 @@ export const instaWorkflowApi = {
   preview: (input: InstaWorkflowInput, key = newId()) =>
     workflowApi.submit('insta-preview', key, input as unknown as Record<string, unknown>, { silent: true }),
   direct: (input: InstaWorkflowInput, key = newId()) =>
-    workflowApi.submit('insta-direct', key, input as unknown as Record<string, unknown>, { silent: true }),
+    workflowApi.submitAudio('insta-direct', key, input as unknown as Record<string, unknown>, { silent: true }),
   approve: (documentId: string, revision: number, key = `approve:${documentId}:${revision}`) =>
-    workflowApi.submit('insta-approve', key, { documentId, revision }, { silent: true }),
+    workflowApi.submitAudio('insta-approve', key, { documentId, revision }, { silent: true }),
   get: workflowApi.get,
   list: workflowApi.list,
   cancel: workflowApi.cancel,

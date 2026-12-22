@@ -873,6 +873,7 @@ export const aceClient = {
       outFmt?: WavOutFormat;
       /** Queue cancellation, combined with the 30-minute timeout. */
       signal?: AbortSignal;
+      timeoutMs?: number;
     },
   ): Promise<Buffer> {
     const params = new URLSearchParams();
@@ -914,7 +915,7 @@ export const aceClient = {
       method: 'POST',
       headers: { 'Content-Type': 'audio/wav' },
       body: wavBuffer,
-      signal: withTimeout(opts.signal, TIMEOUT_SA3),
+      signal: withTimeout(opts.signal, opts.timeoutMs ?? TIMEOUT_SA3),
     });
     if (!res.ok) {
       const errBody = await res.text().catch(() => 'Unknown error');
@@ -974,10 +975,9 @@ export const aceClient = {
       /** Diagnostic: bare filename; engine writes the final latent (flat f32,
        *  [256][L]) to models/sa3-latents/<name> and logs its RMS. */
       dumpLatent?: string;
-      /** Cancellation: combined with the TIMEOUT_SA3 timeout signal. Aborting
-       *  stops the engine at its next sampling step; the call settles only
-       *  after the engine has stopped (see workerPost). */
+      /** Aborting stops the engine at its next sampling step (see workerPost). */
       signal?: AbortSignal;
+      timeoutMs?: number;
     },
   ): Promise<Buffer> {
     const params = new URLSearchParams();
@@ -1012,7 +1012,7 @@ export const aceClient = {
 
     const res = await workerPost(`${base()}/sa3-synth?${params.toString()}`, {
       method: 'POST',
-      signal: withTimeout(opts.signal, TIMEOUT_SA3),
+      signal: withTimeout(opts.signal, opts.timeoutMs ?? TIMEOUT_SA3),
     });
     if (!res.ok) {
       const errBody = await res.text().catch(() => 'Unknown error');

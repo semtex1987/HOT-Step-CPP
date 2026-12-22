@@ -111,6 +111,15 @@ test('1. flat body with backendOverride queues on that non-active backend', asyn
   assert.equal(registry.getActiveBackendId(), 'ace', 'active backend must not change');
 });
 
+test('queued generation captures the request timeout in the backend policy and clamps it', async () => {
+  for (const [requested, expected] of [[180, 180], [1, 5], [720, 360]]) {
+    const r = await submit({ ...flat, backendOverride: 'yue2', generationTimeoutMinutes: requested });
+    assert.ok(r.ok);
+    assert.equal(getGenerationJob(r.jobId)?.envelope.policy.timeoutMinutes, expected);
+  }
+  await laneIdle();
+});
+
 test('2. intent body with backendOverride resolves capabilities for the override backend', async () => {
   assert.equal(registry.setActiveBackendId('ace'), true);
   capabilityCalls.length = 0;

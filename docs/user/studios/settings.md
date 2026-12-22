@@ -110,7 +110,7 @@ With an Anthropic API key set, Claude model choices come from Anthropic's curren
 | Parallel Cover Art | Starts cover art generation during post-processing instead of waiting for it to finish. Uses the GPU (Flux), so it may need VRAM headroom. Saves roughly 5 seconds. |
 | Keep DiT & VAE loaded | Keeps both the DiT diffusion model and VAE decoder in VRAM at once instead of swapping them between stages. Eliminates roughly 13 seconds of load/unload per generation; uses about 8.2 GB more VRAM for an XL model. Applies per generation request, no restart. This is a different control from "Keep Models in VRAM" on the Environment tab, see [Tips and limits](#tips-and-limits). |
 | Cache LM audio codes | When a generation repeats the same seed and parameters, reuses the previously computed audio codes instead of re-running the LM. Saves roughly 12 seconds on repeat generations. On by default; every other toggle on this tab starts off. |
-| Generation Timeout | Longest the app waits for a single generation before marking it timed out, from 10 minutes up to 6 hours, 30 minutes by default. This budget is per track, not per batch: a 9-track batch spends it nine times over, once per track as the engine picks each one up. Increase it for high step counts or slower hardware. |
+| Generation Timeout | Time the engine can spend on a render, from 10 minutes up to 6 hours, 30 minutes by default. This applies to Create, Cover Studio, Song Builder and queued renders. Wait time in the queue does not count. When the engine renders tracks separately, each render gets its own budget. Tracks rendered together share one budget. Increase it for high step counts or slower hardware. |
 
 ### Report an issue tab
 

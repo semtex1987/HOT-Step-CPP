@@ -314,8 +314,8 @@ plan for roughly the first 30 seconds of music, then go their own way, like a fr
 So re-rendering one track of a batch on its own from its saved seeds gives the same
 opening and a different rest. The same seeds in the same batch give the same plans again. With the LM
 switched off, and for cover and repaint tasks, the extra tracks reuse the same plan with a
-different random DiT seed each. The generation timeout in Settings applies per track, not
-per batch.
+different random DiT seed each. The generation timeout in Settings applies to each engine render. If the
+engine renders several tracks together, they share one timeout.
 
 ## LM / Thinking
 

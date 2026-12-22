@@ -1204,7 +1204,7 @@ export function yue2CoalesceKey(job: GenerationJob, req: Yue2SynthRequest): stri
   // that follows its source batches only with the same source and settings.
   const guide = jobCover(job)?.cover.guide;
   const follow = guide ? [guide, job.params?.sourceAudioUrl ?? ''] : null;
-  return JSON.stringify([job.userId, job.envelope.models, ordered, ...(follow ? [follow] : [])]);
+  return JSON.stringify([job.userId, job.envelope.models, job.envelope.policy?.timeoutMinutes, ordered, ...(follow ? [follow] : [])]);
 }
 
 /** The "songs" entries one prepared job contributes: its lm_batch_size takes
@@ -1285,7 +1285,6 @@ export async function runYue2Generation(job: GenerationJob, deps: Yue2Generation
     return;
   }
   const { log } = lead;
-  const timeoutMinutes: number | undefined = job.params.generationTimeoutMinutes;
 
   // ── Coalesce ──
   const members: Yue2PreparedJob[] = [lead];
@@ -1400,6 +1399,7 @@ export async function runYue2Generation(job: GenerationJob, deps: Yue2Generation
   // member is (one member's X drops its songs, dropYue2BatchMember), and the
   // stage/progress of a member still in it.
   const pollView: GenerationJob = members.length === 1 ? job : {
+    envelope: job.envelope,
     get status() { return allCancelled() ? 'cancelled' : 'running'; },
     get stage() { return (members.find(m => (m.job.status as string) !== 'cancelled') ?? lead).job.stage; },
     get progress() { return (members.find(m => (m.job.status as string) !== 'cancelled') ?? lead).job.progress; },
@@ -1500,7 +1500,7 @@ export async function runYue2Generation(job: GenerationJob, deps: Yue2Generation
     detailTimer.unref?.();
 
     try {
-      await deps.pollUntilDone(sub.job_id, pollView, deps.signal, timeoutMinutes, {
+      await deps.pollUntilDone(sub.job_id, pollView, deps.signal, undefined, {
         // No chunk cap means the engine can render the whole song at 25 fps.
         narChunkFrames: req.nar_chunk_frames || req.semantic_max_tokens || 9000,
         // Decode and output can stay silent while processing a whole batch.

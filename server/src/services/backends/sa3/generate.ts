@@ -28,6 +28,7 @@ export function sa3RenderStage(durationSec: number, steps: number): string {
   return `SA3: rendering ${Math.round(durationSec)}s (${steps} steps)...`;
 }
 
+import { generationTimeoutMinutes } from '../../generation/timeout.js';
 import fs from 'fs';
 import path from 'path';
 import { performance } from 'perf_hooks';
@@ -278,6 +279,8 @@ export async function runSa3Generation(job: GenerationJob, deps: Sa3GenerationDe
   // (deps.signal) is what makes a user cancel actually stop it rather than
   // just flip job.status while the render keeps running server-side.
   const { signal } = deps;
+  const timeoutMinutes = generationTimeoutMinutes(job.envelope?.policy?.timeoutMinutes, 30);
+  const timeoutMs = timeoutMinutes * 60_000;
 
   startGenerationLog(job.id, TASK);
 
@@ -321,7 +324,7 @@ export async function runSa3Generation(job: GenerationJob, deps: Sa3GenerationDe
     const synthStart = performance.now();
     const wavBuf = cover ? await aceClient.submitSa3Refine(cover.source, {
       tokens: ids, nTokens, strength: cover.strength, seed, adapters: cover.adapters,
-      steps: renderSteps, sampler: renderSampler, outSr: cover.sampleRate, outFmt: 'f32', signal,
+      steps: renderSteps, sampler: renderSampler, outSr: cover.sampleRate, outFmt: 'f32', signal, timeoutMs,
     }) : await aceClient.submitSa3Synth({
       synthModel: wire.synthModel,
       onModelResolved(filename) {
@@ -350,7 +353,7 @@ export async function runSa3Generation(job: GenerationJob, deps: Sa3GenerationDe
       // final latent on disk + its RMS in the engine log.
       ...(job.params.sa3DumpLatent ? { dumpLatent: String(job.params.sa3DumpLatent) } : {}),
       ...plugins,
-      signal,
+      signal, timeoutMs,
     });
     const synthMs = Math.round(performance.now() - synthStart);
     timing.push({ name: cover ? 'SA3 cover refine' : 'SA3 synth', ms: synthMs });
@@ -470,6 +473,9 @@ export async function runSa3Generation(job: GenerationJob, deps: Sa3GenerationDe
     finishGenerationLog(job.id, TASK);
 
   } catch (err: any) {
+    if (err?.name === 'TimeoutError' && !signal.aborted) {
+      err = new Error(`Generation timed out (${timeoutMinutes} min limit)`, { cause: err });
+    }
     if (err.message === 'Cancelled' || err?.name === 'AbortError' || (job.status as string) === 'cancelled') {
       job.status = 'cancelled';
       job.stage  = 'Cancelled';

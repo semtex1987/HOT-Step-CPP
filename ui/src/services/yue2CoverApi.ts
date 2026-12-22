@@ -1,3 +1,4 @@
+import { getGenerationTimeoutMinutes } from '@/utils/audio/generationTimer';
 import { queryClient } from '@/queries/client';
 import { serverKey } from '@/queries/keys';
 import { apiClient, type ClientOptions, type ReadOptions } from './httpClient';
@@ -273,7 +274,7 @@ export const yue2CoverApi = {
   /** `caption`, when non-empty, replaces the session's caption for these takes only. */
   /** `newChords` has each take plan its own chords for the sections not built yet. */
   buildGenerate: (id: string, revision: number, to: number, count: number, caption?: string, newChords?: boolean) =>
-    request<Yue2BuildSession>(`/build/${id}/generate`, { method: 'POST', body: JSON.stringify({ revision, to, count, ...(caption ? { caption } : {}), ...(newChords ? { newChords } : {}) }) }, { silent: true }),
+    request<Yue2BuildSession>(`/build/${id}/generate`, { method: 'POST', body: JSON.stringify({ revision, to, count, generationTimeoutMinutes: getGenerationTimeoutMinutes(), ...(caption ? { caption } : {}), ...(newChords ? { newChords } : {}) }) }, { silent: true }),
   buildCancel: (id: string) =>
     request<Yue2BuildSession>(`/build/${id}/cancel`, { method: 'POST' }, { silent: true }),
   buildKeep: (id: string, revision: number, take: string) =>
@@ -287,7 +288,7 @@ export const yue2CoverApi = {
     request<Yue2BuildSession>(`/build/${id}/crop`, { method: 'POST', body: JSON.stringify({ revision, take, frame, mode }) }, { silent: true }),
   /** Renders everything kept so far once, for Play build. */
   buildPreview: (id: string) =>
-    request<Yue2BuildSession>(`/build/${id}/preview`, { method: 'POST', body: JSON.stringify({}) }, { silent: true }),
+    request<Yue2BuildSession>(`/build/${id}/preview`, { method: 'POST', body: JSON.stringify({ generationTimeoutMinutes: getGenerationTimeoutMinutes() }) }, { silent: true }),
   /** Where Save song starts the song: `seconds` into first-section take `take`, or null for the top. */
   buildTrim: (id: string, revision: number, take: string, seconds: number | null) =>
     request<Yue2BuildSession>(`/build/${id}/trim`, { method: 'POST', body: JSON.stringify({ revision, take, seconds }) }, { silent: true }),

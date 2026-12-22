@@ -160,7 +160,7 @@ export async function runHeartmulaGeneration(job: GenerationJob, ctx: Generation
     }, 750);
     ticker.unref?.();
     try {
-      await ctx.pollUntilDone(engineId, job, ctx.signal, ctx.envelope.policy.timeoutMinutes);
+      await ctx.pollUntilDone(engineId, job, ctx.signal);
     } finally {
       clearInterval(ticker);
     }

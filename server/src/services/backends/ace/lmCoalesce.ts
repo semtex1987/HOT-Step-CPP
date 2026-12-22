@@ -65,6 +65,7 @@ export function claimLmFollowers(lead: GenerationJob, leadReq: AceRequest, o: Cl
   for (const cand of o.pending) {
     if (songs >= o.cap) break;
     if (cand.id === lead.id || cand.status !== 'pending' || cand.aceLmShare || cand.coalescedInto) continue;
+    if (cand.envelope?.policy?.timeoutMinutes !== lead.envelope?.policy?.timeoutMinutes) continue;
     const n = songsOf(cand);
     if (songs + n > o.cap) continue;
     let probe: AceRequest;
