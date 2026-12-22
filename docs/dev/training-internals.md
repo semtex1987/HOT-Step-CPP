@@ -896,6 +896,46 @@ is. Joint resume takes the newest DiT state at or below the LM step (`ditStateAt
 paired adapter for previews comes from the same lookup.
 The DiT stop can change at a save boundary, which is what a target-mode stop at the loss plateau needs.
 
+## Flash target mode
+
+`recipe.stopOn` is `'budget'` (absent reads as budget) or `'target'`; the budget stays the ceiling for every part, and
+a recipe without the field builds the same trainer argv (`flashTrain.test.ts` pins it). The decision is the server's, at
+the save pauses (`--pause-at`); the trainers do not change. Music always trains to its budget.
+
+**Plan & score** (HOTSTEP-1755, `flashRunner.ts`, `chooseFlashPlanRung`). At each plan save the runner scores the rung
+with `tools/flash-abc-eval` features: LLR of the ABC the adapter writes against this album's own profile and the contrast
+set, on up to three held-out prompts and one Lyric Studio prompt over two seeds, paired against the base plan. The curve
+(`phases.plan.target`) holds step, gain, standard error, copy guard length and whether plans were valid. Rule: earliest
+rung within one standard error of the best that has gained under `FLASH_PLAN_TARGET_GAIN_MARGIN` (0.015) since, confirmed
+by two more saves; a missing or non-finite standard error resets the run; a guard above `FLASH_COPY_LIMIT` caps it at the
+rung before (step 0 if none qualified yet); reaching the budget without a confirmed target keeps the budget rung. Step 0 means the base plan.
+
+**DiT** (HOTSTEP-1759, `flashDitPlateau.ts`). The loss is `log(loss) ~ block + song + flow-time tenth` (least squares,
+100-step blocks, HOTSTEP-1729); the block effects are the cleaned curve. At a DiT save with at least ten whole blocks,
+`flashDitMeterPoint` reports `recent` (the mean effect of the 5 blocks before the last 5, less the last 5) and `total`
+(the first block less the last 5). `flashDitLevel` calls the DiT level when `total >= 0.05` and `recent < 0.15 * total`,
+and `flashDitTargetAt` records the reading and the stop. The stop is `dit.target = { curve, stop? }` in the manifest. A
+joint run pauses at every save until the stop (the route makes the preview mode `pause`; `deciding` in the runner makes
+sure of it), reads the DiT's `train_log.jsonl`, and passes `--dit-steps <stop>` to later segments, which the engine
+accepts at a save boundary (HOTSTEP-1750). An independent run reads after each LM rung's DiT stage; later stages train no
+further (`target = min(rung, stop)`). A resume reapplies the stop: `resumeRecipe(stored, asked, dit.target.stop)` caps
+`ditSteps` there, so `flashJointDitResumeProblem` does not refuse the stopped DiT. `FlashRunSummary.planTarget` and
+`dit.target` feed the Train card's `FlashTargetSummary`.
+
+Why not the HOTSTEP-1729 plateau. That is the step where an exponential fitted to the whole 2,000-step loss has made 95% of
+its gain: 930 to 2,260 on 11 finished runs (`_experiments/hotstep-1753/dit-plateau.json`). Fitted on the steps so far, as a
+stop rule has to, it reads about 500 to 600 at every save up to 800 on all 11, because the loss keeps falling more slowly
+than any exponential and each longer prefix pushes the fitted asymptote out. That would stop at half the plateau the ear
+test heard, which scored 0.56 lower on quality. The windowed rule replaces it and was replayed on the same 11 logs
+(`_experiments/hotstep-1759/replay.ts`, saves every 200): it stops at 1200 to 1800 on eight, at the 2000 budget on two and
+never on one, never before the three plateaus the ear test heard (1000, 1600 and 1200). The window and share are tuned on
+those 11 logs, three of them heard; treat them as a rule of thumb.
+
+Ear evidence. DiT: HOTSTEP-1754 (36 clips, three albums, quality 2.44 base, 3.00 half plateau, 3.56 plateau and 2,000;
+likeness flat). Music: HOTSTEP-1756 (the stop rule chose 200 steps on a false plateau; 2,000 scored 0.33 above on
+likeness and 0.5 on quality). Plan & score: HOTSTEP-1753 (the knee at the first rung on four albums) and the live run and
+blind sheet of HOTSTEP-1758.
+
 ## Flash LM run control
 
 `ace-train flash-lm-train` (CLI flags in

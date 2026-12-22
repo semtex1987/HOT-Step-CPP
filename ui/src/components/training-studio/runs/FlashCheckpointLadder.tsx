@@ -10,6 +10,7 @@ import { runQueries } from '@/queries/training-runs/queries';
 import { deleteFlashRun, getFlashLadder, renderFlashLadderTake, setFlashReviewComplete } from '@/services/trainingApi';
 import { cleanupFlashRung, scoreFlashAlbum, scoreFlashRung, selectFlashRung } from '@/services/trainingReviewApi';
 import { setBackendParamsFor } from '@/stores/globalParamsStore';
+import { FlashTargetSummary } from './FlashTargetSummary';
 import { ScoredCheckpointLadder, type ScoredLadderFamily } from './ScoredCheckpointLadder';
 
 const FLASH_FAMILY: ScoredLadderFamily<FlashLadderResponse> = {
@@ -43,12 +44,14 @@ const FLASH_FAMILY: ScoredLadderFamily<FlashLadderResponse> = {
     return ended === true ? t('trainingStudio.flash.endedOnItsOwn', 'This preview ended on its own')
       : ended === false ? t('trainingStudio.flash.hitLimit', 'This preview hit the length limit') : undefined;
   },
-  footer: ladder => ladder.loss.length > 1
-    ? <div className="mt-3">
+  footer: ladder => <>
+    <FlashTargetSummary target={ladder.target} running={ladder.running} />
+    {ladder.loss.length > 1 && <div className="mt-3">
       <Yue2SplitChart mode="mm3" points={ladder.loss.map(p => ({ step: p.step, ep: p.step, loss: p.loss }))}
         milestones={ladder.checkpoints.map(c => ({ epoch: c.step, loss: c.loss ?? 0, path: c.ref }))}
         evals={ladder.holdout.map(p => ({ ep: p.step, loss: p.loss }))} totalSteps={ladder.recipe.steps} />
-    </div> : null,
+    </div>}
+  </>,
 };
 
 export const FlashCheckpointLadder: React.FC<{

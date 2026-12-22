@@ -123,6 +123,7 @@ export function flashChanged(recipe: FlashRecipe, defaults: FlashRecipe): Array<
   const changed: Array<[keyof FlashRecipe, unknown]> = keys
     .filter(key => recipe[key] !== undefined && recipe[key] !== defaults[key]).map(key => [key, recipe[key]]);
   for (const key of ['ditSteps', 'ditSaveEvery'] as const) if (recipe[key] !== undefined) changed.push([key, recipe[key]]);
+  if (recipe.stopOn && recipe.stopOn !== (defaults.stopOn ?? FLASH_RECIPE_DEFAULTS.stopOn)) changed.push(['stopOn', recipe.stopOn]);
   if (recipe.planScore && recipe.planScore.enabled !== (defaults.planScore?.enabled ?? false)) changed.push(['planScore', recipe.planScore.enabled]);
   return changed;
 }

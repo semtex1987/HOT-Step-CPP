@@ -184,6 +184,50 @@ The Plan adapter keeps a copy of the ABC scores it trained on in its folder
 (`training-scores.json`). A render that uses it checks the score it writes
 against them; see [Plan adapter copy guard](../adapters.md#plan-adapter-copy-guard).
 
+### Target mode
+
+The **Stop rule** on the Train card has two choices. **Fixed budget** is the
+default: every part trains for the steps you set. **Target** stops the parts that
+have a meter when the meter says more training no longer helps. The step budget
+stays the ceiling, so a target run never trains longer than a fixed one.
+
+| Part | Target mode | Meter |
+|---|---|---|
+| Plan & score | Stops when its likeness stops improving. | At each save it writes plans and scores for three held-out songs and one Lyric Studio prompt, and rates them against this album and against other albums. The reading is the gain over the base plan, with its standard error. |
+| Music | Trains to the full budget. | None. The loss and the likeness meter we tried did not agree with the ear. |
+| DiT | Stops when its training loss has levelled off. | The loss, cleaned of which song and flow time each step drew, read over 100-step blocks. |
+
+**Plan & score** keeps the earliest save whose gain is within one standard error
+of the best so far and has not grown by more than 0.015 since, once two more
+saves agree. If a plan repeats more than 30 notes in a row from a training
+score, the run keeps the save before it, or the base plan if none qualified
+yet, and Music then trains with no Plan adapter. The Plan phase saves every 50
+steps, and the chosen save is the one Music uses.
+
+The **DiT** is read from step 1,000, at each save. It stops at the first save
+where the last 500 steps made under 15% of the whole fall in loss. In a
+together run the LM goes on; in an independent run the DiT trains no further.
+The Train card shows each reading for a finished run, under the run name.
+
+What the evidence says:
+
+- **Plan & score.** On four albums the likeness curve had its knee at the first
+  save measured, so the rule usually keeps an early save. A blind listening
+  check of early, chosen and full-budget plans is still open.
+- **Music.** A meter built on the music tokens could tell albums apart but
+  stopped at a save the ear scored 0.33 below the full budget on likeness and 0.5
+  on quality. Music keeps its fixed budget.
+- **DiT.** In a blind test on three albums the DiT adapter raised quality
+  (about 2.4 without it, 3.6 with it) and did not change likeness. A DiT stopped
+  at its loss plateau scored the same as one trained to 2,000 steps, and a DiT
+  stopped at half the plateau scored 0.56 lower. The rule above stops between
+  step 1,200 and the budget on 11 finished runs, never earlier than the plateaus
+  that test heard.
+
+Target mode with **Train both models together** pauses at every save to read the
+DiT loss, so previews pause training too, even on a large card. A resumed run
+keeps its stop rule and the DiT stop it chose.
+
 ## Train multiple
 
 **Train multiple…** on the dataset list trains several albums one after another

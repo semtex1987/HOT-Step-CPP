@@ -125,3 +125,11 @@ test('the DiT step count and save interval are validated against the LM steps an
   assert.deepEqual(flashTrainRequest({ recipe: { ...recipe, ditSteps: 600 }, preview, resumeRun: 'r' }).recipe, { steps: 2000, saveEvery: 250, ditSteps: 600 });
   assert.deepEqual(flashTrainRequest({ recipe, preview, resumeRun: 'r' }).recipe, { steps: 2000, saveEvery: 250 });
 });
+
+test('the stop rule shows as changed only for target, and is sent with a new run but never with a resume', () => {
+  const recipe = { ...FLASH_RECIPE_DEFAULTS, steps: 2000, saveEvery: 250 };
+  assert.deepEqual(flashChanged(recipe, recipe), []);
+  assert.deepEqual(flashChanged({ ...recipe, stopOn: 'target' }, recipe), [['stopOn', 'target']]);
+  assert.equal(flashTrainRequest({ recipe: { ...recipe, stopOn: 'target' }, preview: FLASH_PREVIEW_DEFAULTS }).recipe?.stopOn, 'target');
+  assert.equal('stopOn' in flashTrainRequest({ recipe: { ...recipe, stopOn: 'target' }, preview: FLASH_PREVIEW_DEFAULTS, resumeRun: 'r' }).recipe!, false);
+});

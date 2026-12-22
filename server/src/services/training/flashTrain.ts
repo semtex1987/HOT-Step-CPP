@@ -198,15 +198,18 @@ function ditStepsOf(b: Record<string, unknown>, steps: number): Pick<FlashRecipe
 }
 
 /** Steps, the save cadence and the DiT's step count and save interval may change on a resume; everything else the
- *  state's identity line checks. A null DiT value goes back to the default. */
-export function resumeRecipe(stored: FlashRecipe, asked: Partial<Record<keyof FlashRecipe, unknown>> | undefined): FlashRecipe {
+ *  state's identity line checks. A null DiT value goes back to the default. `ditStop` is where target mode stopped the DiT. */
+export function resumeRecipe(stored: FlashRecipe, asked: Partial<Record<keyof FlashRecipe, unknown>> | undefined, ditStop?: number): FlashRecipe {
   const steps = (asked?.steps ?? stored.steps) as number;
   const saveEvery = (asked?.saveEvery ?? stored.saveEvery) as number;
   if (!Number.isInteger(steps) || steps < 1 || steps > RANGES.steps[1]) throw new Error(`steps must be a whole number from 1 to ${RANGES.steps[1]}`);
   if (!Number.isInteger(saveEvery) || saveEvery < 1 || saveEvery > steps) throw new Error('saveEvery must be from 1 to steps');
   const { ditSteps: _s, ditSaveEvery: _e, ...rest } = stored;
   const pick = (key: 'ditSteps' | 'ditSaveEvery') => asked && key in asked ? asked[key] : stored[key];
-  return { ...rest, steps, saveEvery, ...ditStepsOf({ ditSteps: pick('ditSteps'), ditSaveEvery: pick('ditSaveEvery') }, steps) };
+  const ditSteps = pick('ditSteps');
+  // A DiT that target mode stopped cannot start again: the stop it chose is the most it may train to.
+  const stopped = ditStop !== undefined && ditStop < steps && !(typeof ditSteps === 'number' && ditSteps < ditStop) ? ditStop : ditSteps;
+  return { ...rest, steps, saveEvery, ...ditStepsOf({ ditSteps: stopped, ditSaveEvery: pick('ditSaveEvery') }, steps) };
 }
 
 /** Why a joint run cannot resume with `ditSteps`, or undefined. The DiT's state sits at the LM's step, or behind it
@@ -228,10 +231,11 @@ export function resumePreview(stored: FlashPreviewOptions, asked: unknown): Flas
 
 // ── preview mode ─────────────────────────────────────────────────────────
 
-/** Previews render beside training when the card holds both (measured peaks, contracts/flashTraining.ts), else they pause it. */
-export function flashPreviewMode(preview: Pick<FlashPreviewOptions, 'enabled' | 'parallel'>, vramMB: number | null, ditMode?: FlashDitMode): 'parallel' | 'pause' | 'off' {
+/** Previews render beside training when the card holds both (measured peaks, contracts/flashTraining.ts), else they pause it.
+ *  A joint run in target mode pauses at every save for the DiT stop decision, so its previews pause with it. */
+export function flashPreviewMode(preview: Pick<FlashPreviewOptions, 'enabled' | 'parallel'>, vramMB: number | null, ditMode?: FlashDitMode, stopOn?: FlashRecipe['stopOn']): 'parallel' | 'pause' | 'off' {
   if (!preview.enabled) return 'off';
-  if (ditMode === 'independent') return 'pause';
+  if (ditMode === 'independent' || (ditMode === 'together' && stopOn === 'target')) return 'pause';
   const minVramMb = ditMode === 'together' ? FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB : FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB;
   return preview.parallel && vramMB !== null && vramMB >= minVramMb ? 'parallel' : 'pause';
 }

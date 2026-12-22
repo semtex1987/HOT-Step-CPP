@@ -147,6 +147,10 @@ test('joint training and joint parallel previews have separate VRAM floors', () 
   assert.equal(flashPreviewMode({ ...on, parallel: false }, Infinity, 'together'), 'pause');
   assert.equal(flashPreviewMode(on, Infinity, 'independent'), 'pause');
   assert.equal(flashPreviewMode({ ...on, enabled: false }, Infinity, 'together'), 'off');
+  // Target mode pauses a joint run at every save to read the DiT's loss, so its previews pause too (HOTSTEP-1759).
+  assert.equal(flashPreviewMode(on, Infinity, 'together', 'target'), 'pause');
+  assert.equal(flashPreviewMode(on, Infinity, 'together', 'budget'), 'parallel');
+  assert.equal(flashPreviewMode({ ...on, enabled: false }, Infinity, 'together', 'target'), 'off');
 });
 
 test('pause mode stops at every save but the last, so no rung is lost', () => {
@@ -364,6 +368,13 @@ test('a resume may lower, raise or clear the DiT step count and save interval', 
   assert.equal('ditSteps' in resumeRecipe(stored, { ditSteps: null } as never), false);
   assert.throws(() => resumeRecipe(stored, { steps: 700 }), /ditSteps/, 'the LM steps cannot fall below the DiT steps');
   assert.equal('ditSteps' in resumeRecipe(resolveFlashRecipe({ steps: 1000 }), { steps: 1500 }), false);
+  // Target mode's chosen DiT stop is the most a resume may train the DiT to; a lower ask still wins, and a stop at the budget is no stop.
+  const unset = resolveFlashRecipe({ steps: 2000, stopOn: 'target' });
+  assert.equal(resumeRecipe(unset, undefined, 1400).ditSteps, 1400);
+  assert.equal(resumeRecipe(unset, { ditSteps: 2000 }, 1400).ditSteps, 1400, 'a stopped DiT cannot start again');
+  assert.equal(resumeRecipe(unset, { ditSteps: 1000 }, 1400).ditSteps, 1000);
+  assert.equal('ditSteps' in resumeRecipe(unset, undefined, 2000), false);
+  assert.equal(resumeRecipe(unset, undefined, 1400).stopOn, 'target');
 });
 
 test('a joint resume may lower the DiT stop, but a stopped DiT cannot start again', () => {

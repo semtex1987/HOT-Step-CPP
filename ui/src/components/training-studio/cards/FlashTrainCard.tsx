@@ -145,7 +145,9 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const jointUnavailable = joint && !remote && !jointFits;
   const parallelMinMb = joint ? FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB : status.parallel.minVramMb;
   const parallelNeedGb = joint ? parallelMinMb / 1024 : flashParallelNeedGb;
-  const mode = !preview.enabled ? 'off' : !independent && preview.parallel && vramMb !== null && vramMb >= parallelMinMb ? 'parallel' : 'pause';
+  const stopOn = recipe.stopOn ?? FLASH_RECIPE_DEFAULTS.stopOn;
+  // A joint run in target mode pauses at every save to read the DiT's loss, so its previews pause with it.
+  const mode = !preview.enabled ? 'off' : !independent && !(joint && stopOn === 'target') && preview.parallel && vramMb !== null && vramMb >= parallelMinMb ? 'parallel' : 'pause';
   const problem = flashRecipeError(recipe, preview);
   // A batch prepares each dataset on the server before it trains, so this one need not be ready yet.
   const ready = batch || (!!status.prepared && status.prepared.songs > 0 && !status.prepared.stale);
@@ -353,6 +355,26 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
         </p>}
         <Toggle accent="amber" disabled={recipeLocked || dispatching} checked={alongsideSelected} defaultValue={true} onChange={setTrainDit}
           label={t('trainingStudio.flash.trainDit', 'Train DiT')} />
+        <PreviewField label={t('trainingStudio.flash.stopOn', 'Stop rule')}
+          info={t('trainingStudio.flash.stopOnInfo', 'Fixed budget trains every part for the steps you set. Target stops the parts that have a reliable meter when the meter says more training no longer helps; the step budget stays the ceiling.')}
+          onReset={!recipeLocked && edits.stopOn !== undefined && edits.stopOn !== defaults.stopOn ? () => resetEdit('stopOn') : undefined}>
+          <StyledSelect accent="amber" className="w-full" disabled={recipeLocked || dispatching} value={stopOn}
+            onChange={value => value === 'target' ? setEdit('stopOn', 'target') : resetEdit('stopOn')}
+            options={[
+              { value: 'budget', label: t('trainingStudio.flash.stopBudget', 'Fixed budget (the default)') },
+              { value: 'target', label: t('trainingStudio.flash.stopTarget', 'Target: stop each part at its peak') },
+            ]} />
+          {stopOn === 'target' && <ul className="mt-2 space-y-1 text-[11px] text-zinc-600 dark:text-zinc-400" aria-live="polite">
+            <li><strong>{t('trainingStudio.flash.planScore', 'Plan & score')}</strong>{': '}{planEnabled
+              ? t('trainingStudio.flash.targetPlan', 'stops when its likeness to the album, measured against other albums at every save, stops improving, or when it starts copying a song.')
+              : t('trainingStudio.flash.targetOff', 'off for this run.')}</li>
+            <li><strong>{t('trainingStudio.flash.musicPhase', 'Music')}</strong>{': '}{t('trainingStudio.flash.targetMusic', 'trains to the full step budget. No meter has yet agreed with the ear on when music has peaked.')}</li>
+            <li><strong>{t('trainingStudio.assets.dit', 'DiT')}</strong>{': '}{alongsideSelected
+              ? t('trainingStudio.flash.targetDit', 'stops once its training loss has levelled off (at least 1,000 steps in), while the LM goes on. The ear test heard no loss of quality against 2,000 steps.')
+              : t('trainingStudio.flash.targetOff', 'off for this run.')}</li>
+            {joint && <li>{t('trainingStudio.flash.targetJointPause', 'Training together pauses at every save to read the DiT loss, so previews pause training too.')}</li>}
+          </ul>}
+        </PreviewField>
         {alongsideSelected && <PreviewField
           label={t('trainingStudio.flash.ditMode', 'Training mode')}
           info={t('trainingStudio.flash.ditModeInfo', 'Together keeps both models loaded. Independently alternates trainers at each save.')}>
@@ -393,7 +415,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
           ? t('trainingStudio.flash.modeParallel', 'Previews render beside training: this card has room for both ({{gb}} GB or more).', { gb: parallelNeedGb })
           : mode === 'pause'
             ? t('trainingStudio.flash.modePause', 'Previews pause training at each rung: it saves, stops, the rung renders, and training resumes exactly where it left off. {{why}}', {
-              why: preview.parallel && !independent && !remote ? t('trainingStudio.flash.modeNoRoom', 'This card has {{have}} of the {{need}} GB needed to render beside training.', {
+              why: preview.parallel && !independent && !remote && !(joint && stopOn === 'target') ? t('trainingStudio.flash.modeNoRoom', 'This card has {{have}} of the {{need}} GB needed to render beside training.', {
                 have: vramMb === null ? '?' : Math.round(vramMb / 1024), need: parallelNeedGb }) : '' })
             : t('trainingStudio.flash.modeOff', 'No previews: rungs are saved and can be rendered from the ladder afterwards.')}</p>}>
         {resuming && <p className="text-[11px] text-zinc-500 col-span-full">{t('trainingStudio.flash.resumePinned', 'A resumed run keeps the preview seed, strength, track and base take it started with, so its rungs stay comparable. Only whether previews run, and whether they run beside training, can change.')}</p>}

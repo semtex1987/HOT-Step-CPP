@@ -9,7 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
-  FlashDitMode, FlashLossPoint, FlashPlanMeterPoint, FlashPreviewOptions, FlashRecipe, FlashRunState, FlashRunSummary,
+  FlashDitMode, FlashDitTarget, FlashLossPoint, FlashTargetResult, FlashPlanMeterPoint, FlashPreviewOptions, FlashRecipe, FlashRunState, FlashRunSummary,
 } from '../../contracts/flashTraining.js';
 import { flashAdapterRoot, flashRunDir, flashDitRunDir, flashAdapterFile } from './flashTrain.js';
 import { withBlindLabels } from './yue2AitkRuns.js';
@@ -46,7 +46,7 @@ export interface FlashRunManifest {
     plan: FlashPlanPhase;
     music: { steps: number };
   };
-  dit?: { encoderId: string; mode?: FlashDitMode; state: 'pending' | 'running' | 'finished' };
+  dit?: { encoderId: string; mode?: FlashDitMode; state: 'pending' | 'running' | 'finished'; target?: FlashDitTarget };
   previewPrompt?: FlashPreviewPrompt;
   /** The LM file the run trained on. */
   lm: string;
@@ -250,11 +250,23 @@ export function flashRunState(r: FlashRunInfo, live: boolean): FlashRunState {
   return r.manifest.outcome === 'stopped' || last > 0 ? 'stopped' : 'failed';
 }
 
+/** The readings and stops of a target-mode run; undefined for a fixed-budget run. */
+export function flashTargetResult(m: Pick<FlashRunManifest, 'recipe' | 'phases' | 'dit'>): FlashTargetResult | undefined {
+  if (m.recipe.stopOn !== 'target') return undefined;
+  const plan = m.phases?.plan;
+  return {
+    steps: m.recipe.steps,
+    ...(plan?.recipe.stopOn === 'target' ? { plan: { curve: plan.target?.curve ?? [], ...(plan.checkpointStep !== undefined ? { step: plan.checkpointStep } : {}) } } : {}),
+    ...(m.dit ? { dit: { budget: Math.min(m.recipe.steps, m.recipe.ditSteps ?? m.recipe.steps), curve: m.dit.target?.curve ?? [], ...(m.dit.target?.stop !== undefined ? { stop: m.dit.target.stop } : {}) } } : {}),
+  };
+}
+
 export function flashRunSummary(r: FlashRunInfo, live: boolean): FlashRunSummary {
   const state = flashRunState(r, live);
   const step = r.steps[r.steps.length - 1] ?? 0;
   return {
     run: r.run, lm: r.manifest.lm, state, startedAt: r.manifest.createdAt, updatedAt: r.updatedAt, steps: r.manifest.recipe.steps, step,
+    ...(flashTargetResult(r.manifest) ? { target: flashTargetResult(r.manifest) } : {}),
     resumable: !live && state !== 'finished' && (r.stateSteps.length > 0 || !!r.manifest.phases && !step), checkpoints: r.steps.length, recipe: r.manifest.recipe, preview: r.manifest.preview,
     ...(r.manifest.dit ? { dit: { ...r.manifest.dit, checkpoints: flashAdapterSteps(flashDitRunDir(r.run)).map(step => {
       const dir = flashDitRunDir(r.run);

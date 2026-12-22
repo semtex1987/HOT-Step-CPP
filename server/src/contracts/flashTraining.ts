@@ -136,6 +136,31 @@ export interface FlashPlanMeterPoint {
   eligible: boolean;
 }
 
+/** One reading of the DiT stop meter at a save (HOTSTEP-1759), in log-loss units de-noised by 100-step block. */
+export interface FlashDitMeterPoint {
+  step: number;
+  /** Gain over the last 500 steps, against the 500 before them. */
+  recent: number;
+  /** Gain from the first block to the last 500 steps. */
+  total: number;
+}
+
+export interface FlashDitTarget {
+  curve: FlashDitMeterPoint[];
+  /** The step the DiT stopped at because its loss had levelled off. Absent while it trains, or if the budget ended it. */
+  stop?: number;
+}
+
+/** What a target-mode run did, for the Train card and the Review ladder. Absent on fixed-budget runs. */
+export interface FlashTargetResult {
+  /** Music's budget: it always trains to it. */
+  steps: number;
+  /** Plan & score ran: its likeness readings, and the step it kept (0 = the base plan; absent until chosen). */
+  plan?: { curve: FlashPlanMeterPoint[]; step?: number };
+  /** The DiT trained: its budget and the loss readings, with the step it stopped at when the loss levelled off. */
+  dit?: { budget: number; curve: FlashDitMeterPoint[]; stop?: number };
+}
+
 /** Smaller albums train on every song by default: one held out would cost too large a share of them. */
 export const FLASH_HOLDOUT_MIN_SONGS = 5;
 
@@ -296,7 +321,8 @@ export interface FlashRunSummary {
   checkpoints: number;
   recipe: FlashRecipe;
   preview: FlashPreviewOptions;
-  dit?: { encoderId: string; mode?: FlashDitMode; state: 'pending' | 'running' | 'finished'; checkpoints: Array<{ step: number; ref: string; previewUrl?: string }> };
+  target?: FlashTargetResult;
+  dit?: { encoderId: string; mode?: FlashDitMode; state: 'pending' | 'running' | 'finished'; target?: FlashDitTarget; checkpoints: Array<{ step: number; ref: string; previewUrl?: string }> };
 }
 
 export interface FlashTrainingLm {
@@ -425,4 +451,5 @@ export interface FlashLadderResponse {
   loss: FlashLossPoint[];
   holdout: FlashLossPoint[];
   recipe: FlashRecipe;
+  target?: FlashTargetResult;
 }

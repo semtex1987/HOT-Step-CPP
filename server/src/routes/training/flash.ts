@@ -115,8 +115,8 @@ export function mountFlashTrainingRoutes(router: Router): void {
         if (b.ditMode !== undefined && b.ditMode !== ditMode) throw bad('A resumed run must keep its original Flash DiT mode');
         admitDitMode(ditMode, vramMb, true);
         const preview = resumePreview(stored.manifest.preview, object(b.preview, 'preview'));
-        const previewMode = flashPreviewMode(preview, vramMb, ditMode);
-        const manifest = { ...stored.manifest, lm, recipe: resumeRecipe(stored.manifest.recipe, object(b.recipe, 'recipe')), preview, previewMode };
+        const previewMode = flashPreviewMode(preview, vramMb, ditMode, stored.manifest.recipe.stopOn);
+        const manifest = { ...stored.manifest, lm, recipe: resumeRecipe(stored.manifest.recipe, object(b.recipe, 'recipe'), stored.manifest.dit?.target?.stop), preview, previewMode };
         const ditProblem = ditMode === 'together' && stored.stateSteps.length
           ? flashJointDitResumeProblem(manifest.recipe.ditSteps ?? manifest.recipe.steps, stored.stateSteps.at(-1)!, flashStateSteps(flashDitRunDir(stored.run))) : undefined;
         if (ditProblem) throw conflict(ditProblem);
@@ -132,7 +132,7 @@ export function mountFlashTrainingRoutes(router: Router): void {
         const preview = resolveFlashPreview(b.preview);
         const ditMode = b.trainDit ? b.ditMode ?? 'independent' : undefined;
         admitDitMode(ditMode, vramMb, false);
-        const previewMode = flashPreviewMode(preview, vramMb, ditMode);
+        const previewMode = flashPreviewMode(preview, vramMb, ditMode, recipe.stopOn);
         run = newFlashRunName(ds.slug);
         if (fs.existsSync(flashRunDir(run))) throw conflict('A run with that name already exists; try again in a second');
         if (b.trainDit && fs.existsSync(flashDitRunDir(run))) throw conflict('A DiT run with that name already exists; try again in a second');

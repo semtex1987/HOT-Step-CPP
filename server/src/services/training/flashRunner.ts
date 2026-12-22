@@ -21,7 +21,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import * as abcEval from '../../../../tools/flash-abc-eval/features.mjs';
 import { config } from '../../config.js';
 import { buildGpuEnv, selectedGpuFreeMB } from '../gpuDevices.js';
-import { FLASH_DEFAULT_LATENT_ENCODER, type FlashPlanMeterPoint, type FlashPrepareRequest, type FlashPreviewOptions, type FlashRecipe } from '../../contracts/flashTraining.js';
+import { FLASH_DEFAULT_LATENT_ENCODER, type FlashDitTarget, type FlashPlanMeterPoint, type FlashPrepareRequest, type FlashPreviewOptions, type FlashRecipe } from '../../contracts/flashTraining.js';
 import { aceClient, type AceJobStatus } from '../aceClient.js';
 import { MELODY, longestShared, type MelodyVoice } from '../backends/flash/abcCopy.js';
 import { flashBackend } from '../backends/flash/index.js';
@@ -35,6 +35,7 @@ import {
   FLASH_STOCK_LM, flashTrainingLms, resolveFlashTrainModels, flashLatentEncoders, flashRegistryPath, flashDitRunDir, resolveFlashDitModel, flashStepStats,
 } from './flashTrain.js';
 import { relayFlashDitStep, runFlashDitStage } from './flashDitRunner.js';
+import { flashDitTargetAt, parseFlashDitLog } from './flashDitPlateau.js';
 import { flashScoredTrainingSongs, mergeFlashCorpusScores, saveFlashTrainingScores, readFlashCorpusTrigger, writeFlashDatasetJson, writeFlashSource, writeFlashSheetManifest, saveFlashSheetSidecars } from './flashPrepare.js';
 import { buildYue2SheetArgs, missingYue2SheetModels, readYue2AbcStatus, seedAbcManifestFromSidecars } from './yue2Sheet.js';
 import {
@@ -418,8 +419,27 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
   const joint = dit?.mode === 'together';
   const independent = !!dit && !joint;
   const ditDir = dit ? flashDitRunDir(opts.run) : undefined;
-  /** The DiT's last step; the LM may train longer. */
-  const ditStop = Math.min(recipe.steps, recipe.ditSteps ?? recipe.steps);
+  /** The DiT's last step; the LM may train longer. Target mode lowers it when the DiT's loss levels off. */
+  let ditStop = Math.min(recipe.steps, recipe.ditSteps ?? recipe.steps);
+  /** Target mode's DiT readings, kept in the manifest beside the DiT's state. Absent when the DiT runs to its budget. */
+  let ditTarget: FlashDitTarget | undefined = dit && recipe.stopOn === 'target' ? dit.target ?? { curve: [] } : undefined;
+  if (ditTarget?.stop !== undefined) ditStop = Math.min(ditStop, ditTarget.stop);
+  const ditRecord = (state: NonNullable<FlashRunManifest['dit']>['state']) => ({ ...dit!, state, ...(ditTarget ? { target: ditTarget } : {}) });
+  /** Read the DiT's loss at a save it has reached (and the LM too, in a joint run). When the last 500 steps gained little,
+   *  the DiT stops here: the next joint segment passes `--dit-steps`, an independent stage trains no further. */
+  const decideDitStop = (step: number): void => {
+    if (!ditTarget || step >= ditStop) return;
+    let text = '';
+    try { text = fs.readFileSync(path.join(ditDir!, 'train_log.jsonl'), 'utf8'); } catch { return; }
+    const next = flashDitTargetAt(ditTarget, parseFlashDitLog(text), step);
+    if (next === ditTarget) return;
+    ditTarget = next;
+    if (next.stop !== undefined) {
+      ditStop = next.stop;
+      log(job, 'info', `The DiT's loss has levelled off at step ${step}: it stops here${joint ? ' and the LM goes on' : ''}.`);
+    }
+    patchFlashManifest(dir, { dit: ditRecord('running') });
+  };
   /** The DiT state a joint segment resumes from at LM step `step`: the newest at or before it (the DiT's last when it had stopped). */
   const ditStateAt = (step: number) => step ? flashStateSteps(ditDir!).filter(s => s <= step).at(-1) ?? 0 : 0;
   /** The DiT adapter paired with LM step `step`: its own, or the last it saved once it had stopped. */
@@ -495,7 +515,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
           ownsRun = true;
           writeFlashManifest(dir, { ...opts.manifest, lm, previewPrompt: prompt });
         }
-        if (joint) patchFlashManifest(dir, { dit: { ...dit, state: 'running' } });
+        if (joint) patchFlashManifest(dir, { dit: ditRecord('running') });
         if (pendingBase) { saveFlashTake(dir, pendingBase); pendingBase = undefined; }
         pushEvent(job, { type: 'metric', metric: 'data', ts: Date.now(), samples: Number(ev.songs) || undefined, totalSteps: s.totalSteps });
         log(job, 'info', `Training ${ev.songs} song(s)${Number(ev.holdout) ? ` (+${ev.holdout} held out)` : ''} on ${ev.device}, ${s.totalSteps} steps from step ${step}.`);
@@ -726,7 +746,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
     const resumableRungs = pairedSteps ? lmSteps.filter(step => step <= from && [...pairedSteps].some(paired => paired <= step)) : lmSteps;
     const runDit = async (step: number) => {
       if (!ditModel) return true;
-      const ditManifest = { ...dit!, state: 'running' as const };
+      const ditManifest = ditRecord('running');
       patchFlashManifest(dir, { dit: ditManifest });
       const done = await runFlashDitStage(job, { out: ditDir!, corpus, dit: ditModel, lm: model.file,
         lmAdapter: flashAdapterFile(musicDir, step), planAdapter, prompt, preview, depth: recipe.depth, gpuUuid: opts.gpuUuid,
@@ -776,18 +796,25 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
     }
     for (;;) {
       if (isCancelled(job)) break;
-      const pauseAt = independent || mode === 'pause' ? nextFlashPause(from, recipe.saveEvery, recipe.steps, joint ? ditStop : 0) : 0;
+      // Target mode reads the DiT's loss at every save until it stops, so a joint segment ends at each one.
+      const deciding = joint && !!ditTarget && ditTarget.stop === undefined && ditStop > from;
+      const pauseAt = independent || mode === 'pause' || deciding ? nextFlashPause(from, recipe.saveEvery, recipe.steps, joint ? ditStop : 0) : 0;
       st.loaded = false; st.pausedAt = 0; st.resumeState = ''; st.cancelledAt = 0; st.fatalMessage = ''; st.jointOutputError = undefined; loaded.delete(job.id);
       const jointArgs = joint ? { model: ditModel!, out: ditDir!, resumeState: from ? flashStateFile(ditDir!, ditStateAt(from)) : undefined } : undefined;
-      const args = buildFlashTrainArgs({ lm: model.file, corpus, out: musicDir, recipe, resumeState, pauseAt, trigger, jointDit: jointArgs });
+      const args = buildFlashTrainArgs({ lm: model.file, corpus, out: musicDir, recipe: joint ? { ...recipe, ditSteps: ditStop } : recipe, resumeState, pauseAt, trigger, jointDit: jointArgs });
       await runYue2AceTrain(job, 'flash-train', args,
         YUE2_IDLE_MS, () => st.exitCode === 0 ? st.jointOutputError ?? null : null, onLine, st, gpuEnv(opts.gpuUuid), mode !== 'parallel', [0, 130], false);
       loaded.delete(job.id);
       if (isCancelled(job) || st.exitCode === 130) break;
       if (st.pausedAt > 0) {
         // The engine is back up (runYue2AceTrain's finally): render the rung, then the next segment stops it again.
-        if (independent) { if (!await runDit(st.pausedAt)) return; }
-        else await renderRung(st.pausedAt);
+        if (independent) {
+          if (!await runDit(st.pausedAt)) return;
+          decideDitStop(st.pausedAt);
+        } else {
+          decideDitStop(st.pausedAt);
+          await renderRung(st.pausedAt);
+        }
         resumeState = st.resumeState || flashStateFile(musicDir, st.pausedAt);
         from = st.pausedAt;
         continue;
@@ -813,7 +840,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
     if (independent && lmAlreadyDone) {
       for (const step of lmSteps) { if (!await runDit(step)) return; }
     }
-    patchFlashManifest(dir, { outcome: 'finished', ...(dit ? { dit: { ...dit, state: 'finished' } } : {}) });
+    patchFlashManifest(dir, { outcome: 'finished', ...(dit ? { dit: ditRecord('finished') } : {}) });
     finishJob(job, 'done');
   } catch (err: any) {
     const message = err?.message || String(err);
