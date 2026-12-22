@@ -15,6 +15,7 @@ import { useReload } from '@/queries/training-runs/hooks';
 import { trainingWritePlan } from '@/queries/training-runs/queries';
 import type { ServerKey } from '@/queries/keys';
 import { queryManager } from '@/queries/invalidation';
+import type { FlashCleanupPlan } from '../../../../../server/src/contracts/flashTraining';
 import type { Yue2CleanupChoice, Yue2CleanupPlan } from '@/services/trainingApi';
 import { AlbumScoreBar, BlindRungsToggle, LadderCleanupModal, LadderScoreboard, mib, useBlindRungs, type AlbumPatch, type CleanupItemRow, type RungPatch } from './LadderReview';
 import { scoredOverall, ScoredLadderRows, type ScoredAlbumScore, type ScoredLadder, type ScoredPreview, type ScoredRungScore } from './ScoredLadderRows';
@@ -23,6 +24,7 @@ import { TrainingCheckpointLadder } from '@/components/training-studio/panels/Tr
 import { formatDateTime } from '@/utils/format/dateUtils';
 import { errorMessage } from '@/utils/format/errorMessage';
 
+type ScoredCleanupPlan = Yue2CleanupPlan & Partial<Pick<FlashCleanupPlan, 'keptAdapters'>>;
 type Dataset = { id: string; revision: string };
 type Direction = 'under' | 'right' | 'over' | null;
 
@@ -41,10 +43,10 @@ export interface ScoredLadderFamily<L extends ScoredLadder = ScoredLadder> {
     notes?: string; blind: boolean; blindLabel: string }) => Promise<{ score: ScoredRungScore }>;
   album: (body: { datasetId: string; runName: string; score?: number | null; instruments?: Direction; vocals?: Direction;
     notes?: string }) => Promise<{ score: ScoredAlbumScore }>;
-  select: (dataset: Dataset, run: string, step: number) => Promise<{ ref: string; plan: Yue2CleanupPlan | null; presets?: number }>;
+  select: (dataset: Dataset, run: string, step: number) => Promise<{ ref: string; plan: ScoredCleanupPlan | null; presets?: number }>;
   cleanup: (dataset: Dataset, run: string, step: number, choice: Yue2CleanupChoice, blindLabel?: string) => Promise<{ freedBytes: number; done: string[] }>;
   /** What "use" does to the generation picker. */
-  onUsed: (ref: string, ladder: L) => void;
+  onUsed: (ref: string, plan: ScoredCleanupPlan | null) => void;
   exportUrl?: (format: 'csv' | 'json') => string;
   useLabel: (t: TFunction) => string;
   hint: (t: TFunction) => string;
@@ -153,17 +155,17 @@ export const ScoredCheckpointLadder: React.FC<{
   // "Use this checkpoint", then the cleanup modal while the step is linked.
   // The ladder is re-read first so the dataset revision the command carries
   // is current and a checkpoint deleted since can't be picked.
-  const [cleanup, setCleanup] = useState<{ dataset: { id: string; revision: string }; plan: Yue2CleanupPlan; blind: boolean; blindLabel: string } | null>(null);
+  const [cleanup, setCleanup] = useState<{ dataset: { id: string; revision: string }; plan: ScoredCleanupPlan; blind: boolean; blindLabel: string } | null>(null);
   const [choice, setChoice] = useState<Yue2CleanupChoice>({ caches: true, otherCheckpoints: true, otherRuns: true, resume: true, otherPreviews: true });
   const selectMut = useMutation({
     mutationFn: async (step: number) => {
       const fresh = await family.fetch(datasetId, run);
       if (!fresh.checkpoints.some(c => c.step === step)) throw new Error('That checkpoint is no longer on disk. Reload the ladder.');
-      return { ladder: fresh, dataset: fresh.dataset, ...(await family.select(fresh.dataset, run, step)) };
+      return { dataset: fresh.dataset, ...(await family.select(fresh.dataset, run, step)) };
     },
     onMutate: () => { setError(''); setNote(''); setPickError(null); },
     onSuccess: (r, step) => {
-      family.onUsed(r.ref, r.ladder);
+      family.onUsed(r.ref, r.plan);
       const name = blind ? rungName(step) : t('trainingStudio.refine.rungStep', 'Step {{step}}', { step });
       setNote(family.useNote(t, name, r));
       if (r.plan) setCleanup({ dataset: r.dataset, plan: r.plan, blind, blindLabel: blind ? label(step) : '' });
@@ -224,7 +226,19 @@ export const ScoredCheckpointLadder: React.FC<{
       title={cleanup.blind
         ? t('trainingStudio.refine.blindCleanupTitle', 'Rung {{label}} is now the adapter. Clean up around it?', { label: cleanup.blindLabel })
         : t('trainingStudio.refine.cleanupTitle', 'Step {{step}} is now the adapter. Clean up around it?', { step: cleanup.plan.step })}
-      intro={family.cleanupIntro(t)} />}
+      intro={family.cleanupIntro(t)}>
+      {cleanup.plan.keptAdapters && <div className="mt-3 space-y-1 text-xs text-zinc-600 dark:text-zinc-300">
+        <div className="font-semibold">{t('trainingStudio.flash.keptAdapters', 'Kept adapters')}</div>
+        {([
+          [t('lyric.flashPlanAdapter', 'Plan & score'), cleanup.plan.keptAdapters.flashPlanAdapter],
+          [t('lyric.flashMusicAdapter', 'Music (LM)'), cleanup.plan.keptAdapters.flashLmAdapter],
+          [t('lyric.flashDitAdapter', 'DiT'), cleanup.plan.keptAdapters.flashDitAdapter],
+        ]).filter(([, file]) => file).map(([label, file]) =>
+          <div key={label} className="truncate" title={cleanup.blind ? undefined : file}>
+            {label}{!cleanup.blind && <> &middot; {file.split(/[\\/]/).pop()}</>}
+          </div>)}
+      </div>}
+    </LadderCleanupModal>}
     {note && <div className="mt-2 text-[12px] text-emerald-700 dark:text-emerald-300">{note}</div>}
     {error && <div className="mt-2 text-[12px] text-rose-500">{error}</div>}
     {labelsPending ? <div className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-800 dark:text-amber-200">

@@ -86,7 +86,7 @@ const ADAPTER_FILTER_KEY = 'ls-artist-sidebar-adapter-filter';
 function presetAdapterFor(p: AlbumPreset, backendId: string): string | undefined {
   if (backendId === MM3_BACKEND_ID) return p.mm3_adapter_path;
   if (backendId === YUE2_BACKEND_ID) return p.yue2_ar_adapter_path || p.yue2_nar_adapter_path;
-  if (backendId === 'flash') return p.flash_lm_adapter_path;
+  if (backendId === 'flash') return p.flash_lm_adapter_path || p.flash_plan_adapter_path || p.flash_dit_adapter_path || undefined;
   return p.adapter_path;
 }
 

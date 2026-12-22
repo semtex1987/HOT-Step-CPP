@@ -328,12 +328,17 @@ drawn as a curve, but no rung is picked or badged by it. Each take says whether
 **the preview ended on its own** (the model wrote its stop token) or **hit the
 length limit** (a run-on, which is worth listening for).
 
-**Use this rung** puts that adapter in the Flash LM adapter picker of the
-generation panel, then offers to clean up around it: the other rungs, the other
-runs and the resume states. A resume state is about 375 MB at rank 32, so a run
-that saves every 250 steps uses about 1.5 GB until you clean up. **Render more**
-adds takes on new random seeds; those are not comparable across rungs. **Reviewing
-complete** and **Delete run** work as on the other ladders.
+**Use this rung** applies the chosen Music adapter, the run's kept Plan & score
+adapter and the DiT heard on that rung. If DiT training stopped earlier, the pick
+uses its last save at or before the rung. Missing partners clear those slots.
+The same selection goes to the generation panel and the Lyric Studio album
+preset. **Delete run** clears presets using the run's Music adapter and removes
+any separate preset references to its Plan or DiT files.
+
+The cleanup dialog lists the kept adapters. Its rows cover the other Music and
+DiT checkpoints and previews, plus the resume files for the chosen checkpoints
+and the Plan phase. Base takes stay available. **Render more** adds takes on new
+random seeds. **Reviewing complete** works as on the other ladders.
 
 ## Limits
 

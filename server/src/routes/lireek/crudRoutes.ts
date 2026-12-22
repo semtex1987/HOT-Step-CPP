@@ -512,6 +512,8 @@ export function registerCrudRoutes(router: Router): void {
         yue2ArAdapterPath: req.body.yue2_ar_adapter_path,
         yue2NarAdapterPath: req.body.yue2_nar_adapter_path,
         flashLmAdapterPath: req.body.flash_lm_adapter_path,
+        flashPlanAdapterPath: req.body.flash_plan_adapter_path,
+        flashDitAdapterPath: req.body.flash_dit_adapter_path,
       });
       res.json({ preset: hydratePreset(preset) });
     } catch (err: any) {

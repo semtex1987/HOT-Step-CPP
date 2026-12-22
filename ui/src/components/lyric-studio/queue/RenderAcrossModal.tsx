@@ -51,7 +51,7 @@ function presetHint(p: AlbumPreset | undefined): string {
   if (p.lm_adapter_path) parts.push('LM adapter');
   if (p.mm3_adapter_path) parts.push('MM3 adapter');
   if (p.yue2_ar_adapter_path || p.yue2_nar_adapter_path) parts.push('YuE2 adapter');
-  if (p.flash_lm_adapter_path) parts.push('Flash adapter');
+  if (p.flash_lm_adapter_path || p.flash_plan_adapter_path || p.flash_dit_adapter_path) parts.push('Flash adapters');
   if (p.reference_track_path) parts.push('reference track');
   return parts.length ? parts.join(' · ') : 'No adapters set';
 }

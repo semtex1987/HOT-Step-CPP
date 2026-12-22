@@ -218,6 +218,7 @@ export interface BackendModels {
     trainedLm?: string;
     /** Flash: the finished plan checkpoint paired with this music adapter. */
     planAdapter?: string;
+    ditAdapter?: string;
     /** HeartMuLa: the variant the adapter was trained on (its home base for re-base). */
     variant?: string;
     dataset?: string;

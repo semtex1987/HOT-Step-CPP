@@ -1,7 +1,6 @@
 // training/flashLadder.ts — a Flash LM run's checkpoint ladder: the takes saved per rung, a
-// render on demand, scores, and "Use this rung", which makes that step the dataset's adapter
-// (the generation picker's `flashLmAdapter`; the UI sets it from the returned ref) and moves
-// the dataset's album presets onto it for Lyric Studio.
+// render on demand, scores, and "Use this rung", which applies the Music, Plan and
+// DiT adapters to the generation panel and the dataset's album presets.
 //
 // The UI draws it with the same ladder review as MM3's and YuE2's. Rungs are the run's
 // saved adapters. Nothing here picks or badges a rung by loss: held-out loss ranked rungs
@@ -11,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod/v4';
 import type { FlashLadderPreview, FlashLadderResponse } from '../../contracts/flashTraining.js';
+import { getDb } from '../../db/database.js';
 import { getSetting, setSetting } from '../../db/lireekDb.js';
 import { engineReady } from '../../engineState.js';
 import { isEngineSuspended } from '../aceEngineProcess.js';
@@ -26,13 +26,13 @@ import { setYue2ReviewComplete, setYue2RunFinished, withYue2RunLock, yue2ReviewC
 import type { Yue2CleanupItem } from './yue2Cleanup.js';
 import { flashAdapterFile, flashAdapterRoot, flashDitRunDir } from './flashTrain.js';
 import {
-  flashBlindLabels, flashDitAdapterAt, flashPlanAdapter, flashRunLiveOnWorker, flashRunState, flashTargetResult, lossAt, listFlashRuns, patchFlashManifest, readFlashLog, readFlashRun, thin, type FlashRunInfo,
+  flashBlindLabels, flashDitAdapterAt, flashMusicAdapterStep, flashPlanAdapter, flashRungAdapters, flashRunLiveOnWorker, flashRunState, flashTargetResult, lossAt, listFlashRuns, patchFlashManifest, readFlashLog, readFlashRun, thin, type FlashRunInfo,
 } from './flashRuns.js';
 import {
   extraSeed, flashPreviewDir, flashTakeDone, listFlashPreviews, renderFlashTake, resolveFlashPreviewPrompt, saveFlashTake,
 } from './flashPreview.js';
 import {
-  flashRunBytes, getFlashAlbumScore, listFlashRungScores, planFlashCleanup, runFlashCleanup, scoreFlashAlbum, scoreFlashRung,
+  flashPresetRefs, flashRunBytes, getFlashAlbumScore, listFlashRungScores, planFlashCleanup, runFlashCleanup, scoreFlashAlbum, scoreFlashRung,
 } from './flashReview.js';
 import { removeSync } from '../fsRemove.js';
 import { pointFlashPresetsAt } from './lyricStudioExport.js';
@@ -185,8 +185,13 @@ function chosenRef(run: FlashRunInfo, step: number): string {
 function otherRuns(dsId: string, keep: string): FlashRunInfo[] {
   const live = liveFlashRun(dsId);
   const linked = flashLinkedRef(dsId);
+  const refs = flashPresetRefs();
   return listFlashRuns(dsId).filter(r => r.run !== keep && r.run !== live && !flashRunLiveOnWorker(r.run) && !yue2RunFinished(r.dir)
-    && !(linked && r.steps.some(s => sameRef(linked, flashAdapterFile(r.musicDir, s)))));
+    && !(linked && r.steps.some(s => sameRef(linked, flashAdapterFile(r.musicDir, s))))
+    && ![r.dir, flashDitRunDir(r.run)].some(dir => [...refs].some(ref => {
+      const relative = path.relative(dir, ref);
+      return relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+    })));
 }
 const otherRunsItem = (runs: FlashRunInfo[]): Yue2CleanupItem =>
   ({ count: runs.length, bytes: runs.reduce((s, r) => s + flashRunBytes(r), 0), detail: runs.map(r => r.run) });
@@ -201,8 +206,8 @@ async function removeRunFolder(run: string, guard: () => void): Promise<void> {
     if (fs.lstatSync(dir).isSymbolicLink()) throw new Error(`Refusing to delete a linked run folder: ${dir}`);
     const ditDir = flashDitRunDir(run);
     if (fs.existsSync(ditDir) && fs.lstatSync(ditDir).isSymbolicLink()) throw new Error(`Refusing to delete a linked DiT run folder: ${ditDir}`);
-    removeSync(dir, { recursive: true, force: true });
     if (fs.existsSync(ditDir)) removeSync(ditDir, { recursive: true, force: true });
+    removeSync(dir, { recursive: true, force: true });
   });
 }
 
@@ -212,15 +217,21 @@ function assertRemovable(dsId: string, runName: string): void {
 }
 
 /** DELETE /datasets/:id/flash-runs/:run — the run folder (its rung and album scores stay, as the UI says) and, if it held the dataset's rung, that choice. */
-export function deleteFlashRun(datasetId: string, runName: string): Promise<{ run: string; unlinked: boolean }> {
+export function deleteFlashRun(datasetId: string, runName: string): Promise<{ run: string; unlinked: boolean; removedDirs: string[] }> {
   return withReviewMutation(datasetId, async () => {
     const { run } = runOf(datasetId, runName);
-    const linked = flashLinkedRef(datasetId);
-    const unlinked = !!linked && run.steps.some(s => sameRef(linked, flashAdapterFile(run.musicDir, s)));
-    await removeRunFolder(run.run, () => assertRemovable(datasetId, run.run));
-    if (unlinked) setLink(datasetId, null);
-    pointFlashPresetsAt({}, [run.dir], null);
-    return { run: run.run, unlinked };
+    const linked = readLinks()[datasetId];
+    const unlinked = !!linked && flashMusicAdapterStep(run.musicDir, linked) !== undefined;
+    await removeRunFolder(run.run, () => {
+      assertRemovable(datasetId, run.run);
+      if (flashRunLiveOnWorker(run.run)) throw fail(409, 'That run is still training on a worker');
+    });
+    const removedDirs = [run.dir, flashDitRunDir(run.run)];
+    getDb().transaction(() => {
+      if (unlinked) setLink(datasetId, null);
+      pointFlashPresetsAt({}, removedDirs, null);
+    })();
+    return { run: run.run, unlinked, removedDirs };
   });
 }
 
@@ -247,19 +258,22 @@ registerTrainingOperations('flash', (router, deps) => {
     const { ds, run } = runOf(datasetId, runName);
     return { score: scoreFlashAlbum(ds, run.run, input) };
   }));
-  /** Record the dataset's pick and return the cleanup plan. The UI puts `ref` into `flashLmAdapter`. */
+  /** Record the dataset's pick and return its adapters and cleanup plan. */
   router.post('/select', trainingOp(async req => {
     const { snapshot } = await acceptTrainingSnapshot(req.body, flashSelectSchema, 'review', deps);
     const pick = snapshot.payload;
     if (snapshot.dataset?.id !== pick.datasetId) throw fail(409, 'Dataset selection changed');
     return withReviewMutation(pick.datasetId, () => withYue2RunLock(lockOf(pick.runName), async () => {
-      const { ds, run } = runOf(pick.datasetId, pick.runName);
-      if (activeJobForDataset(ds.id)) throw fail(409, 'A job is running for this dataset; pick a checkpoint when it ends.');
+      const { ds, run, running } = runOf(pick.datasetId, pick.runName);
+      if (running || activeJobForDataset(ds.id)) throw fail(409, 'A job is running for this dataset; pick a checkpoint when it ends.');
       const ref = chosenRef(run, pick.step);
-      setLink(ds.id, ref);
-      try { pointFlashPresetsAt(ds, listFlashRuns(ds.id).map(r => r.dir), ref); }
-      catch (err) { console.warn(`[Training] Flash preset update failed: ${err instanceof Error ? err.message : err}`); }
-      return { ref, plan: planFlashCleanup(run, pick.step, otherRunsItem(otherRuns(ds.id, run.run))) };
+      const adapters = flashRungAdapters(run.run, run.dir, run.manifest, pick.step);
+      return getDb().transaction(() => {
+        setLink(ds.id, ref);
+        pointFlashPresetsAt(ds, listFlashRuns(ds.id).map(r => r.dir), adapters);
+        const plan = planFlashCleanup(run, pick.step, otherRunsItem(otherRuns(ds.id, run.run)));
+        return { ref, plan };
+      })();
     }));
   }));
   /** Cleanup around the chosen step, only while it is still the dataset's rung and nothing runs for it. */
@@ -269,8 +283,8 @@ registerTrainingOperations('flash', (router, deps) => {
     if (snapshot.dataset?.id !== pick.datasetId) throw fail(409, 'Dataset selection changed');
     return withReviewMutation(pick.datasetId, async () => {
       const { ds, run, result } = await withYue2RunLock(lockOf(pick.runName), async () => {
-        const { ds, run } = runOf(pick.datasetId, pick.runName);
-        if (activeJobForDataset(ds.id) || hasActivePipeline()) throw fail(409, 'A job or pipeline is active for this dataset');
+        const { ds, run, running } = runOf(pick.datasetId, pick.runName);
+        if (running || activeJobForDataset(ds.id) || hasActivePipeline()) throw fail(409, 'A job or pipeline is active for this dataset');
         if (gpuPreviewReserved()) throw fail(409, PREVIEW_BUSY);
         if (!sameRef(flashLinkedRef(ds.id), chosenRef(run, pick.step))) throw fail(409, 'This checkpoint is no longer the dataset\'s adapter');
         if (pick.blindLabel && pick.blindLabel !== flashBlindLabels(run.dir, run.run, run.steps)[pick.step]) throw fail(409, 'Blind label no longer identifies the selected rung');

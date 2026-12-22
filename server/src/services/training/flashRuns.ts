@@ -9,7 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
-  FlashDitMode, FlashDitTarget, FlashLossPoint, FlashTargetResult, FlashPlanMeterPoint, FlashPreviewOptions, FlashRecipe, FlashRunState, FlashRunSummary,
+  FlashDitMode, FlashDitTarget, FlashLossPoint, FlashTargetResult, FlashPlanMeterPoint, FlashPreviewOptions, FlashRecipe, FlashRungAdapters, FlashRunState, FlashRunSummary,
 } from '../../contracts/flashTraining.js';
 import { flashAdapterRoot, flashRunDir, flashDitRunDir, flashAdapterFile } from './flashTrain.js';
 import { withBlindLabels } from './yue2AitkRuns.js';
@@ -187,6 +187,22 @@ export function flashPlanAdapter(dir: string, manifest: Pick<FlashRunManifest, '
   if (plan.recipe.stopOn !== 'target' && step !== plan.recipe.steps) return undefined;
   const file = flashAdapterFile(path.join(dir, 'plan'), step);
   return fs.statSync(file, { throwIfNoEntry: false })?.isFile() ? file : undefined;
+}
+
+/** The adapter stack used to audition a music checkpoint. */
+export function flashRungAdapters(run: string, dir: string, manifest: FlashRunManifest, step: number): FlashRungAdapters {
+  return {
+    flashLmAdapter: flashAdapterFile(flashMusicDir(dir, !!manifest.phases), step),
+    flashPlanAdapter: flashPlanAdapter(dir, manifest) ?? '',
+    flashDitAdapter: manifest.dit ? flashDitAdapterAt(flashDitRunDir(run), step) ?? '' : '',
+  };
+}
+
+export function flashMusicAdapterStep(dir: string, ref: string): number | undefined {
+  const match = ADAPTER_RE.exec(path.basename(ref));
+  if (!match || path.relative(dir, path.dirname(ref)) !== '') return undefined;
+  const step = Number(match[1]);
+  return Number.isSafeInteger(step) && step > 0 ? step : undefined;
 }
 
 export interface FlashRunInfo {

@@ -14,6 +14,7 @@
 // a request must not make them. They are reported in `uiEffects` so the client
 // can keep doing them for now.
 
+import { flashAlbumAdapterParams, type FlashAlbumAdapterPaths } from '../../../contracts/flashTraining.js';
 import { createHash } from 'node:crypto';
 import type {
   CreateIntent, Mm3SourceTrack, ResolveProvenance, WrittenSongIntent, Yue2SourceTrack,
@@ -152,11 +153,10 @@ export interface WrittenSongData {
     caption_mm3?: string | null; caption_yue2?: string | null; bpm?: number | null; key?: string | null;
     duration?: number | null; subject?: string | null;
   };
-  preset: {
+  preset: (FlashAlbumAdapterPaths & {
     adapter_path?: string | null; lm_adapter_path?: string | null; mm3_adapter_path?: string | null;
     reference_track_path?: string | null; yue2_ar_adapter_path?: string | null; yue2_nar_adapter_path?: string | null;
-    flash_lm_adapter_path?: string | null;
-  } | null;
+  }) | null;
   /** The target album's MM3-captioned source tracks. */
   mm3Tracks?: Mm3SourceTrack[];
   /** The dataset linked to the target album, and its tracks. */
@@ -262,10 +262,11 @@ export function resolveWrittenSongIntent(intent: WrittenSongIntent, engine: stri
   }
 
   if (engine === 'flash') {
-    // As MM3: set from the preset, or cleared, so a previous album's adapter never rides along.
-    const ref = settings.useLmAdapter === true ? preset?.flash_lm_adapter_path || '' : '';
-    params.flashLmAdapter = ref;
-    uiEffects.push({ key: 'backendParams.flashLmAdapter', value: ref });
+    const adapters = flashAlbumAdapterParams(preset, settings.useLmAdapter === true);
+    Object.assign(params, adapters);
+    for (const [key, value] of Object.entries(adapters)) {
+      uiEffects.push({ key: 'backendParams.' + key, value });
+    }
   }
 
   if (preset?.reference_track_path) {
@@ -302,6 +303,8 @@ export function resolveWrittenSongIntent(intent: WrittenSongIntent, engine: stri
         ...(preset?.lm_adapter_path ? { lmAdapterPath: preset.lm_adapter_path } : {}),
         ...(preset?.mm3_adapter_path ? { mm3AdapterPath: preset.mm3_adapter_path } : {}),
         ...(preset?.flash_lm_adapter_path ? { flashLmAdapterPath: preset.flash_lm_adapter_path } : {}),
+        ...(preset?.flash_plan_adapter_path ? { flashPlanAdapterPath: preset.flash_plan_adapter_path } : {}),
+        ...(preset?.flash_dit_adapter_path ? { flashDitAdapterPath: preset.flash_dit_adapter_path } : {}),
         ...(preset?.reference_track_path ? { referenceTrack: preset.reference_track_path } : {}),
       },
     },

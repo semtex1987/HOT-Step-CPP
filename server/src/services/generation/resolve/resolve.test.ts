@@ -545,15 +545,32 @@ test('written MM3 preset respects the LM adapter toggle', () => {
 });
 
 test('written Flash takes the preset LM adapter, and clears a global one when the toggle is off', () => {
-  const data = { gen, preset: { flash_lm_adapter_path: 'D:/a/flash.safetensors' } };
+  const data = { gen, preset: {
+    flash_lm_adapter_path: 'D:/a/music.safetensors',
+    flash_plan_adapter_path: 'D:/a/plan.safetensors',
+    flash_dit_adapter_path: 'D:/a/dit.safetensors',
+  } };
   const off = resolveWrittenSongIntent({ ...base, params: { flashLmAdapter: 'global' }, settings: { useLmAdapter: false } }, 'flash', data);
   assert.equal(off.request.flashLmAdapter, '');
   const on = resolveWrittenSongIntent({ ...base, settings: { useLmAdapter: true } }, 'flash', data);
-  assert.equal(on.request.flashLmAdapter, 'D:/a/flash.safetensors');
+  assert.equal(off.request.flashPlanAdapter, '');
+  assert.equal(off.request.flashDitAdapter, 'D:/a/dit.safetensors');
+  assert.equal(on.request.flashLmAdapter, 'D:/a/music.safetensors');
+  assert.equal(on.request.flashPlanAdapter, 'D:/a/plan.safetensors');
+  assert.equal(on.request.flashDitAdapter, 'D:/a/dit.safetensors');
 });
 
 test('written YuE2 clears captured adapters when the LM adapter toggle is off', () => {
   const intent = { ...base, settings: { useLmAdapter: false }, yue2Pick: { lm: 'model', lmAdapterAr: 'ar', lmAdapterArScale: 0.5, lmAdapterNar: 'nar' } };
   const result = resolveWrittenSongIntent(intent, 'yue2', { gen, preset: null });
   assert.deepEqual(result.request.yue2Pick, { lm: 'model', lmAdapterAr: '', lmAdapterNar: '' });
+});
+
+test('written Flash clears all adapter picks carried in from another album', () => {
+  const params = { flashLmAdapter: 'old-music', flashPlanAdapter: 'old-plan', flashDitAdapter: 'old-dit' };
+  const result = resolveWrittenSongIntent({ ...base, params, settings: { useLmAdapter: true } }, 'flash', { gen, preset: null });
+  assert.deepEqual(
+    [result.request.flashLmAdapter, result.request.flashPlanAdapter, result.request.flashDitAdapter],
+    ['', '', ''],
+  );
 });

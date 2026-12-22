@@ -15,7 +15,7 @@ import { guardFlashScore, readFlashTrainingScores } from './copyGuard.js';
 import { flashYue2Options, renderWithYue2 } from './yue2Render.js';
 import type { RegistryFileEntry } from '../../../contracts/modelManager.js';
 import { flashRegistryPath } from '../../training/flashTrain.js';
-import { flashManifestPath, flashPlanAdapter, readFlashManifest } from '../../training/flashRuns.js';
+import { flashManifestPath, flashMusicAdapterStep, flashRungAdapters, readFlashManifest } from '../../training/flashRuns.js';
 import { flashLmMismatch } from '../../../contracts/flashTraining.js';
 import type { GenerationJob } from '../../generation/jobTypes.js';
 import { runPostProcessingChain, scoreRawTracks, type TrackQualityScores } from '../../generation/postProcessing.js';
@@ -100,9 +100,21 @@ export function flashAdapterLmMeta(adapters: readonly string[]): NonNullable<Bac
     const phase = path.basename(dir);
     const parent = phase === 'music' || phase === 'plan' ? read(path.dirname(dir)) : null;
     const manifest = parent?.phases ? parent : read(dir);
+    const runDir = parent?.phases ? path.dirname(dir) : dir;
     const trainedLm = manifest?.lm;
-    const planAdapter = parent?.phases && phase === 'music' ? flashPlanAdapter(path.dirname(dir), parent) : undefined;
-    if (typeof trainedLm === 'string' && trainedLm.trim()) metadata[adapter] = { trainedLm, ...(planAdapter ? { planAdapter } : {}) };
+    const step = flashMusicAdapterStep(dir, adapter);
+    const music = manifest && (manifest.phases ? phase === 'music' : true);
+    const pair = manifest && music && step !== undefined
+      ? flashRungAdapters(path.basename(runDir), runDir, manifest, step)
+      : undefined;
+    const hasTrainedLm = typeof trainedLm === 'string' && trainedLm.trim();
+    if (hasTrainedLm || pair?.flashPlanAdapter || pair?.flashDitAdapter) {
+      metadata[adapter] = {
+        ...(hasTrainedLm ? { trainedLm } : {}),
+        ...(pair?.flashPlanAdapter ? { planAdapter: pair.flashPlanAdapter } : {}),
+        ...(pair?.flashDitAdapter ? { ditAdapter: pair.flashDitAdapter } : {}),
+      };
+    }
   }
   return metadata;
 }

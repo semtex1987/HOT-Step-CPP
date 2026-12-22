@@ -33,7 +33,8 @@ function put(file: string, data: string | Buffer): void {
   fs.writeFileSync(file, data);
 }
 const TABLES = `CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-  CREATE TABLE album_presets (id INTEGER PRIMARY KEY, adapter_path TEXT, reference_track_path TEXT);
+  CREATE TABLE album_presets (id INTEGER PRIMARY KEY, adapter_path TEXT, reference_track_path TEXT,
+    flash_lm_adapter_path TEXT, flash_plan_adapter_path TEXT, flash_dit_adapter_path TEXT);
   CREATE TABLE songs (id INTEGER PRIMARY KEY, generation_params TEXT);`;
 
 function childrenOf(root: string, adapters = path.join(root, 'adapters')): DataChildren {
@@ -59,13 +60,19 @@ function world(opts: { extraColumn?: boolean } = {}) {
   put(path.join(ca.library, 'references', 'r.wav'), crypto.randomBytes(5_000));
   put(path.join(ca.training, 'datasets', 'd1', 'dataset.json'), JSON.stringify({ source: path.join(ca.training, 'datasets', 'd1'), ref: external }));
   put(path.join(ca.adapters, 'a1.safetensors'), crypto.randomBytes(3_000));
+  put(path.join(ca.adapters, 'flash-plan.safetensors'), 'plan adapter');
+  put(path.join(ca.adapters, 'flash-dit.safetensors'), 'dit adapter');
   put(path.join(ca.adapters, 'run1', 'adapter_config.json'), JSON.stringify({ base: path.join(ca.adapters, 'a1.safetensors') }));
   put(ca.envFile, ['GEMINI_API_KEY=A-SECRET-KEY', 'GEMINI_MODEL=gemini-from-A', 'SERVER_PORT=3001', `DATA_DIR=${ca.library}`, 'THEME_ACCENT=teal'].join('\n'));
   const dbA = new Database(ca.db);
   dbA.exec(TABLES + (opts.extraColumn ? `ALTER TABLE songs ADD COLUMN from_the_future TEXT;` : ''));
   dbA.prepare('INSERT INTO settings (key, value) VALUES (?, ?)').run('geminiApiKey', 'A-SECRET-ROW');
   dbA.prepare('INSERT INTO settings (key, value) VALUES (?, ?)').run('theme', 'dark');
-  dbA.prepare('INSERT INTO album_presets (adapter_path, reference_track_path) VALUES (?, ?)').run(path.join(ca.adapters, 'a1.safetensors'), external);
+  dbA.prepare(`INSERT INTO album_presets (adapter_path, reference_track_path, flash_lm_adapter_path,
+    flash_plan_adapter_path, flash_dit_adapter_path) VALUES (?, ?, ?, ?, ?)`).run(
+    path.join(ca.adapters, 'a1.safetensors'), external, path.join(ca.adapters, 'a1.safetensors'),
+    path.join(ca.adapters, 'flash-plan.safetensors'), path.join(ca.adapters, 'flash-dit.safetensors'),
+  );
   dbA.prepare('INSERT INTO songs (generation_params) VALUES (?)').run(JSON.stringify({ audio: '/audio/abc.wav', nested: [{ lora: path.join(ca.adapters, 'a1.safetensors') }], ds: path.join(ca.training, 'datasets', 'd1') }));
   dbA.close();
 
@@ -177,9 +184,12 @@ test('round trip A -> zip -> new folder on B: files verified, paths rewritten, s
 
   // Stored paths: carried ones follow, outside ones stay and are reported, URLs untouched.
   const db = new Database(t('library', 'hotstep.db'), { readonly: true });
-  const preset = db.prepare('SELECT adapter_path, reference_track_path FROM album_presets').get() as any;
+  const preset = db.prepare('SELECT * FROM album_presets').get() as any;
   assert.equal(preset.adapter_path, t('adapters', 'a1.safetensors'));
   assert.equal(preset.reference_track_path, w.external);
+  assert.equal(preset.flash_lm_adapter_path, t('adapters', 'a1.safetensors'));
+  assert.equal(preset.flash_plan_adapter_path, t('adapters', 'flash-plan.safetensors'));
+  assert.equal(preset.flash_dit_adapter_path, t('adapters', 'flash-dit.safetensors'));
   const gp = JSON.parse((db.prepare('SELECT generation_params FROM songs').get() as any).generation_params);
   assert.deepEqual(gp, { audio: '/audio/abc.wav', nested: [{ lora: t('adapters', 'a1.safetensors') }], ds: t('library', 'training', 'datasets', 'd1') });
   const settings = Object.fromEntries((db.prepare('SELECT key, value FROM settings').all() as any[]).map(x => [x.key, x.value]));
@@ -188,7 +198,7 @@ test('round trip A -> zip -> new folder on B: files verified, paths rewritten, s
   assert.equal(r.credentialRowsCopied, 2);
   assert.equal(JSON.parse(fs.readFileSync(t('library', 'training', 'datasets', 'd1', 'dataset.json'), 'utf-8')).source, t('library', 'training', 'datasets', 'd1'));
   assert.equal(JSON.parse(fs.readFileSync(t('adapters', 'run1', 'adapter_config.json'), 'utf-8')).base, t('adapters', 'a1.safetensors'));
-  assert.deepEqual([r.pathsRewritten.db, r.pathsRewritten.jsonFiles], [2, 2], "rows and JSON files rewritten");
+  assert.deepEqual([r.pathsRewritten.db, r.pathsRewritten.jsonFiles], [5, 2], 'database paths and JSON files rewritten');
 
   // Settings: B's file first, A's values on top, models and tools point at B's folders.
   const env = dotenvParse(fs.readFileSync(t('settings', '.env'), 'utf-8'));

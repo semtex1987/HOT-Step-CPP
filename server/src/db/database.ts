@@ -11,6 +11,7 @@ import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
 import { config } from '../config.js';
+import { flashMusicAdapterStep, flashRungAdapters, listFlashRunsByDataset } from '../services/training/flashRuns.js';
 
 let db: Database.Database;
 
@@ -37,6 +38,45 @@ export function getDb(): Database.Database {
     throw new Error('Database not initialized. Call initDb() first.');
   }
   return db;
+}
+
+function backfillFlashPresetPartners(conn: Database.Database): void {
+  const rows = conn.prepare(`SELECT ap.lyrics_set_id, ap.flash_lm_adapter_path AS lm, ls.album,
+      ap.flash_plan_adapter_path AS plan, ap.flash_dit_adapter_path AS dit
+    FROM album_presets ap JOIN lyrics_sets ls ON ls.id = ap.lyrics_set_id
+    WHERE ap.flash_lm_adapter_path <> ''
+      AND (ap.flash_plan_adapter_path IS NULL OR ap.flash_dit_adapter_path IS NULL)`)
+    .all() as Array<{ lyrics_set_id: number; lm: string; album: string; plan: string | null; dit: string | null }>;
+  if (!rows.length) return;
+
+  const runs = Array.from(listFlashRunsByDataset().values()).flat();
+  const pending = rows.flatMap(row => {
+    const run = runs.find(candidate => flashMusicAdapterStep(candidate.musicDir, row.lm) !== undefined);
+    if (!run) return [];
+    const step = flashMusicAdapterStep(run.musicDir, row.lm)!;
+    if (!run.steps.includes(step)) return [];
+    const { flashPlanAdapter, flashDitAdapter } = flashRungAdapters(run.run, run.dir, run.manifest, step);
+    const plan = row.plan === null ? flashPlanAdapter || null : null;
+    const dit = row.dit === null ? flashDitAdapter || null : null;
+    return plan || dit ? [{ ...row, plan, dit }] : [];
+  });
+  if (!pending.length) return;
+
+  const backups = path.join(path.dirname(config.data.dbPath), 'backups');
+  fs.mkdirSync(backups, { recursive: true });
+  const backup = path.join(backups, `hotstep-pre-flash-presets-${Date.now()}-${process.pid}.db`);
+  conn.prepare('VACUUM INTO ?').run(backup);
+  console.log(`[DB] Backed up before filling Flash preset slots: ${backup}`);
+  const updated = conn.transaction(() => {
+    const update = conn.prepare(`UPDATE album_presets
+      SET flash_plan_adapter_path = COALESCE(flash_plan_adapter_path, ?),
+          flash_dit_adapter_path = COALESCE(flash_dit_adapter_path, ?)
+      WHERE lyrics_set_id = ? AND flash_lm_adapter_path = ?
+        AND ((flash_plan_adapter_path IS NULL AND ? IS NOT NULL)
+          OR (flash_dit_adapter_path IS NULL AND ? IS NOT NULL))`);
+    return pending.filter(row => update.run(row.plan, row.dit, row.lyrics_set_id, row.lm, row.plan, row.dit).changes);
+  })();
+  for (const row of updated) console.log(`[DB] Filled Flash preset slots for album ${row.lyrics_set_id}: ${row.album}`);
 }
 
 export function initDb(): void {
@@ -556,9 +596,11 @@ export function initDb(): void {
     // a preset. Absolute paths, matching what the YuE2 catalogue reports.
     "ALTER TABLE album_presets ADD COLUMN yue2_ar_adapter_path TEXT",
     "ALTER TABLE album_presets ADD COLUMN yue2_nar_adapter_path TEXT",
-    // Flash LM adapter per album: the absolute weights file the flashLmAdapter
-    // request param carries. LM only; the Flash DiT adapter has no preset slot.
+    // Flash adapter paths are absolute. For Plan and DiT, NULL means the slot
+    // has never been set; empty text records the user's explicit None.
     "ALTER TABLE album_presets ADD COLUMN flash_lm_adapter_path TEXT",
+    "ALTER TABLE album_presets ADD COLUMN flash_plan_adapter_path TEXT",
+    "ALTER TABLE album_presets ADD COLUMN flash_dit_adapter_path TEXT",
   ];
   for (const sql of lireekMigrations) {
     try { db.exec(sql); } catch { /* column already exists */ }
@@ -580,6 +622,8 @@ export function initDb(): void {
       db.prepare("INSERT INTO settings (key, value) VALUES ('flash_presets_backfilled', '1')").run();
     })();
   }
+
+  backfillFlashPresetPartners(db);
 
   // ── "These lyrics have been generated" marker ─────────────────────────────
   // Stored on the generations row rather than derived from audio_generations,

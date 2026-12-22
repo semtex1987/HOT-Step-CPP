@@ -44,6 +44,8 @@ export const backupTables = {
     mm3_adapter_path: nullableText, yue2_ar_adapter_path: nullableText, yue2_nar_adapter_path: nullableText,
     // Backups from before the column omit it.
     flash_lm_adapter_path: nullableText.default(null),
+    flash_plan_adapter_path: nullableText.default(null),
+    flash_dit_adapter_path: nullableText.default(null),
   }).strict(),
   audio_generations: z.object({
     id, generation_id: id, hotstep_job_id: text, audio_url: nullableText, cover_url: nullableText,

@@ -1520,7 +1520,7 @@ export function renderFlashLadderTake(id: string, run: string, step: number): Pr
     { method: 'POST', ...jsonBody({ run, step }), timeout: 0, silent: true });
 }
 
-export function deleteFlashRun(id: string, run: string): Promise<{ run: string; unlinked: string[] }> {
+export function deleteFlashRun(id: string, run: string): Promise<{ run: string; unlinked: boolean; removedDirs: string[] }> {
   return localRequest(`/datasets/${encodeURIComponent(id)}/flash-runs/${encodeURIComponent(run)}`, { method: 'DELETE', silent: true });
 }
 

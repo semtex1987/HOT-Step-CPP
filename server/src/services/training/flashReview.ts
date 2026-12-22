@@ -9,12 +9,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getDb } from '../../db/database.js';
-import type { FlashAlbumScore, FlashRungScore, FlashTrainedDirection } from '../../contracts/flashTraining.js';
+import { getAllPresets } from '../../db/lireekDb.js';
+import type { FlashAlbumScore, FlashCleanupPlan, FlashRungScore, FlashTrainedDirection } from '../../contracts/flashTraining.js';
 import { removeSync } from '../fsRemove.js';
-import { flashAdapterFile, flashStateFile } from './flashTrain.js';
-import { flashBlindLabels, lossAt, readFlashLog, type FlashRunInfo } from './flashRuns.js';
+import { flashAdapterFile, flashDitRunDir, flashStateFile } from './flashTrain.js';
+import { flashAdapterSteps, flashBlindLabels, flashRungAdapters, flashStateSteps, lossAt, readFlashLog, type FlashRunInfo } from './flashRuns.js';
 import { flashPreviewDir, listFlashPreviews } from './flashPreview.js';
-import { dirBytes, type Yue2CleanupChoice, type Yue2CleanupItem, type Yue2CleanupPlan } from './yue2Cleanup.js';
+import { dirBytes, type Yue2CleanupChoice, type Yue2CleanupItem } from './yue2Cleanup.js';
 
 type Ds = { id: string; slug: string };
 
@@ -81,69 +82,117 @@ export function scoreFlashAlbum(ds: Ds, runName: string,
 
 // ── cleanup ──────────────────────────────────────────────────────────────
 
-const inside = (root: string, p: string): boolean => {
-  const rel = path.relative(path.resolve(root), path.resolve(p));
-  return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
-};
+function localDirectory(dir: string): boolean {
+  const info = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!info) return false;
+  if (!info.isDirectory() || info.isSymbolicLink()) throw new Error(`Refusing to clean up a linked or invalid folder: ${dir}`);
+  return true;
+}
 
-/** Every file cleanup may remove for the chosen step: the other rungs' adapters and states (375 MB
- *  each at rank 32), this run's chosen state (the run can no longer be continued), and the
- *  other rungs' takes (the base take stays: the reference every rung is heard against). */
+function localFile(file: string): void {
+  const info = fs.lstatSync(file);
+  if (!info.isFile() || info.isSymbolicLink()) throw new Error(`Refusing to clean up a linked or invalid file: ${file}`);
+}
+
+const pathKey = (file: string) => process.platform === 'win32' ? path.resolve(file).toLowerCase() : path.resolve(file);
+
+export function flashPresetRefs(): Set<string> {
+  return new Set(getAllPresets().flatMap(preset =>
+    [preset.flash_lm_adapter_path, preset.flash_plan_adapter_path, preset.flash_dit_adapter_path]
+      .filter((ref): ref is string => typeof ref === 'string' && ref !== '').map(pathKey)));
+}
+
 function parts(run: FlashRunInfo, step: number) {
   if (!run.steps.includes(step)) throw new Error(`No checkpoint at step ${step}`);
-  if (fs.lstatSync(run.dir).isSymbolicLink()) throw new Error(`Refusing to clean up a linked run folder: ${run.dir}`);
-  if (fs.lstatSync(run.musicDir).isSymbolicLink()) throw new Error("Refusing to clean up a linked music folder");
-  const files = (steps: number[]) => steps.flatMap(s => [flashAdapterFile(run.musicDir, s), flashStateFile(run.musicDir, s)]).filter(f => fs.existsSync(f));
-  const others = files(run.steps.filter(s => s !== step));
-  // A state with no adapter of its own step (a pause that lost its adapter) is still another rung's.
-  const strayStates = run.stateSteps.filter(s => s !== step && !run.steps.includes(s)).map(s => flashStateFile(run.musicDir, s)).filter(f => fs.existsSync(f));
-  const resume = [flashStateFile(run.musicDir, step)].filter(f => fs.existsSync(f));
-  const previewsDir = flashPreviewDir(run.dir);
-  const previews = listFlashPreviews(run.dir).filter(v => !v.base && v.step !== step && !v.pruned);
-  for (const f of [...others, ...strayStates, ...resume, ...previews.map(v => path.join(previewsDir, v.file))]) {
-    if (!inside(run.dir, f) || fs.lstatSync(f).isSymbolicLink()) throw new Error(`Refusing to clean up a path outside the run folder: ${f}`);
+  if (!localDirectory(run.dir) || !localDirectory(run.musicDir)) throw new Error('Flash run folder is missing');
+  const planDir = path.join(run.dir, 'plan');
+  const ditDir = flashDitRunDir(run.run);
+  const hasPlan = !!run.manifest.phases && localDirectory(planDir);
+  const hasDit = !!run.manifest.dit && localDirectory(ditDir);
+
+  const keptAdapters = flashRungAdapters(run.run, run.dir, run.manifest, step);
+  const protectedRefs = flashPresetRefs();
+  for (const adapter of Object.values(keptAdapters)) {
+    if (!adapter) continue;
+    localFile(adapter);
+    protectedRefs.add(pathKey(adapter));
   }
-  return { others: [...others, ...strayStates], resume, previewsDir, previews };
+
+  const others: string[] = [];
+  const resume: string[] = [];
+  const checkpoints = (dir: string, keptAdapter: string, keptStep?: number) => {
+    for (const n of flashAdapterSteps(dir)) {
+      const file = flashAdapterFile(dir, n);
+      if (!protectedRefs.has(pathKey(file))) others.push(file);
+    }
+    for (const n of flashStateSteps(dir)) {
+      const state = flashStateFile(dir, n);
+      if (n === keptStep || flashAdapterFile(dir, n) === keptAdapter) resume.push(state);
+      else others.push(state);
+    }
+  };
+  checkpoints(run.musicDir, keptAdapters.flashLmAdapter, step);
+  if (hasPlan) resume.push(...flashStateSteps(planDir).map(n => flashStateFile(planDir, n)));
+  if (hasDit) {
+    checkpoints(ditDir, keptAdapters.flashDitAdapter);
+    // The trainer quarantines saves when a resume supersedes them.
+    for (const name of fs.readdirSync(ditDir).filter(name => /^orphaned-[0-9a-f-]{36}$/i.test(name))) {
+      const folder = path.join(ditDir, name);
+      if (localDirectory(folder)) checkpoints(folder, '');
+    }
+  }
+
+  const previews = [run.dir, ...(hasDit ? [ditDir] : [])].flatMap(dir => {
+    const previewsDir = flashPreviewDir(dir);
+    if (!localDirectory(previewsDir)) return [];
+    return listFlashPreviews(dir).filter(v => !v.base && v.step !== step && !v.pruned)
+      .map(record => ({ wav: path.join(previewsDir, record.file), record }));
+  });
+  for (const file of [...others, ...resume]) localFile(file);
+  for (const { wav } of previews) {
+    localFile(wav);
+    localFile(`${wav}.json`);
+  }
+  return { others, resume, previews, keptAdapters };
 }
 
 const size = (files: string[]) => files.reduce((s, f) => { try { return s + fs.statSync(f).size; } catch { return s; } }, 0);
 
-export function planFlashCleanup(run: FlashRunInfo, step: number, otherRuns: Yue2CleanupItem): Yue2CleanupPlan {
-  const { others, resume, previews, previewsDir } = parts(run, step);
+export function planFlashCleanup(run: FlashRunInfo, step: number, otherRuns: Yue2CleanupItem): FlashCleanupPlan {
+  const { others, resume, previews, keptAdapters } = parts(run, step);
   return {
-    run: run.run, step, keep: flashAdapterFile(run.musicDir, step),
+    run: run.run, step, keep: keptAdapters.flashLmAdapter, keptAdapters,
     caches: { count: 0, bytes: 0 },
-    otherCheckpoints: { count: others.length, bytes: size(others), detail: others.map(f => path.basename(f)) },
+    otherCheckpoints: { count: others.length, bytes: size(others), detail: others.map(f => path.relative(path.dirname(run.dir), f)) },
     otherRuns,
     resume: { count: resume.length, bytes: size(resume) },
-    otherPreviews: { count: previews.length, bytes: size(previews.map(v => path.join(previewsDir, v.file))) },
+    otherPreviews: { count: previews.length, bytes: size(previews.map(v => v.wav)) },
   };
 }
 
 /** Delete what `choice` names (other runs are the route's: each is re-checked under its own lock). */
 export function runFlashCleanup(run: FlashRunInfo, step: number, choice: Yue2CleanupChoice): { freedBytes: number; done: string[] } {
-  const { others, resume, previews, previewsDir } = parts(run, step);
+  const { others, resume, previews } = parts(run, step);
   let freed = 0; const done: string[] = [];
   if (choice.otherCheckpoints && others.length) {
     freed += size(others); for (const f of others) removeSync(f, { force: true });
     done.push(`${others.length} other checkpoint file(s)`);
   }
   if (choice.otherPreviews && previews.length) {
-    for (const v of previews) {
-      const wav = path.join(previewsDir, v.file);
+    for (const { wav, record } of previews) {
       freed += size([wav]);
-      const { audioUrl: _url, ...rec } = v;
-      fs.writeFileSync(`${wav}.json`, JSON.stringify({ ...rec, pruned: true }, null, 2), 'utf8');
       removeSync(wav, { force: true });
+      const { audioUrl: _url, ...rec } = record;
+      fs.writeFileSync(`${wav}.json`, JSON.stringify({ ...rec, pruned: true }, null, 2), 'utf8');
     }
     done.push(`${previews.length} other preview(s)`);
   }
   if (choice.resume && resume.length) {
     freed += size(resume); for (const f of resume) removeSync(f, { force: true });
-    done.push('resume state');
+    done.push(`${resume.length} resume state file(s)`);
   }
   return { freedBytes: freed, done };
 }
 
 /** Bytes of a whole run folder, for the other-runs item. */
-export const flashRunBytes = (run: Pick<FlashRunInfo, 'dir'>): number => dirBytes(run.dir);
+export const flashRunBytes = (run: Pick<FlashRunInfo, 'dir' | 'run'>): number => dirBytes(run.dir) + dirBytes(flashDitRunDir(run.run));

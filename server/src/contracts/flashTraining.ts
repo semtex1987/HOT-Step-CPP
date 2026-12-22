@@ -373,11 +373,12 @@ export interface FlashStatusResponse {
 /** What "Use this rung" offers to remove: YuE2's cleanup plan, with no caches (the corpus stays). */
 export interface FlashCleanupPlan {
   run: string; step: number; keep: string;
+  keptAdapters: FlashRungAdapters;
   caches: FlashCleanupItem;
-  /** Other rungs' adapters and their ~375 MB `state-step*.bin` files. */
+  /** Other Music and DiT checkpoints and their states. */
   otherCheckpoints: FlashCleanupItem;
   otherRuns: FlashCleanupItem;
-  /** This run's chosen state file: removing it ends the run's resumability. */
+  /** Resume files for the kept checkpoints and the Plan phase. */
   resume: FlashCleanupItem;
   otherPreviews: FlashCleanupItem;
 }
@@ -433,6 +434,26 @@ export interface FlashAlbumScore {
 }
 
 export interface FlashLossPoint { step: number; loss: number }
+
+export interface FlashRungAdapters {
+  flashLmAdapter: string;
+  flashPlanAdapter: string;
+  flashDitAdapter: string;
+}
+
+export interface FlashAlbumAdapterPaths {
+  flash_lm_adapter_path?: string | null;
+  flash_plan_adapter_path?: string | null;
+  flash_dit_adapter_path?: string | null;
+}
+
+export function flashAlbumAdapterParams(preset: FlashAlbumAdapterPaths | null, useLmAdapter: boolean): FlashRungAdapters {
+  return {
+    flashLmAdapter: useLmAdapter ? preset?.flash_lm_adapter_path || '' : '',
+    flashPlanAdapter: useLmAdapter ? preset?.flash_plan_adapter_path || '' : '',
+    flashDitAdapter: preset?.flash_dit_adapter_path || '',
+  };
+}
 
 export interface FlashLadderResponse {
   dataset: { id: string; revision: string };

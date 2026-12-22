@@ -11,6 +11,7 @@ import { useDisguiseMode } from '@/hooks/useDisguiseMode';
 import { Toggle } from '@/components/shared/controls/Toggle';
 import { ParamLabel } from '@/components/shared/controls/ParamLabel';
 import { useCapabilities } from '@/hooks/useCapabilities';
+import { useBackendStore } from '@/stores/backendStore';
 import { writeJson } from '@/utils/storage/storageJson';
 import { plural } from '@/utils/format/plural';
 
@@ -66,10 +67,9 @@ export const ArtistPageSidebar: React.FC<ArtistPageSidebarProps> = ({
   // sounding better than the same DiT adapter paired with its LM adapter.
   const [useLmAdapter, setUseLmAdapter] = useLocalPersistedState<boolean>(USE_LM_ADAPTER_KEY, false);
   const [masterToAlbum, setMasterToAlbum] = useLocalPersistedState<boolean>(MASTER_TO_ALBUM_KEY, false);
-  // Timbre reference and the preset's LM adapter are read by ACE-Step alone
-  // (features.lm marks it); on the other engines both toggles do nothing.
   const { capabilities } = useCapabilities();
   const aceOnlyOk = !capabilities || capabilities.features.lm;
+  const flashMode = useBackendStore(s => s.activeBackendId === 'flash');
 
   const gradient = (name: string) => {
     const hash = name.split('').reduce((a, c) => ((a << 5) - a + c.charCodeAt(0)) | 0, 0);
@@ -193,12 +193,14 @@ export const ArtistPageSidebar: React.FC<ArtistPageSidebarProps> = ({
         </div>}
 
         {/* ── Use LM Adapter ────────────────────────────────────── */}
-        {aceOnlyOk && <div className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-white/[0.03] border border-zinc-200 dark:border-white/5">
+        {(aceOnlyOk || flashMode) && <div className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-white/[0.03] border border-zinc-200 dark:border-white/5">
           <span className="flex items-center gap-1.5">
             <Brain className="w-3 h-3 text-zinc-500" />
             <ParamLabel
               label={t('lyric.useLmAdapter')}
-              info={t('lyric.useLmAdapterInfo')}
+              info={flashMode
+                ? t('lyric.flashUseLmAdapterInfo', 'Apply the album’s Plan & score and Music adapters. The DiT preset applies either way.')
+                : t('lyric.useLmAdapterInfo')}
               className="text-[11px] text-zinc-500 uppercase tracking-wider font-semibold"
             />
           </span>

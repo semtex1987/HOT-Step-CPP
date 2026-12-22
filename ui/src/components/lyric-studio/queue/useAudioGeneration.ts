@@ -14,7 +14,8 @@ import { lireekApi } from '@/services/lireekApi';
 import { writePersistedState } from '@/hooks/usePersistedState';
 import type { Generation, Profile, AlbumPreset } from '@/services/lireekApi';
 import { resolveDuration } from '@/utils/format/estimateDuration';
-import { useGlobalParamsStore } from '@/stores/globalParamsStore';
+import { setBackendParamsFor, useGlobalParamsStore } from '@/stores/globalParamsStore';
+import { flashAlbumAdapterParams } from '../../../../../server/src/contracts/flashTraining';
 import { captionForBackend, MM3_BACKEND_ID } from '@/utils/lyrics/captionForBackend';
 import { ensureMm3SourceTracks } from '@/utils/lyrics/mm3CaptionSource';
 import {
@@ -184,7 +185,7 @@ export function useAudioGeneration({ profiles, showToast: _showToast }: UseAudio
       gps.setBackendParam('mm3LmAdapter', lmAdapterEnabled() ? preset?.mm3_adapter_path || '' : '');
     }
     if (backendId === 'flash') {
-      gps.setBackendParam('flashLmAdapter', lmAdapterEnabled() ? preset?.flash_lm_adapter_path || '' : '');
+      setBackendParamsFor('flash', { ...flashAlbumAdapterParams(preset ?? null, lmAdapterEnabled()) });
     }
 
     // Mastering reference from album preset (does NOT force-enable — respects global toggle).
