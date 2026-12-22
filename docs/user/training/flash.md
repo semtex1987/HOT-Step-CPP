@@ -173,7 +173,9 @@ unless you turn the toggle off, which turns it off for every dataset. A saved
 preset that turns it off keeps it off. This phase trains the written plan and whole ABC scores, with a fixed budget of
 about 20 score passes per scored training song. Music then runs with the recipe
 shown on the card, including its score steps and ABC dropout. DiT training, when
-enabled, starts in the Music phase.
+enabled, starts in the Music phase. The Train card plots plan and score losses
+separately and shows the current step, engine stop or restart, and likeness
+measurement while this phase runs.
 
 Pick a Music checkpoint in the Flash LM adapter picker to fill the **Plan
 adapter** slot with the matching checkpoint. You can change or clear the Plan
@@ -189,7 +191,10 @@ against them; see [Plan adapter copy guard](../adapters.md#plan-adapter-copy-gua
 The **Stop rule** on the Train card has two choices. **Fixed budget** is the
 default: every part trains for the steps you set. **Target** stops the parts that
 have a meter when the meter says more training no longer helps. The step budget
-stays the ceiling, so a target run never trains longer than a fixed one.
+stays the ceiling, so a target run never trains longer than a fixed one. The
+Train card shows each likeness reading as it arrives and the kept Plan step once
+chosen. Plan saves for measurement have their own interval, separate from the
+Music checkpoint and preview interval.
 
 | Part | Target mode | Meter |
 |---|---|---|

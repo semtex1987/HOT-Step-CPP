@@ -901,6 +901,9 @@ The DiT stop can change at a save boundary, which is what a target-mode stop at 
 `recipe.stopOn` is `'budget'` (absent reads as budget) or `'target'`; the budget stays the ceiling for every part, and
 a recipe without the field builds the same trainer argv (`flashTrain.test.ts` pins it). The decision is the server's, at
 the save pauses (`--pause-at`); the trainers do not change. Music always trains to its budget.
+Plan and score step metrics use separate stream modes from Music, and the Train card
+plots them separately. The job phase identifies training, engine stop/restart and
+likeness measurement; its target summary reads the persisted run as it updates.
 
 **Plan & score** (HOTSTEP-1755, `flashRunner.ts`, `chooseFlashPlanRung`). At each plan save the runner scores the rung
 with `tools/flash-abc-eval` features: LLR of the ABC the adapter writes against this album's own profile and the contrast
