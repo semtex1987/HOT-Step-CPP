@@ -212,8 +212,11 @@ The run's ladder, on Train and on Review, shows each reading and where each part
 What the evidence says:
 
 - **Plan & score.** On four albums the likeness curve had its knee at the first
-  save measured, so the rule usually keeps an early save. A blind listening
-  check of early, chosen and full-budget plans is still open.
+  save measured, so the rule usually keeps an early save. In a blind test on
+  three albums, plans from the save the rule chose scored as well as full-budget
+  plans (likeness 3.8 against 3.4, quality level) after 20 to 58% of the steps.
+  Plans from half that save scored about the same as well, so the rule saves
+  steps rather than finding an exact best save.
 - **Music.** A meter built on the music tokens could tell albums apart but
   stopped at a save the ear scored 0.33 below the full budget on likeness and 0.5
   on quality. Music keeps its fixed budget.
