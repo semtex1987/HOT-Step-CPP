@@ -722,7 +722,8 @@ post-processing produces a master, it appears alongside the raw take in the libr
 
 Flash accepts one LM adapter per generation in the Adapters section. Place Flash LM
 `.safetensors` files under `<adapters>/flash-lm-adapters/`, up to three subfolders deep;
-the strength runs from 0 to 2. Training Studio trains Flash LM adapters from a labelled album folder on CUDA engines
+the strength runs from 0 to 2. At 0 the adapter and its trigger word are both left out, so the same seed gives
+the same song as with no adapter. Training Studio trains Flash LM adapters from a labelled album folder on CUDA engines
 and saves every rung in that folder, so each shows in the picker. See [Flash LM training](training/flash.md).
 [Cover Studio](studios/cover-studio.md#ace-music-flash-lead-sheet-cover) uses the approved
 lead sheet from an uploaded recording and lets you shift its key and vocal octave.
