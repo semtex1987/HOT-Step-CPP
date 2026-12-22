@@ -157,7 +157,7 @@ interface FlashPlan {
   caption?: string;
   /** The stop token, or "length" / "context" when a limit cut the music off. */
   music_end?: string;
-  /** One line per music-stage repeat-guard recovery (a stuck token run dropped and resampled). */
+  /** One line per music-stage repeat-guard recovery (a stuck token run or a phrase loop dropped and resampled). */
   warnings?: string[];
   models?: { lm: string; dit: string; decoder: string };
   /** The music tokens that rendered it; saved beside the song, not in its params. */
