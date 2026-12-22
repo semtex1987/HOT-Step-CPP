@@ -209,6 +209,10 @@ score, the run keeps the save before it, or the base plan if none qualified
 yet, and Music then trains with no Plan adapter. The Plan phase saves every 50
 steps, and the chosen save is the one Music uses.
 
+A reading marked **invalid** means one of the test songs had no usable score, no
+key or time signature, or a tempo far from the album's. It does not count towards
+the stop, and training goes on.
+
 The **DiT** is read from step 1,000, at each save. It stops at the first save
 where the last 500 steps made under 15% of the whole fall in loss. In a
 together run the LM goes on; in an independent run the DiT trains no further.

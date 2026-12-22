@@ -1264,7 +1264,7 @@
     "trainingStudio.flash.targetNoReading": "no reading recorded.",
     "trainingStudio.flash.targetPlanBase": "kept the base plan: no saved step beat it.",
     "trainingStudio.flash.targetPlanKept": "kept step {{step}}.",
-    "trainingStudio.flash.targetPlanCurveInfo": "Likeness gain over the base plan, with its standard error, at each save.",
+    "trainingStudio.flash.targetPlanCurveInfo": "Likeness gain over the base plan, with its standard error, at each save. Invalid means a test song had no usable score, no key or time signature, or a tempo far from the album's. That reading does not count, and training goes on.",
     "trainingStudio.flash.targetInvalid": "invalid",
     "trainingStudio.flash.targetMusicResult": "trained to its budget of {{steps}} steps.",
     "trainingStudio.flash.targetMusicRunning": "trains to its budget of {{steps}} steps.",

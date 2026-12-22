@@ -14,7 +14,7 @@ export function FlashTargetSummary({ target, running }: { target?: FlashTargetRe
         ? (running ? t('trainingStudio.flash.targetPlanRunning', 'still measuring likeness at each save.') : t('trainingStudio.flash.targetNoReading', 'no reading recorded.'))
         : plan.step === 0 ? t('trainingStudio.flash.targetPlanBase', 'kept the base plan: no saved step beat it.')
           : t('trainingStudio.flash.targetPlanKept', 'kept step {{step}}.', { step: plan.step })}</p>
-      {plan.curve.length > 0 && <p className="text-zinc-500 tabular-nums" title={t('trainingStudio.flash.targetPlanCurveInfo', 'Likeness gain over the base plan, with its standard error, at each save.')}>
+      {plan.curve.length > 0 && <p className="text-zinc-500 tabular-nums" title={t('trainingStudio.flash.targetPlanCurveInfo', 'Likeness gain over the base plan, with its standard error, at each save. Invalid means a test song had no usable score, no key or time signature, or a tempo far from the album\'s. That reading does not count, and training goes on.')}>
         {plan.curve.map(p => `${p.step}: ${p.score === null || !p.eligible ? t('trainingStudio.flash.targetInvalid', 'invalid') : `${p.score >= 0 ? '+' : ''}${p.score.toFixed(2)} ± ${(p.se ?? 0).toFixed(2)}`}`).join(' · ')}
       </p>}
     </div>}
