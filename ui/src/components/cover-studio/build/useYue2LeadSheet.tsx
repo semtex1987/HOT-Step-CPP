@@ -27,6 +27,7 @@ interface Options {
   play?: { range: ScoreRange | null } | null;
   onPlaying?: (playing: boolean) => void;
   onSection?: (index: number) => void;
+  lyricEdit?: { attachments: Array<{ char: number; verse: number; text: string; domain: number[] }>; showLines: boolean; instruction: string; focus?: { char: number; verse: number }; onMove: (char: number, verse: number, delta: number, single: boolean) => void };
 }
 
 type Tune = ReturnType<typeof abcjs.renderAbc>[number];
@@ -149,7 +150,7 @@ function dropChar(events: TimingEvent[], x: number, y: number): number | null {
 
 export function useYue2LeadSheet({
   abc: sourceAbc, height, maxHeight, resetKey, cover = false, click = false, delay = 0,
-  onMoveSection, highlightBars, play, onPlaying, onSection,
+  onMoveSection, highlightBars, play, onPlaying, onSection, lyricEdit,
 }: Options) {
   const scoreRef = useRef<HTMLDivElement>(null);
   const audioRef = useRef<HTMLDivElement>(null);
@@ -213,6 +214,66 @@ export function useYue2LeadSheet({
       const playhead: { current: Playhead | null } = { current: null };
       const starts = markSections(tunes[0], abc, scoreRef.current, index => void playFromRef.current(index),
         onMoveRef.current ? (index, bar) => onMoveRef.current?.(index, bar) : null, playhead);
+      if (lyricEdit) {
+        type Note = { startChar?: number; abselem?: { elemset?: SVGElement[] } };
+        const rendered = new Map<number, { head: SVGGraphicsElement; group: SVGElement }>();
+        for (const line of tunes[0].lines ?? []) for (const staff of line.staff ?? [])
+          for (const voice of (staff.voices ?? []) as unknown as Note[][]) for (const note of voice) {
+            const group = note.abselem?.elemset?.[0];
+            const head = group?.querySelector<SVGGraphicsElement>('.abcjs-notehead');
+            if (head && note.startChar !== undefined) rendered.set(note.startChar, { head, group: group! });
+          }
+        const normalized = sourceAbc.replace(/\r\n?/g, '\n');
+        const inserted = withBarNumbers(normalized).length - normalized.length;
+        const headerLines = normalized.split('\n');
+        const headerIndex = headerLines.findIndex(line => /^X:/.test(line.trim()));
+        const afterHeader = headerLines.slice(0, headerIndex + 1).reduce((sum, line) => sum + line.length + 1, 0);
+        const previewChar = (char: number) => char >= afterHeader ? char + inserted : char;
+        for (const attachment of lyricEdit.attachments) {
+          const item = rendered.get(previewChar(attachment.char));
+          const svg = item?.group.ownerSVGElement;
+          const text = item?.group.querySelector<SVGTextElement>('.abcjs-lyric');
+          if (!item || !svg || !text) continue;
+          const spans = text.querySelectorAll<SVGTSpanElement>('tspan');
+          const syllable: SVGGraphicsElement | undefined = spans.length ? spans[attachment.verse] : attachment.verse === 0 ? text : undefined;
+          if (!syllable) continue;
+          const headBox = item.head.getBBox(), lyricBox = syllable.getBBox();
+          if (lyricEdit.showLines) {
+            const rule = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+            Object.entries({ x1: headBox.x + headBox.width / 2, y1: headBox.y + headBox.height, x2: lyricBox.x + lyricBox.width / 2, y2: lyricBox.y, stroke: '#a855f7', 'stroke-width': 0.7, 'pointer-events': 'none' })
+              .forEach(([key, value]) => rule.setAttribute(key, String(value)));
+            svg.appendChild(rule);
+          }
+          syllable.setAttribute('tabindex', '0');
+          syllable.setAttribute('role', 'button');
+          syllable.setAttribute('aria-label', `${attachment.text}: ${lyricEdit.instruction}`);
+          syllable.style.cursor = 'grab';
+          if (lyricEdit.focus?.char === attachment.char && lyricEdit.focus.verse === attachment.verse) syllable.focus();
+          syllable.addEventListener('keydown', event => {
+            if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+            event.preventDefault();
+            lyricEdit.onMove(attachment.char, attachment.verse, event.key === 'ArrowLeft' ? -1 : 1, event.altKey);
+          });
+          syllable.addEventListener('pointerdown', down => {
+            if (down.button !== 0) return;
+            down.preventDefault(); syllable.focus();
+            const up = (event: PointerEvent) => {
+              window.removeEventListener('pointerup', up);
+              if (Math.hypot(event.clientX - down.clientX, event.clientY - down.clientY) < 4) return;
+              const candidates = attachment.domain.map((char, index) => ({ index, head: rendered.get(previewChar(char))?.head })).filter(candidate => !!candidate.head);
+              const closest = candidates.reduce<typeof candidates[number] | undefined>((best, candidate) => {
+                const rect = candidate.head!.getBoundingClientRect();
+                const distance = Math.hypot(event.clientX - (rect.left + rect.width / 2), event.clientY - (rect.top + rect.height / 2));
+                if (!best) return candidate;
+                const other = best.head!.getBoundingClientRect();
+                return distance < Math.hypot(event.clientX - (other.left + other.width / 2), event.clientY - (other.top + other.height / 2)) ? candidate : best;
+              }, undefined);
+              if (closest) lyricEdit.onMove(attachment.char, attachment.verse, closest.index - attachment.domain.indexOf(attachment.char), event.altKey);
+            };
+            window.addEventListener('pointerup', up, { once: true });
+          });
+        }
+      }
       // The playback line: a thin rule at the playing note, moved on every event.
       const headLine = document.createElementNS('http://www.w3.org/2000/svg', 'line');
       headLine.setAttribute('stroke', '#f59e0b');
@@ -354,7 +415,7 @@ export function useYue2LeadSheet({
         onPlayingRef.current?.(false);
       };
     }
-  }, [sourceAbc, resetKey, movable, click, cover, delay]);
+  }, [sourceAbc, resetKey, movable, click, cover, delay, lyricEdit]);
 
   // abcjs writes its sizing styles to the inner div. Scroll the parent.
   return {

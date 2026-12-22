@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { alignLyrics, requestedScoreKey, shiftToRequestedKey, transposeAbc } from './scoreTransforms';
+import { alignLyrics, lyricAttachments, moveLyric, requestedScoreKey, shiftToRequestedKey, transposeAbc } from './scoreTransforms';
 
 test('transposes accidentals, chords, octave and key with the existing score transposer', () => {
   const score = 'X:1\nM:4/4\nL:1/4\nK:D\n"D7/F#"F =F c B|\n';
@@ -50,4 +50,42 @@ test('requested key uses the shortest shift and refuses a mode change', () => {
   assert.equal(shiftToRequestedKey('K:Am\nA|', 'B minor'), 2);
   assert.throws(() => shiftToRequestedKey('K:C\nC|', 'C minor'), /different modes/);
   assert.match(transposeAbc('X:1\nK:C\nB c|', 1), /c d\|/);
+});
+
+test('moves lyrics across lines, checks slack and preserves another verse', () => {
+  const abc = 'X:1\nV:Vocal\nK:C\n% Verse\nV:Vocal\nC D|\nw:one two\nw:red blue\nE F|\nw:three *\nw:green gold\n';
+  const two = lyricAttachments(abc).find(item => item.text === 'two' && item.verse === 0)!;
+  const moved = moveLyric(abc, two.char, 0, 1, false);
+  assert.equal(moved.message, undefined);
+  assert.match(moved.abc, /w:one \*\nw:red blue\nE F\|\nw:two three\nw:green gold/);
+  const shifted = lyricAttachments(moved.abc).find(item => item.text === 'two' && item.verse === 0)!;
+  const back = moveLyric(moved.abc, shifted.char, 0, -1, false);
+  assert.equal(back.abc, abc);
+  assert.match(moveLyric(abc, two.char, 0, 2, false).message!, /free notes/);
+  assert.match(moveLyric(abc, two.char, 0, 1, true).message!, /Occupied/);
+});
+
+test('skips rests without consuming a pending skip and refuses unsupported controls', () => {
+  const abc = 'X:1\nV:Vocal\nK:C\nV:Vocal\nA z B C D|\nw:la * * da *\n';
+  const da = lyricAttachments(abc).find(item => item.text === 'da')!;
+  const moved = moveLyric(abc, da.char, 0, 1, true);
+  assert.equal(moved.message, undefined);
+  assert.match(moved.abc, /w:la \* \* \* da/);
+  const next = lyricAttachments(moved.abc).find(item => item.text === 'da')!;
+  assert.equal(moveLyric(moved.abc, next.char, 0, -1, true).abc, abc);
+  const unsupported = abc.replace('la * * da *', 'la | da');
+  const la = lyricAttachments(unsupported).find(item => item.text === 'la')!;
+  assert.match(moveLyric(unsupported, la.char, 0, 1, false).message!, /unsupported/);
+  const melisma = abc.replace('la * * da *', 'la _ * da *');
+  const melismaLa = lyricAttachments(melisma).find(item => item.text === 'la')!;
+  assert.match(moveLyric(melisma, melismaLa.char, 0, 1, false).message!, /melisma/);
+});
+
+test('keeps tied notes outside the index and preserves CRLF', () => {
+  const abc = 'X:1\r\nV:Vocal\r\nK:C\r\n% Verse\r\nV:Vocal\r\nC- C D E|\r\nw:one * two *\r\n';
+  const two = lyricAttachments(abc).find(item => item.text === 'two')!;
+  const moved = moveLyric(abc, two.char, 0, 1, true);
+  assert.equal(moved.message, undefined);
+  assert.match(moved.abc, /w:one \* \* two\r\n/);
+  assert.equal(moved.abc.replace(/\r\n/g, '').includes('\n'), false);
 });

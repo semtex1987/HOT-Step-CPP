@@ -7,15 +7,16 @@
 // (the engine skips its own plan stage), Retry plans again with a fresh seed,
 // Cancel renders nothing.
 //
-import React, { useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import ReactDOM from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, CheckCircle2, Download, Loader2, Minimize2, RefreshCw, X } from 'lucide-react';
 import { saveText } from '@/utils/storage/saveFile';
 import { formatClock } from '@/utils/format/format';
 import { ParamLabel } from '@/components/shared/controls/ParamLabel';
+import { Toggle } from '@/components/shared/controls/Toggle';
 import { useYue2LeadSheet } from '@/components/cover-studio/build/useYue2LeadSheet';
-import { alignLyrics, shiftToRequestedKey, transposeAbc } from './scoreTransforms';
+import { alignLyrics, lyricAttachments, moveLyric, shiftToRequestedKey, transposeAbc } from './scoreTransforms';
 
 export interface Yue2ScorePreviewData {
   abc: string;
@@ -44,10 +45,40 @@ interface Props {
 
 export const Yue2ScorePreviewModal: React.FC<Props> = ({ open, data, error, onContinue, onRetry, onAbcChange, lyrics, onLyricsChange, requestedKey, onMinimize, onCancel }) => {
   const { t } = useTranslation();
+  const [showLines, setShowLines] = useState(true);
+  const [lyricMessage, setLyricMessage] = useState('');
+  const [lyricFocus, setLyricFocus] = useState<{ char: number; verse: number }>();
+  const source = open ? data?.abc ?? '' : '';
+  const move = useCallback((char: number, verse: number, delta: number, single: boolean) => {
+    const result = moveLyric(source, char, verse, delta, single);
+    const messages: Record<string, string> = {
+      'Occupied note: move blocked.': t('createPanel.scoreLyricOccupied', 'Occupied note: move blocked.'),
+      'No free notes left in this section.': t('createPanel.scoreLyricNoSpace', 'No free notes left in this section.'),
+      'A melisma cannot be moved alone; edit its w: text.': t('createPanel.scoreLyricMelisma', 'A melisma cannot be moved alone; edit its w: text.'),
+      'This verse uses a melisma across a rest; edit its w: text.': t('createPanel.scoreLyricMelismaRest', 'This verse uses a melisma across a rest; edit its w: text.'),
+      'This verse uses unsupported lyric controls; edit its w: text.': t('createPanel.scoreLyricUnsupported', 'This verse uses unsupported lyric controls; edit its w: text.'),
+      'This verse uses tied-note lyrics; edit its w: text.': t('createPanel.scoreLyricTie', 'This verse uses tied-note lyrics; edit its w: text.'),
+      'This verse has words beyond its notes; edit its w: text.': t('createPanel.scoreLyricOverflow', 'This verse has words beyond its notes; edit its w: text.'),
+      'This lyric cannot be moved; edit its w: text.': t('createPanel.scoreLyricUnavailable', 'This lyric cannot be moved; edit its w: text.'),
+      'Select a syllable to move.': t('createPanel.scoreLyricSelect', 'Select a syllable to move.'),
+      'Could not parse the score.': t('createPanel.scoreLyricParse', 'Could not parse the score.'),
+    };
+    setLyricMessage(result.message ? messages[result.message] ?? result.message : '');
+    if (result.abc !== source) {
+      setLyricFocus(result.focusChar === undefined ? undefined : { char: result.focusChar, verse });
+      onAbcChange(result.abc);
+    }
+  }, [source, onAbcChange, t]);
+  const lyricEdit = useMemo(() => ({
+    attachments: lyricAttachments(source),
+    showLines, focus: lyricFocus, onMove: move,
+    instruction: t('createPanel.scoreLyricInstruction', 'use left or right arrow to move; hold Alt to move alone'),
+  }), [source, showLines, lyricFocus, move, t]);
   const { notation, audio } = useYue2LeadSheet({
-    abc: open ? data?.abc ?? '' : '',
+    abc: source,
     maxHeight: '50vh',
     delay: 300,
+    lyricEdit,
   });
   const [seedText, setSeedText] = useState('');
   const [shiftText, setShiftText] = useState('0');
@@ -142,7 +173,9 @@ export const Yue2ScorePreviewModal: React.FC<Props> = ({ open, data, error, onCo
                   {data.health.sections.length ? ` · ${data.health.sections.join(' → ')}` : ''}
                 </span>
               </div>
+              <Toggle checked={showLines} onChange={setShowLines} size="sm" aria-label={t('createPanel.scoreLyricLines', 'Syllable attachment lines')} label={t('createPanel.scoreLyricLines', 'Syllable attachment lines')} info={t('createPanel.scoreLyricLinesInfo', 'Show lines from syllables to notes. Drag or use arrow keys to move; hold Alt to move one syllable alone.')} />
               {notation}
+              {lyricMessage && <p role="status" className="text-xs text-amber-700 dark:text-amber-300">{lyricMessage}</p>}
               {audio}
               <div className="flex flex-wrap items-end gap-2 text-xs">
                 <div>
