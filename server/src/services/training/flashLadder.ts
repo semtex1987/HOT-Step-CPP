@@ -105,7 +105,7 @@ export function flashLadder(datasetId: string, runName: string): FlashLadderResp
     scores: listFlashRungScores(ds.id, run.run),
     album: getFlashAlbumScore(run.run),
     loss: thin(log.loss, 600), holdout: log.holdout, recipe: run.manifest.recipe,
-    ...(flashTargetResult(run.manifest, flashRunState(run, running) === 'finished') ? { target: flashTargetResult(run.manifest, flashRunState(run, running) === 'finished') } : {}),
+    ...(flashTargetResult(run.manifest, flashRunState(run, running) === 'finished', run.steps) ? { target: flashTargetResult(run.manifest, flashRunState(run, running) === 'finished', run.steps) } : {}),
   };
 }
 

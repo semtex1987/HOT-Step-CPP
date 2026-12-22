@@ -237,14 +237,14 @@ test('a target-mode run reports its readings and stops, and a fixed-budget run r
   const { FLASH_RECIPE_DEFAULTS } = await import('../../contracts/flashTraining.js');
   const { flashTargetResult } = await import('./flashRuns.js');
   const recipe = { ...FLASH_RECIPE_DEFAULTS, steps: 2000, saveEvery: 200 };
-  assert.equal(flashTargetResult({ recipe }, true), undefined);
-  assert.equal(flashTargetResult({ recipe: { ...recipe, stopOn: 'budget' } }, true), undefined);
+  assert.equal(flashTargetResult({ recipe }, true, []), undefined);
+  assert.equal(flashTargetResult({ recipe: { ...recipe, stopOn: 'budget' } }, true, []), undefined);
   const point = { step: 1400, recent: 0.02, total: 0.16 };
-  assert.deepEqual(flashTargetResult({ recipe: { ...recipe, stopOn: 'target' } }, false), { steps: 2000, done: false }, 'no DiT, no plan: only the music budget');
-  assert.deepEqual(flashTargetResult({ recipe: { ...recipe, stopOn: 'target', ditSteps: 1800 }, dit: { encoderId: 'e', mode: 'together', state: 'finished', target: { curve: [point], stop: 1400 } } }, true),
-    { steps: 2000, done: true, dit: { budget: 1800, curve: [point], stop: 1400 } });
-  assert.deepEqual(flashTargetResult({ recipe: { ...recipe, stopOn: 'target' }, dit: { encoderId: 'e', state: 'running' } }, false)!.dit, { budget: 2000, curve: [] });
+  assert.deepEqual(flashTargetResult({ recipe: { ...recipe, stopOn: 'target' } }, false, [200, 1800]), { steps: 2000, musicDone: false, done: false }, 'no DiT, no plan: only the music budget');
+  assert.deepEqual(flashTargetResult({ recipe: { ...recipe, stopOn: 'target', ditSteps: 1800 }, dit: { encoderId: 'e', mode: 'together', state: 'finished', target: { curve: [point], stop: 1400 } } }, false, [200, 2000]),
+    { steps: 2000, musicDone: true, done: false, dit: { budget: 1800, curve: [point], stop: 1400 } });
+  assert.deepEqual(flashTargetResult({ recipe: { ...recipe, stopOn: 'target' }, dit: { encoderId: 'e', state: 'running' } }, false, [])!.dit, { budget: 2000, curve: [] });
   const plan = { recipe: { ...recipe, stopOn: 'target' as const }, checkpointStep: 0, target: { curve: [{ step: 50, score: -0.1, se: 0.05, guard: 3, eligible: true }], reference: { signature: 's', prompts: [], base: [] } } };
-  assert.deepEqual(flashTargetResult({ recipe: { ...recipe, stopOn: 'target' }, phases: { plan, music: { steps: 2000 } } }, true)!.plan,
+  assert.deepEqual(flashTargetResult({ recipe: { ...recipe, stopOn: 'target' }, phases: { plan, music: { steps: 2000 } } }, true, [2000])!.plan,
     { curve: plan.target.curve, step: 0 });
 });

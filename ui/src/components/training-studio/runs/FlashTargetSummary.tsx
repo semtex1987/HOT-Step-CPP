@@ -18,7 +18,7 @@ export function FlashTargetSummary({ target, running }: { target?: FlashTargetRe
         {plan.curve.map(p => `${p.step}: ${p.score === null || !p.eligible ? t('trainingStudio.flash.targetInvalid', 'invalid') : `${p.score >= 0 ? '+' : ''}${p.score.toFixed(2)} ± ${(p.se ?? 0).toFixed(2)}`}`).join(' · ')}
       </p>}
     </div>}
-    <p><strong>{t('trainingStudio.flash.musicPhase', 'Music')}</strong>{': '}{target.done
+    <p><strong>{t('trainingStudio.flash.musicPhase', 'Music')}</strong>{': '}{target.musicDone
       ? t('trainingStudio.flash.targetMusicResult', 'trained to its budget of {{steps}} steps.', { steps: target.steps })
       : running ? t('trainingStudio.flash.targetMusicRunning', 'trains to its budget of {{steps}} steps.', { steps: target.steps })
         : t('trainingStudio.flash.targetMusicStopped', 'stopped before its budget of {{steps}} steps.', { steps: target.steps })}</p>

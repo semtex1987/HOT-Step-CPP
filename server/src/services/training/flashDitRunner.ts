@@ -111,7 +111,7 @@ export async function runFlashDitStage(job: TrainingJob, o: FlashDitStageOptions
         continue;
       }
       if (!st.doneSeen) throw new Error(st.fatalMessage || 'The DiT trainer ended without finishing');
-      await render(o.recipe.steps);
+      await render(o.lmStep ?? o.recipe.steps, o.recipe.steps);
       return !isCancelled(job);
     }
   } finally { clearTimeout(timer); job.cancelChild = previousCancel; }

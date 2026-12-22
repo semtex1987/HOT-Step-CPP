@@ -752,7 +752,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
         lmAdapter: flashAdapterFile(musicDir, step), planAdapter, prompt, preview, depth: recipe.depth, gpuUuid: opts.gpuUuid,
         recipe: { ...recipe, steps: ditStop, saveEvery: recipe.ditSaveEvery ?? recipe.saveEvery }, target: Math.min(step, ditStop), lmStep: step, trigger,
         ...(ditTarget && ditTarget.stop === undefined ? { onSave: (at: number) => { decideDitStop(at); return ditTarget?.stop !== undefined; } } : {}) });
-      if (!done) patchFlashManifest(dir, { outcome: 'stopped', dit: { ...ditManifest, state: 'pending' } });
+      if (!done) patchFlashManifest(dir, { outcome: 'stopped', dit: ditRecord('pending') });
       return done;
     };
     const lmAlreadyDone = opts.resume && (joint ? from : lmSteps.at(-1) ?? 0) >= recipe.steps;

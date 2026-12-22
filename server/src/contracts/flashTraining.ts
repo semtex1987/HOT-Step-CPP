@@ -155,7 +155,9 @@ export interface FlashDitTarget {
 export interface FlashTargetResult {
   /** Music's budget: it always trains to it, once the run has finished. */
   steps: number;
-  /** The run finished: its parts reached their budgets or stops. Until then they are still training, or were interrupted. */
+  /** Music reached its budget (the LM's last saved step). Until then it is still training, or was interrupted. */
+  musicDone: boolean;
+  /** The whole run finished: the DiT, if any, reached its budget or stop too. */
   done: boolean;
   /** Plan & score ran: its likeness readings, and the step it kept (0 = the base plan; absent until chosen). */
   plan?: { curve: FlashPlanMeterPoint[]; step?: number };
