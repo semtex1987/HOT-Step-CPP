@@ -113,9 +113,14 @@ export interface FlashRecipe {
   planScore?: { enabled: boolean };
   /** Plan & score stopping rule. Absent on runs and presets saved before target mode. */
   stopOn?: 'budget' | 'target';
+  /** The DiT's own last step, from 1 to `steps`, when Train DiT is on. Absent: the DiT trains for `steps`.
+   *  Together, the DiT stops here while the LM goes on; a resume may name another value at a save. */
+  ditSteps?: number;
+  /** Independent mode only: the DiT trainer's own save interval. Absent: `saveEvery`. */
+  ditSaveEvery?: number;
 }
 
-export const FLASH_RECIPE_DEFAULTS: Required<Omit<FlashRecipe, 'planScore'>> = {
+export const FLASH_RECIPE_DEFAULTS: Required<Omit<FlashRecipe, 'planScore' | 'ditSteps' | 'ditSaveEvery'>> = {
   steps: 1000, saveEvery: 250, rank: 32, alpha: 32, learningRate: 8e-5, weightDecay: 0,
   adapterType: 'lora', lokrDim: 32, lokrFactor: 8,
   warmup: 25, window: 512, depth: 2, seed: 1, holdout: 1, targets: 'hard', abcDropout: 0.5, scoreEvery: 5, stopOn: 'budget',

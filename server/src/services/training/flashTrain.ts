@@ -105,6 +105,7 @@ const RANGES = {
   lokrDim: [1, FLASH_LOKR_LIMIT, true], lokrFactor: [-1, FLASH_LOKR_LIMIT, true],
   learningRate: [1e-7, 1e-2, false], weightDecay: [0, 1, false], warmup: [0, 10_000, true], window: [2, 2048, true],
   seed: [0, 2 ** 31 - 1, true], holdout: [0, 50, true], abcDropout: [0, 1, false], scoreEvery: [0, 1000, true],
+  ditSteps: [1, 20_000, true], ditSaveEvery: [1, 20_000, true],
 } as const satisfies Record<string, readonly [number, number, boolean]>;
 
 function num(input: Record<string, unknown>, key: keyof typeof RANGES, fallback: number): number {
@@ -163,6 +164,7 @@ export function resolveFlashRecipe(input: unknown, prepared?: { tokens: number; 
     learningRate: num(b, 'learningRate', FLASH_RECIPE_DEFAULTS.learningRate), weightDecay: num(b, 'weightDecay', FLASH_RECIPE_DEFAULTS.weightDecay),
     warmup: num(b, 'warmup', FLASH_RECIPE_DEFAULTS.warmup), window, depth, seed: num(b, 'seed', FLASH_RECIPE_DEFAULTS.seed), holdout, targets,
     abcDropout: num(b, 'abcDropout', FLASH_RECIPE_DEFAULTS.abcDropout), scoreEvery, stopOn,
+    ...ditStepsOf(b, steps),
   };
 }
 
@@ -185,13 +187,36 @@ export function resolveFlashPreview(input: unknown): FlashPreviewOptions {
   return { enabled: flag('enabled'), parallel: flag('parallel'), baseline: flag('baseline'), adapterScale, seed, ...(songId ? { songId } : {}), ...(lyricsSource ? { lyricsSource } : {}) };
 }
 
-/** Steps and the save cadence may change on a resume; everything else the state's identity line checks. */
-export function resumeRecipe(stored: FlashRecipe, asked: Partial<FlashRecipe> | undefined): FlashRecipe {
-  const steps = asked?.steps ?? stored.steps;
-  const saveEvery = asked?.saveEvery ?? stored.saveEvery;
+/** The optional DiT step count and save interval: absent, null or equal to the default leaves them out, so a run
+ *  that does not use them keeps the recipe it always had. */
+function ditStepsOf(b: Record<string, unknown>, steps: number): Pick<FlashRecipe, 'ditSteps' | 'ditSaveEvery'> {
+  const ditSteps = num(b, 'ditSteps', steps);
+  if (ditSteps > steps) throw new Error('ditSteps cannot exceed steps');
+  const ditSaveEvery = num(b, 'ditSaveEvery', 0);
+  if (ditSaveEvery > ditSteps) throw new Error('ditSaveEvery cannot exceed ditSteps');
+  return { ...(ditSteps < steps ? { ditSteps } : {}), ...(ditSaveEvery > 0 ? { ditSaveEvery } : {}) };
+}
+
+/** Steps, the save cadence and the DiT's step count and save interval may change on a resume; everything else the
+ *  state's identity line checks. A null DiT value goes back to the default. */
+export function resumeRecipe(stored: FlashRecipe, asked: Partial<Record<keyof FlashRecipe, unknown>> | undefined): FlashRecipe {
+  const steps = (asked?.steps ?? stored.steps) as number;
+  const saveEvery = (asked?.saveEvery ?? stored.saveEvery) as number;
   if (!Number.isInteger(steps) || steps < 1 || steps > RANGES.steps[1]) throw new Error(`steps must be a whole number from 1 to ${RANGES.steps[1]}`);
   if (!Number.isInteger(saveEvery) || saveEvery < 1 || saveEvery > steps) throw new Error('saveEvery must be from 1 to steps');
-  return { ...stored, steps, saveEvery };
+  const { ditSteps: _s, ditSaveEvery: _e, ...rest } = stored;
+  const pick = (key: 'ditSteps' | 'ditSaveEvery') => asked && key in asked ? asked[key] : stored[key];
+  return { ...rest, steps, saveEvery, ...ditStepsOf({ ditSteps: pick('ditSteps'), ditSaveEvery: pick('ditSaveEvery') }, steps) };
+}
+
+/** Why a joint run cannot resume with `ditSteps`, or undefined. The DiT's state sits at the LM's step, or behind it
+ *  once the DiT had stopped; a stopped DiT cannot start again, but one that is still running may stop sooner. */
+export function flashJointDitResumeProblem(ditSteps: number, lmFrom: number, ditStates: number[]): string | undefined {
+  const ditFrom = ditStates.filter(step => step <= lmFrom).at(-1) ?? 0;
+  if (ditFrom === lmFrom || ditSteps <= ditFrom) return undefined;
+  return ditFrom
+    ? `The DiT stopped at step ${ditFrom} and cannot train further; set the DiT steps to ${ditFrom} or less to resume`
+    : `The DiT has no saved state at or before step ${lmFrom}`;
 }
 
 /** On a resume only whether previews run, and whether beside training, may change. The seed, strength, track and
@@ -288,6 +313,7 @@ export function buildFlashTrainArgs(o: {
   if (o.jointDit) {
     args.push('--dit', o.jointDit.model, '--dit-out', o.jointDit.out);
     if (o.jointDit.resumeState) args.push('--dit-resume', o.jointDit.resumeState);
+    if (r.ditSteps && r.ditSteps < r.steps) args.push('--dit-steps', String(r.ditSteps));
   }
   if (o.planScore) args.push('--score-only', '--score-window', '8192', '--plan-every', String(FLASH_PLAN_EVERY));
   if (o.pauseAt) args.push('--pause-at', String(o.pauseAt));

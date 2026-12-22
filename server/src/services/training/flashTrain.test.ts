@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB, FLASH_JOINT_TRAIN_MIN_VRAM_MB, flashJointTrainingFits, FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB, FLASH_RECIPE_DEFAULTS, flashPassesForSteps, flashSaveEveryFor, flashStepsForPasses } from '../../contracts/flashTraining.js';
 import {
-  buildFlashDitTrainArgs, buildFlashPrepareArgs, buildFlashTrainArgs, chooseFlashPlanRung, flashPlanRecipe, flashTrainingLms, flashPreviewMode, flashStepStats, nextFlashPause, resolveFlashPreview, resolveFlashRecipe, resumePreview, resumeRecipe,
+  buildFlashDitTrainArgs, buildFlashPrepareArgs, buildFlashTrainArgs, chooseFlashPlanRung, flashPlanRecipe, flashTrainingLms, flashPreviewMode, flashStepStats, nextFlashPause, resolveFlashPreview, resolveFlashRecipe, resumePreview, resumeRecipe, flashJointDitResumeProblem,
 } from './flashTrain.js';
 
 test('Flash training lists installed LM files and prefers stock when present', () => {
@@ -332,4 +332,53 @@ test('Flash trainers sample stats and preserve sparse diagnostics', () => {
   assert.deepEqual(flashStepStats({ grad_norm: 0, adapter_norm: 2, t: 0.3, prefix: 0, abc: false }),
     { grad_norm: 0, adapter_norm: 2, t: 0.3, prefix: 0, abc: false });
   assert.deepEqual(flashStepStats({ grad_norm: null, adapter_norm: NaN, t: '1', abc: 'false' }), {});
+});
+
+test('the DiT step count and save interval are optional, bounded by the LM steps and absent by default', () => {
+  assert.equal('ditSteps' in resolveFlashRecipe({ steps: 1000 }), false);
+  assert.equal('ditSaveEvery' in resolveFlashRecipe({ steps: 1000 }), false);
+  assert.equal('ditSteps' in resolveFlashRecipe({ steps: 1000, ditSteps: 1000 }), false, 'equal to steps is the default');
+  const own = resolveFlashRecipe({ steps: 2000, saveEvery: 250, ditSteps: 600, ditSaveEvery: 100 });
+  assert.equal(own.ditSteps, 600);
+  assert.equal(own.ditSaveEvery, 100);
+  assert.throws(() => resolveFlashRecipe({ steps: 500, ditSteps: 501 }), /ditSteps/);
+  assert.throws(() => resolveFlashRecipe({ steps: 500, ditSteps: 100, ditSaveEvery: 101 }), /ditSaveEvery/);
+  assert.throws(() => resolveFlashRecipe({ steps: 500, ditSteps: 0 }), /ditSteps/);
+});
+
+test('the joint argv adds --dit-steps only when the DiT stops before the LM', () => {
+  const opts = { lm: 'lm.gguf', corpus: 'corpus', out: 'lm run' };
+  const jointDit = { model: 'dit.gguf', out: 'dit run', resumeState: 'dit run/state-step000500.bin' };
+  const full = resolveFlashRecipe({ steps: 2000, saveEvery: 250 });
+  assert.equal(buildFlashTrainArgs({ ...opts, recipe: full, jointDit }).includes('--dit-steps'), false);
+  const early = buildFlashTrainArgs({ ...opts, recipe: { ...full, ditSteps: 700 }, jointDit, pauseAt: 750 });
+  assert.deepEqual(early.slice(-6), ['--dit-resume', 'dit run/state-step000500.bin', '--dit-steps', '700', '--pause-at', '750']);
+  assert.equal(buildFlashTrainArgs({ ...opts, recipe: { ...full, ditSteps: 700 } }).includes('--dit-steps'), false, 'no DiT, no flag');
+});
+
+test('a resume may lower, raise or clear the DiT step count and save interval', () => {
+  const stored = resolveFlashRecipe({ steps: 2000, saveEvery: 250, ditSteps: 800, ditSaveEvery: 200 });
+  assert.equal(resumeRecipe(stored, undefined).ditSteps, 800);
+  assert.equal(resumeRecipe(stored, { ditSteps: 500 }).ditSteps, 500);
+  assert.equal(resumeRecipe(stored, { ditSteps: 500 }).ditSaveEvery, 200);
+  assert.equal('ditSteps' in resumeRecipe(stored, { ditSteps: null } as never), false);
+  assert.throws(() => resumeRecipe(stored, { steps: 700 }), /ditSteps/, 'the LM steps cannot fall below the DiT steps');
+  assert.equal('ditSteps' in resumeRecipe(resolveFlashRecipe({ steps: 1000 }), { steps: 1500 }), false);
+});
+
+test('a joint resume may lower the DiT stop, but a stopped DiT cannot start again', () => {
+  const states = [250, 500, 700];
+  assert.equal(flashJointDitResumeProblem(1000, 500, states), undefined, 'DiT and LM at one step');
+  assert.equal(flashJointDitResumeProblem(300, 500, states), undefined, 'a lower stop than the DiT has reached');
+  assert.equal(flashJointDitResumeProblem(700, 750, states), undefined, 'the DiT stopped at 700 and still does');
+  assert.equal(flashJointDitResumeProblem(500, 750, states), undefined, 'a lower stop after it stopped');
+  assert.match(flashJointDitResumeProblem(900, 750, states)!, /stopped at step 700/);
+  assert.match(flashJointDitResumeProblem(900, 100, states)!, /no saved state/);
+});
+
+test('independent DiT stage args take the DiT step count and its own save interval', () => {
+  const r = resolveFlashRecipe({ steps: 2000, saveEvery: 250, ditSteps: 600, ditSaveEvery: 100 });
+  const args = buildFlashDitTrainArgs({ dit: 'd', lm: 'l', corpus: 'c', out: 'o', recipe: { ...r, steps: r.ditSteps!, saveEvery: r.ditSaveEvery ?? r.saveEvery } });
+  const value = (flag: string) => args[args.indexOf(flag) + 1];
+  assert.deepEqual(['--steps', '--save-every'].map(value), ['600', '100']);
 });

@@ -7,7 +7,7 @@ import {
   type FlashPresetId, type FlashPreviewOptions, type FlashRecipe, type FlashStatusResponse, type FlashTrainRequest,
 } from '../../../../../server/src/contracts/flashTraining';
 
-export type FlashNumericKey = Exclude<keyof FlashRecipe, 'targets' | 'depth' | 'adapterType' | 'planScore'>;
+export type FlashNumericKey = Exclude<keyof FlashRecipe, 'targets' | 'depth' | 'adapterType' | 'planScore' | 'stopOn' | 'ditSteps' | 'ditSaveEvery'>;
 
 /** Every numeric flag `flash-lm-train` has. The server stays authoritative; these bounds only stop typos. */
 export const FLASH_FIELDS: ReadonlyArray<{ key: FlashNumericKey; label: string; info: string; min: number; max: number; step: number }> = [
@@ -122,6 +122,7 @@ export function flashChanged(recipe: FlashRecipe, defaults: FlashRecipe): Array<
   const keys: Array<keyof FlashRecipe> = ['adapterType', ...FLASH_FIELDS.filter(f => adapterFieldApplies(recipe, f.key)).map(f => f.key), 'depth', 'targets'];
   const changed: Array<[keyof FlashRecipe, unknown]> = keys
     .filter(key => recipe[key] !== undefined && recipe[key] !== defaults[key]).map(key => [key, recipe[key]]);
+  for (const key of ['ditSteps', 'ditSaveEvery'] as const) if (recipe[key] !== undefined) changed.push([key, recipe[key]]);
   if (recipe.planScore && recipe.planScore.enabled !== (defaults.planScore?.enabled ?? false)) changed.push(['planScore', recipe.planScore.enabled]);
   return changed;
 }
@@ -143,6 +144,9 @@ export function flashRecipeError(recipe: FlashRecipe, preview: FlashPreviewOptio
   if (recipe.scoreEvery === 1) return 'Score step every';
   if (![1, 2, 3].includes(recipe.depth)) return 'Depth';
   if (recipe.saveEvery > recipe.steps) return 'Save every';
+  const ditSteps = recipe.ditSteps ?? recipe.steps;
+  if (!Number.isInteger(ditSteps) || ditSteps < 1 || ditSteps > recipe.steps) return 'DiT steps';
+  if (recipe.ditSaveEvery !== undefined && (!Number.isInteger(recipe.ditSaveEvery) || recipe.ditSaveEvery < 1 || recipe.ditSaveEvery > ditSteps)) return 'DiT save every';
   if (!Number.isFinite(preview.adapterScale) || preview.adapterScale < 0 || preview.adapterScale > 2) return 'Adapter strength';
   if (!Number.isInteger(preview.seed) || preview.seed < 0) return 'Preview seed';
   return null;
@@ -158,7 +162,7 @@ export const flashParallelNeedGb = FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB / 1024;
 
 export function flashTrainRequest(input: { recipe: FlashRecipe; preview: FlashPreviewOptions; gpuUuid?: string; resumeRun?: string }): FlashTrainRequest {
   // A resumed run keeps its saved recipe; only the step budget and previews can move (the trainer refuses other changes).
-  if (input.resumeRun) return { resumeRun: input.resumeRun, recipe: { steps: input.recipe.steps, saveEvery: input.recipe.saveEvery }, preview: input.preview, ...(input.gpuUuid ? { gpuUuid: input.gpuUuid } : {}) };
+  if (input.resumeRun) return { resumeRun: input.resumeRun, recipe: { steps: input.recipe.steps, saveEvery: input.recipe.saveEvery, ...(input.recipe.ditSteps !== undefined ? { ditSteps: input.recipe.ditSteps } : {}), ...(input.recipe.ditSaveEvery !== undefined ? { ditSaveEvery: input.recipe.ditSaveEvery } : {}) }, preview: input.preview, ...(input.gpuUuid ? { gpuUuid: input.gpuUuid } : {}) };
   return { recipe: input.recipe, preview: input.preview, ...(input.gpuUuid ? { gpuUuid: input.gpuUuid } : {}) };
 }
 

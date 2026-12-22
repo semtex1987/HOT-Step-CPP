@@ -121,7 +121,9 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   // Joint runs pin the step budget as soon as both trainers start.
   const recipe: FlashRecipe = active?.recipe ?? (resuming
     ? { ...saved.recipe, abcDropout: saved.recipe.abcDropout ?? FLASH_LEGACY_ABC_SETTINGS.abcDropout,
-      scoreEvery: saved.recipe.scoreEvery ?? FLASH_LEGACY_ABC_SETTINGS.scoreEvery, steps: jointResume ? saved.recipe.steps : edits.steps ?? saved.recipe.steps, saveEvery: edits.saveEvery ?? saved.recipe.saveEvery }
+      scoreEvery: saved.recipe.scoreEvery ?? FLASH_LEGACY_ABC_SETTINGS.scoreEvery, steps: jointResume ? saved.recipe.steps : edits.steps ?? saved.recipe.steps, saveEvery: edits.saveEvery ?? saved.recipe.saveEvery,
+      ...(edits.ditSteps ?? saved.recipe.ditSteps ? { ditSteps: edits.ditSteps ?? saved.recipe.ditSteps } : {}),
+      ...(edits.ditSaveEvery ?? saved.recipe.ditSaveEvery ? { ditSaveEvery: edits.ditSaveEvery ?? saved.recipe.ditSaveEvery } : {}) }
     : flashRecipeOf(status, edits));
   const preview: FlashPreviewOptions = active?.preview ?? { ...status.previewDefaults, ...previewEdits, ...(resuming ? {
     adapterScale: saved.preview.adapterScale, seed: saved.preview.seed,
@@ -205,6 +207,15 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
       <input className={INPUT} type="number" min={f.min} max={f.max} step={f.step} disabled={stepLocked}
         value={Number.isFinite(value) ? value : ''} onChange={event => setEdit(key, event.target.valueAsNumber as never)} />
     </PreviewField>;
+  };
+
+  /** The DiT's own step count and save interval: blank follows the LM. A resume may change them at a save. */
+  const ditLocked = (recipeLocked && !(resuming && !busy)) || dispatching;
+  const ditNumber = (key: 'ditSteps' | 'ditSaveEvery') => {
+    const value = recipe[key];
+    return <input className={INPUT} type="number" min={1} max={recipe.steps} step={1} disabled={ditLocked}
+      placeholder={String(key === 'ditSteps' ? recipe.steps : recipe.saveEvery)} value={value ?? ''}
+      onChange={event => event.target.value === '' ? resetEdit(key) : setEdit(key, event.target.valueAsNumber)} />;
   };
 
   const msPerStep = trainStepSeries.slice(-20).map(p => p.stepMs).filter((ms): ms is number => typeof ms === 'number' && ms > 0);
@@ -355,7 +366,19 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
             {t('trainingStudio.flash.jointNeedsVram', 'Training together needs a GPU with at least {{gb}} GB of VRAM.', { gb: FLASH_JOINT_TRAIN_MIN_VRAM_MB / 1024 })}
           </p>}
         </PreviewField>}
-        {alongsideSelected && <p className="text-xs text-zinc-500">{t('trainingStudio.flash.ditTimeEstimate', 'DiT adds about {{minutes}} minutes at 4 seconds per step, plus model loading and previews.', { minutes: Math.ceil(recipe.steps * 4 / 60) })}</p>}
+        {alongsideSelected && <div className="grid grid-cols-2 gap-3">
+          <PreviewField label={t('trainingStudio.flash.ditSteps', 'DiT steps')}
+            info={t('trainingStudio.flash.ditStepsInfo', 'Where the DiT stops. Blank trains it as long as the LM. The DiT usually stops improving after 500 to 1000 steps, so stopping it there while the LM goes on saves time. Together mode saves both at this step; a resume may change it at a save.')}
+            onReset={!ditLocked && edits.ditSteps !== undefined ? () => resetEdit('ditSteps') : undefined}>
+            {ditNumber('ditSteps')}
+          </PreviewField>
+          {independent && <PreviewField label={t('trainingStudio.flash.ditSaveEvery', 'DiT save every')}
+            info={t('trainingStudio.flash.ditSaveEveryInfo', 'Save the DiT adapter every this many steps. Blank uses the LM save interval. Together mode always saves both at the LM interval.')}
+            onReset={!ditLocked && edits.ditSaveEvery !== undefined ? () => resetEdit('ditSaveEvery') : undefined}>
+            {ditNumber('ditSaveEvery')}
+          </PreviewField>}
+        </div>}
+        {alongsideSelected && <p className="text-xs text-zinc-500">{t('trainingStudio.flash.ditTimeEstimate', 'DiT adds about {{minutes}} minutes at 4 seconds per step, plus model loading and previews.', { minutes: Math.ceil((recipe.ditSteps ?? recipe.steps) * 4 / 60) })}</p>}
         {trainDit && !stored && !batch && !status.prepared?.latentEncoderId && <p className="text-xs text-amber-600">{t('trainingStudio.flash.ditNeedsLatents', 'Prepare DiT latents for every song first.')}</p>}
       </div>
 

@@ -113,3 +113,15 @@ test('a resume sends the run and only the step budget; a new run sends the whole
   assert.equal(fresh.gpuUuid, 'GPU-1');
   assert.equal('resumeRun' in fresh, false);
 });
+
+test('the DiT step count and save interval are validated against the LM steps and sent on a resume', () => {
+  const preview = FLASH_PREVIEW_DEFAULTS;
+  const recipe = { ...FLASH_RECIPE_DEFAULTS, steps: 2000, saveEvery: 250 };
+  assert.equal(flashRecipeError(recipe, preview), null);
+  assert.equal(flashRecipeError({ ...recipe, ditSteps: 600, ditSaveEvery: 100 }, preview), null);
+  assert.equal(flashRecipeError({ ...recipe, ditSteps: 2001 }, preview), 'DiT steps');
+  assert.equal(flashRecipeError({ ...recipe, ditSteps: 600, ditSaveEvery: 601 }, preview), 'DiT save every');
+  assert.deepEqual(flashChanged({ ...recipe, ditSteps: 600 }, recipe).filter(([key]) => key === 'ditSteps'), [['ditSteps', 600]]);
+  assert.deepEqual(flashTrainRequest({ recipe: { ...recipe, ditSteps: 600 }, preview, resumeRun: 'r' }).recipe, { steps: 2000, saveEvery: 250, ditSteps: 600 });
+  assert.deepEqual(flashTrainRequest({ recipe, preview, resumeRun: 'r' }).recipe, { steps: 2000, saveEvery: 250 });
+});

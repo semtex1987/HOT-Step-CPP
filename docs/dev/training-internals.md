@@ -881,6 +881,21 @@ The converter folds weight normalization and exports the forward encoder weights
 `engine/tools/flash-encoder/spec-encoder-ggml-parity.py` on a prepared PCM16 dataset to compare
 latent cosine and decoded mel SNR with the upstream one-pass PyTorch encoder.
 
+## Flash DiT step count
+
+`FlashRecipe.ditSteps` (1 to `steps`, absent = `steps`) and `ditSaveEvery` (independent mode only, absent =
+`saveEvery`) are optional and left out of the recipe when they equal the default, so old runs, presets and the
+trainer's argv stay byte-identical (`flashTrain.test.ts` pins both). Together mode passes
+`flash-lm-train --dit-steps N` only when N is below `steps`: the DiT steps through N, the engine forces a paired
+save there, and LM saves after it name the DiT's last adapter and state (`dit_adapter` / `dit_state`). Independent
+mode runs `flash-dit-train` with `--steps` N and `--save-every` `ditSaveEvery`, and each LM rung's DiT target is
+`min(step, N)`. A resume may change both values (`resumeRecipe`). The DiT state sits at the LM's step, or behind it
+once the DiT had stopped, so `flashJointDitResumeProblem` refuses a joint resume that would restart a stopped DiT
+(the route answers 409, the runner throws the same text). A value below the DiT's current step stops it where it
+is. Joint resume takes the newest DiT state at or below the LM step (`ditStateAt` in `flashRunner.ts`), and the
+paired adapter for previews comes from the same lookup.
+The DiT stop can change at a save boundary, which is what a target-mode stop at the loss plateau needs.
+
 ## Flash LM run control
 
 `ace-train flash-lm-train` (CLI flags in

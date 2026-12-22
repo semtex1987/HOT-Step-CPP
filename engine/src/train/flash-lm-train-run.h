@@ -83,6 +83,11 @@
 // run's <out>), one load event and held-out pass (the LM's). A joint resume passes both states,
 // which must be of the same step. Each adapter keeps its own recipe, optimiser and generators,
 // so a joint run's files match the two trainers run alone, and either trainer resumes the other's.
+// --dit-steps N (1 to --steps; default --steps) stops the DiT at step N while the LM goes on: the
+// DiT's last step is a save point (a paired DiT and LM save, whatever --save-every says), its
+// events carry "total":N, and later saves and events name that last DiT adapter and state. A
+// resume may name another N: the DiT is done when N is at or below its state's step. A DiT state
+// behind the LM's (the DiT had stopped) resumes only when N is at or below that step.
 // --stats-every N (0, the default, adds nothing) adds to every lm and score event the window's
 // "prefix" (tokens before it) and to lm events "abc" (trained after its score), and every Nth
 // step "grad_norm" (global L2 norm of the step's gradient) and "adapter_norm" (of every
@@ -441,6 +446,7 @@ static bool flash_train_state_load(const std::string & path, const std::string &
 struct FlashTrainArgs {
     std::string lm, corpus, out, match, resume, device, trigger;
     std::string dit, dit_out, dit_resume;  // --dit: train a DiT adapter beside the LM one
+    int         dit_steps = 0;             // --dit-steps: the DiT's last step (0: --steps)
     int         holdout = 3, rank = 16, steps = 2000, save_every = 250, warmup = 50, window = 512, chunk = 1024;
     int         depth = 2, pause_at = 0, score_every = 5, score_window = 256, stats_every = 0, plan_every = 0;
     int         lokr_dim = 0, lokr_factor = 8;  // lokr_dim 0: --rank
@@ -459,7 +465,8 @@ static void flash_train_usage() {
             "         [--plan-every N]\n"
             "         [--device <name>] [--pause-at N] [--resume <state-stepN.bin>] [--stats-every N]\n"
             "         [--adapter-type lora|lokr|dora] [--lokr-dim N] [--lokr-factor 8] [--trigger <phrase>]\n"
-            "         [--dit <dit.gguf> --dit-out <dir> [--dit-resume <dit state-stepN.bin>]]\n"
+            "         [--dit <dit.gguf> --dit-out <dir> [--dit-resume <dit state-stepN.bin>]\n"
+            "         [--dit-steps N]]\n"
             "  --match keeps the songs whose caption contains the text; the last --holdout of them\n"
             "  by id stay out of training and are listed in <out>/songs.json for the listening test;\n"
             "  their cross-entropy prints at the start and at every save.\n"
@@ -483,7 +490,8 @@ static void flash_train_usage() {
             "  flash-dit-train's recipe defaults and this run's steps, saves, pause, stop, adapter type,\n"
             "  LoKr shape, trigger and --stats-every. Its files go to --dit-out as flash-dit-train writes\n"
             "  them; a resume names both states (--resume, --dit-resume, of one step), and --dit-out\n"
-            "  defaults to the DiT state's folder.\n");
+            "  defaults to the DiT state's folder. --dit-steps N stops the DiT at step N (default --steps),\n"
+            "  with a paired save there, while the LM goes on.\n");
 }
 
 // --adapter-type as a FlashAdapterKind, or -1.
@@ -582,6 +590,7 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         else if (!strcmp(k, "--dit")) g.dit = next(k);
         else if (!strcmp(k, "--dit-out")) g.dit_out = next(k);
         else if (!strcmp(k, "--dit-resume")) g.dit_resume = next(k);
+        else if (!strcmp(k, "--dit-steps")) g.dit_steps = atoi(next(k));
         else {
             fprintf(stderr, "flash-lm-train: unknown argument %s\n", k);
             flash_train_usage();
@@ -612,7 +621,8 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         g.score_every < 0 || g.score_every == 1 || g.score_window < 2 || g.stats_every < 0 || g.plan_every < 0 ||
         g.plan_every == 1 ||
         flash_train_adapter_kind(g.adapter_type) < 0 || g.lokr_dim < 0 || g.lokr_dim > 65536 ||
-        g.lokr_factor == 0 || g.lokr_factor < -1 || g.lokr_factor > 65536) {
+        g.lokr_factor == 0 || g.lokr_factor < -1 || g.lokr_factor > 65536 ||
+        g.dit_steps < 0 || g.dit_steps > g.steps || (g.dit_steps > 0 && g.dit.empty())) {
         flash_train_usage();
         return 2;
     }
@@ -626,6 +636,7 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
     // --dit: the DiT adapter trained beside this one. Its recipe is flash-dit-train's defaults
     // (the app's FLASH_DIT_RECIPE); the rest follows this run, the LoKr dim as resolved here.
     FlashDitSession dit;
+    const int       dit_stop = g.dit_steps > 0 ? g.dit_steps : g.steps;  // the DiT's last step
     if (!g.dit.empty()) {
         FlashDitArgs & d = dit.g;
         dit.joint        = true;
@@ -637,7 +648,7 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         d.device         = g.device;
         d.resume         = g.dit_resume;
         d.trigger        = g.trigger;
-        d.steps          = g.steps;
+        d.steps          = dit_stop;
         d.stats_every    = g.stats_every;
         d.adapter_type   = g.adapter_type;
         d.lokr_dim       = dim;
@@ -1054,8 +1065,10 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         }
         printf("flash-lm-train: resumed %s at step %d\n", g.resume.c_str(), start);
     }
-    if (dit.joint && dit.start != start) {
-        fprintf(stderr, "flash-lm-train: the LM state is at step %d and the DiT state at step %d; resume both from one save\n",
+    // The DiT state is at the LM's step, or behind it when the DiT had stopped there and still does.
+    if (dit.joint && dit.start != start && !(dit.start < start && dit_stop <= dit.start)) {
+        fprintf(stderr, "flash-lm-train: the LM state is at step %d and the DiT state at step %d; resume both from one save"
+                        " (a DiT that stopped early needs --dit-steps at or below its step)\n",
                 start, dit.start);
         return 1;
     }
@@ -1251,7 +1264,7 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
     };
     auto save = [&](int step) {
         // Joint: the DiT first, so an LM state at N always has a DiT state at N beside it.
-        if (dit.joint && !flash_dit_session_save(&dit, step)) {
+        if (dit.joint && step <= dit_stop && !flash_dit_session_save(&dit, step)) {
             return false;
         }
         char name[64], sname[64];
@@ -1418,10 +1431,11 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         if (logf) {
             fflush(logf);
         }
-        if (dit.joint && !flash_dit_session_step(&dit, step)) {
+        if (dit.joint && step <= dit_stop && !flash_dit_session_step(&dit, step)) {
             return 1;
         }
-        const bool cadence = step % g.save_every == 0 || step == g.steps;
+        // The DiT's last step is a save point, so its final adapter pairs with an LM save.
+        const bool cadence = step % g.save_every == 0 || step == g.steps || (dit.joint && step == dit_stop);
         const bool pause   = step == g.pause_at;  // before --steps, checked at start
         if (cadence || pause) {
             if (!save(step) || (cadence && !holdout_loss(step, ema))) {

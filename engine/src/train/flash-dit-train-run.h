@@ -358,6 +358,11 @@ static bool flash_dit_session_init(FlashDitSession * s, ggml_backend_t be) {
     }
     s->last_saved = s->start;
     s->last_state = g.resume;
+    if (!g.resume.empty()) {  // the adapter saved beside that state, for events before a first save
+        char name[64];
+        snprintf(name, sizeof(name), "/adapter-step%06d.safetensors", s->start);
+        s->last_adapter = g.out + name;
+    }
     {
         FILE * f = fopen((g.out + "/songs.json").c_str(), "wb");
         if (f) {

@@ -14,7 +14,7 @@ import { hasActivePipeline } from '../../services/training/pipelineRunner.js';
 import { trainingOp, TrainingOperationFailure } from '../../services/training/operations.js';
 import { flashPrepared, flashScoredTrainingSongs, readFlashCorpusTrigger } from '../../services/training/flashPrepare.js';
 import { deleteFlashRun, flashLadder, renderFlashLadderTake, setFlashReviewComplete } from '../../services/training/flashLadder.js';
-import { flashRunLiveOnWorker, flashRunSummary, listFlashRunsByDataset, readFlashRun } from '../../services/training/flashRuns.js';
+import { flashRunLiveOnWorker, flashRunSummary, flashStateSteps, listFlashRunsByDataset, readFlashRun } from '../../services/training/flashRuns.js';
 import { flashRunOrigin } from '../../services/training/yue2Mirror.js';
 import { yue2ReviewComplete, yue2RunFinished } from '../../services/training/yue2AitkRuns.js';
 import { flashStatus, flashTrainability } from '../../services/training/flashStatus.js';
@@ -22,7 +22,7 @@ import type { FlashPrepareJobOpts } from '../../services/training/flashRunner.js
 import type { FlashTrainJobOpts } from '../../services/training/flashRunner.js';
 import {
   FLASH_STOCK_LM, flashPreviewMode, flashRunDir, flashTrainingLms, missingFlashPrepareModels, newFlashRunName, resolveFlashPreview, resolveFlashRecipe, resumePreview, resumeRecipe,
-  flashCorpusDir, flashLatentEncoders, resolveFlashDitModel, flashDitRunDir,
+  flashCorpusDir, flashJointDitResumeProblem, flashLatentEncoders, resolveFlashDitModel, flashDitRunDir,
 } from '../../services/training/flashTrain.js';
 import type { TrainingDatasetRow } from '../../services/training/types.js';
 
@@ -117,6 +117,9 @@ export function mountFlashTrainingRoutes(router: Router): void {
         const preview = resumePreview(stored.manifest.preview, object(b.preview, 'preview'));
         const previewMode = flashPreviewMode(preview, vramMb, ditMode);
         const manifest = { ...stored.manifest, lm, recipe: resumeRecipe(stored.manifest.recipe, object(b.recipe, 'recipe')), preview, previewMode };
+        const ditProblem = ditMode === 'together' && stored.stateSteps.length
+          ? flashJointDitResumeProblem(manifest.recipe.ditSteps ?? manifest.recipe.steps, stored.stateSteps.at(-1)!, flashStateSteps(flashDitRunDir(stored.run))) : undefined;
+        if (ditProblem) throw conflict(ditProblem);
         run = stored.run;
         opts = { run, runDir: stored.dir, manifest, resume: true, previewMode, gpuUuid };
       } else {

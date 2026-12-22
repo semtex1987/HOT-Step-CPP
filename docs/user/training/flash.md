@@ -56,7 +56,13 @@ On the Train card, **Train DiT** is on by default. It gives you two modes.
 - **Train both models independently** alternates between trainers at each save
   and uses less GPU memory.
 
-Both modes share the step budget and save interval. Each model keeps its own
+Both modes share the step budget and save interval unless you set **DiT steps**.
+The DiT often stops improving after 500 to 1000 steps while the LM keeps gaining,
+so DiT steps (blank follows the LM) stops it there. Together mode saves both
+adapters at the DiT's last step; independent mode also has **DiT save every**.
+When you resume a run, you may change DiT steps at a save. A lower value stops the
+DiT sooner. A DiT that has already stopped in a together run cannot start again.
+Each model keeps its own
 adapter and optimiser, and the DiT uses rank 16 for LoRA and DoRA. The separate
 LM and DiT charts show loss and other metrics. The trainer samples gradient and
 adapter norms every ten steps. You can enable them in each chart's legend.

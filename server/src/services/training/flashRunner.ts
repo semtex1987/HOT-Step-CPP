@@ -31,7 +31,7 @@ import { getDataset, listDatasets } from './datasetsRepo.js';
 import { buildSamples } from './datasetScan.js';
 import { datasetDir } from './paths.js';
 import {
-  buildFlashPrepareArgs, buildFlashTrainArgs, chooseFlashPlanRung, flashAdapterFile, flashCorpusDir, flashPlanRecipe, flashStateFile, missingFlashPrepareModels, nextFlashPause,
+  buildFlashPrepareArgs, buildFlashTrainArgs, chooseFlashPlanRung, flashAdapterFile, flashCorpusDir, flashJointDitResumeProblem, flashPlanRecipe, flashStateFile, missingFlashPrepareModels, nextFlashPause,
   FLASH_STOCK_LM, flashTrainingLms, resolveFlashTrainModels, flashLatentEncoders, flashRegistryPath, flashDitRunDir, resolveFlashDitModel, flashStepStats,
 } from './flashTrain.js';
 import { relayFlashDitStep, runFlashDitStage } from './flashDitRunner.js';
@@ -418,6 +418,12 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
   const joint = dit?.mode === 'together';
   const independent = !!dit && !joint;
   const ditDir = dit ? flashDitRunDir(opts.run) : undefined;
+  /** The DiT's last step; the LM may train longer. */
+  const ditStop = Math.min(recipe.steps, recipe.ditSteps ?? recipe.steps);
+  /** The DiT state a joint segment resumes from at LM step `step`: the newest at or before it (the DiT's last when it had stopped). */
+  const ditStateAt = (step: number) => step ? flashStateSteps(ditDir!).filter(s => s <= step).at(-1) ?? 0 : 0;
+  /** The DiT adapter paired with LM step `step`: its own, or the last it saved once it had stopped. */
+  const ditAdapterFor = (step: number) => flashAdapterFile(ditDir!, flashAdapterSteps(ditDir!).filter(s => s <= step).at(-1) ?? step);
   const mode = independent ? (preview.enabled ? 'pause' : 'off') : opts.previewMode;
   let prompt: FlashPreviewPrompt | undefined = opts.manifest.previewPrompt;
   const st: FlashState = { fatalMessage: '', doneSeen: false, lastStep: 0, totalSteps: recipe.steps, loaded: false, pausedAt: 0, resumeState: '', cancelledAt: 0 };
@@ -450,7 +456,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
 
   const previewDir = joint ? ditDir! : dir;
   /** A failed preview never fails training. */
-  const renderRung = async (step: number, ditAdapter = joint ? flashAdapterFile(previewDir, step) : undefined): Promise<void> => {
+  const renderRung = async (step: number, ditAdapter = joint ? ditAdapterFor(step) : undefined): Promise<void> => {
     if (!prompt || mode === 'off' || isCancelled(job) || flashTakeDone(previewDir, step, false, preview.seed)) return;
     if (mode === 'pause') { job.phase = 'preview'; emitProgress(job); }  // beside training the phase stays `training`
     log(job, 'info', `Rendering the step ${step} preview.`);
@@ -704,16 +710,23 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
     }
     // DiT saves first. After an interruption it can have an extra rung beyond the latest committed LM state.
     const pairedSteps = joint && opts.resume ? new Set(flashAdapterSteps(ditDir!)) : undefined;
-    if (joint && opts.resume && (!phases || from > 0 || lmSteps.length > 0) && (!from || !lmSteps.includes(from) || !pairedSteps?.has(from) || !fs.existsSync(flashStateFile(ditDir!, from)))) {
+    // The DiT's state sits at the LM's step, or at its own last step once it had stopped (ditSteps may only fall after that).
+    const ditFrom = joint && opts.resume ? ditStateAt(from) : 0;
+    if (joint && opts.resume && (!phases || from > 0 || lmSteps.length > 0) && (!from || !lmSteps.includes(from) || !pairedSteps?.has(ditFrom) || !fs.existsSync(flashStateFile(ditDir!, ditFrom)))) {
       throw new Error(`The joint Flash run is missing a paired adapter or state at LM step ${from}`);
     }
-    const resumableRungs = pairedSteps ? lmSteps.filter(step => step <= from && pairedSteps.has(step)) : lmSteps;
+    if (joint && opts.resume && from) {
+      const problem = flashJointDitResumeProblem(ditStop, from, flashStateSteps(ditDir!));
+      if (problem) throw new Error(problem);
+    }
+    const resumableRungs = pairedSteps ? lmSteps.filter(step => step <= from && [...pairedSteps].some(paired => paired <= step)) : lmSteps;
     const runDit = async (step: number) => {
       if (!ditModel) return true;
       const ditManifest = { ...dit!, state: 'running' as const };
       patchFlashManifest(dir, { dit: ditManifest });
       const done = await runFlashDitStage(job, { out: ditDir!, corpus, dit: ditModel, lm: model.file,
-        lmAdapter: flashAdapterFile(musicDir, step), planAdapter, prompt, preview, depth: recipe.depth, gpuUuid: opts.gpuUuid, recipe, target: step, trigger });
+        lmAdapter: flashAdapterFile(musicDir, step), planAdapter, prompt, preview, depth: recipe.depth, gpuUuid: opts.gpuUuid,
+        recipe: { ...recipe, steps: ditStop, saveEvery: recipe.ditSaveEvery ?? recipe.saveEvery }, target: Math.min(step, ditStop), trigger });
       if (!done) patchFlashManifest(dir, { outcome: 'stopped', dit: { ...ditManifest, state: 'pending' } });
       return done;
     };
@@ -761,7 +774,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
       if (isCancelled(job)) break;
       const pauseAt = independent || mode === 'pause' ? nextFlashPause(from, recipe.saveEvery, recipe.steps) : 0;
       st.loaded = false; st.pausedAt = 0; st.resumeState = ''; st.cancelledAt = 0; st.fatalMessage = ''; st.jointOutputError = undefined; loaded.delete(job.id);
-      const jointArgs = joint ? { model: ditModel!, out: ditDir!, resumeState: from ? flashStateFile(ditDir!, from) : undefined } : undefined;
+      const jointArgs = joint ? { model: ditModel!, out: ditDir!, resumeState: from ? flashStateFile(ditDir!, ditStateAt(from)) : undefined } : undefined;
       const args = buildFlashTrainArgs({ lm: model.file, corpus, out: musicDir, recipe, resumeState, pauseAt, trigger, jointDit: jointArgs });
       await runYue2AceTrain(job, 'flash-train', args,
         YUE2_IDLE_MS, () => st.exitCode === 0 ? st.jointOutputError ?? null : null, onLine, st, gpuEnv(opts.gpuUuid), mode !== 'parallel', [0, 130], false);
