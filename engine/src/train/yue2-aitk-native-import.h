@@ -198,7 +198,7 @@ inline bool prepare_from_legacy(const Request & request, std::string * error = n
         return fail(error, "Legacy YuE2 manifest has no sources[] array");
     if (!dataset_detail::unique_keys(root)) return fail(error, "Legacy YuE2 manifest contains duplicate keys or embedded NUL");
     std::string format, layout, index, dtype;
-    const auto format_ok = str(yyjson_obj_get(root, "format"), &format) && format == "yue2-preprocess-v1";
+    const auto format_ok = str(yyjson_obj_get(root, "format"), &format) && (format == "yue2-preprocess-v1" || format == "yue2-preprocess-v2");
     const auto layout_ok = str(yyjson_obj_get(root, "latent_layout"), &layout) && layout == "frame_major";
     const auto index_ok = str(yyjson_obj_get(root, "latent_index"), &index) && index == "t * latent_dim + c";
     const auto dtype_ok = str(yyjson_obj_get(root, "latent_dtype"), &dtype) && dtype == "f32";

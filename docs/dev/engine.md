@@ -2420,7 +2420,7 @@ selects them during training. HOT-Approved uses this preparation flag with the
 trigger, falling back to the dataset slug. Older prepared datasets need
 re-preparing; the server invalidates the old Fixed recipe preparation cache.
 
-The engine prepared dataset reader accepts manifests up to 1 GiB and 16 GiB of latent payload; it holds all latents in RAM. The server limits YuE2 manifests to 256 MiB; split larger datasets.
+The engine prepared dataset reader accepts manifests up to 1 GiB and 16 GiB of latent payload; it holds all latents in RAM. The server limits YuE2 manifests to 256 MiB; split larger datasets. `ace-train yue2-preprocess` writes `format: "yue2-preprocess-v2"`, where each clip names its source row by `source_index` instead of repeating the source's caption, lyrics, path, genre, bpm and key; a clip row drops from about 1.9 KB to about 0.4 KB, so the 256 MiB limit moves from roughly 300 hours of 10 s clips to over 1,000. Readers still accept v1 manifests, whose clips carry the text inline. The prepared `dataset.json` still stores prefix token arrays per item.
 
 Every prepared track must fit the 24,576-token context in full, because the
 planner trains on the whole song: the longer prompt prefix, plus the ABC sheet,

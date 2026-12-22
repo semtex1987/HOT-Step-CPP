@@ -309,7 +309,8 @@ static int yue2_tokenize_run(const Yue2TokenizeArgs & a) {
     }
 
     const std::string format = pm_js_str(root, "format");
-    if (format != "yue2-preprocess-v1") {
+    // v2 only moves per-clip text to sources[]; nothing this reads changed.
+    if (format != "yue2-preprocess-v1" && format != "yue2-preprocess-v2") {
         // Not fatal: the codec_ids slot was specified as an optional field that
         // does NOT bump `format` (yue2-preprocess-run.h:137-141), so a later v2
         // should still work here. Say so rather than guessing silently.

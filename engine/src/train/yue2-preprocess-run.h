@@ -156,7 +156,8 @@
 //     prose that goes in the AR prefix's `[Tags]` block — and `lyrics`, the
 //     tagged sheet that goes in `[Lyrics]`. The AR trainer reads sources[]
 //     (whole songs, docs/plans/yue2/14-ar-lora-contract.md §5.1) and the NAR
-//     trainer reads clips[], so both rows carry both strings.
+//     trainer reads clips[]. In v1 both rows carry both strings. v2 (below)
+//     keeps them on the source only.
 //   * top level: `caption_format`, one of
 //       "ace-sidecar"  parsed out of an ACE Option-A `<stem>.txt`: genre, bpm,
 //                      key and the rest are stripped, and `lyrics` is filled
@@ -173,6 +174,15 @@
 // existed simply has no `lyrics` and no `caption_format`; every reader in this
 // tree resolves a missing string to "" and treats an absent format as "plain".
 // Nothing is refused for being old.
+//
+// ── v2: clips point at their source (GH #444) ──────────────────────────
+//
+// v1 repeated each source's caption, lyrics, path, genre, bpm and key in
+// every clip, about 90% of a large manifest. `format: "yue2-preprocess-v2"`
+// drops those per-clip strings: each clip carries `source_index`, its row in
+// sources[], and readers take the text from there. Everything else per clip
+// (id, latents, offsets, frames, codec_ids) is unchanged. Readers accept
+// both: a clip with no `source_index` is a v1 clip and keeps its own text.
 //
 // The reason `caption_format` is WRITTEN rather than inferred is contract §5.2
 // item 3: a caption that happens to contain a whole ACE sidecar trains at full
@@ -882,6 +892,11 @@ static int yue2_preprocess_captions_only(const Yue2PreprocessArgs & a) {
                     n_clip_unmatched++;
                     continue;
                 }
+                // A v2 clip reads its text from sources[source_index].
+                if (yyjson_mut_obj_get(it, "source_index")) {
+                    n_clip++;
+                    continue;
+                }
                 auto f = by_latent.find(yyjson_mut_get_str(lv));
                 if (f == by_latent.end()) {
                     n_clip_unmatched++;
@@ -1340,7 +1355,7 @@ static int yue2_preprocess_run(const Yue2PreprocessArgs & a) {
     yyjson_mut_val * root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
 
-    yyjson_mut_obj_add_strcpy(doc, root, "format", "yue2-preprocess-v1");
+    yyjson_mut_obj_add_strcpy(doc, root, "format", "yue2-preprocess-v2");
     yyjson_mut_obj_add_strcpy(doc, root, "producer", (std::string("ace-train ") + ACE_VERSION).c_str());
     yyjson_mut_obj_add_strcpy(doc, root, "created_at", pm_iso8601_utc_now().c_str());
     yyjson_mut_obj_add_strcpy(doc, root, "audio_dir", a.audio_dir.c_str());
@@ -1397,14 +1412,14 @@ static int yue2_preprocess_run(const Yue2PreprocessArgs & a) {
     yyjson_mut_val * carr = yyjson_mut_arr(doc);
     yyjson_mut_obj_add_val(doc, root, "clips", carr);
 
-    int64_t captioned = 0, lyriced = 0;
+    int64_t captioned = 0, lyriced = 0, source_index = 0;
     for (const auto & s : sources) {
         yyjson_mut_val * so = yyjson_mut_obj(doc);
         yyjson_mut_obj_add_strcpy(doc, so, "name", s.name.c_str());
         yyjson_mut_obj_add_strcpy(doc, so, "source", s.path.c_str());
         yyjson_mut_obj_add_strcpy(doc, so, "caption", s.caption.c_str());
         // Per SOURCE as well as per clip: the AR trainer reads sources[] (whole
-        // songs), the NAR trainer reads clips[]. Both need the same two strings.
+        // songs); v2 clips[] point back here for them.
         yyjson_mut_obj_add_strcpy(doc, so, "lyrics", s.lyrics.c_str());
         yyjson_mut_obj_add_strcpy(doc, so, "genre", s.sm.genre.c_str());
         yyjson_mut_obj_add_strcpy(doc, so, "bpm", s.sm.bpm.c_str());
@@ -1425,12 +1440,8 @@ static int yue2_preprocess_run(const Yue2PreprocessArgs & a) {
             snprintf(idbuf, sizeof(idbuf), "%s_c%04lld", s.stem.c_str(), (long long) k);
             yyjson_mut_val * co = yyjson_mut_obj(doc);
             yyjson_mut_obj_add_strcpy(doc, co, "id", idbuf);
-            yyjson_mut_obj_add_strcpy(doc, co, "source", s.path.c_str());
-            yyjson_mut_obj_add_strcpy(doc, co, "caption", s.caption.c_str());
-            yyjson_mut_obj_add_strcpy(doc, co, "lyrics", s.lyrics.c_str());
-            yyjson_mut_obj_add_strcpy(doc, co, "genre", s.sm.genre.c_str());
-            yyjson_mut_obj_add_strcpy(doc, co, "bpm", s.sm.bpm.c_str());
-            yyjson_mut_obj_add_strcpy(doc, co, "key", s.sm.key.c_str());
+            // v2: source, caption, lyrics, genre, bpm and key live on the source.
+            yyjson_mut_obj_add_int(doc, co, "source_index", source_index);
             yyjson_mut_obj_add_strcpy(doc, co, "latents", s.latent_rel.c_str());
             // The reader needs source_frames as well as offset_frames: it
             // BOUNDS the clip's contiguous read against the file it came from
@@ -1447,6 +1458,7 @@ static int yue2_preprocess_run(const Yue2PreprocessArgs & a) {
         if (!s.lyrics.empty()) {
             lyriced++;
         }
+        source_index++;
     }
 
     size_t mlen  = 0;
@@ -1481,16 +1493,16 @@ static int yue2_preprocess_run(const Yue2PreprocessArgs & a) {
 // second implementation of the same schema is the drift this whole header is
 // written to avoid. This writer is matched to THAT reader, field by field:
 //
-//   root   format="yue2-preprocess-v1", latent_dim, clip_frames, frame_rate
+//   root   format="yue2-preprocess-v2", latent_dim, clip_frames, frame_rate
 //          (+ frames_per_second), latent_dtype="f32" (+ dtype: its default is
 //          f16, so omitting this reads every latent as noise), latent_layout=
 //          "frame_major", latent_index, codec_ids_present=false, plus the
 //          provenance and counts nothing parses.
-//   clips[] id, source, caption, lyrics, latents (relative to the manifest's
-//          dir), offset_frames, frames, source_frames (a bounds check for the
-//          reader; the row stride is latent_dim, not this).
-//   sources[] one row per input file, carrying the same caption/lyrics pair.
-//          Informational for the NAR trainer, which reads clips[] only.
+//   clips[] id, source_index (row in sources[]), latents (relative to the
+//          manifest's dir), offset_frames, frames, source_frames (a bounds
+//          check for the reader; the row stride is latent_dim, not this).
+//   sources[] one row per input file: source path, caption, lyrics, genre,
+//          bpm, key. The NAR trainer reads a clip's text from its source row.
 //
 // `sources[]` was listed last on purpose: a consumer that read it instead of
 // `clips[]` would train on whole songs, and its `frames` is the SOURCE's, not
