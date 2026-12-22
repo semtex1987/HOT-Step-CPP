@@ -351,7 +351,8 @@ static std::string caption_condition(const Plan & plan) {
         " seconds\n<|endoftext|>\n";
 }
 
-// The newest music tokens guarded_music holds back from the DiT and judges first: ten seconds.
+// The newest music tokens guarded_music holds back from the DiT and judges first: ten seconds, and
+// however much longer the run of one id at their end is.
 constexpr int music_hold = 10 * token_rate;
 // A phrase loop: more than this many of the last music_hold neighbouring pairs came earlier in the song.
 constexpr int loop_pairs = 150;
@@ -359,9 +360,9 @@ constexpr int repeat_recoveries = 3;  // per song, both kinds of trip together
 
 // Upstream RepeatGuard's limit (acemusic/lm/stages.py, #17): a run of one music id this long despite
 // a repetition penalty suggests a stalled sampler. 16 with a penalty; without one a model may hold a
-// code for a while, so ten seconds. A run has to fit in music_hold, which is all a trip can drop.
+// code for a while, so ten seconds.
 static size_t repeat_limit(double penalty, int window) {
-    return penalty > 1 && window > 0 ? 16 : music_hold;
+    return penalty > 1 && window > 0 ? 16 : 10 * token_rate;
 }
 
 // The song's music ids, and how many of the last music_hold neighbouring pairs repeat earlier ones.
@@ -385,9 +386,9 @@ private:
 
 // The music stage under its guard. `sample(seed, window, resume, push)` samples on from the music
 // prefix plus the ids `resume` with that penalty window, passes each token to `push` and stops when
-// it returns false. `release` sees each id once music_hold newer ones stand, or once the stage ends by
-// itself; the return holds them all. Two things trip the guard, and the stage then goes on with the
-// next seed while `warn` gets a line saying so:
+// it returns false. `release` sees each id once music_hold newer ones stand, a run of one id at the end
+// counting as one, or once the stage ends by itself; the return holds them all. Two things trip the
+// guard, and the stage then goes on with the next seed while `warn` gets a line saying so:
 // - A run of one id reaching `limit`. Only the run is dropped. After the last recovery it fails the song.
 // - A phrase loop. Everything held is dropped, and the rest of the song samples with a penalty window
 //   of at least music_hold (0 means no penalty and stays 0). After the last recovery the song is kept
@@ -412,7 +413,9 @@ static std::vector<int> guarded_music(size_t limit, int window, uint64_t seed, S
         sample(seed + recoveries, window, std::vector<int>(song.ids), [&](int id) {
             run = run && song.ids.back() == id ? run + 1 : 1;
             song.push(id);
-            if (song.ids.size() > (size_t) music_hold) release_to(song.ids.size() - music_hold);
+            // The trailing run counts as one id, so the hold is whole again once a dropped run is replaced.
+            const size_t hold = music_hold + run - 1;
+            if (song.ids.size() > hold) release_to(song.ids.size() - hold);
             if (run >= limit) {
                 drop = run;
             } else if (!looped && song.recent > loop_pairs) {

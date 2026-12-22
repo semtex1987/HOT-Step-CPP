@@ -78,7 +78,8 @@ HOT-Step's Flash build runs at guidance scale 1.
 
 The music stage runs under a guard, `guarded_music` in `flash-contract.h`. It
 holds the newest 250 tokens (10 seconds) back from the DiT and the song, so
-nothing it drops is ever heard, streamed or not. A streamed render starts
+nothing it drops is ever heard, streamed or not. A run of one token at the end
+counts as one of the 250 until a different token follows. A streamed render starts
 sounding later by the time the LM takes to write those 250 tokens. A song that
 never trips the guard keeps the tokens it had without it. Two things trip it,
 and the stage then goes on with the next seed:

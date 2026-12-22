@@ -204,6 +204,26 @@ int main() {
                   kept == std::vector<int>({ 1, 2, 3 }) && warnings.size() == 1);
     }
 
+    // A stuck run is tentative, so it pushes nothing out of the hold: with the phrase before it one
+    // repeat short of a loop, the retry's first id trips and still rewinds the whole hold.
+    {
+        const auto song = join(fresh(1000, 1050), phrase(0, 100, 251));
+        Script script{ { join(song, repeat(5000, 250)), { 51 }, { 7 } } };
+        std::vector<int> released;
+        size_t before_retry = 0;
+        const auto sampler = [&](uint64_t seed, int window, std::vector<int> resume, const std::function<bool(int)> & push) {
+            if (script.seeds.size() == 1) before_retry = released.size();
+            script(seed, window, std::move(resume), push);
+        };
+        warnings.clear();
+        const auto kept = flash::guarded_music(250, 0, 0, sampler, [&](int id) { released.push_back(id); }, warn);
+        const std::vector<int> resume(song.begin(), song.begin() + 1302 - 250);
+        check("run then loop: the run releases nothing ahead of it", before_retry == 1301 - 249);
+        check("run then loop: the run drops alone", script.resumes.size() == 3 && script.resumes[1] == song);
+        check("run then loop: the loop drops a whole hold", script.resumes.size() == 3 && script.resumes[2] == resume &&
+                  kept == join(resume, { 7 }) && released == kept && warnings.size() == 2);
+    }
+
     // One id held for just under ten seconds without a penalty is not a phrase loop.
     {
         Script script{ { join(fresh(1000, 300), join(repeat(5, 249), { 6 })) } };
