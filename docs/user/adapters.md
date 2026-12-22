@@ -383,6 +383,13 @@ can also select a file or clear the slot yourself. The LM adapter writes the
 music. With a Plan adapter selected, its own strength controls both stages and
 the LM adapter's **Plan scale** has no effect.
 
+The Plan picker shows each run's **kept** Plan checkpoint first, followed by
+other Plan saves. The LM picker starts with Music checkpoints. Both pickers
+also have sections for combined adapters from single-phase training and
+unclassified files from custom folders. Trained checkpoints show the dataset,
+run date and step. You can also search by full path. Saved selections keep
+working as long as the adapter is still installed.
+
 #### Plan adapter copy guard
 
 A Plan adapter can write a score that repeats a training melody note for note.

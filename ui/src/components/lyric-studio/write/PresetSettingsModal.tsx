@@ -14,6 +14,7 @@ import { YUE2_BACKEND_ID } from '@/utils/lyrics/yue2CaptionSource';
 import { QueryError } from '@/components/shared/feedback/QueryError';
 import { formatDecimal } from '@/utils/format/format';
 import { isPresent } from '@/utils/guards';
+import { flashLmAdapterLabel, flashLmAdapterOptions } from '@/utils/flashLmAdapters';
 
 interface PresetForm {
   adapter_path: string;
@@ -374,15 +375,24 @@ export const PresetSettingsModal: React.FC<PresetSettingsModalProps> = ({
                 {flashSlots.map(({ field, paths, label, info }) => {
                   const value = form[field] ?? '';
                   const missing = value && flashCatalogue && !paths?.includes(value);
+                  const metadata = flashCatalogue?.lmAdapterMeta;
+                  const isDit = field === 'flash_dit_adapter_path';
+                  const choices = isDit
+                    ? (paths ?? []).map(file => ({ value: file, label: file.split(/[\\/]/).slice(-3).join('/'), hint: file }))
+                    : flashLmAdapterOptions(field === 'flash_plan_adapter_path' ? 'plan' : 'music', paths ?? [], metadata, t);
+                  const selectedLabel = isDit ? value : flashLmAdapterLabel(value, metadata?.[value], t);
                   return <div className="space-y-1" key={field}>
                     <ParamLabel label={label} info={info} />
                     <StyledSelect value={value} aria-label={label}
                       onChange={next => pickFlashAdapter(field, next)}
-                      accent="pink" className="w-full" searchable={(paths?.length ?? 0) >= 8}
+                      accent="pink" className="w-full" title={value || undefined}
+                      selectedOption={value ? {
+                        value,
+                        label: missing ? selectedLabel + ' (' + t('lyric.flashAdapterMissing', 'not installed') + ')' : selectedLabel,
+                      } : undefined}
                       options={[
                         { value: '', label: t('lyric.flashAdapterNone', 'None, base model') },
-                        ...(missing ? [{ value, label: value + ' (' + t('lyric.flashAdapterMissing', 'not installed') + ')' }] : []),
-                        ...(paths ?? []).map(file => ({ value: file, label: file.split(/[\\/]/).slice(-3).join('/'), hint: file })),
+                        ...choices,
                       ]} />
                   </div>;
                 })}

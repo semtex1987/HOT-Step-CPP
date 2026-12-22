@@ -15,8 +15,8 @@ import { guardFlashScore, readFlashTrainingScores } from './copyGuard.js';
 import { flashYue2Options, renderWithYue2 } from './yue2Render.js';
 import type { RegistryFileEntry } from '../../../contracts/modelManager.js';
 import { flashRegistryPath } from '../../training/flashTrain.js';
-import { flashManifestPath, flashMusicAdapterStep, flashRungAdapters, readFlashManifest } from '../../training/flashRuns.js';
-import { flashLmMismatch } from '../../../contracts/flashTraining.js';
+import { flashManifestPath, flashMusicAdapterStep, flashPlanAdapter, flashRungAdapters, readFlashManifest } from '../../training/flashRuns.js';
+import { flashLmMismatch, type FlashLmAdapterMeta } from '../../../contracts/flashTraining.js';
 import type { GenerationJob } from '../../generation/jobTypes.js';
 import { runPostProcessingChain, scoreRawTracks, type TrackQualityScores } from '../../generation/postProcessing.js';
 import { startGenerationLog, logGeneration, logGenerationParams, finishGenerationLog, failGenerationLog } from '../../logger.js';
@@ -86,9 +86,9 @@ export function flashAdapters(root = adapterRoot(), { skipPlanCheckpoints = fals
 }
 
 /** Read each run's manifest once even when the catalogue includes several checkpoints. */
-export function flashAdapterLmMeta(adapters: readonly string[]): NonNullable<BackendModels['lmAdapterMeta']> {
+export function flashAdapterLmMeta(adapters: readonly string[]): Record<string, FlashLmAdapterMeta> {
   const manifests = new Map<string, ReturnType<typeof readFlashManifest>>();
-  const metadata: NonNullable<BackendModels['lmAdapterMeta']> = {};
+  const metadata: Record<string, FlashLmAdapterMeta> = {};
   for (const adapter of adapters) {
     const dir = path.dirname(adapter);
     const read = (folder: string) => {
@@ -101,20 +101,25 @@ export function flashAdapterLmMeta(adapters: readonly string[]): NonNullable<Bac
     const parent = phase === 'music' || phase === 'plan' ? read(path.dirname(dir)) : null;
     const manifest = parent?.phases ? parent : read(dir);
     const runDir = parent?.phases ? path.dirname(dir) : dir;
-    const trainedLm = manifest?.lm;
     const step = flashMusicAdapterStep(dir, adapter);
-    const music = manifest && (manifest.phases ? phase === 'music' : true);
-    const pair = manifest && music && step !== undefined
+    if (!manifest) {
+      metadata[adapter] = { flashKind: 'unknown' };
+      continue;
+    }
+
+    let kind: FlashLmAdapterMeta['flashKind'] = 'unknown';
+    if (parent?.phases) kind = phase === 'plan' ? 'plan' : 'music';
+    else if (!manifest.phases) kind = 'combined';
+    const pair = (kind === 'music' || kind === 'combined') && step !== undefined
       ? flashRungAdapters(path.basename(runDir), runDir, manifest, step)
       : undefined;
-    const hasTrainedLm = typeof trainedLm === 'string' && trainedLm.trim();
-    if (hasTrainedLm || pair?.flashPlanAdapter || pair?.flashDitAdapter) {
-      metadata[adapter] = {
-        ...(hasTrainedLm ? { trainedLm } : {}),
-        ...(pair?.flashPlanAdapter ? { planAdapter: pair.flashPlanAdapter } : {}),
-        ...(pair?.flashDitAdapter ? { ditAdapter: pair.flashDitAdapter } : {}),
-      };
-    }
+    metadata[adapter] = {
+      flashKind: kind, datasetName: manifest.datasetName || manifest.datasetSlug, runCreatedAt: manifest.createdAt, step,
+      ...(typeof manifest.lm === 'string' && manifest.lm.trim() ? { trainedLm: manifest.lm } : {}),
+      ...(kind === 'plan' && flashPlanAdapter(runDir, manifest) === adapter ? { kept: true } : {}),
+      ...(pair?.flashPlanAdapter ? { planAdapter: pair.flashPlanAdapter } : {}),
+      ...(pair?.flashDitAdapter ? { ditAdapter: pair.flashDitAdapter } : {}),
+    };
   }
   return metadata;
 }
@@ -786,10 +791,11 @@ export const flashBackend: EngineBackend = {
     const defaults = Object.fromEntries(ROLES.map(key => [key, flashModelDefault(key, saved[key], buckets[key])]));
     for (const key of FOLDER_KEYS) defaults[key] = saved[key];
     const lmAdapters = scanAdapterSlot(ADAPTER_SLOTS[0]);
+    const planAdapters = scanAdapterSlot(ADAPTER_SLOTS[2]);
     return {
       buckets, defaults, meta: flashModelMeta(buckets),
-      planAdapters: scanAdapterSlot(ADAPTER_SLOTS[2]),
-      lmAdapters, lmAdapterMeta: flashAdapterLmMeta(lmAdapters),
+      planAdapters, lmAdapters,
+      lmAdapterMeta: flashAdapterLmMeta([...new Set([...lmAdapters, ...planAdapters])]),
       adapters: scanAdapterSlot(ADAPTER_SLOTS[1]),
     };
   },

@@ -28,6 +28,8 @@ export interface SelectOption<T extends string | number> {
   label: string;
   /** Second line in the panel row. Never shown on the trigger. */
   hint?: string;
+  /** Heading shared by consecutive options. */
+  group?: string;
   disabled?: boolean;
 }
 
@@ -95,6 +97,8 @@ interface Props<T extends string | number> {
   value: T;
   onChange: (value: T) => void;
   options: Array<SelectOption<T>>;
+  /** Display for a current value omitted from the choices. */
+  selectedOption?: SelectOption<T>;
   disabled?: boolean;
   /** Shown when `value` matches no option (e.g. an empty selection). */
   placeholder?: string;
@@ -131,6 +135,7 @@ export function StyledSelect<T extends string | number>({
   value,
   onChange,
   options,
+  selectedOption,
   disabled,
   placeholder = '—',
   accent = 'pink',
@@ -162,7 +167,13 @@ export function StyledSelect<T extends string | number>({
   const q = query.trim().toLowerCase();
   const filtered = q ? options.filter(o => o.label.toLowerCase().includes(q) || String(o.value).toLowerCase().includes(q)) : options;
 
-  const selected = options.find(o => o.value === value);
+  const selected = options.find(o => o.value === value) ?? (selectedOption?.value === value ? selectedOption : undefined);
+  const sections: { label?: string; start: number; options: SelectOption<T>[] }[] = [];
+  filtered.forEach((option, index) => {
+    const last = sections.at(-1);
+    if (last && last.label === option.group) last.options.push(option);
+    else sections.push({ label: option.group, start: index, options: [option] });
+  });
 
   // Derived, not stored: `disabled` can flip to true from outside (a job
   // starts) while the panel is open, and a disabled control must never be left
@@ -218,7 +229,7 @@ export function StyledSelect<T extends string | number>({
 
   useEffect(() => {
     if (!panelOpen || focusIdx < 0 || !listRef.current) return;
-    (listRef.current.children[focusIdx] as HTMLElement | undefined)?.scrollIntoView({ block: 'nearest' });
+    listRef.current.querySelectorAll('[role="option"]')[focusIdx]?.scrollIntoView({ block: 'nearest' });
   }, [focusIdx, panelOpen]);
 
   const commit = (opt: SelectOption<T>) => {
@@ -276,6 +287,35 @@ export function StyledSelect<T extends string | number>({
       e.preventDefault();
       closePanel();
     }
+  };
+
+  const renderOption = (opt: SelectOption<T>, index: number) => {
+    const isSel = opt.value === value;
+    const isFocus = index === focusIdx;
+    return (
+      <button
+        key={String(opt.value)}
+        type="button"
+        role="option"
+        aria-selected={isSel}
+        disabled={opt.disabled}
+        onClick={() => commit(opt)}
+        onMouseEnter={() => setFocusIdx(index)}
+        title={opt.hint ?? opt.label}
+        className={`w-full flex items-start gap-2 text-left transition-colors ${s.row}
+          ${isFocus && !opt.disabled ? a.row : ''}
+          ${isSel ? a.text : 'text-zinc-700 dark:text-zinc-200'}
+          ${opt.disabled ? 'opacity-40 cursor-not-allowed' : ''}`}
+      >
+        <span className="min-w-0 flex-1">
+          <span className="block truncate">{opt.label}</span>
+          {opt.hint && (
+            <span className="block truncate text-[10px] text-zinc-500">{opt.hint}</span>
+          )}
+        </span>
+        {isSel && <Check size={14} className={`shrink-0 mt-0.5 ${a.icon}`} />}
+      </button>
+    );
   };
 
   return (
@@ -357,33 +397,14 @@ export function StyledSelect<T extends string | number>({
             {filtered.length === 0 ? (
               <div className="px-3 py-2 text-sm text-zinc-400">{emptyLabel}</div>
             ) : (
-              filtered.map((opt, i) => {
-                const isSel = opt.value === value;
-                const isFocus = i === focusIdx;
-                return (
-                  <button
-                    key={String(opt.value)}
-                    type="button"
-                    role="option"
-                    aria-selected={isSel}
-                    disabled={opt.disabled}
-                    onClick={() => commit(opt)}
-                    onMouseEnter={() => setFocusIdx(i)}
-                    title={opt.hint ?? opt.label}
-                    className={`w-full flex items-start gap-2 text-left transition-colors ${s.row}
-                      ${isFocus && !opt.disabled ? a.row : ''}
-                      ${isSel ? a.text : 'text-zinc-700 dark:text-zinc-200'}
-                      ${opt.disabled ? 'opacity-40 cursor-not-allowed' : ''}`}
-                  >
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate">{opt.label}</span>
-                      {opt.hint && (
-                        <span className="block truncate text-[10px] text-zinc-500">{opt.hint}</span>
-                      )}
-                    </span>
-                    {isSel && <Check size={14} className={`shrink-0 mt-0.5 ${a.icon}`} />}
-                  </button>
-                );
+              sections.map(({ label, start, options: sectionOptions }) => {
+                const rows = sectionOptions.map((option, index) => renderOption(option, start + index));
+                return label ? (
+                  <div key={start} role="group" aria-label={label}>
+                    <div aria-hidden="true" className="px-3 pb-1 pt-2 text-xs font-medium text-zinc-500 dark:text-zinc-400">{label}</div>
+                    {rows}
+                  </div>
+                ) : <React.Fragment key={start}>{rows}</React.Fragment>;
               })
             )}
           </div>

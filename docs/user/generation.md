@@ -534,6 +534,10 @@ lyric keywords instead.
 
 ## Adapters
 
+On Flash, the Plan adapter picker lists the kept Plan checkpoint from each run
+first. The Flash LM adapter picker starts with Music checkpoints. Both pickers
+also list combined and unclassified adapters in their own sections.
+
 The Adapters section loads LoRA and LoKr adapters onto the DiT, sets their strength, and
 selects a planner adapter for the LM. It has a Simple mode for one adapter and an Advanced
 mode for stacking several, with per-section influence, loading mode, VRAM options and

@@ -5,8 +5,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import type { GenerationJob } from '../generation/jobTypes.js';
+import type { GenerationContext } from '../backends/types.js';
 
-test('a run is its folder: state, log, blind letters, scores and cleanup', async () => {
+test('a run is its folder: state, log, blind letters, scores and cleanup', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'flash-runs-'));
   process.env.DATA_DIR = root;
   process.env.TRAINING_DIR = path.join(root, 'training');
@@ -102,11 +104,22 @@ test('a run is its folder: state, log, blind letters, scores and cleanup', async
     paired = runs.readFlashRun(pairedRun)!;
     assert.deepEqual(paired.steps, [100]);
     assert.equal(runs.flashPlanAdapter(pairedDir, paired.manifest), planFile);
-    const { flashAdapters, flashAdapterLmMeta, flashOptions } = await import('../backends/flash/index.js');
+    const { flashAdapters, flashAdapterLmMeta, flashBackend, flashOptions } = await import('../backends/flash/index.js');
     assert.deepEqual(flashAdapters(pairedDir, { skipPlanCheckpoints: true }), [musicFile]);
     assert.deepEqual(flashAdapters(planDir, { skipPlanCheckpoints: true }), []);
     assert.ok(flashAdapters(pairedDir).includes(planFile));
-    assert.deepEqual(flashAdapterLmMeta([musicFile])[musicFile], { trainedLm: paired.manifest.lm, planAdapter: planFile });
+    const loose = train.flashAdapterFile(path.join(train.flashAdapterRoot(), 'loose', 'plan'), 75);
+    write(loose);
+    const combined = train.flashAdapterFile(dir, 100);
+    const meta = flashAdapterLmMeta([musicFile, planFile, combined, loose]);
+    assert.deepEqual(meta[musicFile], {
+      flashKind: 'music', trainedLm: paired.manifest.lm, planAdapter: planFile,
+      datasetName: paired.manifest.datasetName, runCreatedAt: paired.manifest.createdAt, step: 100,
+    });
+    assert.equal(meta[planFile].flashKind, 'plan');
+    assert.equal(meta[planFile].kept, true);
+    assert.equal(meta[combined].flashKind, 'combined');
+    assert.deepEqual(meta[loose], { flashKind: 'unknown' });
     assert.equal(flashOptions({ flashLmAdapter: musicFile, flashPlanAdapter: planFile, flashPlanAdapterScale: 0 }, [musicFile], [], [planFile]).flashPlanAdapterScale, 0);
     assert.throws(() => flashOptions({ flashPlanAdapter: 'missing' }, [], [], [planFile]), /not installed/);
     const chosen = 50;
@@ -123,7 +136,33 @@ test('a run is its folder: state, log, blind letters, scores and cleanup', async
     paired = runs.readFlashRun(pairedRun)!;
     assert.deepEqual(paired.manifest.phases, targetPhases);
     assert.equal(runs.flashPlanAdapter(pairedDir, paired.manifest), chosenFile);
-    assert.equal(flashAdapterLmMeta([musicFile])[musicFile].planAdapter, chosenFile);
+    const targetMeta = flashAdapterLmMeta([musicFile, planFile, chosenFile]);
+    assert.equal(targetMeta[musicFile].planAdapter, chosenFile);
+    assert.equal(targetMeta[chosenFile].kept, true);
+    assert.equal(targetMeta[planFile].kept, undefined);
+
+    await t.test('a Music checkpoint saved in the Plan slot reaches the renderer', async t => {
+      const { engineReady, engineBootStatus, setEngineReady } = await import('../../engineState.js');
+      const previousReady = engineReady;
+      const previousStatus = engineBootStatus;
+      setEngineReady(true, 'Flash test');
+      t.after(() => setEngineReady(previousReady, previousStatus));
+      const options = flashOptions({ flashPlanAdapter: musicFile, flashStream: false });
+      let submittedPlan: unknown;
+      t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+        const route = new URL(url).pathname;
+        if (route === '/flash/props') return Response.json({ lm: ['lm.gguf'], dit: ['dit.gguf'], decoder: ['decoder.gguf'] });
+        assert.equal(route, '/flash/synth');
+        submittedPlan = JSON.parse(String(init?.body)).plan_lora;
+        return Response.json({ error: 'Stop after submission' }, { status: 400 });
+      });
+      await assert.rejects(flashBackend.generate({ id: 'flash-saved-plan-test' } as GenerationJob, {
+        envelope: { common: { caption: 'Piano', lyrics: '', seed: 42 }, models: {}, options: { flash: options } },
+        attempt: { effective: { models: {} } },
+        signal: new AbortController().signal,
+      } as unknown as GenerationContext), /Stop after submission/);
+      assert.equal(submittedPlan, musicFile);
+    });
     assert.equal(runs.flashPlanAdapter(pairedDir, { phases: { ...targetPhases, plan: { ...targetPhases.plan, checkpointStep: 0 } } }), undefined);
 
     // Blind letters: given once, kept in the manifest, never moved by a new rung.

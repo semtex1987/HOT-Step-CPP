@@ -25,6 +25,18 @@
 // Stopping a run is the generic job cancel; the trainer then saves its state and the
 // run can be continued with `resumeRun`.
 
+/** Metadata for an installed file in either Flash LM slot. */
+export interface FlashLmAdapterMeta {
+  flashKind: 'plan' | 'music' | 'combined' | 'unknown';
+  datasetName?: string;
+  runCreatedAt?: number;
+  step?: number;
+  kept?: true;
+  trainedLm?: string;
+  planAdapter?: string;
+  ditAdapter?: string;
+}
+
 /** Member of TRAINING_TARGET_IDS in ./training.ts. */
 export const FLASH_TARGET_ID = 'flash' as const;
 export const FLASH_DEFAULT_LATENT_ENCODER = 'flash-latent-encoder-ms2-f16';

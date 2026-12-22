@@ -3,7 +3,8 @@ import { ChevronDown, FolderOpen, Search, TriangleAlert } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { backendModelsOptions } from '@/queries/global-models/options';
-import { useBackendStore } from '@/stores/backendStore';
+import { useBackendStore, type BackendModelCatalogue } from '@/stores/backendStore';
+import { flashLmAdapterLabel, flashLmAdapterOptions } from '@/utils/flashLmAdapters';
 import { setBackendParamsFor, useGlobalParamsStore } from '@/stores/globalParamsStore';
 import { ParamLabel } from '@/components/shared/controls/ParamLabel';
 import { StyledSelect } from '@/components/shared/controls/StyledSelect';
@@ -24,12 +25,13 @@ interface AdapterSlotProps {
   slot: 'flashLmAdapter' | 'flashDitAdapter' | 'flashPlanAdapter';
   onPick?: (value: string) => void;
   paths: string[];
+  metadata?: BackendModelCatalogue['lmAdapterMeta'];
   savedFolder: string;
   disabled: boolean;
   mismatch?: string;
 }
 
-function FlashAdapterSlot({ slot, paths, savedFolder, disabled, mismatch, onPick }: AdapterSlotProps) {
+function FlashAdapterSlot({ slot, paths, metadata, savedFolder, disabled, mismatch, onPick }: AdapterSlotProps) {
   const { t } = useTranslation();
   const selectModels = useBackendStore(s => s.selectModels);
   const params = useGlobalParamsStore(s => s.backendParams);
@@ -49,6 +51,10 @@ function FlashAdapterSlot({ slot, paths, savedFolder, disabled, mismatch, onPick
   const selected = String(params?.[slot] ?? '');
   const installed = paths.includes(selected);
   const missing = !!selected && !disabled && !installed;
+  const lmSlot = lm || plan;
+  const choices = lmSlot ? flashLmAdapterOptions(plan ? 'plan' : 'music', paths, metadata, t)
+    : paths.map(value => ({ value, label: name(value) }));
+  const selectedLabel = lmSlot ? flashLmAdapterLabel(selected, metadata?.[selected], t) : name(selected);
   const folderKey = slot + 'Folder';
   const locked = scanning || disabled;
   const browseLabel = t('adapter.browseFolder', 'Browse for folder');
@@ -88,10 +94,14 @@ function FlashAdapterSlot({ slot, paths, savedFolder, disabled, mismatch, onPick
         : plan ? t('globalBar.flashPlanAdapterInfo', 'Writes the plan and ABC score. Picking an LM checkpoint from a two-phase run fills this slot automatically.')
         : t('globalBar.flashDitAdapterInfo', 'Choose a Flash DiT adapter for this generation. None uses the base model.')} />
       <StyledSelect accent="emerald" className="w-full" value={selected} disabled={locked} aria-label={title}
+        title={lmSlot && selected ? selected : undefined}
+        selectedOption={selected ? {
+          value: selected,
+          label: missing ? selectedLabel + ' ' + t('globalBar.flashAdapterFileMissing', '(file not found)') : selectedLabel,
+        } : undefined}
         options={[
           { value: '', label: t('globalBar.flashAdapterNone', 'None, base model') },
-          ...(missing ? [{ value: selected, label: name(selected) + ' ' + t('globalBar.flashAdapterFileMissing', '(file not found)') }] : []),
-          ...paths.map(value => ({ value, label: name(value) })),
+          ...choices,
         ]}
         onChange={onPick ?? (value => set(slot, value))} />
       {mismatch && <p role="status" className="text-xs text-amber-600 dark:text-amber-400">{mismatch}</p>}
@@ -170,14 +180,14 @@ export function FlashLmAdapterDropdown() {
   const yue2Renders = useGlobalParamsStore(s => s.backendParams?.flashRenderer === 'yue2');
   return <div className="space-y-4 divide-y divide-zinc-200 dark:divide-white/10 [&>section+section]:pt-4">
     {error && <QueryError error={error} onRetry={() => void refetch()} compact />}
-    <FlashAdapterSlot slot="flashLmAdapter" paths={data?.lmAdapters ?? []} mismatch={mismatch}
+    <FlashAdapterSlot slot="flashLmAdapter" paths={data?.lmAdapters ?? []} metadata={data?.lmAdapterMeta} mismatch={mismatch}
       savedFolder={String(data?.defaults?.flashLmAdapterFolder ?? '')} disabled={disabled}
       onPick={value => {
         const planAdapter = data?.lmAdapterMeta?.[value]?.planAdapter;
         // The plan adapter belongs to the run, so an LM without one clears the slot.
         setBackendParamsFor('flash', { flashLmAdapter: value, flashPlanAdapter: planAdapter ?? '' });
       }} />
-    <FlashAdapterSlot slot="flashPlanAdapter" paths={data?.planAdapters ?? []}
+    <FlashAdapterSlot slot="flashPlanAdapter" paths={data?.planAdapters ?? []} metadata={data?.lmAdapterMeta}
       savedFolder={String(data?.defaults?.flashPlanAdapterFolder ?? '')} disabled={disabled} />
     {!yue2Renders && <FlashAdapterSlot slot="flashDitAdapter" paths={data?.adapters ?? []}
       savedFolder={String(data?.defaults?.flashDitAdapterFolder ?? '')} disabled={disabled} />}
@@ -185,9 +195,10 @@ export function FlashLmAdapterDropdown() {
 }
 
 export function FlashLmAdapterBadge() {
-  const { selected, mismatch } = useFlashAdapterPicker();
-  return <span className="flex min-w-0 items-center gap-1 text-[10px] text-zinc-500 font-mono" title={mismatch}>
+  const { t } = useTranslation();
+  const { query: { data }, selected, mismatch } = useFlashAdapterPicker();
+  return <span className="flex min-w-0 items-center gap-1 text-[10px] text-zinc-500 font-mono" title={mismatch ?? (selected || undefined)}>
     {mismatch && <TriangleAlert size={12} className="shrink-0 text-amber-500" aria-label={mismatch} />}
-    <span className="truncate">{selected ? name(selected) : 'None'}</span>
+    <span className="truncate">{selected ? flashLmAdapterLabel(selected, data?.lmAdapterMeta?.[selected], t) : 'None'}</span>
   </span>;
 }

@@ -9,6 +9,7 @@ import type { PluginParamSchema } from '../aceClient.js';
 import type { GenerationJob, StageTiming } from '../generation/jobTypes.js';
 import type { LaneLease } from '../generation/gpuLane.js';
 import type { GenerationPreflight } from '../../contracts/generation.js';
+import type { FlashLmAdapterMeta } from '../../contracts/flashTraining.js';
 
 /** Which job queue a backend's generations serialize against (plan §3.2/§4.4). */
 export type ResourcePool = 'gpu' | 'remote';
@@ -194,14 +195,10 @@ export interface BackendModels {
   buckets: Record<string, string[]>;
   adapters?: string[];
   lmAdapters?: string[];
-  /** Flash: files selectable for plan and ABC score generation. */
+  /** Flash: installed files accepted for plan and ABC score generation. */
   planAdapters?: string[];
-  /** Optional per-entry detail for `lmAdapters`, keyed by the SAME reference
-   *  the list carries (YuE2: the absolute .safetensors path). Everything here
-   *  is cosmetic — a picker with none of it still works — except `trigger`,
-   *  which is load-bearing: a YuE2 NAR adapter does nothing unless its trigger
-   *  word leads the style prompt, so the user has to be able to read it. */
-  lmAdapterMeta?: Record<string, {
+  /** Per-entry detail for `lmAdapters` and Flash `planAdapters`, keyed by the same file reference. */
+  lmAdapterMeta?: Record<string, Partial<FlashLmAdapterMeta> & {
     label?: string;
     runName?: string;
     trigger?: string;
@@ -214,11 +211,6 @@ export interface BackendModels {
     bytes?: number;
     /** HeartMuLa: the adapter carries MLP factors, so its MLP dial does something. */
     mlp?: boolean;
-    /** Flash: the LM filename recorded by the training run. */
-    trainedLm?: string;
-    /** Flash: the finished plan checkpoint paired with this music adapter. */
-    planAdapter?: string;
-    ditAdapter?: string;
     /** HeartMuLa: the variant the adapter was trained on (its home base for re-base). */
     variant?: string;
     dataset?: string;

@@ -90,7 +90,8 @@ test('Flash rung picks, cleanup and run deletion keep the paired adapters and sc
     pointFlashPresetsAt({ lyricsSetId: own }, [dir], late);
 
     const models = await import('../backends/flash/index.js');
-    assert.deepEqual(models.flashAdapterLmMeta([keptMusic])[keptMusic], { trainedLm: 'x', planAdapter: keptPlan, ditAdapter: keptDit });
+    const { trainedLm, planAdapter, ditAdapter } = models.flashAdapterLmMeta([keptMusic])[keptMusic];
+    assert.deepEqual({ trainedLm, planAdapter, ditAdapter }, { trainedLm: 'x', planAdapter: keptPlan, ditAdapter: keptDit });
     const plan = review.planFlashCleanup(info, 100, { count: 0, bytes: 0 });
     assert.deepEqual(plan.keptAdapters, late);
     assert.equal(plan.otherCheckpoints.count, oldRungs.length);

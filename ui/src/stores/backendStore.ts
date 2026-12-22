@@ -19,6 +19,7 @@ import { apiClient } from '@/services/httpClient';
 import { projectQuery } from '@/queries/global-models/projection';
 import type { Query } from '@tanstack/react-query';
 import { errorMessage } from '@/utils/format/errorMessage';
+import type { FlashLmAdapterMeta } from '../../../server/src/contracts/flashTraining';
 
 // ── Active-backend mirror ──
 //
@@ -217,12 +218,10 @@ export interface BackendModelCatalogue {
   buckets: Record<string, string[]>;
   adapters?: string[];
   lmAdapters?: string[];
-  /** Flash: files selectable for plan and ABC score generation. */
+  /** Flash: installed files accepted for plan and ABC score generation. */
   planAdapters?: string[];
-  /** Optional per-entry detail for `lmAdapters`, keyed by the same reference
-   *  the list carries. `trigger` is the load-bearing one: a YuE2 NAR adapter
-   *  does nothing unless its trigger word leads the style prompt. */
-  lmAdapterMeta?: Record<string, {
+  /** Per-entry detail for `lmAdapters` and Flash `planAdapters`, keyed by the same file reference. */
+  lmAdapterMeta?: Record<string, Partial<FlashLmAdapterMeta> & {
     label?: string;
     runName?: string;
     trigger?: string;
@@ -234,11 +233,6 @@ export interface BackendModelCatalogue {
     bytes?: number;
     /** HeartMuLa: the adapter carries MLP factors, so its MLP dial does something. */
     mlp?: boolean;
-    /** Flash: the LM filename recorded by the training run. */
-    trainedLm?: string;
-    /** Flash: the finished plan checkpoint paired with this music adapter. */
-    planAdapter?: string;
-    ditAdapter?: string;
     /** HeartMuLa: the variant the adapter was trained on (its home base for re-base). */
     variant?: string;
     dataset?: string;

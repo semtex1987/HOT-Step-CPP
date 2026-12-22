@@ -36,7 +36,10 @@ import { StyledSelect } from '../shared/StyledSelect';
 />
 ```
 
-`hint` is the second line of a panel row; it never shows on the trigger. `disabled` on an option
+`group` adds a heading above consecutive options with the same group label.
+`selectedOption` supplies the trigger label for a saved value that is absent
+from the choice list. `hint` is the second line of a panel row and appears only
+in the panel. `disabled` on an option
 greys it out, and `disabled` on the select disables the trigger. `size="sm"` for dense rows.
 `searchable` forces the filter box on or off; `searchPlaceholder` and `emptyLabel` set its
 placeholder and its no-match line. `triggerLabel` shows a fixed label (such as "Presets") on the
