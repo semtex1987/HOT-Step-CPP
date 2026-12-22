@@ -665,6 +665,13 @@ The **Generation** dropdown:
   up in all three Midpoint streaming runs. Euler is the first-order solver.
 - **DiT steps** shows the solver's default count until changed: 15 for AB3, 16 for
   midpoint and Euler. Reset returns to the solver default; an override can be up to 100.
+- **Loop Guard** (on by default) stops a song getting stuck on a phrase. When most
+  of the last 10 seconds has already been heard in the song, Flash drops those
+  seconds and carries on with a new seed. The generation log says where. Turn it off
+  if it interrupts music that repeats on purpose. The guard checks the music 10
+  seconds ahead of rendering it, so with Play While Rendering on a song starts a
+  little sooner with the guard off: about a second on an RTX 5090. It works with
+  both renderers.
 - **Play While Rendering** (on by default) starts playback while the language model
   is still writing, so audio begins after the first 30-second window. It keeps all
   three models in VRAM at once. Turn it off to render the whole song in one pass; the

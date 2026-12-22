@@ -269,6 +269,12 @@ export const flashExtensions: BackendExtensionParam[] = [
     hint: 'Shift passed to the selected scheduler plugin. 1 leaves its curve as written.',
   },
   {
+    key: 'flashLoopGuard', type: 'toggle', label: 'Loop Guard', default: true,
+    hint: 'Stops a song getting stuck on a phrase. When most of the last 10 seconds has already been heard in '
+      + 'the song, Flash drops those seconds and carries on with a new seed. Turn it off if it interrupts music '
+      + 'that repeats on purpose. With Play While Rendering on, the song also starts a little sooner with it off.',
+  },
+  {
     key: 'flashStream', type: 'toggle', label: 'Play While Rendering', default: true,
     hint: 'Start listening while the language model is still writing the song. Flash renders it in '
       + '30-second windows that overlap by 10 seconds, so audio starts after the first window. '
@@ -435,6 +441,8 @@ export function flashOptions(
   if (typeof depth !== 'number' || !Number.isInteger(depth) || depth < 1 || depth > 8) throw new Error('Flash depth must be 1 to 8');
   const stream = input.flashStream ?? true;
   if (typeof stream !== 'boolean') throw new Error('Flash streaming must be on or off');
+  const loopGuard = input.flashLoopGuard ?? true;
+  if (typeof loopGuard !== 'boolean') throw new Error('Flash loop guard must be on or off');
   const sampler = input.flashSampler ?? DEFAULT_SAMPLER;
   if (!SAMPLERS.includes(sampler as typeof SAMPLERS[number])) throw new Error('Flash solver must be ab3, midpoint or euler');
   const redo = String(input.flashRedo ?? '16');
@@ -455,7 +463,7 @@ export function flashOptions(
       pluginParams: plugins.plugin_params,
     } : {}),
     ...(flashCover ? { flashCover } : {}),
-    flashDepth: depth, flashStream: stream, flashSampler: sampler, flashSteps: knob(input, 'flashSteps'),
+    flashDepth: depth, flashLoopGuard: loopGuard, flashStream: stream, flashSampler: sampler, flashSteps: knob(input, 'flashSteps'),
     flashRedo: redo, flashAbc: flashCover ? true : abc, flashLmAdapter: adapter, flashDitAdapter: ditAdapter, flashPlanAdapter: planAdapter, ...scales,
   };
   for (const [, name] of STAGES) {
@@ -582,6 +590,7 @@ async function generate(job: GenerationJob, ctx: GenerationContext): Promise<Gen
     steps: knobs.flashSteps || undefined,  // 0: the solver's own count
     redo: knobs.flashRedo === undefined ? undefined : Number(knobs.flashRedo),
     compose_only: yue2Renders || undefined,
+    loop_guard: knobs.flashLoopGuard,
   };
   startGenerationLog(job.id, 'flash');
   if (streamNote) {

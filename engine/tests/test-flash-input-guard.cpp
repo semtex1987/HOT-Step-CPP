@@ -254,6 +254,39 @@ int main() {
         check("a stuck run after three recoveries fails", threw && stuck.seeds.size() == 4 && warnings.size() == 4);
     }
 
+    // With the phrase rule off a loop is music, and each id is released as soon as a different one
+    // follows. A stuck run is still held, dropped and resampled, with the window as it was.
+    {
+        const auto loop = phrase(0, 100, 2000);
+        Script script{ { join(loop, repeat(500, 40)), { 4, 5, 5 } } };
+        std::vector<int> released;
+        bool at_once = true;
+        const auto sampler = [&](uint64_t seed, int window, std::vector<int> resume, const std::function<bool(int)> & push) {
+            size_t sampled = resume.size();
+            at_once = at_once && released.size() == sampled;
+            script(seed, window, std::move(resume), [&](int id) {
+                const bool more = push(id);
+                if (++sampled <= loop.size()) at_once = at_once && released.size() == sampled - 1;
+                return more;
+            });
+        };
+        warnings.clear();
+        const auto kept = flash::guarded_music(16, 50, 10, sampler, [&](int id) { released.push_back(id); }, warn, false);
+        check("loop rule off: the loop is kept as sampled", kept == join(loop, { 4, 5, 5 }) && released == kept);
+        check("loop rule off: no 250-id lag", at_once);
+        check("loop rule off: only the stuck run trips", script.seeds == std::vector<uint64_t>({ 10, 11 }) &&
+                  script.windows == std::vector<int>({ 50, 50 }) && script.resumes[1] == loop && warnings.size() == 1 &&
+                  warnings[0].find("token 500 16 times in a row after 2000 music tokens") != std::string::npos);
+        Script stuck{ { repeat(9, 16), repeat(9, 16), repeat(9, 16), repeat(9, 16) } };
+        bool threw = false;
+        try {
+            flash::guarded_music(16, 50, 0, stuck, [](int) {}, warn, false);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        check("loop rule off: the fourth stuck run fails", threw && stuck.seeds.size() == 4);
+    }
+
     printf("%s\n", failures ? "FAILED" : "ALL PASS");
     return failures ? 1 : 0;
 }

@@ -37,6 +37,7 @@ struct Request {
     bool stream = false;  // render 768-frame windows while the LM writes the music
     bool compose_only = false;  // stop after the music tokens: no DiT, no decoder, no WAV
     bool score_only = false;  // stop after the plan and score: no music tokens, no DiT, no WAV
+    bool loop_guard = true;  // guarded_music's phrase-loop rule and its ten-second hold
     std::string lm, dit, decoder;  // model file names; empty takes the installed default (flash-server.h)
     StageSampling plan_sampling{1.0, 0.9, 1.0, 30, 0};
     StageSampling abc_sampling{0.7, 0.9, 1.005, 30, 100};
@@ -437,7 +438,8 @@ private:
                 fprintf(stderr, "[Flash] WARNING: %s\n", warning.c_str());
                 result.warnings.push_back(warning);
                 if (on_warning) on_warning(warning);
-            });
+            },
+            req.loop_guard);
         if (ids.empty()) throw std::runtime_error("Flash LM returned no music tokens");
         result.music_end = last_stop >= 0 ? tokenizer.bpe.id_to_str.at(last_stop) : last_limit < wanted ? "context" : "length";
         std::vector<int32_t> music;

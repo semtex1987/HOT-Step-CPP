@@ -29,11 +29,12 @@ test('Flash checks the worker VRAM before submitting a streaming render', async 
     { name: 'probe unavailable', stream: true },
     { name: 'explicitly sequential', knobs: { flashStream: false }, stream: false },
     { name: 'YuE2 renderer', knobs: { flashRenderer: 'yue2' }, stream: false },
+    { name: 'loop guard off', knobs: { flashStream: false, flashLoopGuard: false }, stream: false, guard: false },
   ];
   for (const scenario of cases) {
     await t.test(scenario.name, async t => {
       const routes: string[] = [];
-      let submittedStream: boolean | undefined;
+      let submitted: { stream?: boolean; loop_guard?: boolean } = {};
       t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
         const route = new URL(url).pathname;
         routes.push(route);
@@ -42,7 +43,7 @@ test('Flash checks the worker VRAM before submitting a streaming render', async 
           ? new Response(null, { status: 503 })
           : Response.json({ free_mb: scenario.free, total_mb: scenario.total });
         if (route === '/flash/synth') {
-          submittedStream = JSON.parse(String(init?.body)).stream;
+          submitted = JSON.parse(String(init?.body));
           return Response.json({ error: 'Stop after submission' }, { status: 400 });
         }
         assert.fail(`Unexpected engine request ${route}`);
@@ -55,7 +56,8 @@ test('Flash checks the worker VRAM before submitting a streaming render', async 
       } as unknown as GenerationContext;
       const job = { id: 'flash-stream-test' } as GenerationJob;
       await assert.rejects(flashBackend.generate(job, ctx), /Stop after submission/);
-      assert.equal(submittedStream, scenario.stream);
+      assert.equal(submitted.stream, scenario.stream);
+      assert.equal(submitted.loop_guard, scenario.guard, 'a job without the knob leaves the engine its default');
       assert.deepEqual(routes, scenario.knobs ? ['/flash/props', '/flash/synth'] : ['/flash/props', '/vram', '/flash/synth']);
       assert.equal(effective.flashStream, scenario.stream);
       if (scenario.fallback) assert.match(String(effective.flashStreamNote), /sequential rendering.*free VRAM/);
@@ -126,6 +128,7 @@ test('declared Flash defaults equal the engine Request defaults', () => {
   assert.equal(declared.flashSampler, header.match(/std::string sampler = "(\w+)"/)?.[1]);
   assert.equal(declared.flashRedo, header.match(/int redo = (\d+)/)?.[1]);
   assert.equal(declared.flashAbc, header.match(/bool abc = (\w+)/)?.[1] === 'true');
+  assert.equal(String(declared.flashLoopGuard), header.match(/bool loop_guard = (\w+)/)?.[1]);
   assert.equal(declared.flashDepth, Number(header.match(/int depth = (\d+)/)?.[1]));
   assert.equal(declared.flashSteps, 0, '0 lets the engine pick the solver\'s own step count');
 });
@@ -203,7 +206,7 @@ test('flashOptions fills defaults and rejects out-of-range knobs', () => {
   for (const p of flashExtensions) assert.equal(options[p.key], p.default, p.key);
   assert.equal(flashOptions({ flashSampler: 'midpoint', flashSteps: 8, flashMusicTopK: 40 }).flashMusicTopK, 40);
   for (const bad of [
-    { flashSampler: 'heun' }, { flashSteps: 101 }, { flashSteps: 2.5 }, { flashRedo: '20' }, { flashAbc: 'no' },
+    { flashSampler: 'heun' }, { flashSteps: 101 }, { flashSteps: 2.5 }, { flashRedo: '20' }, { flashAbc: 'no' }, { flashLoopGuard: 'no' },
     { flashPlanTemperature: 0 }, { flashAbcTopP: 1.5 }, { flashMusicWindow: 101 }, { flashMusicTopK: 0 },
   ]) {
     assert.throws(() => flashOptions(bad), /Flash/, JSON.stringify(bad));

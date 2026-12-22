@@ -92,6 +92,11 @@ and the stage then goes on with the next seed:
   250 held tokens are dropped, and the rest of the song samples with a penalty
   window of 250, or the request's if that is larger. A window of 0 stays 0.
 
+`loop_guard: false` on `/flash/synth`, the "Loop Guard" toggle in the UI, turns the
+phrase rule off for music that repeats on purpose. Only the run of one token at the
+end is then held back, so a streamed render starts sooner, and stuck tokens are
+handled as above. Training previews don't send the field, so they keep the rule.
+
 A song gets three recoveries, counted over both kinds. After that a stuck token
 fails the render, while a phrase loop only adds a last warning and the song
 goes on as sampled. Each warning logs `[Flash] WARNING` with the number of music

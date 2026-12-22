@@ -292,6 +292,10 @@ static Request parse_request(const std::string & body, MM3PluginSel * plugins = 
         request.score_only = yyjson_get_bool(score_only);
         if (request.score_only && request.stream) throw std::runtime_error("Flash score_only cannot stream");
     }
+    if (auto * loop_guard = yyjson_obj_get(root, "loop_guard")) {
+        if (!yyjson_is_bool(loop_guard)) throw std::runtime_error("Flash loop_guard must be true or false");
+        request.loop_guard = yyjson_get_bool(loop_guard);
+    }
     request.lm = request_text(root, "lm", 512);
     request.dit = request_text(root, "dit", 512);
     request.decoder = request_text(root, "decoder", 512);

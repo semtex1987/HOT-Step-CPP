@@ -393,9 +393,10 @@ private:
 // - A phrase loop. Everything held is dropped, and the rest of the song samples with a penalty window
 //   of at least music_hold (0 means no penalty and stays 0). After the last recovery the song is kept
 //   as sampled.
+// `loops` false turns the phrase rule off, and only the run of one id at the end is then held back.
 template <class Sample, class Release, class Warn>
 static std::vector<int> guarded_music(size_t limit, int window, uint64_t seed, Sample && sample, Release && release,
-                                      Warn && warn) {
+                                      Warn && warn, bool loops = true) {
     MusicHistory song;
     size_t released = 0;
     const auto release_to = [&](size_t end) {
@@ -414,11 +415,11 @@ static std::vector<int> guarded_music(size_t limit, int window, uint64_t seed, S
             run = run && song.ids.back() == id ? run + 1 : 1;
             song.push(id);
             // The trailing run counts as one id, so the hold is whole again once a dropped run is replaced.
-            const size_t hold = music_hold + run - 1;
+            const size_t hold = (loops ? music_hold : 1) + run - 1;
             if (song.ids.size() > hold) release_to(song.ids.size() - hold);
             if (run >= limit) {
                 drop = run;
-            } else if (!looped && song.recent > loop_pairs) {
+            } else if (loops && !looped && song.recent > loop_pairs) {
                 looped = true;
                 if (last) warn("the language model kept repeating a phrase" + after(released) + ", and " +
                                std::to_string(recoveries) + " recoveries did not stop it; the song goes on as sampled");
