@@ -16,10 +16,12 @@
 #include <locale>
 #include <map>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace flash {
@@ -349,59 +351,99 @@ static std::string caption_condition(const Plan & plan) {
         " seconds\n<|endoftext|>\n";
 }
 
-// Upstream RepeatGuard (acemusic/lm/stages.py, #17). A long run of one music id despite a
-// repetition penalty suggests a stalled sampler. The guard holds the stage's trailing run of one
-// id back from the DiT until another id follows it, and trips once the run reaches `limit`.
-struct RepeatGuard {
-    size_t limit;
-    std::vector<int> held;
-    bool tripped = false;
+// The newest music tokens guarded_music holds back from the DiT and judges first: ten seconds.
+constexpr int music_hold = 10 * token_rate;
+// A phrase loop: more than this many of the last music_hold neighbouring pairs came earlier in the song.
+constexpr int loop_pairs = 150;
+constexpr int repeat_recoveries = 3;  // per song, both kinds of trip together
 
-    // False once tripped: the stage stops there and the held run is dropped.
-    template <class Release> bool push(int id, Release && release) {
-        if (!held.empty() && id != held.back()) {
-            for (int h : held) release(h);
-            held.clear();
-        }
-        held.push_back(id);
-        tripped = held.size() >= limit;
-        return !tripped;
-    }
-};
-
-// 16 with a repetition penalty; without one a model may hold a code for a while, so ten seconds.
+// Upstream RepeatGuard's limit (acemusic/lm/stages.py, #17): a run of one music id this long despite
+// a repetition penalty suggests a stalled sampler. 16 with a penalty; without one a model may hold a
+// code for a while, so ten seconds. A run has to fit in music_hold, which is all a trip can drop.
 static size_t repeat_limit(double penalty, int window) {
-    return penalty > 1 && window > 0 ? 16 : 10 * token_rate;
+    return penalty > 1 && window > 0 ? 16 : music_hold;
 }
 
-constexpr int repeat_recoveries = 3;  // per song, then the render fails
+// The song's music ids, and how many of the last music_hold neighbouring pairs repeat earlier ones.
+struct MusicHistory {
+    std::vector<int> ids;
+    int recent = 0;
 
-// The music stage under a RepeatGuard. `sample(seed, resume, push)` samples on from the music
-// prefix plus the released ids `resume`, passes each token to `push` and stops when it returns
-// false. A tripped run is dropped and the stage goes on from the last released token with the next
-// seed, and `warn` gets a line saying so. A run still held when the stage ends by itself is music
-// like any other. `release` sees each id once it is kept, in order; the return holds them all.
+    void push(int id) {
+        // A held id is the run limit's business: a pair of the same id is never a repeat.
+        const bool repeat = !ids.empty() && ids.back() != id && !pairs.emplace(ids.back(), id).second;
+        ids.push_back(id);
+        repeats.push_back(repeat);
+        recent += repeat;
+        if (repeats.size() > (size_t) music_hold) recent -= repeats[repeats.size() - 1 - music_hold];
+    }
+
+private:
+    std::set<std::pair<int, int>> pairs;
+    std::vector<char> repeats;  // per id: whether the pair it ends came earlier
+};
+
+// The music stage under its guard. `sample(seed, window, resume, push)` samples on from the music
+// prefix plus the ids `resume` with that penalty window, passes each token to `push` and stops when
+// it returns false. `release` sees each id once music_hold newer ones stand, or once the stage ends by
+// itself; the return holds them all. Two things trip the guard, and the stage then goes on with the
+// next seed while `warn` gets a line saying so:
+// - A run of one id reaching `limit`. Only the run is dropped. After the last recovery it fails the song.
+// - A phrase loop. Everything held is dropped, and the rest of the song samples with a penalty window
+//   of at least music_hold (0 means no penalty and stays 0). After the last recovery the song is kept
+//   as sampled.
 template <class Sample, class Release, class Warn>
-static std::vector<int> guarded_music(size_t limit, uint64_t seed, Sample && sample, Release && release, Warn && warn) {
-    std::vector<int> kept;
-    const auto keep = [&](int id) {
-        kept.push_back(id);
-        release(id);
+static std::vector<int> guarded_music(size_t limit, int window, uint64_t seed, Sample && sample, Release && release,
+                                      Warn && warn) {
+    MusicHistory song;
+    size_t released = 0;
+    const auto release_to = [&](size_t end) {
+        while (released < end) release(song.ids[released++]);
+    };
+    const auto after = [](size_t tokens) {
+        char seconds[32];
+        std::snprintf(seconds, sizeof(seconds), " (%.1f s)", (double) tokens / token_rate);
+        return " after " + std::to_string(tokens) + " music tokens" + seconds;
     };
     for (int recoveries = 0;; ++recoveries) {
-        RepeatGuard guard{ limit };
-        sample(seed + recoveries, std::vector<int>(kept), [&](int id) { return guard.push(id, keep); });
-        if (!guard.tripped) {
-            for (int id : guard.held) keep(id);
-            return kept;
+        const bool last = recoveries == repeat_recoveries;
+        size_t run = 0, drop = 0;
+        bool looped = false;
+        sample(seed + recoveries, window, std::vector<int>(song.ids), [&](int id) {
+            run = run && song.ids.back() == id ? run + 1 : 1;
+            song.push(id);
+            if (song.ids.size() > (size_t) music_hold) release_to(song.ids.size() - music_hold);
+            if (run >= limit) {
+                drop = run;
+            } else if (!looped && song.recent > loop_pairs) {
+                looped = true;
+                if (last) warn("the language model kept repeating a phrase" + after(released) + ", and " +
+                               std::to_string(recoveries) + " recoveries did not stop it; the song goes on as sampled");
+                else drop = song.ids.size() - released;
+            }
+            return !drop;
+        });
+        if (!drop) {
+            release_to(song.ids.size());
+            return song.ids;
         }
-        const std::string message = "the language model wrote token " + std::to_string(guard.held.back()) + " " +
-            std::to_string(guard.held.size()) + " times in a row after " + std::to_string(kept.size()) + " music tokens";
-        if (recoveries == repeat_recoveries) {
-            throw std::runtime_error("Flash: " + message + ", " + std::to_string(recoveries + 1) +
-                                     " times in this song; restarting the music stage did not help");
+        const size_t standing = song.ids.size() - drop;
+        if (run >= limit) {
+            const std::string message = "the language model wrote token " + std::to_string(song.ids.back()) + " " +
+                std::to_string(run) + " times in a row" + after(standing);
+            if (last) {
+                throw std::runtime_error("Flash: " + message + ", with " + std::to_string(recoveries) +
+                                         " recoveries already used; restarting the music stage did not help");
+            }
+            warn(message + "; the music stage goes on from before that run");
+        } else {
+            warn("the language model kept repeating a phrase" + after(standing) +
+                 "; the music stage goes on from there with the next seed");
+            if (window > 0) window = std::max(window, music_hold);
         }
-        warn(message + "; the music stage goes on from before that run");
+        const std::vector<int> kept(song.ids.begin(), song.ids.begin() + standing);
+        song = {};
+        for (int id : kept) song.push(id);
     }
 }
 

@@ -76,16 +76,33 @@ The shipped Flash GGUF omits the learned null embeddings for caption and
 lyrics. Upstream's MLX backend uses them in a second DiT pass for CFG or APG.
 HOT-Step's Flash build runs at guidance scale 1.
 
-Two upstream safeguards are ported from `5498bfe`. The music stage holds back
-its trailing run of one token from the DiT and the song until a different token
-follows. A run of 16 (music penalty above 1 with a window), or 10 seconds of
-tokens without a penalty, is dropped: the stage goes on from the last released
-token with the next seed. Each recovery logs `[Flash] WARNING` and adds a line
-to the job's `warnings` in `/job` status as it fires, kept after a failure or
-cancel. A finished job also lists them in `flash_plan.warnings`. The server
-writes them to the generation log, whether the render succeeds or fails, and a
-saved song keeps them in its `flashPlan`. The fourth such run in one
-song fails the render. Lyric lines split as Python's `splitlines` does (bare CR,
+The music stage runs under a guard, `guarded_music` in `flash-contract.h`. It
+holds the newest 250 tokens (10 seconds) back from the DiT and the song, so
+nothing it drops is ever heard, streamed or not. A streamed render starts
+sounding later by the time the LM takes to write those 250 tokens. A song that
+never trips the guard keeps the tokens it had without it. Two things trip it,
+and the stage then goes on with the next seed:
+
+- **A stuck token**, ported from upstream's `5498bfe`: a run of 16 (music
+  penalty above 1 with a window), or 10 seconds of one token without a penalty.
+  Only the run is dropped.
+- **A phrase loop**: more than 150 of the last 250 pairs of neighbouring tokens
+  came earlier in the song. A pair of the same token twice doesn't count. All
+  250 held tokens are dropped, and the rest of the song samples with a penalty
+  window of 250, or the request's if that is larger. A window of 0 stays 0.
+
+A song gets three recoveries, counted over both kinds. After that a stuck token
+fails the render, while a phrase loop only adds a last warning and the song
+goes on as sampled. Each warning logs `[Flash] WARNING` with the number of music
+tokens the song keeps, and adds a line to the job's `warnings` in `/job` status
+as it fires, kept after a failure or cancel. A finished job also lists them in
+`flash_plan.warnings`. The server writes them to the generation log, whether
+the render succeeds or fails, and a saved song keeps them in its `flashPlan`.
+A recovery reads the prompt, the score and the kept music again: the
+`[Flash] Music prefill` line gives the seconds, once for the first pass and once
+per recovery.
+
+Input hygiene is ported from the same upstream commit. Lyric lines split as Python's `splitlines` does (bare CR,
 U+2028 and U+0085 included), and Unicode whitespace, byte-order, zero-width and
 BiDi marks at a line's ends no longer stop an empty-looking lyric from counting
 as instrumental, for the LM prompt and the DiT language alike. A leading

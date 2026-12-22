@@ -1,5 +1,5 @@
 // flash-contract.h: the lyric/caption marks upstream strips (acemusic/lm/contract.py) and the
-// music-stage repeat guard (acemusic/lm/stages.py RepeatGuard), against a scripted sampler. No models.
+// music-stage guard (guarded_music: stuck runs and phrase loops), against a scripted sampler. No models.
 #include "../src/flash/flash-contract.h"
 
 #include <cstdio>
@@ -20,11 +20,13 @@ struct Script {
     std::vector<std::vector<int>> runs;
     int cancel_after = -1;
     std::vector<uint64_t> seeds;
+    std::vector<int> windows;
     std::vector<std::vector<int>> resumes;
 
-    void operator()(uint64_t seed, std::vector<int> resume, const std::function<bool(int)> & push) {
+    void operator()(uint64_t seed, int window, std::vector<int> resume, const std::function<bool(int)> & push) {
         const auto & run = runs.at(seeds.size());
         seeds.push_back(seed);
+        windows.push_back(window);
         resumes.push_back(resume);
         for (int id : run) {
             if (!push(id)) break;
@@ -34,6 +36,20 @@ struct Script {
 };
 
 static std::vector<int> repeat(int id, int n) { return std::vector<int>(n, id); }
+
+// `n` ids that never repeat a pair, from `first` on.
+static std::vector<int> fresh(int first, int n) {
+    std::vector<int> ids(n);
+    for (int i = 0; i < n; ++i) ids[i] = first + i;
+    return ids;
+}
+
+// A phrase of `period` ids from `first` on, over and over for `n` ids.
+static std::vector<int> phrase(int first, int period, int n) {
+    std::vector<int> ids(n);
+    for (int i = 0; i < n; ++i) ids[i] = first + i % period;
+    return ids;
+}
 
 static std::vector<int> join(std::vector<int> a, const std::vector<int> & b) {
     a.insert(a.end(), b.begin(), b.end());
@@ -77,27 +93,28 @@ int main() {
         Script script{ { join(join({ 1 }, repeat(2, 15)), { 3, 3 }) } };
         std::vector<int> released;
         warnings.clear();
-        const auto kept = flash::guarded_music(16, 10, script, [&](int id) { released.push_back(id); }, warn);
+        const auto kept = flash::guarded_music(16, 50, 10, script, [&](int id) { released.push_back(id); }, warn);
         const auto want = join(join({ 1 }, repeat(2, 15)), { 3, 3 });
         check("runs under the limit are kept", kept == want && released == want && script.seeds.size() == 1 &&
                                                    warnings.empty());
     }
 
-    // A run reaching the limit is dropped and the stage goes on from the last released id.
+    // A run reaching the limit is dropped and the stage goes on from the last id before it.
     {
         Script script{ { join({ 1, 2, 3 }, repeat(7, 40)), { 4, 5, 5 } } };
         std::vector<int> released;
         bool held_reached_consumer = false;
         warnings.clear();
-        const auto kept = flash::guarded_music(16, 10, script, [&](int id) {
+        const auto kept = flash::guarded_music(16, 50, 10, script, [&](int id) {
             released.push_back(id);
             if (id == 7) held_reached_consumer = true;
         }, warn);
         check("trip: the run never reaches the consumer", !held_reached_consumer);
         check("trip: kept is what was released", kept == released && kept == std::vector<int>({ 1, 2, 3, 4, 5, 5 }));
-        check("trip: resumes from the released ids", script.resumes.size() == 2 && script.resumes[0].empty() &&
+        check("trip: resumes from the ids before the run", script.resumes.size() == 2 && script.resumes[0].empty() &&
                                                          script.resumes[1] == std::vector<int>({ 1, 2, 3 }));
-        check("trip: next seed", script.seeds == std::vector<uint64_t>({ 10, 11 }));
+        check("trip: next seed, same window", script.seeds == std::vector<uint64_t>({ 10, 11 }) &&
+                                                  script.windows == std::vector<int>({ 50, 50 }));
         check("trip: one warning", warnings.size() == 1 &&
                                        warnings[0].find("token 7 16 times in a row after 3 music tokens") != std::string::npos);
     }
@@ -106,13 +123,13 @@ int main() {
     {
         Script script{ { repeat(9, 16), repeat(9, 16), repeat(9, 16), { 4, 9 } } };
         warnings.clear();
-        const auto kept = flash::guarded_music(16, 0, script, [](int) {}, warn);
+        const auto kept = flash::guarded_music(16, 50, 0, script, [](int) {}, warn);
         check("three recoveries then music", kept == std::vector<int>({ 4, 9 }) &&
                                                   script.seeds == std::vector<uint64_t>({ 0, 1, 2, 3 }) && warnings.size() == 3);
         Script stuck{ { repeat(9, 16), repeat(9, 16), repeat(9, 16), repeat(9, 16) } };
         bool threw = false;
         try {
-            flash::guarded_music(16, 0, stuck, [](int) {}, warn);
+            flash::guarded_music(16, 50, 0, stuck, [](int) {}, warn);
         } catch (const std::runtime_error &) {
             threw = true;
         }
@@ -127,12 +144,94 @@ int main() {
         warnings.clear();
         bool cancelled = false;
         try {
-            flash::guarded_music(16, 0, script, [&](int id) { released.push_back(id); }, warn);
+            flash::guarded_music(16, 50, 0, script, [&](int id) { released.push_back(id); }, warn);
         } catch (const Cancelled &) {
             cancelled = true;
         }
         check(run.size() == 7 ? "cancel: held run not flushed" : "cancel: full run not counted",
-              cancelled && released == std::vector<int>({ 1, 2 }) && script.seeds.size() == 1 && warnings.empty());
+              cancelled && released.empty() && script.seeds.size() == 1 && warnings.empty());
+    }
+
+    // Release trails sampling by music_hold ids, and the rest follows once the stage ends by itself.
+    {
+        const auto song = fresh(0, 1000);
+        std::vector<int> released;
+        bool lag = true;
+        const auto sampler = [&](uint64_t, int, std::vector<int>, const std::function<bool(int)> & push) {
+            for (int i = 0; i < 1000; ++i) lag = push(song[i]) && (int) released.size() == std::max(0, i + 1 - 250) && lag;
+        };
+        warnings.clear();
+        const auto kept = flash::guarded_music(16, 50, 0, sampler, [&](int id) { released.push_back(id); }, warn);
+        check("hold: release trails by 250 ids", lag);
+        check("hold: the end releases the rest", kept == song && released == song && warnings.empty());
+    }
+
+    // The loop rule trips on the 151st repeated pair of the last 250, not on the 150th. A phrase of 100
+    // ids repeats its first pair at its 102nd id.
+    for (int extra : { 0, 1 }) {
+        Script script{ { join(fresh(1000, 300), phrase(0, 100, 251 + extra)), { 7 } } };
+        warnings.clear();
+        flash::guarded_music(16, 50, 0, script, [](int) {}, warn);
+        check(extra ? "loop: 151 repeats trip" : "loop: 150 repeats stand", (int) script.seeds.size() == 1 + extra);
+    }
+
+    // A trip drops the whole hold, and the song goes on from the released ids with the next seed and
+    // the wider window. The history forgets the dropped pairs, so the same phrase may come once more.
+    {
+        const auto intro = fresh(1000, 600), again = phrase(0, 100, 250);
+        Script script{ { join(intro, phrase(0, 100, 2000)), again } };
+        std::vector<int> released;
+        warnings.clear();
+        const auto kept = flash::guarded_music(16, 50, 10, script, [&](int id) { released.push_back(id); }, warn);
+        // Trips at id 600 + 252; 250 of those are held.
+        const std::vector<int> resume = join(intro, { 0, 1 });
+        check("loop: resumes from the released ids", script.resumes.size() == 2 && script.resumes[1] == resume);
+        check("loop: nothing held is released", kept == join(resume, again) && released == kept);
+        check("loop: next seed, wider window", script.seeds == std::vector<uint64_t>({ 10, 11 }) &&
+                                                   script.windows == std::vector<int>({ 50, 250 }));
+        check("loop: one warning with the position", warnings.size() == 1 &&
+                  warnings[0].find("repeating a phrase after 602 music tokens (24.1 s)") != std::string::npos);
+    }
+
+    // A loop before anything is released starts the music over. No penalty stays no penalty, and a
+    // window already wider than the hold is kept.
+    for (int window : { 0, 400 }) {
+        Script script{ { phrase(0, 20, 2000), { 1, 2, 3 } } };
+        warnings.clear();
+        const auto kept = flash::guarded_music(16, window, 0, script, [](int) {}, warn);
+        check(window ? "loop: a wider window is kept" : "loop: window 0 stays 0",
+              script.windows == std::vector<int>({ window, window }) && script.resumes[1].empty() &&
+                  kept == std::vector<int>({ 1, 2, 3 }) && warnings.size() == 1);
+    }
+
+    // One id held for just under ten seconds without a penalty is not a phrase loop.
+    {
+        Script script{ { join(fresh(1000, 300), join(repeat(5, 249), { 6 })) } };
+        warnings.clear();
+        const auto kept = flash::guarded_music(250, 0, 0, script, [](int) {}, warn);
+        check("loop: a held id is not a loop", kept == script.runs[0] && script.seeds.size() == 1 && warnings.empty());
+    }
+
+    // A loop after three recoveries warns once and the song is kept as sampled.
+    {
+        const auto loop = phrase(0, 100, 2000);
+        Script script{ { loop, repeat(9, 16), loop, loop } };
+        std::vector<int> released;
+        warnings.clear();
+        const auto kept = flash::guarded_music(16, 50, 0, script, [&](int id) { released.push_back(id); }, warn);
+        check("loop after three recoveries: the song is kept", kept == join(script.resumes[3], loop) && released == kept);
+        check("loop after three recoveries: one more warning", script.seeds == std::vector<uint64_t>({ 0, 1, 2, 3 }) &&
+                  warnings.size() == 4 && warnings[3].find("goes on as sampled") != std::string::npos);
+        // A stuck run still fails the song, also once loops are no longer judged.
+        Script stuck{ { loop, loop, loop, join(loop, repeat(9, 16)) } };
+        warnings.clear();
+        bool threw = false;
+        try {
+            flash::guarded_music(16, 50, 0, stuck, [](int) {}, warn);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        check("a stuck run after three recoveries fails", threw && stuck.seeds.size() == 4 && warnings.size() == 4);
     }
 
     printf("%s\n", failures ? "FAILED" : "ALL PASS");

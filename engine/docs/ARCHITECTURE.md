@@ -690,8 +690,9 @@ The completed job status carries `flash_plan` (`bpm`, `keyscale`, `timesignature
 `abc`. `music_end` says how the music token stage ended: the stop token the LM wrote, or `length`
 or `context` when a limit cut it off. `music_codes` lists the music tokens that rendered the song
 (0 to 32767, 25 per second), the same ids YuE2 takes as `codec_ids`. `warnings`, present only when needed, lists one line per
-music-stage repeat-guard recovery (a stuck run of one token dropped and resampled). The same lines
-appear in the status JSON's top-level `warnings` as each recovery fires, while the job runs and after it
+music-stage recovery (a stuck run of one token, or the last 10 seconds of a repeating phrase, dropped
+and resampled), and one if a phrase still repeats after the third. The same lines
+appear in the status JSON's top-level `warnings` as each one fires, while the job runs and after it
 fails or is cancelled. Training Studio's checkpoint previews show it as "ended on its own". Details: [engine reference](../../docs/dev/engine.md).
 
 ## Generation modes

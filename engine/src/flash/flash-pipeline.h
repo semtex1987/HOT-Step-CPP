@@ -11,6 +11,7 @@
 #include "prompt.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <functional>
 #include <memory>
@@ -80,7 +81,7 @@ struct Result {
     // How the music stage ended: the stop token it sampled (<|im_end|>, <|endoftext|>),
     // "length" at the requested duration, or "context" where the LM's context ran out.
     std::string music_end;
-    std::vector<std::string> warnings;  // one line per repeat-guard recovery in the music stage
+    std::vector<std::string> warnings;  // one line per guarded_music recovery, and one if it stops judging loops
     std::vector<int32_t> music;  // the music tokens that rendered it, 0..32767 at 25 per second
 };
 
@@ -102,7 +103,7 @@ public:
         }
     }
 
-    // Called as each warning fires (a repeat-guard recovery), before the render ends either way.
+    // Called as each of Result::warnings fires, before the render ends either way.
     std::function<void(const std::string &)> on_warning;
     // Debugging (ace-train flash-plan-sample): each plan attempt write_plan rejects, with the reason.
     std::function<void(int, const std::string &, const char *)> on_plan_reject;
@@ -257,6 +258,7 @@ private:
         int first, count;
         flash_output_range(recipe, lm.n_vocab, &first, &count);
         std::vector<float> logits(count);
+        const auto started = std::chrono::steady_clock::now();
         // Bound work between cancellation checks during a large score prefill.
         for (size_t i = 0; i < ids.size();) {
             check_cancel();
@@ -266,6 +268,10 @@ private:
                 throw std::runtime_error("Flash LM prefill failed");
             }
             i += n;
+        }
+        if (stage == Stage::Music) {
+            fprintf(stderr, "[Flash] Music prefill: %zu tokens, %d of them music, in %.2f s\n", ids.size(), resumed,
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
         }
         // A long song stops where the context ends.
         limit = std::min(limit, lm.max_ctx - (int) ids.size());
@@ -347,7 +353,7 @@ private:
         };
         const FlashRecipe planner = plan_recipe(req.plan_sampling);
         const FlashRecipe scorer = recipe(req.abc_sampling, -1, -1, eos, last, {eos, im_end});
-        const FlashRecipe musician = recipe(req.music_sampling, first, last, -1, -1, {eos, im_end});
+        FlashRecipe musician = recipe(req.music_sampling, first, last, -1, -1, {eos, im_end});
 
         // Without a score the whole conversation says use_abc: false, as upstream's does.
         const std::string chat = req.plan_caption_prompt ? chat_prompt(req.caption, req.lyrics, use_abc) : later_chat;
@@ -413,14 +419,15 @@ private:
         flash_lm_set_lora_scales(lm.get(), req.lm_scales());
         if (before_music) before_music();
         progress(Stage::Music, 0, limit);
-        // Only released ids reach the DiT (on_music) and the song: a held run never renders.
+        // Only released ids reach the DiT (on_music) and the song: a dropped run or loop never renders.
         int wanted = limit;
         const auto ids = guarded_music(
-            repeat_limit(req.music_sampling.penalty, req.music_sampling.window), req.seed + 1,
-            [&](uint64_t seed, std::vector<int> resume, const std::function<bool(int)> & push) {
+            repeat_limit(req.music_sampling.penalty, req.music_sampling.window), req.music_sampling.window, req.seed + 1,
+            [&](uint64_t seed, int window, std::vector<int> resume, const std::function<bool(int)> & push) {
                 wanted = limit - (int) resume.size();
+                musician.window = window;
                 sample(*lm, music_prefix, musician, Stage::Music, nullptr, nullptr, wanted, seed, push, std::move(resume));
-                // A cancel during the last token's decode: neither flush the held run nor count a trip.
+                // A cancel during the last token's decode: neither flush the held tokens nor count a trip.
                 check_cancel();
             },
             [&](int id) {
