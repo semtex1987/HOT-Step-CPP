@@ -153,8 +153,10 @@ export interface FlashDitTarget {
 
 /** What a target-mode run did, for the Train card and the Review ladder. Absent on fixed-budget runs. */
 export interface FlashTargetResult {
-  /** Music's budget: it always trains to it. */
+  /** Music's budget: it always trains to it, once the run has finished. */
   steps: number;
+  /** The run finished: its parts reached their budgets or stops. Until then they are still training, or were interrupted. */
+  done: boolean;
   /** Plan & score ran: its likeness readings, and the step it kept (0 = the base plan; absent until chosen). */
   plan?: { curve: FlashPlanMeterPoint[]; step?: number };
   /** The DiT trained: its budget and the loss readings, with the step it stopped at when the loss levelled off. */

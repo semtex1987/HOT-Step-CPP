@@ -917,10 +917,12 @@ rung before (step 0 if none qualified yet); reaching the budget without a confir
 and `flashDitTargetAt` records the reading and the stop. The stop is `dit.target = { curve, stop? }` in the manifest. A
 joint run pauses at every save until the stop (the route makes the preview mode `pause`; `deciding` in the runner makes
 sure of it), reads the DiT's `train_log.jsonl`, and passes `--dit-steps <stop>` to later segments, which the engine
-accepts at a save boundary (HOTSTEP-1750). An independent run reads after each LM rung's DiT stage; later stages train no
-further (`target = min(rung, stop)`). A resume reapplies the stop: `resumeRecipe(stored, asked, dit.target.stop)` caps
-`ditSteps` there, so `flashJointDitResumeProblem` does not refuse the stopped DiT. `FlashRunSummary.planTarget` and
-`dit.target` feed the Train card's `FlashTargetSummary`.
+accepts at a save boundary (HOTSTEP-1750). An independent run's DiT stage pauses at each of the DiT's own saves
+(`onSave` in `flashDitRunner.ts`, every `ditSaveEvery`) and reads there; after a stop, later stages train no further and
+render their LM rung with the DiT it kept (`lmStep` keys the take). A resume reapplies the stop without writing it into the
+recipe: the runner takes `min(ditSteps, dit.target.stop)` and the route checks `flashJointDitResumeProblem` against the same
+cap, so a `ditSaveEvery` above the stop still resumes. `FlashRunSummary.target` and `FlashLadderResponse.target`
+(`flashTargetResult`, with `done` from the run state) feed the Review ladder's `FlashTargetSummary`.
 
 Why not the HOTSTEP-1729 plateau. That is the step where an exponential fitted to the whole 2,000-step loss has made 95% of
 its gain: 930 to 2,260 on 11 finished runs (`_experiments/hotstep-1753/dit-plateau.json`). Fitted on the steps so far, as a

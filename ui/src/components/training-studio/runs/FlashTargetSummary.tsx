@@ -18,12 +18,16 @@ export function FlashTargetSummary({ target, running }: { target?: FlashTargetRe
         {plan.curve.map(p => `${p.step}: ${p.score === null || !p.eligible ? t('trainingStudio.flash.targetInvalid', 'invalid') : `${p.score >= 0 ? '+' : ''}${p.score.toFixed(2)} ± ${(p.se ?? 0).toFixed(2)}`}`).join(' · ')}
       </p>}
     </div>}
-    <p><strong>{t('trainingStudio.flash.musicPhase', 'Music')}</strong>{': '}{t('trainingStudio.flash.targetMusicResult', 'trained to its budget of {{steps}} steps.', { steps: target.steps })}</p>
+    <p><strong>{t('trainingStudio.flash.musicPhase', 'Music')}</strong>{': '}{target.done
+      ? t('trainingStudio.flash.targetMusicResult', 'trained to its budget of {{steps}} steps.', { steps: target.steps })
+      : running ? t('trainingStudio.flash.targetMusicRunning', 'trains to its budget of {{steps}} steps.', { steps: target.steps })
+        : t('trainingStudio.flash.targetMusicStopped', 'stopped before its budget of {{steps}} steps.', { steps: target.steps })}</p>
     {dit && <div>
       <p><strong>{t('trainingStudio.assets.dit', 'DiT')}</strong>{': '}{dit.stop !== undefined
         ? t('trainingStudio.flash.targetDitStopped', 'stopped at step {{step}}, its loss had levelled off (budget {{budget}}).', { step: dit.stop, budget: dit.budget })
-        : running ? t('trainingStudio.flash.targetDitRunning', 'training; its loss is read at each save once it reaches 1,000 steps.')
-          : t('trainingStudio.flash.targetDitBudget', 'ran to its budget of {{budget}} steps: its loss never levelled off.', { budget: dit.budget })}</p>
+        : target.done ? t('trainingStudio.flash.targetDitBudget', 'ran to its budget of {{budget}} steps: its loss never levelled off.', { budget: dit.budget })
+          : running ? t('trainingStudio.flash.targetDitRunning', 'training; its loss is read at each save once it reaches 1,000 steps.')
+            : t('trainingStudio.flash.targetDitInterrupted', 'interrupted before its loss levelled off or it reached its budget of {{budget}} steps.', { budget: dit.budget })}</p>
       {dit.curve.length > 0 && <p className="text-zinc-500 tabular-nums" title={t('trainingStudio.flash.targetDitCurveInfo', 'Share of the loss fall made in the last 500 steps. The DiT stops when it is under 15%.')}>
         {dit.curve.map(p => `${p.step}: ${Math.round(100 * p.recent / p.total)}%`).join(' · ')}
       </p>}

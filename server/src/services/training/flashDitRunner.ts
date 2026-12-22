@@ -26,6 +26,10 @@ export interface FlashDitStageOptions {
   out: string; corpus: string; dit: string; lm: string; lmAdapter: string; planAdapter?: string; trigger?: string;
   prompt?: FlashPreviewPrompt; preview: FlashPreviewOptions; depth: number; gpuUuid?: string;
   recipe: Pick<FlashRecipe, 'steps' | 'saveEvery'>; target: number;
+  /** The LM rung this stage serves: its preview is keyed by it, so a rung past the DiT's stop renders with the DiT it kept. Default `target`. */
+  lmStep?: number;
+  /** Target mode: the trainer pauses at each of its own saves and this reads the loss there. True once the DiT is to stop at that step. */
+  onSave?: (step: number) => boolean;
 }
 
 /** Returns false on stop. A later call picks up the newest saved state and owed previews. */
@@ -38,13 +42,14 @@ export async function runFlashDitStage(job: TrainingJob, o: FlashDitStageOptions
     try { fs.writeFileSync(path.join(o.out, 'STOP'), 'x\n'); } catch { killJobChild(job); }
     timer ??= setTimeout(() => killJobChild(job), 120_000);
   };
-  const render = async (step: number) => {
+  /** The take for LM rung `step`, with the DiT adapter saved at `ditStep` (the same step unless the DiT had stopped). */
+  const render = async (step: number, ditStep = step) => {
     if (!o.preview.enabled || !o.prompt || isCancelled(job) || flashTakeDone(o.out, step, false, o.preview.seed)) return;
     job.phase = 'preview'; emitProgress(job);
     try {
       const take = await runOnGpuLane(async () => {
         await evictOtherFamilies('flash');
-        return renderFlashTake({ lm: path.basename(o.lm), prompt: o.prompt!, adapter: o.lmAdapter, planAdapter: o.planAdapter, ditAdapter: flashAdapterFile(o.out, step), step,
+        return renderFlashTake({ lm: path.basename(o.lm), prompt: o.prompt!, adapter: o.lmAdapter, planAdapter: o.planAdapter, ditAdapter: flashAdapterFile(o.out, ditStep), step,
           seed: o.preview.seed, scale: o.preview.adapterScale, depth: o.depth, extra: false, signal: job.controller.signal });
       }, { label: 'flash DiT checkpoint preview', family: 'flash' });
       saveFlashTake(o.out, take);
@@ -84,10 +89,12 @@ export async function runFlashDitStage(job: TrainingJob, o: FlashDitStageOptions
       // The trainer claims a fresh directory itself. Preserve the interrupted run's logs.
       fs.renameSync(o.out, `${o.out}.interrupted-${randomUUID()}`);
     }
-    if (from >= o.target) { if (flashAdapterSteps(o.out).includes(o.target)) await render(o.target); return !isCancelled(job); }
+    if (from >= o.target) { if (flashAdapterSteps(o.out).includes(o.target)) await render(o.lmStep ?? o.target, o.target); return !isCancelled(job); }
     for (;;) {
       if (isCancelled(job)) return false;
-      const pauseAt = o.target < o.recipe.steps ? o.target : 0;
+      // With a decision at each save the trainer stops at every one of its saves on the way to the target.
+      const next = Math.min(o.target, o.onSave ? (Math.floor(from / o.recipe.saveEvery) + 1) * o.recipe.saveEvery : Infinity);
+      const pauseAt = next < o.recipe.steps ? next : 0;
       st.loaded = false; st.pausedAt = 0; st.resumeState = ''; st.doneSeen = false;
       const env = { ...buildGpuEnv(process.env, o.gpuUuid).env, NVIDIA_TF32_OVERRIDE: '0' };
       await runYue2AceTrain(job, 'flash-train', buildFlashDitTrainArgs({ ...o, resumeState, pauseAt }),
@@ -95,9 +102,12 @@ export async function runFlashDitStage(job: TrainingJob, o: FlashDitStageOptions
       st.loaded = false;
       if (isCancelled(job) || st.exitCode === 130) return false;
       if (st.pausedAt) {
-        await render(st.pausedAt);
         from = st.pausedAt; resumeState = st.resumeState || flashStateFile(o.out, from);
-        if (from >= o.target) return !isCancelled(job);
+        const stopped = !!o.onSave?.(from);  // the target's own save is read too, so the next rung's stage sees a stop there
+        if (from >= o.target || stopped) {
+          await render(o.lmStep ?? from, from);
+          return !isCancelled(job);
+        }
         continue;
       }
       if (!st.doneSeen) throw new Error(st.fatalMessage || 'The DiT trainer ended without finishing');

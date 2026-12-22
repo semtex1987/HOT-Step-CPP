@@ -750,7 +750,8 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
       patchFlashManifest(dir, { dit: ditManifest });
       const done = await runFlashDitStage(job, { out: ditDir!, corpus, dit: ditModel, lm: model.file,
         lmAdapter: flashAdapterFile(musicDir, step), planAdapter, prompt, preview, depth: recipe.depth, gpuUuid: opts.gpuUuid,
-        recipe: { ...recipe, steps: ditStop, saveEvery: recipe.ditSaveEvery ?? recipe.saveEvery }, target: Math.min(step, ditStop), trigger });
+        recipe: { ...recipe, steps: ditStop, saveEvery: recipe.ditSaveEvery ?? recipe.saveEvery }, target: Math.min(step, ditStop), lmStep: step, trigger,
+        ...(ditTarget && ditTarget.stop === undefined ? { onSave: (at: number) => { decideDitStop(at); return ditTarget?.stop !== undefined; } } : {}) });
       if (!done) patchFlashManifest(dir, { outcome: 'stopped', dit: { ...ditManifest, state: 'pending' } });
       return done;
     };
@@ -808,10 +809,8 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
       if (isCancelled(job) || st.exitCode === 130) break;
       if (st.pausedAt > 0) {
         // The engine is back up (runYue2AceTrain's finally): render the rung, then the next segment stops it again.
-        if (independent) {
-          if (!await runDit(st.pausedAt)) return;
-          decideDitStop(st.pausedAt);
-        } else {
+        if (independent) { if (!await runDit(st.pausedAt)) return; }
+        else {
           decideDitStop(st.pausedAt);
           await renderRung(st.pausedAt);
         }

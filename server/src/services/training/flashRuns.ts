@@ -251,11 +251,11 @@ export function flashRunState(r: FlashRunInfo, live: boolean): FlashRunState {
 }
 
 /** The readings and stops of a target-mode run; undefined for a fixed-budget run. */
-export function flashTargetResult(m: Pick<FlashRunManifest, 'recipe' | 'phases' | 'dit'>): FlashTargetResult | undefined {
+export function flashTargetResult(m: Pick<FlashRunManifest, 'recipe' | 'phases' | 'dit'>, done: boolean): FlashTargetResult | undefined {
   if (m.recipe.stopOn !== 'target') return undefined;
   const plan = m.phases?.plan;
   return {
-    steps: m.recipe.steps,
+    steps: m.recipe.steps, done,
     ...(plan?.recipe.stopOn === 'target' ? { plan: { curve: plan.target?.curve ?? [], ...(plan.checkpointStep !== undefined ? { step: plan.checkpointStep } : {}) } } : {}),
     ...(m.dit ? { dit: { budget: Math.min(m.recipe.steps, m.recipe.ditSteps ?? m.recipe.steps), curve: m.dit.target?.curve ?? [], ...(m.dit.target?.stop !== undefined ? { stop: m.dit.target.stop } : {}) } } : {}),
   };
@@ -266,7 +266,7 @@ export function flashRunSummary(r: FlashRunInfo, live: boolean): FlashRunSummary
   const step = r.steps[r.steps.length - 1] ?? 0;
   return {
     run: r.run, lm: r.manifest.lm, state, startedAt: r.manifest.createdAt, updatedAt: r.updatedAt, steps: r.manifest.recipe.steps, step,
-    ...(flashTargetResult(r.manifest) ? { target: flashTargetResult(r.manifest) } : {}),
+    ...(flashTargetResult(r.manifest, state === 'finished') ? { target: flashTargetResult(r.manifest, state === 'finished') } : {}),
     resumable: !live && state !== 'finished' && (r.stateSteps.length > 0 || !!r.manifest.phases && !step), checkpoints: r.steps.length, recipe: r.manifest.recipe, preview: r.manifest.preview,
     ...(r.manifest.dit ? { dit: { ...r.manifest.dit, checkpoints: flashAdapterSteps(flashDitRunDir(r.run)).map(step => {
       const dir = flashDitRunDir(r.run);

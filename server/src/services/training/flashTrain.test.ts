@@ -368,13 +368,9 @@ test('a resume may lower, raise or clear the DiT step count and save interval', 
   assert.equal('ditSteps' in resumeRecipe(stored, { ditSteps: null } as never), false);
   assert.throws(() => resumeRecipe(stored, { steps: 700 }), /ditSteps/, 'the LM steps cannot fall below the DiT steps');
   assert.equal('ditSteps' in resumeRecipe(resolveFlashRecipe({ steps: 1000 }), { steps: 1500 }), false);
-  // Target mode's chosen DiT stop is the most a resume may train the DiT to; a lower ask still wins, and a stop at the budget is no stop.
-  const unset = resolveFlashRecipe({ steps: 2000, stopOn: 'target' });
-  assert.equal(resumeRecipe(unset, undefined, 1400).ditSteps, 1400);
-  assert.equal(resumeRecipe(unset, { ditSteps: 2000 }, 1400).ditSteps, 1400, 'a stopped DiT cannot start again');
-  assert.equal(resumeRecipe(unset, { ditSteps: 1000 }, 1400).ditSteps, 1000);
-  assert.equal('ditSteps' in resumeRecipe(unset, undefined, 2000), false);
-  assert.equal(resumeRecipe(unset, undefined, 1400).stopOn, 'target');
+  // A target-mode stop is not written into the recipe: the budget and save interval stay as asked, and the stop caps them in the runner.
+  const unset = { ...resolveFlashRecipe({ steps: 2000, stopOn: 'target' }), ditSaveEvery: 1600 };
+  assert.deepEqual(resumeRecipe(unset, undefined), unset, 'a DiT save interval above the stop is still a valid resume');
 });
 
 test('a joint resume may lower the DiT stop, but a stopped DiT cannot start again', () => {

@@ -207,7 +207,7 @@ steps, and the chosen save is the one Music uses.
 The **DiT** is read from step 1,000, at each save. It stops at the first save
 where the last 500 steps made under 15% of the whole fall in loss. In a
 together run the LM goes on; in an independent run the DiT trains no further.
-The Train card shows each reading for a finished run, under the run name.
+The run's ladder, on Train and on Review, shows each reading and where each part stopped.
 
 What the evidence says:
 

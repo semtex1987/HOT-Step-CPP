@@ -116,9 +116,9 @@ export function mountFlashTrainingRoutes(router: Router): void {
         admitDitMode(ditMode, vramMb, true);
         const preview = resumePreview(stored.manifest.preview, object(b.preview, 'preview'));
         const previewMode = flashPreviewMode(preview, vramMb, ditMode, stored.manifest.recipe.stopOn);
-        const manifest = { ...stored.manifest, lm, recipe: resumeRecipe(stored.manifest.recipe, object(b.recipe, 'recipe'), stored.manifest.dit?.target?.stop), preview, previewMode };
+        const manifest = { ...stored.manifest, lm, recipe: resumeRecipe(stored.manifest.recipe, object(b.recipe, 'recipe')), preview, previewMode };
         const ditProblem = ditMode === 'together' && stored.stateSteps.length
-          ? flashJointDitResumeProblem(manifest.recipe.ditSteps ?? manifest.recipe.steps, stored.stateSteps.at(-1)!, flashStateSteps(flashDitRunDir(stored.run))) : undefined;
+          ? flashJointDitResumeProblem(Math.min(manifest.recipe.ditSteps ?? manifest.recipe.steps, stored.manifest.dit?.target?.stop ?? Infinity), stored.stateSteps.at(-1)!, flashStateSteps(flashDitRunDir(stored.run))) : undefined;
         if (ditProblem) throw conflict(ditProblem);
         run = stored.run;
         opts = { run, runDir: stored.dir, manifest, resume: true, previewMode, gpuUuid };
