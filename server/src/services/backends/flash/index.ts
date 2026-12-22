@@ -124,13 +124,6 @@ export function flashAdapterLmMeta(adapters: readonly string[]): Record<string, 
   return metadata;
 }
 
-/** The adapters whose trigger words belong in the prompt. The engine skips an adapter at strength 0,
- *  so its trigger must not change the song either. */
-export function flashTriggerPaths(adapters: Readonly<Record<string, unknown>>): string[] {
-  return ADAPTER_SLOTS.filter(slot => adapters[slot.wire + '_scale'] !== 0)
-    .map(slot => adapters[slot.wire]).filter((file): file is string => typeof file === 'string');
-}
-
 export function flashTriggerCaptions(caption: string, planCaption: string | undefined, adapterPaths: string[]) {
   const triggers = resolveAdapterTriggers(adapterPaths, [], readAdapterTrigger)
     .map(spec => ({ ...spec, placement: 'prepend' as const }));
@@ -552,11 +545,15 @@ async function generate(job: GenerationJob, ctx: GenerationContext): Promise<Gen
     samplerPluginRequest?: ReturnType<typeof samplerPlugins>;
   };
   const adapters: Record<string, unknown> = {};
+  // Whatever the strength: a render with every adapter at 0 is the reference for the same adapters
+  // turned up, and only an equal prompt gives both the same plan and score.
+  const adapterPaths: string[] = [];
   for (const slot of ADAPTER_SLOTS) {
     const adapter = knobs[slot.prefix];
     if (typeof adapter !== 'string' || !adapter) continue;
     if (!scanAdapterSlot(slot).includes(adapter)) throw new Error('Flash ' + slot.label + ' adapter is no longer installed');
     adapters[slot.wire] = adapter;
+    adapterPaths.push(adapter);
   }
   for (const { slot, key, wireKey } of adapterScales) {
     if (adapters[slot.wire]) adapters[wireKey] = knobs[key] ?? 1;
@@ -577,7 +574,7 @@ async function generate(job: GenerationJob, ctx: GenerationContext): Promise<Gen
   const sampling = Object.fromEntries(STAGES.map(([stage, name]) => [stage, Object.fromEntries(
     FIELDS.map(([field, fieldName]) => [field, knobs[samplingKey(name, fieldName)]]))]));
   const { prompt, plan, words } = flashTriggerCaptions(caption,
-    typeof knobs.flashPlanCaption === 'string' ? knobs.flashPlanCaption : undefined, flashTriggerPaths(adapters));
+    typeof knobs.flashPlanCaption === 'string' ? knobs.flashPlanCaption : undefined, adapterPaths);
   const freeVram = streamRequested ? await flashFreeVramMiB(ctx.signal) : undefined;
   const streamNote = freeVram !== undefined && freeVram < FLASH_STREAM_MIN_FREE_MIB
     ? `Flash switched to sequential rendering because only ${freeVram} MiB of VRAM is free. Play While Rendering needs ${FLASH_STREAM_MIN_FREE_MIB} MiB of free VRAM.`

@@ -407,6 +407,7 @@ about 15 to 30 seconds. A clean first attempt renders the same song the seed
 gives without the guard. The guard needs `training-scores.json` beside the Plan
 adapter, which a two-phase run writes when its plan phase finishes. Without it,
 or without a Plan adapter, nothing changes and the log says the guard is off.
+At Plan strength 0 the base LM writes the score, so the check is skipped.
 
 With an LM adapter selected and the Plan adapter slot empty, **Plan scale** multiplies the LM adapter strength
 while it writes the plan and ABC score. At 0 these stages use the base LM. At
@@ -421,6 +422,18 @@ Flash reads embedded trigger words from both selected adapters. It adds missing
 words at the start of the prompt and the plan caption, including a plan the LM
 writes. If both adapters carry the same word, Flash adds it once. The generation
 log records the words under `[Trigger]`.
+
+An adapter at strength 0 still adds its trigger word, so it does not give the same
+song as an empty slot. This lets you hear what each adapter does to one planned song:
+
+1. Fix the seed and select the LM, Plan and DiT adapters you want to test.
+2. Set all of them to strength 0 and render the reference.
+3. Keep the Plan adapter at 0 (or, with no Plan adapter, set **Plan scale** to 0)
+   and turn up the LM adapter, the DiT adapter or both.
+
+Every render then has the same plan and score. The LM adapter changes the music written
+from them; the DiT adapter alone changes only how the same music sounds. Swapping in an
+adapter with a different trigger word changes the prompt, so render a new reference for it.
 
 ## YuE2
 

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { engineBootStatus, engineReady, setEngineReady } from '../../../engineState.js';
 import type { GenerationJob } from '../../generation/jobTypes.js';
 import type { GenerationContext } from '../types.js';
-import { flashAdapterLmMeta, flashAdapters, flashBackend, flashExtensions, flashLmScore, flashModelDefault, flashModelMeta, flashOptions, flashTriggerCaptions, flashTriggerPaths } from './index.js';
+import { flashAdapterLmMeta, flashAdapters, flashBackend, flashExtensions, flashLmScore, flashModelDefault, flashModelMeta, flashOptions, flashTriggerCaptions } from './index.js';
 import { flashLmMismatch } from '../../../contracts/flashTraining.js';
 import { flashCodesPath, validFlashCodes } from './codes.js';
 import { flashYue2Settings } from './yue2Render.js';
@@ -179,12 +179,6 @@ test('Flash uses embedded triggers from both slots without repeating words', asy
       prompt: { caption: 'Piano', applied: [], skipped: [] }, plan: undefined, words: [],
     });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('a Flash adapter at strength 0 keeps its trigger out of the prompt', () => {
-  assert.deepEqual(flashTriggerPaths({}), []);
-  assert.deepEqual(flashTriggerPaths({ lora: 'lm', lora_scale: 0, dit_lora: 'dit', dit_lora_scale: 0.05, plan_lora: 'plan', plan_lora_scale: 1 }), ['dit', 'plan']);
-  assert.deepEqual(flashTriggerPaths({ lora: 'lm', lora_scale: 1, dit_lora: 'dit', dit_lora_scale: 0, plan_lora: 'plan', plan_lora_scale: 0 }), ['lm']);
 });
 
 test('Flash plan overrides are optional and validate independently', () => {
