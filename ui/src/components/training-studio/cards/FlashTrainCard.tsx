@@ -24,6 +24,7 @@ import { trainingRunEta } from '@/components/training-studio/lib/trainingRunEta'
 import { ChangedSettingsRow, useNamedPresets, UserPresetRow } from '@/components/training-studio/lib/trainingUserPresets';
 import { PreviewField, TrainingPresetChoice, TrainingPreviewSettings, TrainingRunPicker } from '@/components/training-studio/panels/TrainingPreviewPanel';
 import { FlashCheckpointLadder } from '@/components/training-studio/runs/FlashCheckpointLadder';
+import { FlashTargetSummary } from '@/components/training-studio/runs/FlashTargetSummary';
 import type { FlashTrainingView } from '@/components/training-studio/hooks/useFlashController';
 import { usePersistedState } from '@/hooks/usePersistedState';
 import { runQueries, trainingWritePlan } from '@/queries/training-runs/queries';
@@ -73,9 +74,9 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const workers = workersQuery.data ?? [];
   const [runOn, setRunOn] = useState('');
   const [dispatching, setDispatching] = useState(false);
-  const [flashCharts, setFlashCharts] = useState<{ lm: (Yue2Point & { adapterNorm?: number })[]; dit: (Yue2Point & { adapterNorm?: number })[]; vram?: number; trainer?: 'lm' | 'dit' }>({ lm: [], dit: [] });
+  const [flashCharts, setFlashCharts] = useState<{ plan: Yue2Point[]; planScore: Yue2Point[]; planTotal?: number; lm: (Yue2Point & { adapterNorm?: number })[]; dit: (Yue2Point & { adapterNorm?: number })[]; vram?: number; trainer?: 'lm' | 'dit' }>({ plan: [], planScore: [], lm: [], dit: [] });
   useEffect(() => {
-    setFlashCharts({ lm: [], dit: [] });
+    setFlashCharts({ plan: [], planScore: [], lm: [], dit: [] });
     if (!job || job.kind !== 'flash-train' || job.datasetId !== datasetId || !['queued', 'running'].includes(job.status)) return;
     return subscribeEventSource(jobStreamUrl(job.id, { worker }), { message: data => {
       try {
@@ -87,11 +88,11 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
         }
         if (ev.type !== 'metric') return;
         if (ev.metric === 'vram') { setFlashCharts(old => ({ ...old, vram: ev.usedMb })); return; }
-        if (ev.metric !== 'step' || typeof ev.step !== 'number' || !['flash-lm', 'flash-score', 'flash-dit'].includes(ev.mode ?? '')) return;
-        const key = ev.mode === 'flash-dit' ? 'dit' : 'lm';
+        if (ev.metric !== 'step' || typeof ev.step !== 'number' || !['flash-lm', 'flash-score', 'flash-dit', 'flash-plan', 'flash-plan-score'].includes(ev.mode ?? '')) return;
+        const key = ev.mode === 'flash-plan' ? 'plan' : ev.mode === 'flash-plan-score' ? 'planScore' : ev.mode === 'flash-dit' ? 'dit' : 'lm';
         const point: Yue2Point & { adapterNorm?: number } = { step: ev.step, ep: ev.step, loss: ev.mode === 'flash-dit' ? ev.narMse : ev.loss,
           arCe: ev.arCe, ma5: ev.ma5, lr: ev.lr, stepMs: ev.stepMs, gradNorm: ev.grad_norm, adapterNorm: ev.adapter_norm };
-        setFlashCharts(old => ({ ...old, trainer: key, [key]: [...old[key].filter(p => p.step !== point.step), point].sort((a, b) => a.step - b.step).slice(-2000) }));
+        setFlashCharts(old => ({ ...old, trainer: key === 'plan' || key === 'planScore' ? undefined : key, ...(key === 'plan' || key === 'planScore' ? { planTotal: ev.totalSteps } : {}), [key]: [...old[key].filter(p => p.step !== point.step), point].sort((a, b) => a.step - b.step).slice(-2000) }));
       } catch { /* Ignore malformed stream frames. */ }
     } });
   }, [job?.id, job?.kind, job?.datasetId, job?.status, datasetId, worker]);
@@ -237,8 +238,20 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
     }
   }
   if (job && phase === 'plan-score') {
-    phaseLabel = t('trainingStudio.flash.planScore', 'Plan & score');
+    phaseLabel = t('trainingStudio.flash.planTraining', 'Training Plan & score');
     progress = job.total > 0 ? `${job.done}/${job.total}` : '';
+  } else if (job && phase?.startsWith('plan-measuring')) {
+    const [, prompt, total] = phase.split(':');
+    phaseLabel = prompt && total
+      ? t('trainingStudio.flash.planMeasuringPrompt', 'Measuring Plan & score likeness at step {{step}} (prompt {{prompt}} of {{total}})', { step: job.done, prompt, total })
+      : t('trainingStudio.flash.planMeasuring', 'Measuring Plan & score likeness at step {{step}}', { step: job.done });
+    progress = '';
+  } else if (phase === 'loading-models') {
+    phaseLabel = t('trainingStudio.flash.loadingTrainer', 'Loading the trainer'); progress = '';
+  } else if (phase === 'engine-stop') {
+    phaseLabel = t('trainingStudio.flash.freeingVram', 'Freeing VRAM'); progress = '';
+  } else if (phase === 'engine-restart') {
+    phaseLabel = t('trainingStudio.flash.restartingEngine', 'Restarting the engine'); progress = '';
   } else if (job && phase === 'music-training') {
     phaseLabel = t('trainingStudio.flash.musicPhase', 'Music');
     progress = job.total > 0 ? `${job.done}/${job.total}` : '';
@@ -485,6 +498,15 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
         {live && job && <span className="text-[11px] text-zinc-600 dark:text-zinc-400">{phaseLabel}{progress ? ` · ${progress}` : ''}</span>}
       </div>
       {view.error && <p role="alert" className="mt-2 text-xs text-red-500">{view.error}</p>}
+      {live && <div className="mt-3" aria-live="polite">
+        {(flashCharts.plan.length > 0 || flashCharts.planScore.length > 0) ? <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+          {flashCharts.plan.length > 0 && <div><h4 className="text-xs font-semibold">{t('trainingStudio.flash.planLoss', 'Plan loss')}</h4>
+            <Yue2SplitChart mode="flash" points={flashCharts.plan} totalSteps={flashCharts.planTotal} /></div>}
+          {flashCharts.planScore.length > 0 && <div><h4 className="text-xs font-semibold">{t('trainingStudio.flash.scoreLoss', 'Score loss')}</h4>
+            <Yue2SplitChart mode="flash" points={flashCharts.planScore} totalSteps={flashCharts.planTotal} /></div>}
+        </div> : phase === 'plan-score' && <p className="text-xs text-zinc-500">{t('trainingStudio.flash.planWaitingLoss', 'Waiting for Plan & score loss.')}</p>}
+        <FlashTargetSummary target={liveRun?.target} running />
+      </div>}
       {liveRun && (flashCharts.lm.length > 0 || flashCharts.dit.length > 0) && <div className="mt-3" aria-live="polite">
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
           <div><h4 className="text-xs font-semibold">LM</h4><Yue2SplitChart mode="flash" points={flashCharts.lm} milestones={trainMilestones}

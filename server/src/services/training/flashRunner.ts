@@ -373,7 +373,9 @@ async function measureFlashPlan(job: TrainingJob, meter: ReturnType<typeof flash
     await evictOtherFamilies('flash');
     const scores: number[] = [];
     let guard = 0, eligible = true;
-    for (const { prompt, own, seed } of meter.cases) {
+    for (const [index, { prompt, own, seed }] of meter.cases.entries()) {
+      job.phase = `plan-measuring:${Math.floor(index / FLASH_PLAN_METER_SEEDS.length) + 1}:${meter.prompts.length}`;
+      emitProgress(job);
       const result = await renderFlashPlan(lm, depth, prompt, seed, adapter, signal);
       const f = planSongFeatures(result?.abc);
       scores.push(f && (f.voc || f.ins) ? llr(f, own, meter.contrast) : NaN);
@@ -389,6 +391,18 @@ async function measureFlashPlan(job: TrainingJob, meter: ReturnType<typeof flash
     }
     return { scores, guard, eligible };
   }, { label: 'flash plan target evaluation', family: 'flash', priority: 'training-preview' });
+}
+
+/** Relay Plan and score losses independently of Music's step series. */
+export function relayFlashPlanStep(job: TrainingJob, event: Record<string, unknown>, total: number): boolean {
+  const step = Number(event.step), loss = Number(event.loss);
+  if (!Number.isFinite(step) || !Number.isFinite(loss) || (event.stage !== 'plan' && event.stage !== 'score')) return false;
+  job.done = step;
+  pushEvent(job, { type: 'metric', metric: 'step', ts: Date.now(), step, totalSteps: total,
+    loss, mode: event.stage === 'plan' ? 'flash-plan' : 'flash-plan-score',
+    lr: Number(event.lr), stepMs: Number(event.step_ms), ...flashStepStats(event) });
+  emitProgress(job);
+  return true;
 }
 
 function flashPlanMeterPoint(step: number, measured: Awaited<ReturnType<typeof measureFlashPlan>>, base: number[]): FlashPlanMeterPoint {
@@ -581,9 +595,6 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
       try { prompt = resolveFlashPreviewPrompt(ds, await buildSamples(ds), preview); }
       catch (err: any) { log(job, 'warn', `No checkpoint previews: ${err?.message || err}`); }
     }
-    log(job, 'info', `${opts.resume ? 'Resuming' : 'Starting'}: ${recipe.steps} steps at rank ${recipe.rank}, a save every ${recipe.saveEvery}`
-      + `${prompt && mode !== 'off' ? `, a full-song preview at every save (${mode === 'parallel' ? 'beside training' : 'pausing training'}).` : ', no previews.'}`);
-
     const ditModel = dit ? resolveFlashDitModel() : undefined;
     if (dit && !ditModel) throw new Error('The Flash DiT model is missing; install the Flash DiT Training Pack');
     if (opts.resume && manifest.phases) {
@@ -604,6 +615,8 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
       let planPhase = phases.plan;
       const plan = planPhase.recipe;
       const targetMode = plan.stopOn === 'target';
+      log(job, 'info', `${opts.resume ? 'Resuming' : 'Starting'} Plan & score: up to ${plan.steps} steps at rank ${plan.rank}`
+        + `, saving every ${plan.saveEvery} steps${targetMode ? ' and measuring likeness at each save' : ''}.`);
       const savePlan = (next: FlashPlanPhase) => {
         const updated = patchFlashManifest(dir, { phases: { ...phases, plan: next } });
         if (!updated) throw new Error('The Flash run record is missing');
@@ -628,7 +641,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
 
         let meter: ReturnType<typeof flashPlanMeter> | undefined;
         const evaluate = async (step: number) => {
-          job.phase = 'plan-score'; emitProgress(job);
+          job.phase = 'plan-measuring'; job.done = step; emitProgress(job);
           log(job, 'info', `Measuring Plan & score likeness at step ${step}.`);
           const adapter = flashAdapterFile(planDir, step);
           if (!fs.existsSync(adapter)) throw new Error(`Plan & score is missing its step ${step} adapter`);
@@ -684,8 +697,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
               job.phase = 'plan-score';
               emitProgress(job);
             } else if (event.stage === 'plan' || event.stage === 'score') {
-              job.done = Number(event.step);
-              emitProgress(job);
+              if (!relayFlashPlanStep(job, event, plan.steps)) s.fatalMessage ||= 'The trainer reported an invalid Plan & score step';
             } else if (event.stage === 'paused') {
               s.pausedAt = Number(event.step);
             } else if (event.stage === 'done') {
@@ -720,8 +732,9 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
       if (planAdapter && !saveFlashTrainingScores(corpus, planDir)) log(job, 'warn', 'Could not keep the training scores beside the Plan adapter; its renders will skip the copy guard.');
       trainerDir = musicDir;
       job.total = recipe.steps; job.done = 0;
-      log(job, 'info', 'Training Music.');
     }
+    log(job, 'info', `${opts.resume ? 'Resuming' : 'Starting'} Music: ${recipe.steps} steps at rank ${recipe.rank}, a save every ${recipe.saveEvery}`
+      + `${prompt && mode !== 'off' ? `, a full-song preview at every save (${mode === 'parallel' ? 'beside training' : 'pausing training'}).` : ', no previews.'}`);
     const lmSteps = opts.resume ? flashAdapterSteps(musicDir) : [];
     let from = opts.resume ? flashStateSteps(musicDir).at(-1) ?? 0 : 0;
     if (opts.resume && phases && !from && !lmSteps.length) {
