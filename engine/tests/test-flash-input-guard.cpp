@@ -1,6 +1,8 @@
 // flash-contract.h: the lyric/caption marks upstream strips (acemusic/lm/contract.py) and the
-// music-stage guard (guarded_music: stuck runs and phrase loops), against a scripted sampler. No models.
+// music-stage guard (guarded_music: stuck runs and phrase loops), against a scripted sampler; and
+// sampler.h's score guidance (flash_guide). No models.
 #include "../src/flash/flash-contract.h"
+#include "../src/flash/sampler.h"
 
 #include <cstdio>
 #include <functional>
@@ -285,6 +287,31 @@ int main() {
             threw = true;
         }
         check("loop rule off: the fourth stuck run fails", threw && stuck.seeds.size() == 4);
+    }
+
+    {
+        // Tokens 10 and 11 are music and 7 is a stop; the stage never offers 8 and 9.
+        const FlashRecipe music{ 0, 0, 1.0, 1.0, 1.0, 10, 11, -1, -1, { 7 } };
+        LmCfgExtras mask;
+        mask.min_p = 0.05f;
+        const auto guide = [&](std::vector<float> c, std::vector<float> u, const LmCfgExtras & extras) {
+            flash_guide(music, 7, c, u, 2, extras);
+            return c;
+        };
+        const auto same = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+        const float no = -30;  // a stop too unlikely to matter
+        auto out = guide({ no, no, no, 4, 0 }, { no + 5, no, no, 9, 5 }, mask);
+        check("guidance: the same odds at another offset change nothing", same(out[3], 4) && same(out[4], 0));
+        // The score doubles down on 10. 11 is under the mask, so it keeps its logit.
+        out = guide({ no, no, no, 4, 0 }, { no + 5, no, no, 6, 5 }, mask);
+        check("guidance: the mask guides the likely row and keeps the other", out[3] > 4.1f && same(out[4], 0));
+        // 11 is inside the mask here, and a row that is never offered can't push it out.
+        const auto alone = guide({ no, no, no, 4, 3 }, { no, no, no, 4, 4 }, mask);
+        out = guide({ no, 50, 50, 4, 3 }, { no, 80, 0, 4, 4 }, mask);
+        check("guidance: rows never offered don't reach the mask or the normaliser",
+              same(alone[3] - alone[4], 2) && same(out[3], alone[3]) && same(out[4], alone[4]));
+        out = guide({ 1, 2, 3, 4, 0 }, { 0, 1, 1, 9, 5 }, {});
+        check("guidance: without a mask it is u + w * (c - u) as is", out == std::vector<float>({ 2, 3, 5, -1, -5 }));
     }
 
     printf("%s\n", failures ? "FAILED" : "ALL PASS");

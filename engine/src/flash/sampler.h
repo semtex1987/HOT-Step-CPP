@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include "../lm-cfg-extras.h"  // needs <algorithm> above it
+
 struct FlashRecipe {
     int              top_k = 0, window = 0;
     double           temperature = 1.0, top_p = 1.0, penalty = 1.0;
@@ -125,6 +127,37 @@ static void flash_distribution(int                      n_vocab,
     for (auto & choice : out) {
         choice.p /= kept;
     }
+}
+
+// Score guidance over the rows from token `first`, in place: cond becomes plain + scale * (cond - plain).
+// With a min_p mask the unguided rows keep their cond logit, so plain moves to cond's log normaliser
+// first: a guided and an unguided row then stay on one scale. Rows the stage never offers are left out
+// of that and of the mask's top row.
+static void flash_guide(const FlashRecipe & r, int first, std::vector<float> & cond, std::vector<float> & plain,
+                        float scale, const LmCfgExtras & extras) {
+    if (extras.min_p > 0) {
+        std::vector<char> offered(cond.size(), 0);
+        for (int id = r.allow_first; id <= r.allow_last; id++) {
+            offered[id - first] = 1;
+        }
+        for (int id : r.stops) {
+            offered[id - first] = 1;
+        }
+        for (size_t i = 0; i < cond.size(); i++) {
+            if (!offered[i]) {
+                cond[i] = plain[i] = -INFINITY;
+            }
+        }
+        std::vector<double> c(cond.begin(), cond.end()), u(plain.begin(), plain.end());
+        lm_cfg_extras_detail::log_softmax(c);
+        lm_cfg_extras_detail::log_softmax(u);
+        for (size_t i = 0; i < cond.size(); i++) {
+            if (offered[i]) {
+                plain[i] = (float) (cond[i] - (c[i] - u[i]));
+            }
+        }
+    }
+    lm_cfg_blend_extras(cond.data(), plain.data(), cond.size(), scale, extras, cond.data());
 }
 
 // The token at `point` of the distribution's cumulative probability, 0 <= point < 1.

@@ -5,7 +5,6 @@
 #include "dit-generate.h"
 #include "flash-stream.h"
 #include "lm.h"
-#include "../lm-cfg-extras.h"
 #include "sampler.h"
 
 #include "audio-io.h"
@@ -289,7 +288,7 @@ private:
             return ids.size();
         };
         const auto blend = [&] {
-            if (guide) lm_cfg_blend_extras(logits.data(), plain.data(), count, guide->scale, guide->extras, logits.data());
+            if (guide) flash_guide(recipe, first, logits, plain, guide->scale, guide->extras);
         };
         const auto started = std::chrono::steady_clock::now();
         size_t used = prefill(lm, prefix, logits);
