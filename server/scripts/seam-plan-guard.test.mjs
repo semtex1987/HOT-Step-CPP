@@ -1,5 +1,5 @@
 // seam-plan-guard.test.mjs — execute the production ACE LM retry path in a
-// small, dependency-mocked VM. This intentionally extracts runGeneration from
+// small, dependency-mocked VM. This intentionally extracts runAceGeneration from
 // source so the assertions exercise the route's current control flow rather
 // than a copied version of it.
 
@@ -11,6 +11,9 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
+import { degeneratePlanReason } from '../src/services/generation/planGuard.js';
+import { isAceSourceTask, needsAceLm, songsOf } from '../src/services/backends/ace/lmCoalesce.js';
+import { loadService } from './seam-fixtures.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -33,58 +36,21 @@ function transpileExpression(source, fileName) {
   }).outputText;
 }
 
-function findFunction(source, fileName, names) {
-  const sourceFile = parseTypeScript(source, fileName);
-  for (const statement of sourceFile.statements) {
-    if (ts.isFunctionDeclaration(statement) && statement.name && names.includes(statement.name.text)) {
-      return source.slice(statement.pos, statement.end).replace(/\bexport\s+(?=(?:async\s+)?function\b)/, '');
-    }
-    if (!ts.isVariableStatement(statement)) continue;
-    for (const declaration of statement.declarationList.declarations) {
-      if (!ts.isIdentifier(declaration.name) || !names.includes(declaration.name.text)) continue;
-      if (declaration.initializer && (ts.isArrowFunction(declaration.initializer) || ts.isFunctionExpression(declaration.initializer))) {
-        return source.slice(declaration.initializer.pos, declaration.initializer.end);
-      }
-    }
-  }
-  return undefined;
-}
-
 function extractGenerationFunction() {
-  // Keep the service location first so this fixture follows a future
-  // extraction of runGeneration without needing production edits.
-  const candidates = [
-    ['server/src/services/backends/ace/generate.ts', ['runAceGeneration', 'runGeneration']],
-    ['server/src/services/aceGeneration.ts', ['runAceGeneration', 'runGeneration']],
-    ['server/src/routes/generate.ts', ['runGeneration', 'runAceGeneration']],
-  ];
-  for (const [relativePath, names] of candidates) {
-    const absolutePath = path.join(repoRoot, relativePath);
-    if (!fs.existsSync(absolutePath)) continue;
-    const source = fs.readFileSync(absolutePath, 'utf8');
-    const functionSource = findFunction(source, relativePath, names);
-    if (!functionSource) continue;
-    return transpileExpression(`(${functionSource})`, relativePath);
-  }
-  throw new Error('Could not find runGeneration or runAceGeneration in the known source locations');
-}
-
-function extractPlanGuard() {
-  const relativePath = 'server/src/services/generation/planGuard.ts';
+  const relativePath = 'server/src/services/backends/ace/generate.ts';
   const source = readSource(relativePath);
   const sourceFile = parseTypeScript(source, relativePath);
-  const names = ['planLoopStats', 'planWorstWindow', 'degeneratePlanReason'];
+  const names = ['prepareAceRequest', 'runAceGeneration'];
   const declarations = sourceFile.statements
     .filter(statement => ts.isFunctionDeclaration(statement)
       && statement.name
       && names.includes(statement.name.text))
     .map(statement => source.slice(statement.pos, statement.end).replace(/\bexport\s+(?=(?:async\s+)?function\b)/, ''));
-  assert.equal(declarations.length, names.length, 'plan guard helper declarations must be present');
-  const code = transpileExpression(
-    `(() => { ${declarations.join('\n')} return { degeneratePlanReason }; })()`,
+  assert.equal(declarations.length, names.length, 'ACE generation declarations must be present');
+  return transpileExpression(
+    `(() => { ${declarations.join('\n')} return runAceGeneration; })()`,
     relativePath,
   );
-  return vm.runInNewContext(code, { Math, Number, String, parseInt, isFinite }, { filename: relativePath });
 }
 
 function clone(value) {
@@ -97,7 +63,11 @@ function healthyCodes(count = 50) {
 
 test('production plan guard retries a degenerate LM result and preserves the live request', async () => {
   const generationSource = extractGenerationFunction();
-  const { degeneratePlanReason } = extractPlanGuard();
+  const lmBatch = loadService('backends/ace/lmBatch', {
+    '../../aceClient.js': { aceKeepLoadedLatched: () => false },
+    '../../../config.js': { config: { aceServer: { keepLoaded: false, lmMaxBatch: 1 } } },
+    '../../gpuDevices.js': { listGpusSync: () => [] },
+  });
   const badCodes = Array.from({ length: 100 }, () => '7').join(',');
   const goodCodes = healthyCodes();
   assert.ok(degeneratePlanReason(badCodes, 10), 'fixture must be degenerate under the production helper');
@@ -172,6 +142,10 @@ test('production plan guard retries a degenerate LM result and preserves the liv
       skipped: [],
     }),
     degeneratePlanReason,
+    ...lmBatch,
+    isAceSourceTask,
+    needsAceLm,
+    songsOf,
     pollUntilDone: async (_id, _job, signal) => { pollSignals.push(signal); },
     loadSourceAudio: () => undefined,
     loadSourceLatent: () => undefined,
@@ -244,6 +218,7 @@ test('production plan guard retries a degenerate LM result and preserves the liv
   assert.equal(synthRequests[0].guidance_mode, 'apg');
   assert.deepEqual(synthRequests[0].plugin_params, { marker: 'preserve-me' });
   assert.equal(job.status, 'failed', 'the synth sentinel is consumed by the real generation error path');
+  assert.equal(job.error, sentinel.message);
   assert.equal(subscriptions.length, 2, 'both LM and synth phases subscribed');
   assert.ok(subscriptions.every(subscription => subscription.releases === 1),
     'both subscriptions are released exactly once, including the failed synth phase');

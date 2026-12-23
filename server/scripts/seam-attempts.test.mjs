@@ -7,10 +7,10 @@ import path from 'node:path';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { fileURLToPath } from 'node:url';
+import { loadLane, queueContext, quietConsole } from './seam-fixtures.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const routeFile = 'server/src/routes/generate.ts';
-const quietConsole = { log() {}, error() {}, warn() {} };
 const baseContext = { structuredClone, Reflect, Object, WeakSet, Number, Error, console: quietConsole };
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 const options = { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS };
@@ -41,12 +41,6 @@ function envelopeFor(backendId, maxAttempts = 2) {
   });
 }
 
-function loadModule(file) {
-  const module = { exports: {} };
-  vm.runInNewContext(transpile(read(file), file), { ...baseContext, module, exports: module.exports }, { filename: file });
-  return module.exports;
-}
-
 async function execute({ backendId = 'ace', actions, maxAttempts = 2, params = { seed: 123, randomSeed: false }, mm3TakeSeeds, exactSeed }) {
   const lane = loadLane();
   lane.resetGpuLane();
@@ -75,18 +69,15 @@ async function execute({ backendId = 'ace', actions, maxAttempts = 2, params = {
   const effectiveSeed = extract('effectiveSeed');
   const finalizeAttempt = extract('finalizeAttempt', { effectiveSeed });
   const emptyOutcome = extract('emptyOutcome');
-  // runGeneration's free identifiers must all be in the VM context, including
-  // the backend-release guard and the lane helpers the mocked backend never
-  // calls. Missing them makes the retry loop fail on a ReferenceError.
   const run = extract('runGeneration', {
     getBackend, emptyOutcome, pollUntilDone: () => 'poller',
-    awaitBackendRelease: loadModule('server/src/services/generation/backendRelease.ts').awaitBackendRelease,
+    evictOtherFamilies: async () => {},
     jobs: new Map(), releaseGpuLane: lane.releaseGpuLane,
     gpuLaneNextFamily: lane.gpuLaneNextFamily, runOnGpuLane: lane.runOnGpuLane,
   });
   const routeContext = {
-    runGeneration: run, finalizeAttempt, runOnGpuLane: lane.runOnGpuLane,
-    gpuLaneBusy: lane.gpuLaneBusy, gpuLaneDepth: lane.gpuLaneDepth,
+    ...queueContext(lane),
+    runGeneration: run, finalizeAttempt,
     noteEnqueued() {}, noteFinished: () => done(),
     logGeneration() {}, failGenerationLog() {}, AbortController,
     setTimeout: callback => { queueMicrotask(callback); return 0; },
@@ -105,15 +96,9 @@ async function execute({ backendId = 'ace', actions, maxAttempts = 2, params = {
     await Promise.race([finished, new Promise((_, reject) => {
       deadline = setTimeout(() => reject(new Error('attempt timeout')), 3000);
     })]);
+    await routeContext.laneRuns.get(job.id);
   } finally { clearTimeout(deadline); }
   return { job, calls, submittedBefore };
-}
-
-function loadLane() {
-  const source = read('server/src/services/generation/gpuLane.ts');
-  const module = { exports: {} };
-  vm.runInNewContext(transpile(source, 'gpuLane.ts'), { ...baseContext, module, exports: module.exports }, { filename: 'gpuLane.ts' });
-  return module.exports;
 }
 
 test('thrown mapping failure retries, preserving first seed before reseeding', async () => {

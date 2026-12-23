@@ -46,7 +46,7 @@ run. Everything else runs to completion so one report shows every failure.
 
 | Tier | What it proves | Blocks |
 |---|---|---|
-| 0 | `tsc` on server and ui, `verify-hooks.ps1`, the `server/src` unit tests, `check-release-prereqs.mjs` | yes |
+| 0 | `tsc` on server and ui, `verify-hooks.ps1`, the `server/src` unit tests, the YuE2 preparation tests, every `server/scripts/**/*.test.*` file, and `check-release-prereqs.mjs` | yes |
 | 1 | Health with `engine.ready`; ace, minimax-m3 and yue2 registered; DiT, VAE and LM catalogued; declared solver, scheduler and guidance names under `engine/plugins/` appear in the registry, excluding helper modules; read-only endpoints answer 200, with the log SSE stream checked by status and content type then cancelled | yes |
 | 2 | ACE text2music with the LM and lyrics, the skip-LM path, then cover, repaint, extract, lego and complete from that render; the generation log ends with `GENERATION COMPLETED` | yes |
 | 3 | Same seed twice reproduces; a non-default solver, scheduler and guidance mode each change the output; a DiT adapter changes the output; an LM adapter loads | yes |
@@ -54,6 +54,10 @@ run. Everything else runs to completion so one report shows every failure.
 | 5 | analyze, supersep, stem-studio extract, mastering, a post-process re-run, MIDI transcription on a render. Missing binaries and models skip. | yes |
 | 6 | A dataset from this run's renders; build, preprocess, one epoch of DiT LoRA then a render with it, one epoch of 0.6B LM LoRA then a render with it; MM3 codes plus five planner steps; YuE2 latent cache, codes and lead sheets followed by five joint-training steps and an AR/NAR checkpoint check. Trainers whose models are absent skip. | yes |
 | 7 | Fixed-seed renders per backend compared to stored spectral fingerprints in `goldens/` | warn only (`--strict-golden` to block) |
+
+Tier 0 discovers script tests recursively on each run. That group uses
+`--test-force-exit` for the frontend reference server's open timer and a
+90-second test timeout.
 
 <!-- TODO(verify): tier 2's log check (generationLog in lib.mjs) looks under <app root>/logs, but an app with a data folder writes <data root>/logs, so the check skips with "generation log not on this disk" there. Fix the lookup, then drop this note. -->
 

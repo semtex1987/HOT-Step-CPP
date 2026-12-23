@@ -20,10 +20,9 @@ npx tsx --test --test-force-exit scripts/frontend-reference/client.test.ts   # o
 npx tsc --noEmit -p scripts/tsconfig.json   # typecheck the scripts package
 ```
 
-`--test-force-exit` is required: an open handle somewhere in this harness or its production
-dependencies keeps the Node test runner's process alive after every test has already passed.
-It was timeboxed once and not found; `--test-force-exit` is the workaround, not a fix. If you
-narrow it down, say so in your commit and remove the flag.
+`--test-force-exit` lets Node exit after the tests finish. The route module
+`server/src/routes/inspire.ts` starts a job-pruning interval when imported.
+The interval keeps the test process alive after the fixture server closes.
 
 Run the new/changed file alone first, then combined with `client.test.ts` and
 `safetyGuards.test.ts` (shared-file changes can affect either), then the full list above, then

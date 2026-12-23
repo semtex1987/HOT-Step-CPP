@@ -38,6 +38,25 @@ test('server and preparation tests (tsx --test)', { timeout: 15 * MIN }, (t) => 
   assert.equal(failed, 0);
 });
 
+test('server scripts tests', { timeout: 15 * MIN }, (t) => {
+  const files = walk(path.join(SERVER, 'scripts'), /\.test\..+$/).map((f) => path.relative(SERVER, f));
+  assert.ok(files.length > 0, 'no tests found under server/scripts');
+  // The frontend-reference routes leave an import-time timer alive.
+  // Keep force-exit local to this group and call Node directly on Windows.
+  const r = sh(process.execPath, [
+    '--import', 'tsx', '--test', '--test-reporter=spec', '--test-force-exit',
+    '--test-timeout=90000', ...files,
+  ], { cwd: SERVER, timeoutMs: 15 * MIN });
+  assert.equal(r.status, 0, r.error?.message ?? tail(r.out, 80));
+  const ran = Number(r.out.match(/^ℹ tests (\d+)$/m)?.[1] ?? 0);
+  const passed = Number(r.out.match(/^ℹ pass (\d+)$/m)?.[1] ?? 0);
+  const failed = r.out.match(/^ℹ fail (\d+)$/m)?.[1];
+  const skipped = Number(r.out.match(/^ℹ skipped (\d+)$/m)?.[1] ?? 0);
+  t.diagnostic(`${files.length} files, ${ran} tests, ${passed} passed, ${failed} failed, ${skipped} skipped`);
+  assert.ok(ran > 0, `Node reported no script tests:\n${tail(r.out, 20)}`);
+  assert.equal(failed, '0', tail(r.out, 20));
+});
+
 test('release prerequisites: weights on Hugging Face, data files packaged', { timeout: 10 * MIN }, () => {
   const args = [path.join(SERVER, 'scripts', 'check-release-prereqs.mjs')];
   if (process.env.GATE_OFFLINE === '1') args.push('--offline');

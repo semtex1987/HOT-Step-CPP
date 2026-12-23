@@ -2,35 +2,7 @@
 // No engine, server, or GPU process is involved.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
-import vm from 'node:vm';
-import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
-
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const require = createRequire(path.join(root, 'server/package.json'));
-const ts = require('typescript');
-const laneFile = 'server/src/services/generation/gpuLane.ts';
-const compilerOptions = { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS };
-
-function loadLane() {
-  const source = fs.readFileSync(path.join(root, laneFile), 'utf8');
-  const output = ts.transpileModule(source, {
-    fileName: laneFile,
-    compilerOptions,
-  }).outputText;
-  const module = { exports: {} };
-  vm.runInNewContext(output, {
-    module,
-    exports: module.exports,
-    console: { log() {}, error() {}, warn() {} },
-    Object,
-    Error,
-    Promise,
-  }, { filename: laneFile });
-  return module.exports;
-}
+import { loadLane } from './seam-fixtures.mjs';
 
 function deferred() {
   let resolve;
