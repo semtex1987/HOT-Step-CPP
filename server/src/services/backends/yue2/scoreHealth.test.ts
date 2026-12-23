@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { classifyYue2Score, hasSoundingScore, hasSoundingVocalBar, repairYue2ScoreHeader, yue2PlanDraws, yue2PlanUsable, yue2StyleNorms } from './scoreHealth.js';
+import { classifyYue2Score, hasSoundingScore, hasSoundingVocalBar, repairYue2ScoreHeader, suppliedScoreNorms, yue2PlanDraws, yue2PlanUsable, yue2StyleNorms } from './scoreHealth.js';
 import { scoreBarClock } from './scoreClock.js';
 import { scoreSections } from './scoreSections.js';
 
@@ -148,6 +148,19 @@ test('hundreds of vocal-less bars are runaway', () => {
 test('an intro>verse loop of section markers is runaway', () => {
   const loop = Array.from({ length: 12 }, (_, i) => (i % 2 ? 'verse' : 'intro'));
   assert.equal(classifyYue2Score(song(96, 2, loop)).verdict, 'runaway');
+});
+
+test('eight alternating sections distinguish supplied and lyric-paired scores from planner loops', () => {
+  const sections = Array.from({ length: 8 }, (_, i) => i % 2 ? 'chorus' : 'verse');
+  const abc = song(96, 2, sections);
+  const lyrics = sections.map(section => `[${section}]\nla`).join('\n');
+  assert.equal(classifyYue2Score(abc, 'eos', lyrics).verdict, 'healthy');
+  assert.equal(classifyYue2Score(abc, 'eos', '[verse]\nla').verdict, 'runaway');
+  const norms = suppliedScoreNorms({ sheets: 3, exempt: ['few-chords'] });
+  assert.deepEqual(norms, { sheets: 3, exempt: ['few-chords', 'section-loop'] });
+  assert.equal(classifyYue2Score(abc, 'eos', '[verse]\nla', norms).verdict, 'healthy');
+  const silent = song(160, 1000, sections);
+  assert.equal(classifyYue2Score(silent, 'eos', '[verse]\nla', suppliedScoreNorms(null)).verdict, 'runaway');
 });
 
 test('Z-rests count as whole bars and chord symbols are ignored', () => {

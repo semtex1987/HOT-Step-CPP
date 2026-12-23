@@ -34,6 +34,11 @@ export type Yue2Check = 'silence' | 'thin-vocal' | 'section-loop' | 'ins-loop' |
  *  judged for them. Built once per run from the cache's lead sheets. */
 export interface Yue2StyleNorms { exempt: Yue2Check[]; sheets: number }
 
+/** A supplied score was not written by the planner, so its repeated section names are not a planner loop. */
+export function suppliedScoreNorms(norms: Yue2StyleNorms | null): Yue2StyleNorms {
+  return { sheets: norms?.sheets ?? 0, exempt: [...new Set<Yue2Check>([...(norms?.exempt ?? []), 'section-loop'])] };
+}
+
 export interface Yue2ScoreHealth {
   verdict: 'healthy' | 'long' | 'runaway' | 'unknown';
   /** Bars in the Vocal voice (whole-bar rests counted). */
@@ -395,11 +400,13 @@ export function classifyYue2Score(abc: string, endReason?: string, lyrics?: stri
     estSeconds = Math.round(bars * beats * 60 / tempo);
   }
   const legibility = scoreLegibility(voices, chords, sections.length, lyrics, exempt);
+  const blocks = lyrics === undefined || instrumental ? [] : lyricTagBlocks(lyrics);
+  const paired = blocks.length > 0 && blocks.length === sections.length && blocks.every((b, i) => b.label.toLowerCase() === sections[i]);
   // The intro>verse loop the card describes: many section markers, almost no
   // distinct names.
   const distinct = new Set(sections).size;
   const failed: Yue2Check[] = [];
-  if (sections.length >= 8 && distinct <= 2) failed.push('section-loop');
+  if (sections.length >= 8 && distinct <= 2 && !paired) failed.push('section-loop');
   if (longestSilentRun >= SILENT_RUN_RUNAWAY) failed.push('silence');
   if (bars >= LONG_SCORE_BARS && soundShare < THIN_VOCAL_SHARE) failed.push('thin-vocal');
   if (instrumental && opts.maxSeconds && estSeconds && estSeconds > opts.maxSeconds) {
@@ -408,8 +415,7 @@ export function classifyYue2Score(abc: string, endReason?: string, lyrics?: stri
   // A score whose sections pair one to one with the lyric tags (Follow lyric
   // tags plans them so): a block with words whose section never sings puts
   // those words over an instrumental stretch.
-  const blocks = lyrics === undefined || instrumental ? [] : lyricTagBlocks(lyrics);
-  if (blocks.length && blocks.length === sections.length && blocks.every((b, i) => b.label.toLowerCase() === sections[i])) {
+  if (paired) {
     const unsung = blocks.filter((b, i) => b.words && !/\b(instrumental|solo|break|interlude)\b/i.test(b.label) && !sectionSung[i]).map(b => b.label);
     if (unsung.length) {
       legibility.failed.push('unsung-sections');

@@ -56,7 +56,7 @@ import { applyYue2DurationCap, YUE2_TRIM_FADE_SEC } from './durationCap.js';
 import { buildYue2LyricSchedule } from './lyricSchedule.js';
 import { openingScoreBpm } from './scoreClock.js';
 import { abcKeyString } from '../../training/abcSidecar.js';
-import { classifyYue2Score, lyricSectionTags, repairYue2ScoreHeader, type Yue2ScoreHealth, yue2PlanUsable, yue2PickPlan, yue2PlanDraws, readYue2StyleNorms, type Yue2StyleNorms } from './scoreHealth.js';
+import { classifyYue2Score, lyricSectionTags, repairYue2ScoreHeader, suppliedScoreNorms, type Yue2ScoreHealth, yue2PlanUsable, yue2PickPlan, yue2PlanDraws, readYue2StyleNorms, type Yue2StyleNorms } from './scoreHealth.js';
 import {
   yue2PickFromModels, yue2ResolvePick, yue2StackFrom, yue2PlanStackFrom, yue2PlanScaleDiffers, yue2CoverFromSubmission,
   type Yue2PersistedSelection, type Yue2CoverSubmission,
@@ -1629,7 +1629,8 @@ async function finishYue2Job(
   {
     // Healthy-but-long vs runaway: the score says which, when there is one
     // (cot=off renders have no plan stage and no score to read).
-    const scoreHealth = finalDetail.abc ? coverScoreHealth(classifyYue2Score(finalDetail.abc, finalDetail.end_reason, req.lyrics ?? '', activeStyleNorms(jobPick(job))), cover) : undefined;
+    const norms = activeStyleNorms(jobPick(job));
+    const scoreHealth = finalDetail.abc ? coverScoreHealth(classifyYue2Score(finalDetail.abc, finalDetail.end_reason, req.lyrics ?? '', p.abcSupplied ? suppliedScoreNorms(norms) : norms), cover) : undefined;
     if (scoreHealth) {
       log(scoreHealth.verdict === 'runaway' ? 'WARNING' : 'INFO',
         `[YuE2] Score: ${scoreHealth.verdict} — ${scoreHealth.reason}`);
