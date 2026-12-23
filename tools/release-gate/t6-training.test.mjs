@@ -8,8 +8,9 @@ import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import {
-  MIN, RUN_DIR, api, apiRaw, generate, assertAudible, pollTrainingJob, waitEngineReady, setBackend, state,
+  MIN, RUN_DIR, api, apiRaw, generate, assertAudible, pollTrainingJob, waitEngineReady, setBackend, sleep, state,
   CAPTION, LYRICS, MM3_CAPTION,
 } from './lib.mjs';
 
@@ -135,14 +136,48 @@ test('MiniMax-Music3: encode codes, train the planner LM for 5 steps', { timeout
 });
 
 test('YuE2: joint train 5 steps with automatic preparation', { timeout: 60 * MIN }, async (t) => {
-  if (!ds) return t.skip('no dataset');
-  const start = await apiRaw('POST', `/api/training/datasets/${ds.id}/yue2-joint-train`, {
-    trainingMethod: 'aitk', steps: 5, saveEvery: 5, autoPrepare: true,
+  assert.ok(ds, 'fixture dataset creation failed');
+  const id = encodeURIComponent(ds.id);
+  const base = `/api/training/datasets/${id}`;
+  const { bases, defaults } = await api('GET', `${base}/yue2-joint-prepare`);
+  if (!bases.some(model => model.runnable)) return t.skip('no runnable YuE2 joint training base installed');
+  if (!defaults.tokenizer) return t.skip('no YuE2 LM GGUF containing the text tokenizer');
+  const { stages } = await api('GET', `${base}/yue2-ar`);
+  const missing = [...stages.preprocess.missing, ...stages.tokenize.missing, ...stages.sheet.missing];
+  if (missing.length) return t.skip(`missing YuE2 models: ${missing.join(', ')}`);
+
+  // Use the same untimed preparation chain as Training Studio's Perform all stages.
+  const route = '/api/training/ops/preparation';
+  const { dataset, source } = await api('GET', `${route}/context/${id}`);
+  const { pipeline: started } = await api('POST', route, {
+    version: 1, operation: { kind: 'yue2-preparation', idempotencyKey: randomUUID() },
+    worker: { kind: 'local' }, dataset, sources: [source],
+    payload: {
+      mode: 'train-after-preparation', stages: ['latents', 'codes', 'sheet', 'joint'], trigger: '', lyricTiming: false,
+      recipes: { joint: { version: 1, overrides: {
+        trainingMethod: 'aitk', method: 'tuned', steps: 5, saveEvery: 5, autoPrepare: true,
+        lyricTiming: false, preview: { enabled: false }, stopEngine: true,
+      } } },
+    },
   });
-  if (start.status === 400 || start.status === 503) return t.skip(`yue2-joint-train refused: ${start.body?.error}`);
-  assert.equal(start.status, 200, JSON.stringify(start.body).slice(0, 300));
-  await pollTrainingJob(start.body.jobId, 'yue2-joint-train', { timeoutMs: 50 * MIN });
-  const runs = await api('GET', `/api/training/datasets/${ds.id}/yue2-joint-runs`);
-  assert.ok((runs.runs ?? []).length > 0, 'training finished but no YuE2 joint run is listed');
+  const deadline = Date.now() + 50 * MIN;
+  const statusRoute = `${route}/${encodeURIComponent(started.id)}`;
+  let pipeline;
+  for (;;) {
+    ({ pipeline } = await api('GET', statusRoute));
+    if (pipeline.status === 'done') break;
+    const active = pipeline.stages.find(stage => stage.status === 'running' || stage.error);
+    if (['failed', 'cancelled', 'interrupted'].includes(pipeline.status)) {
+      assert.fail(`YuE2 preparation ${pipeline.status} at ${active?.stage ?? 'pipeline'}: ${pipeline.error ?? active?.error ?? 'no error text'}`);
+    }
+    assert.ok(Date.now() < deadline, `YuE2 preparation timed out (${pipeline.status}: ${active?.stage ?? 'between stages'})`);
+    await sleep(3000);
+  }
+  const joint = pipeline.stages.find(stage => stage.stage === 'joint');
+  assert.ok(joint?.status === 'done' && joint.jobId, 'pipeline finished without a completed joint job');
+  const { runs } = await api('GET', `${base}/yue2-joint-runs`);
+  const run = runs.find(run => run.jobId === joint.jobId);
+  assert.ok(run?.checkpoints.some(checkpoint => checkpoint.step === 5 && checkpoint.arPath && checkpoint.narPath),
+    `YuE2 joint job ${joint.jobId} wrote no AR/NAR checkpoint at step 5`);
   await waitEngineReady();
 });

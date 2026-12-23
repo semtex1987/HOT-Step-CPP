@@ -24,9 +24,10 @@ test('engine fork hooks and HOT-ggml changes intact (verify-hooks.ps1)', { timeo
   assert.equal(r.status, 0, tail(r.out));
 });
 
-test('server unit tests (src/**/*.test.ts via tsx --test)', { timeout: 15 * MIN }, (t) => {
+test('server and preparation tests (tsx --test)', { timeout: 15 * MIN }, (t) => {
   const files = walk(path.join(SERVER, 'src'), /\.test\.ts$/).map((f) => path.relative(SERVER, f));
   assert.ok(files.length > 0, 'no unit tests found under server/src');
+  files.push(path.join(REPO, 'tools', 'release-gate', 'yue2-preparation.test.mts'));
   // Call Node directly so the file list does not hit cmd.exe's command-line limit.
   const r = sh(process.execPath, ['--import', 'tsx', '--test', ...files], { cwd: SERVER });
   assert.equal(r.status, 0, tail(r.out, 80));
