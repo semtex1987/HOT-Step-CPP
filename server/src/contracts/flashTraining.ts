@@ -129,6 +129,9 @@ export interface FlashRecipe {
   /** Target mode only: test every save against its written score and stop the LM after two in a row that no
    *  longer follow it. On for new target-mode runs; absent on runs from before the test, which train on. */
   scoreStop?: boolean;
+  /** With `scoreStop` and Train DiT: the DiT stops at the step the score test stops the LM at. On for new runs; absent on
+   *  runs from before the option, whose DiT trains on by itself. A resume may change it. */
+  ditScoreStop?: boolean;
   /** The DiT's own last step, from 1 to `steps`, when Train DiT is on. Absent: the DiT trains for `steps`.
    *  Together, the DiT stops here while the LM goes on; a resume may name another value at a save. */
   ditSteps?: number;
@@ -136,7 +139,7 @@ export interface FlashRecipe {
   ditSaveEvery?: number;
 }
 
-export const FLASH_RECIPE_DEFAULTS: Required<Omit<FlashRecipe, 'planScore' | 'scoreStop' | 'ditSteps' | 'ditSaveEvery'>> = {
+export const FLASH_RECIPE_DEFAULTS: Required<Omit<FlashRecipe, 'planScore' | 'scoreStop' | 'ditScoreStop' | 'ditSteps' | 'ditSaveEvery'>> = {
   steps: 1000, saveEvery: 250, rank: 32, alpha: 32, learningRate: 8e-5, weightDecay: 0,
   adapterType: 'lora', lokrDim: 32, lokrFactor: 8,
   warmup: 25, window: 512, depth: 2, seed: 1, holdout: 1, targets: 'hard', abcDropout: 0.5, scoreEvery: 5, stopOn: 'budget',
@@ -187,8 +190,9 @@ export interface FlashTargetResult {
   done: boolean;
   /** Plan & score ran: its likeness readings, and the step it kept (0 = the base plan; absent until chosen). */
   plan?: { curve: FlashPlanMeterPoint[]; step?: number };
-  /** The DiT trained: its budget and the loss readings, with the step it stopped at when the loss levelled off. */
-  dit?: { budget: number; curve: FlashDitMeterPoint[]; stop?: number };
+  /** The DiT trained: its budget and the loss readings, with the step it stopped at when the loss levelled off, or
+   *  `withLm`, the step it stopped at with the LM although it had training left. */
+  dit?: { budget: number; curve: FlashDitMeterPoint[]; stop?: number; withLm?: number };
 }
 
 /** Smaller albums train on every song by default: one held out would cost too large a share of them. */

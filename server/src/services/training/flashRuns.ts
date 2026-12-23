@@ -47,9 +47,11 @@ export interface FlashRunManifest {
     plan: FlashPlanPhase;
     music: { steps: number };
   };
-  /** `alone`: the step it finished at by itself, after the score test had stopped the LM. Every LM step is then heard with it. */
-  dit?: { encoderId: string; mode?: FlashDitMode; state: 'pending' | 'running' | 'finished'; target?: FlashDitTarget; alone?: number };
-  /** The save the score test stopped the LM at. A resume finishes the DiT; once that is done, the next one trains the LM on. */
+  /** `alone`: the step it finished at by itself, after the score test had stopped the LM. Every LM step is then heard with it.
+   *  `withLm`: the step it stopped at with the LM (`ditScoreStop`), short of its own stop. */
+  dit?: { encoderId: string; mode?: FlashDitMode; state: 'pending' | 'running' | 'finished'; target?: FlashDitTarget; alone?: number; withLm?: number };
+  /** The save the score test stopped the LM at. A resume finishes the DiT; once that is done, the next one trains the LM on.
+   *  A DiT that stopped with the LM trains on beside it instead, unless the resume turns `ditScoreStop` off. */
   lmStop?: number;
   /** Why the score test could not judge the run. */
   scoreStopBlocked?: FlashScoreStopBlock;
@@ -287,7 +289,7 @@ export function flashTargetResult(m: Pick<FlashRunManifest, 'recipe' | 'phases' 
     ...(m.recipe.scoreStop ? { scoreStop: true } : {}), ...(m.lmStop !== undefined ? { musicStop: m.lmStop } : {}),
     ...(m.scoreStopBlocked ? { scoreStopBlocked: m.scoreStopBlocked } : {}),
     ...(plan?.recipe.stopOn === 'target' ? { plan: { curve: plan.target?.curve ?? [], ...(plan.checkpointStep !== undefined ? { step: plan.checkpointStep } : {}) } } : {}),
-    ...(m.dit ? { dit: { budget: Math.min(m.recipe.steps, m.recipe.ditSteps ?? m.recipe.steps), curve: m.dit.target?.curve ?? [], ...(m.dit.target?.stop !== undefined ? { stop: m.dit.target.stop } : {}) } } : {}),
+    ...(m.dit ? { dit: { budget: Math.min(m.recipe.steps, m.recipe.ditSteps ?? m.recipe.steps), curve: m.dit.target?.curve ?? [], ...(m.dit.target?.stop !== undefined ? { stop: m.dit.target.stop } : {}), ...(m.dit.withLm !== undefined ? { withLm: m.dit.withLm } : {}) } } : {}),
   };
 }
 

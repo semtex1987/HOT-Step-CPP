@@ -7,7 +7,7 @@ import {
   type FlashPresetId, type FlashPreviewOptions, type FlashRecipe, type FlashStatusResponse, type FlashTrainRequest,
 } from '../../../../../server/src/contracts/flashTraining';
 
-export type FlashNumericKey = Exclude<keyof FlashRecipe, 'targets' | 'depth' | 'adapterType' | 'planScore' | 'stopOn' | 'scoreStop' | 'ditSteps' | 'ditSaveEvery'>;
+export type FlashNumericKey = Exclude<keyof FlashRecipe, 'targets' | 'depth' | 'adapterType' | 'planScore' | 'stopOn' | 'scoreStop' | 'ditScoreStop' | 'ditSteps' | 'ditSaveEvery'>;
 
 /** Every numeric flag `flash-lm-train` has. The server stays authoritative; these bounds only stop typos. */
 export const FLASH_FIELDS: ReadonlyArray<{ key: FlashNumericKey; label: string; info: string; min: number; max: number; step: number }> = [
@@ -125,6 +125,7 @@ export function flashChanged(recipe: FlashRecipe, defaults: FlashRecipe): Array<
   for (const key of ['ditSteps', 'ditSaveEvery'] as const) if (recipe[key] !== undefined) changed.push([key, recipe[key]]);
   if (recipe.stopOn && recipe.stopOn !== (defaults.stopOn ?? FLASH_RECIPE_DEFAULTS.stopOn)) changed.push(['stopOn', recipe.stopOn]);
   if (recipe.stopOn === 'target' && recipe.scoreStop === false) changed.push(['scoreStop', false]);
+  else if (recipe.stopOn === 'target' && recipe.ditScoreStop === false) changed.push(['ditScoreStop', false]);
   if (recipe.planScore && recipe.planScore.enabled !== (defaults.planScore?.enabled ?? false)) changed.push(['planScore', recipe.planScore.enabled]);
   return changed;
 }
@@ -163,8 +164,8 @@ export function flashPreviewMode(status: Pick<FlashStatusResponse, 'parallel'>, 
 export const flashParallelNeedGb = FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB / 1024;
 
 export function flashTrainRequest(input: { recipe: FlashRecipe; preview: FlashPreviewOptions; gpuUuid?: string; resumeRun?: string }): FlashTrainRequest {
-  // A resumed run keeps its saved recipe; only the step budget and previews can move (the trainer refuses other changes).
-  if (input.resumeRun) return { resumeRun: input.resumeRun, recipe: { steps: input.recipe.steps, saveEvery: input.recipe.saveEvery, ...(input.recipe.ditSteps !== undefined ? { ditSteps: input.recipe.ditSteps } : {}), ...(input.recipe.ditSaveEvery !== undefined ? { ditSaveEvery: input.recipe.ditSaveEvery } : {}) }, preview: input.preview, ...(input.gpuUuid ? { gpuUuid: input.gpuUuid } : {}) };
+  // A resumed run keeps its saved recipe; only the step budget, the DiT's stops and previews can move (the trainer refuses other changes).
+  if (input.resumeRun) return { resumeRun: input.resumeRun, recipe: { steps: input.recipe.steps, saveEvery: input.recipe.saveEvery, ...(input.recipe.ditScoreStop !== undefined ? { ditScoreStop: input.recipe.ditScoreStop } : {}), ...(input.recipe.ditSteps !== undefined ? { ditSteps: input.recipe.ditSteps } : {}), ...(input.recipe.ditSaveEvery !== undefined ? { ditSaveEvery: input.recipe.ditSaveEvery } : {}) }, preview: input.preview, ...(input.gpuUuid ? { gpuUuid: input.gpuUuid } : {}) };
   return { recipe: input.recipe, preview: input.preview, ...(input.gpuUuid ? { gpuUuid: input.gpuUuid } : {}) };
 }
 

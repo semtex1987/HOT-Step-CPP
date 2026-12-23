@@ -32,7 +32,9 @@ export function FlashTargetSummary({ target, running }: { target?: FlashTargetRe
         : t('trainingStudio.flash.targetMusicStopped', 'stopped before its budget of {{steps}} steps.', { steps: target.steps })}</p>
     {blocked && musicStop === undefined && <p className="text-amber-600 dark:text-amber-400">{untested[blocked]}</p>}
     {dit && <div>
-      <p><strong>{t('trainingStudio.assets.dit', 'DiT')}</strong>{': '}{dit.stop !== undefined
+      <p><strong>{t('trainingStudio.assets.dit', 'DiT')}</strong>{': '}{dit.withLm !== undefined && !running
+        ? t('trainingStudio.flash.targetDitStoppedWithMusic', 'stopped with Music at step {{step}} (budget {{budget}}).', { step: dit.withLm, budget: dit.budget })
+        : dit.stop !== undefined
         ? t('trainingStudio.flash.targetDitStopped', 'stopped at step {{step}}, its loss had levelled off (budget {{budget}}).', { step: dit.stop, budget: dit.budget })
         : target.done ? t('trainingStudio.flash.targetDitBudget', 'ran to its budget of {{budget}} steps: its loss never levelled off.', { budget: dit.budget })
           : running ? t('trainingStudio.flash.targetDitRunning', 'training; its loss is read at each save once it reaches 1,000 steps.')

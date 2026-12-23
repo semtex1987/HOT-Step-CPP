@@ -159,6 +159,8 @@ export function resolveFlashRecipe(input: unknown, prepared?: { tokens: number; 
   if (stopOn !== 'budget' && stopOn !== 'target') throw new Error('stopOn must be budget or target');
   const scoreStop = b.scoreStop ?? true;
   if (typeof scoreStop !== 'boolean') throw new Error('scoreStop must be true or false');
+  const ditScoreStop = b.ditScoreStop ?? true;
+  if (typeof ditScoreStop !== 'boolean') throw new Error('ditScoreStop must be true or false');
   return {
     ...(planScore === undefined ? planDefault ? { planScore: { enabled: true } } : {} : { planScore: { enabled: planEnabled! } }),
     steps, saveEvery, rank: adapterType === 'lokr' ? FLASH_RECIPE_DEFAULTS.rank : num(b, 'rank', FLASH_RECIPE_DEFAULTS.rank),
@@ -166,7 +168,7 @@ export function resolveFlashRecipe(input: unknown, prepared?: { tokens: number; 
     learningRate: num(b, 'learningRate', FLASH_RECIPE_DEFAULTS.learningRate), weightDecay: num(b, 'weightDecay', FLASH_RECIPE_DEFAULTS.weightDecay),
     warmup: num(b, 'warmup', FLASH_RECIPE_DEFAULTS.warmup), window, depth, seed: num(b, 'seed', FLASH_RECIPE_DEFAULTS.seed), holdout, targets,
     abcDropout: num(b, 'abcDropout', FLASH_RECIPE_DEFAULTS.abcDropout), scoreEvery, stopOn,
-    ...(stopOn === 'target' ? { scoreStop } : {}),
+    ...(stopOn === 'target' ? { scoreStop, ...(scoreStop ? { ditScoreStop } : {}) } : {}),
     ...ditStepsOf(b, steps),
   };
 }
@@ -200,16 +202,18 @@ function ditStepsOf(b: Record<string, unknown>, steps: number): Pick<FlashRecipe
   return { ...(ditSteps < steps ? { ditSteps } : {}), ...(ditSaveEvery > 0 ? { ditSaveEvery } : {}) };
 }
 
-/** Steps, the save cadence and the DiT's step count and save interval may change on a resume; everything else the
- *  state's identity line checks. A null DiT value goes back to the default. */
+/** Steps, the save cadence, the DiT's step count and save interval, and whether it stops with the LM may change on a resume;
+ *  everything else the state's identity line checks. A null DiT value goes back to the default. */
 export function resumeRecipe(stored: FlashRecipe, asked: Partial<Record<keyof FlashRecipe, unknown>> | undefined): FlashRecipe {
   const steps = (asked?.steps ?? stored.steps) as number;
   const saveEvery = (asked?.saveEvery ?? stored.saveEvery) as number;
   if (!Number.isInteger(steps) || steps < 1 || steps > RANGES.steps[1]) throw new Error(`steps must be a whole number from 1 to ${RANGES.steps[1]}`);
   if (!Number.isInteger(saveEvery) || saveEvery < 1 || saveEvery > steps) throw new Error('saveEvery must be from 1 to steps');
+  const ditScoreStop = asked?.ditScoreStop ?? stored.ditScoreStop;
+  if (ditScoreStop !== undefined && typeof ditScoreStop !== 'boolean') throw new Error('ditScoreStop must be true or false');
   const { ditSteps: _s, ditSaveEvery: _e, ...rest } = stored;
   const pick = (key: 'ditSteps' | 'ditSaveEvery') => asked && key in asked ? asked[key] : stored[key];
-  return { ...rest, steps, saveEvery, ...ditStepsOf({ ditSteps: pick('ditSteps'), ditSaveEvery: pick('ditSaveEvery') }, steps) };
+  return { ...rest, steps, saveEvery, ...(stored.scoreStop && ditScoreStop !== undefined ? { ditScoreStop } : {}), ...ditStepsOf({ ditSteps: pick('ditSteps'), ditSaveEvery: pick('ditSaveEvery') }, steps) };
 }
 
 /** Why a joint run cannot resume with `ditSteps`, or undefined. The DiT's state sits at the LM's step, or behind it

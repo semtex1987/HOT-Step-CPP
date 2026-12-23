@@ -187,6 +187,16 @@ test('stopOn defaults to budget and a resume keeps the recorded mode', () => {
   assert.equal(resolveFlashRecipe({ stopOn: 'target', scoreStop: false }).scoreStop, false);
   assert.equal('scoreStop' in resolveFlashRecipe({ scoreStop: true }), false, 'a fixed budget has no stop');
   assert.throws(() => resolveFlashRecipe({ stopOn: 'target', scoreStop: 1 }), /scoreStop/);
+  // The DiT stops with the LM: on for new runs, never added to an old one, and a resume may change it.
+  assert.equal(target.ditScoreStop, true);
+  assert.equal(resolveFlashRecipe({ stopOn: 'target', ditScoreStop: false }).ditScoreStop, false);
+  assert.equal('ditScoreStop' in resolveFlashRecipe({ stopOn: 'target', scoreStop: false }), false, 'nothing to stop with');
+  assert.throws(() => resolveFlashRecipe({ stopOn: 'target', ditScoreStop: 1 }), /ditScoreStop/);
+  const { ditScoreStop: _d, ...old } = target;
+  assert.deepEqual(resumeRecipe(old, {}), old);
+  assert.equal(resumeRecipe(old, { ditScoreStop: true }).ditScoreStop, true);
+  assert.equal(resumeRecipe(target, { ditScoreStop: false }).ditScoreStop, false);
+  assert.throws(() => resumeRecipe(target, { ditScoreStop: 'no' }), /ditScoreStop/);
 });
 
 test('a recipe without stopOn builds the original trainer argv byte for byte', () => {

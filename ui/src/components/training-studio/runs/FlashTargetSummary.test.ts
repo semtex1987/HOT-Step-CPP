@@ -28,6 +28,9 @@ test('target summary shows arriving readings and the kept Plan step', () => {
 test('target summary says where the score test stopped Music, or why it could not', () => {
   const html = (more: Partial<FlashTargetResult>) => renderToStaticMarkup(createElement(FlashTargetSummary, { target: { ...target, steps: 2000, musicDone: true, scoreStop: true, ...more }, running: false }));
   assert.match(html({ musicStop: 800 }), /stopped at step 800: two saves in a row/);
+  const together = { musicStop: 800, done: true, dit: { budget: 2000, curve: [], withLm: 800 } };
+  assert.match(html(together), /stopped with Music at step 800 \(budget 2000\)/);
+  assert.doesNotMatch(html({ ...together, dit: { budget: 2000, curve: [] } }), /stopped with Music/);
   const missing = html({ scoreStopBlocked: 'transcriber' });
   assert.match(missing, /trained to its budget of 2000/); assert.match(missing, /SheetSage2 is not installed/);
 });

@@ -200,7 +200,7 @@ Music checkpoint and preview interval.
 |---|---|---|
 | Plan & score | Stops when its likeness stops improving. | At each save it writes plans and scores for three held-out songs and one Lyric Studio prompt, and rates them against this album and against other albums. The reading is the gain over the base plan, with its standard error. |
 | Music | Stops when it no longer follows its written score. | The [score check](#score-check) at each save, on two songs. |
-| DiT | Stops when its training loss has levelled off. | The loss, cleaned of which song and flow time each step drew, read over 100-step blocks. |
+| DiT | Stops with Music when the score test stops it, or before that when its own training loss has levelled off. | The loss, cleaned of which song and flow time each step drew, read over 100-step blocks. |
 
 **Plan & score** keeps the earliest save whose gain is within one standard error
 of the best so far and has not grown by more than 0.015 since, once two more
@@ -221,19 +221,33 @@ The run's ladder, on Train and on Review, shows each reading and where each part
 **Music** is tested at each save. Two saves in a row that do not follow the score
 stop the language model; one bad save can be luck. Every saved step stays, and the
 ladder names the last one that follows the score as the place to start listening.
-The DiT then trains on by itself to its own stop, and every saved step gets a new
-preview with the finished DiT. The earlier previews stay too.
+The DiT stops at the same step, unless it had already finished.
 
-- Turn it off with **Stop Music when it loses the score**. It is on by default in
-  target mode, and a fixed budget never uses it.
+- Turn the test off with **Stop Music when it loses the score**. It is on by default
+  in target mode, and a fixed budget never uses it.
+- **Stop the DiT with Music**, directly under it, is on by default too. Turn it off
+  and the DiT trains on by itself to its own stop. Every saved step then gets a new
+  preview with the finished DiT, and the earlier previews stay. The option acts only
+  on this stop: when Music trains to its budget, the DiT keeps its own rule.
+- The trade-off: stopping both saves the time the DiT would have trained alone, but in
+  our blind test a DiT stopped at half its plateau scored 0.56 lower on quality than
+  one at the plateau, and the language model often stops before the plateau.
 - A missing answer never stops a run. If SheetSage2 is not installed, the base
   model loses the same songs or a test fails, Music trains to its budget and the
   ladder says why.
 - Each save pauses training for the test. On an RTX 5090 that took two to three
   minutes a save, plus three at the first one to read the base model.
-- To train the language model on after such a stop, pick the run under **Resume a
-  previous run**. It goes to the full budget without the test, and the finished DiT
-  stays as it is.
+- To go on after such a stop, pick the run under **Resume a previous run**. The line
+  below the picker says what the resume will do:
+
+| The run | Stop the DiT with Music | Resuming |
+|---|---|---|
+| Music and the DiT stopped together | On | Trains both on from that step, without the test. Music goes to its budget and the DiT to its own stop. |
+| Music and the DiT stopped together | Off | Finishes the DiT by itself, then renders every saved step again with it. Music stays where it stopped. |
+| The DiT has finished | No effect | Trains Music on to its budget, without the test. The finished DiT stays as it is. |
+
+A run from before this option keeps its old behaviour when you resume it: the DiT
+finishes by itself.
 
 What the evidence says:
 
@@ -257,7 +271,8 @@ What the evidence says:
 
 Target mode pauses at every save while it tests the score, or reads the DiT loss of
 a **Train both models together** run, so previews pause training too, even on a
-large card. A resumed run keeps its stop rule and the DiT stop it chose.
+large card. A resumed run keeps its stop rule and the DiT stop it chose; **Stop the DiT
+with Music** can change.
 
 ## Train multiple
 

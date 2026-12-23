@@ -57,6 +57,8 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const [gpuUuid, setGpuUuid] = usePersistedState<string>(`hs-flash-gpu:${datasetId}`, '');
   const [lmPick, setLmPick] = useState('');
   const [resumeRun, setResumeRun] = useState('');
+  /** Stop the DiT with Music, for the picked run only: a new run's setting is one of the edits. */
+  const [resumeDitStop, setResumeDitStop] = useState<boolean>();
   const [trainDit, setTrainDit] = useState(true);
   const [ditModePick, setDitModePick] = useState<FlashDitMode>();
   const [ditRun, setDitRun] = useState('');
@@ -123,6 +125,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const recipe: FlashRecipe = active?.recipe ?? (resuming
     ? { ...saved.recipe, abcDropout: saved.recipe.abcDropout ?? FLASH_LEGACY_ABC_SETTINGS.abcDropout,
       scoreEvery: saved.recipe.scoreEvery ?? FLASH_LEGACY_ABC_SETTINGS.scoreEvery, steps: jointResume ? saved.recipe.steps : edits.steps ?? saved.recipe.steps, saveEvery: edits.saveEvery ?? saved.recipe.saveEvery,
+      ditScoreStop: resumeDitStop ?? saved.recipe.ditScoreStop,
       ...(edits.ditSteps ?? saved.recipe.ditSteps ? { ditSteps: edits.ditSteps ?? saved.recipe.ditSteps } : {}),
       ...(edits.ditSaveEvery ?? saved.recipe.ditSaveEvery ? { ditSaveEvery: edits.ditSaveEvery ?? saved.recipe.ditSaveEvery } : {}) }
     : flashRecipeOf(status, edits));
@@ -150,6 +153,10 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const stopOn = recipe.stopOn ?? FLASH_RECIPE_DEFAULTS.stopOn;
   // Runs from before the score test do not have the field, and train on.
   const scoreStop = stopOn === 'target' && (recipe.scoreStop ?? !stored);
+  const ditStopDefault = stored ? stored.recipe.ditScoreStop ?? false : true;
+  const ditScoreStop = scoreStop && alongsideSelected && (recipe.ditScoreStop ?? ditStopDefault);
+  /** A DiT that already went its own way after the stop has nothing left to choose. */
+  const ditStopSettled = saved?.target?.musicStop !== undefined && saved.target.dit?.withLm === undefined;
   // Target mode pauses at every save to read a joint DiT's loss or to test the score, so previews pause with it.
   const meterPause = stopOn === 'target' && (joint || scoreStop);
   const mode = !preview.enabled ? 'off' : !independent && !meterPause && preview.parallel && vramMb !== null && vramMb >= parallelMinMb ? 'parallel' : 'pause';
@@ -273,11 +280,14 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
         <div className="flex flex-col gap-1">
           <TrainingRunPicker label={t('trainingStudio.yue2.method.resumePrevious', 'Resume a previous run')}
             info={t('trainingStudio.flash.resumeInfo', 'Continue from the newest saved state with the original recipe and songs. You can change the save interval. The step budget is locked once DiT training has started.')}
-            value={batch ? '' : resumeRun} disabled={busy || batch} onChange={setResumeRun}
+            value={batch ? '' : resumeRun} disabled={busy || batch} onChange={run => { setResumeRun(run); setResumeDitStop(undefined); }}
             options={[{ value: '', label: t('trainingStudio.yue2.method.resumeStartNew', 'Start a new run') },
               ...status.runs.map(r => ({ value: r.run, label: `${r.run} · ${r.step}/${r.steps} · ${r.state}`, disabled: !r.resumable }))]} />
           {resuming && !resumable && !busy && <p role="alert" className="text-xs text-amber-600">{t('trainingStudio.flash.resumeInvalid', 'This run has no saved state to continue from.')}</p>}
-          {saved?.target?.musicStop !== undefined && saved.state === 'finished' && <p className="text-xs text-zinc-500">{t('trainingStudio.flash.resumeScoreStop', 'The score test stopped this run at step {{step}}. Resuming trains Music on to its budget of {{steps}} steps without the test.', { step: saved.target.musicStop, steps: saved.steps })}</p>}
+          {!live && saved?.target?.musicStop !== undefined && saved.target.dit && (saved.target.dit.withLm !== undefined || saved.state !== 'finished') ? <p className="text-xs text-zinc-500">{saved.target.dit.withLm !== undefined && ditScoreStop
+            ? t('trainingStudio.flash.resumeBoth', 'The score test stopped Music and the DiT at step {{step}}. Resuming trains both on from there without the test. To finish only the DiT, turn off Stop the DiT with Music.', { step: saved.target.musicStop })
+            : t('trainingStudio.flash.resumeDitAlone', 'The score test stopped Music at step {{step}}. Resuming finishes the DiT by itself, then plays every saved step again with it.', { step: saved.target.musicStop })}</p>
+          : saved?.target?.musicStop !== undefined && saved.state === 'finished' && <p className="text-xs text-zinc-500">{t('trainingStudio.flash.resumeScoreStop', 'The score test stopped this run at step {{step}}. Resuming trains Music on to its budget of {{steps}} steps without the test.', { step: saved.target.musicStop, steps: saved.steps })}</p>}
         </div>
         <div className="flex flex-col gap-1">
           <ParamLabel label={t('trainingStudio.flash.baseLm', 'Training LM')}
@@ -392,8 +402,9 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
             <li><strong>{t('trainingStudio.flash.musicPhase', 'Music')}</strong>{': '}{scoreStop
               ? t('trainingStudio.flash.targetMusicScore', 'stops after two saves in a row that no longer follow the score written for them. The step budget stays the ceiling.')
               : t('trainingStudio.flash.targetMusic', 'trains to the full step budget. No meter has yet agreed with the ear on when music has peaked.')}</li>
-            <li><strong>{t('trainingStudio.assets.dit', 'DiT')}</strong>{': '}{alongsideSelected
-              ? t('trainingStudio.flash.targetDit', 'stops once its training loss has levelled off (at least 1,000 steps in), while the LM goes on. The ear test heard no loss of quality against 2,000 steps.')
+            <li><strong>{t('trainingStudio.assets.dit', 'DiT')}</strong>{': '}{ditScoreStop
+              ? t('trainingStudio.flash.targetDitWithMusic', 'stops with Music when the score test stops it, or before that once its training loss has levelled off (at least 1,000 steps in).')
+              : alongsideSelected ? t('trainingStudio.flash.targetDit', 'stops once its training loss has levelled off (at least 1,000 steps in), while the LM goes on. The ear test heard no loss of quality against 2,000 steps.')
               : t('trainingStudio.flash.targetOff', 'off for this run.')}</li>
             {scoreStop ? <li>{t('trainingStudio.flash.targetScorePause', 'Every save pauses training for a few minutes while two songs are played, written down and compared with their scores.')}</li>
               : joint && <li>{t('trainingStudio.flash.targetJointPause', 'Training together pauses at every save to read the DiT loss, so previews pause training too.')}</li>}
@@ -402,7 +413,11 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
         {stopOn === 'target' && <Toggle accent="amber" disabled={recipeLocked || dispatching} checked={scoreStop} defaultValue={true}
           onChange={on => on ? resetEdit('scoreStop') : setEdit('scoreStop', false)}
           label={t('trainingStudio.flash.scoreStop', 'Stop Music when it loses the score')}
-          info={t('trainingStudio.flash.scoreStopInfo', 'Trained too long, the music stops playing the score written for it. This tests every save on two songs and stops the language model after two misses in a row. Every saved step stays, the DiT still finishes, and you can resume the language model later. Needs SheetSage2 from Models; without it, or if a test cannot tell, training goes on to the budget.')} />}
+          info={t('trainingStudio.flash.scoreStopInfo', 'Trained too long, the music stops playing the score written for it. This tests every save on two songs and stops the language model after two misses in a row. Every saved step stays, and you can resume the run later. Needs SheetSage2 from Models; without it, or if a test cannot tell, training goes on to the budget.')} />}
+        {scoreStop && alongsideSelected && <Toggle accent="amber" disabled={busy || dispatching || ditStopSettled} checked={ditScoreStop} defaultValue={ditStopDefault}
+          onChange={on => resuming ? setResumeDitStop(on) : on ? resetEdit('ditScoreStop') : setEdit('ditScoreStop', false)}
+          label={t('trainingStudio.flash.ditScoreStop', 'Stop the DiT with Music')}
+          info={t('trainingStudio.flash.ditScoreStopInfo', 'When the score test stops Music, the DiT stops at the same step. Off: the DiT trains on by itself to its own stop, and every saved step is played again with it. This acts only on that stop. If Music trains to its budget, the DiT keeps its own rule. To finish the DiT later, resume the run with this off.')} />}
         {alongsideSelected && <PreviewField
           label={t('trainingStudio.flash.ditMode', 'Training mode')}
           info={t('trainingStudio.flash.ditModeInfo', 'Together keeps both models loaded. Independently alternates trainers at each save.')}>

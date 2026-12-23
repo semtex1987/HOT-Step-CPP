@@ -917,12 +917,26 @@ rung before (step 0 if none qualified yet); reaching the budget without a confir
 runs and absent (off) on older ones. Every scheduled save runs `checkFlashStep`, the score check's own test, on the run's two
 songs, with the base LM first. Two marks in a row other than `follows` stop the LM. `unknown` or a missing reading breaks the
 row. A reason the test cannot answer is kept as `scoreStopBlocked`, and the LM trains to its budget. The stop writes
-`lmStop: <step>`. `finishDit` then runs `flash-dit-train` alone from the joint state (neither trainer's resume identity names
+`lmStop: <step>`.
+
+What the DiT does then is `recipe.ditScoreStop` (HOTSTEP-1793): on for new runs with `scoreStop`, absent (off) on older ones.
+On, `stopLm` records `dit.withLm: <step>` with `dit.state: 'finished'`, and the run ends there. It does so only when the DiT has
+training left; one that had levelled off or reached `ditSteps` keeps its own stop and gets no `withLm`. Both modes have brought
+the DiT to the LM's step by the time the score is tested, so there is nothing to catch up. An LM that reaches its budget never
+gets here. Off, `finishDit` runs `flash-dit-train` alone from the joint state (neither trainer's resume identity names
 the joint mode, so both states resume alone) to the DiT's plateau or budget, records `dit.alone: <step>`, and renders every
 saved LM step again with that DiT as `stepN-ditM.wav` beside the take from training. `flashPairedDit` pairs every LM step
-with it from then on. A run with `lmStop` is `finished` and still `resumable`: a resume finishes the DiT if that was cut
-short, else clears `lmStop`, turns `scoreStop` off and trains the LM alone to its budget, so the DiT's later files are never
-set aside as orphans.
+with it from then on.
+
+A run with `lmStop` is `finished` and still `resumable`. What the resume does (`goesOn` and `apart` in `flashRunner.ts`,
+`flashRunnerStop.test.ts` runs every case against a stand-in trainer):
+
+- `dit.withLm` set, `ditScoreStop` on: clears `lmStop` and `withLm`, turns `scoreStop` off and trains both on in the run's mode.
+- `dit.withLm` set, `ditScoreStop` off (`resumeRecipe` lets a resume change it): `finishDit`. `withLm` stays until the DiT has
+  saved past it, so a resume cut short before then can still train both on.
+- No `withLm`, DiT not finished: `finishDit`, whatever the option says. The DiT is ahead of the LM, so the two cannot pair again.
+- No `withLm`, DiT finished: clears `lmStop`, turns `scoreStop` off and trains the LM alone to its budget, so the DiT's later
+  files are never set aside as orphans.
 
 **DiT** (HOTSTEP-1759, `flashDitPlateau.ts`). The loss is `log(loss) ~ block + song + flow-time tenth` (least squares,
 100-step blocks, HOTSTEP-1729); the block effects are the cleaned curve. At a DiT save with at least ten whole blocks,
