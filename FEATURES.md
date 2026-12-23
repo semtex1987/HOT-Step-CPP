@@ -161,6 +161,7 @@ Full manual control of caption, lyrics and music parameters. Flash supports opti
 | Style and lyrics | Caption, section-tagged lyrics, negative prompt, instrumental toggle and song info. Tiers Lab offers searchable arrangement-note suggestions. |
 | Wildcards | `{a\|b\|c}` syntax in caption and lyrics, expanded in place or at generate time from the seed. |
 | Style presets | Built-in ensemble descriptions and named, server-saved user presets shared by both Create layouts, with rename, overwrite and delete. |
+| Drafts | Autosaves the form. In YuE2, Save updates the loaded named draft and Save as makes a named snapshot. See [Create](docs/user/studios/create.md). |
 | Style genre picker | A Genres button beside Presets adds a genre from the built-in dictionary to the end of the caption, so styles can be stacked. |
 | LoRA trigger box | Prepends a trigger word for adapters that do not record one, without repeating it on reuse. |
 | Beat I/O | Asks for a clean percussive intro and outro of 1 to 8 bars for DJ mixing. |
@@ -243,6 +244,7 @@ ACE Music Flash uses an approved ABC score from a recording, with key and
 vocal octave shifts.
 Stable Audio 3 audio transform with caption, Transform strength, seed and an optional DoRA adapter; instrumental output from the full source.
 MiniMax-Music3 covers show target artists and albums with assigned MM3 adapters, with track captions or a Custom caption.
+Draft controls sit at the top of the studio. Use Save to update a loaded named draft and Save as to make another snapshot in the lead sheet modes.
 
 HeartMuLa's MuLaCover mode shares Prepare and saves four style tag fields and
 a seed. Rendering and its separate CC BY-NC model pack are pending.

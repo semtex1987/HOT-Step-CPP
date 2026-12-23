@@ -211,24 +211,22 @@ the mode and its sliders, launder settings, and the semantic bias when Match is 
    browser reuses the cached result instead of re-analysing.
    An uploaded source is saved as a cover draft on the server. If you close and
    reopen Cover Studio, the draft keeps its source identity and analysis.
-   The studio's fields also save to a server draft about a second after each
-   change. This browser's copy is still the one you edit. The draft belongs
-   to this browser: another browser or tool that edits the same draft never
-   overwrites your fields. If that happens, your next change is saved as a
-   new draft and a short note in the **Drafts** fold says so. If a save fails,
-   a note there says the draft wasn't saved; your edits stay in this browser,
-   and the next change tries again. The **Drafts** fold sits under the Generate
-   button and is collapsed by default, so open it to see these notes. To go
-   back to a saved draft, pick one from **Load saved draft** in that fold; if
-   the form has edits not yet saved
-   to a draft, you are asked first. A draft whose uploaded source has gone
-   missing is reported as unavailable, so you can reupload it. Loading a
-   draft never starts a job.
-   In YuE2 mode, the Drafts fold also has a name box. Enter a name
-   and choose **Save named draft** to keep a separate snapshot of the current
-   score and settings. **Load saved draft** restores that snapshot. Leaving
-   Cover Studio and returning also restores the current browser's score,
-   adapter choices, caption, and other controls without a manual save.
+   The studio's fields autosave about a second after each change. If another
+   editor changes the same autosaved draft, your next autosave creates a new
+   draft. If an autosave fails, your edits stay in this browser and the next
+   change tries again.
+
+   Use **Load saved draft** at the top of Cover Studio, beside **Prepare** and
+   **Build** in YuE2. This is also where save and load messages appear. If
+   your current edits have yet to autosave, Cover Studio asks before replacing
+   the form. If a draft's uploaded source is missing, reupload the source.
+
+   In YuE2, ACE Music Flash and HeartMuLa, enter a draft name and choose **Save
+   as** to keep the current score and settings as a named snapshot. The name
+   and save status of the loaded draft appear in the same bar. Edits autosave
+   to a separate working copy. Use **Save** to update the loaded named draft.
+   If you switched the source, the first save clears results tied to the old
+   source. When prompted, press **Save** again to include the current source results.
 3. Fix the analysis if Essentia got it wrong: the ÷2 / Detected / ×2 buttons and a
    free-text BPM box correct tempo halving or doubling, and a key dropdown
    overrides the detected key. The key override changes generation conditioning;
