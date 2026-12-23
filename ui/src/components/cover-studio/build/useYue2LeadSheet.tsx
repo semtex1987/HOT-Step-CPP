@@ -6,6 +6,7 @@ import { abcSectionMarks, sectionAtChar, sectionColours, withBarNumbers } from '
 import { reportScorePlaybackError, scoreSynthOptions } from '@/utils/abc/abcScorePlayback';
 import { createLeadSheetController } from './leadSheetSoundFont';
 import { withChoirVocal } from '@/utils/abc/abcChoirVocal';
+import type { LyricMove } from '@/components/create/scoreTransforms';
 import { barAtChar, barRanges } from '@/utils/abc/abcSectionMove';
 import { isSounding, startPlayer, stopPlayer, type AbcPlayer, type ScoreRange } from './prepareView';
 
@@ -27,7 +28,7 @@ interface Options {
   play?: { range: ScoreRange | null } | null;
   onPlaying?: (playing: boolean) => void;
   onSection?: (index: number) => void;
-  lyricEdit?: { attachments: Array<{ char: number; verse: number; text: string; domain: number[] }>; showLines: boolean; instruction: string; focus?: { char: number; verse: number }; onMove: (char: number, verse: number, delta: number, single: boolean) => void };
+  lyricEdit?: { attachments: Array<{ char: number; verse: number; text: string; domain: number[] }>; showLines: boolean; instruction: string; focus?: { char: number; verse: number }; onMove: (char: number, verse: number, delta: number, mode: LyricMove) => void };
 }
 
 type Tune = ReturnType<typeof abcjs.renderAbc>[number];
@@ -252,7 +253,7 @@ export function useYue2LeadSheet({
           syllable.addEventListener('keydown', event => {
             if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
             event.preventDefault();
-            lyricEdit.onMove(attachment.char, attachment.verse, event.key === 'ArrowLeft' ? -1 : 1, event.altKey);
+            lyricEdit.onMove(attachment.char, attachment.verse, event.key === 'ArrowLeft' ? -1 : 1, event.altKey ? (event.shiftKey ? 'extend' : 'single') : 'ripple');
           });
           syllable.addEventListener('pointerdown', down => {
             if (down.button !== 0) return;
@@ -268,7 +269,7 @@ export function useYue2LeadSheet({
                 const other = best.head!.getBoundingClientRect();
                 return distance < Math.hypot(event.clientX - (other.left + other.width / 2), event.clientY - (other.top + other.height / 2)) ? candidate : best;
               }, undefined);
-              if (closest) lyricEdit.onMove(attachment.char, attachment.verse, closest.index - attachment.domain.indexOf(attachment.char), event.altKey);
+              if (closest) lyricEdit.onMove(attachment.char, attachment.verse, closest.index - attachment.domain.indexOf(attachment.char), event.altKey ? (event.shiftKey ? 'join' : 'single') : 'ripple');
             };
             window.addEventListener('pointerup', up, { once: true });
           });

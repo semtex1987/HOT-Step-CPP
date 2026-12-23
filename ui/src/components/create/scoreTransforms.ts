@@ -113,7 +113,7 @@ function scoreLines(abc: string) {
   const events: LyricEvent[] = [];
   for (const line of tune.lines ?? []) for (const staff of line.staff ?? [])
     for (const voice of staff.voices ?? []) for (const event of voice)
-      if (event.el_type === 'note' && event.startChar >= 0) events.push(event);
+      if ((event.el_type === 'note' || event.el_type === 'bar') && event.startChar >= 0) events.push(event);
   const groups: LyricLine[] = [];
   let offset = 0, vocal = false;
   lines.forEach((line, index) => {
@@ -124,7 +124,7 @@ function scoreLines(abc: string) {
         .sort((a, b) => a.startChar - b.startChar);
       const words: number[] = [];
       for (let j = index + 1; j < lines.length && /^\s*w:/i.test(lines[j]); j++) words.push(j);
-      if (notes.length) groups.push({ line: index, section: sectionAtChar(marks, offset), events: notes, words });
+      if (notes.some(event => event.el_type === 'note')) groups.push({ line: index, section: sectionAtChar(marks, offset), events: notes, words });
     }
     offset += line.length + 1;
   });
@@ -149,22 +149,76 @@ export function lyricAttachments(abc: string) {
 
 function readTokens(text: string): string[] {
   const body = text.replace(/^\s*w:\s*/i, '').trim();
-  if (/[|~\\%]/.test(body) || /(^|\s)-|--/.test(body)) throw new Error('This verse uses unsupported lyric controls; edit its w: text.');
+  const unsupported = () => new Error('This verse uses unsupported lyric controls; edit its w: text.');
+  if (/[\\%]/.test(body) || /(^|\s)-|--/.test(body)) throw unsupported();
   const tokens: string[] = [];
   for (const part of body.split(/\s+/).filter(Boolean)) {
-    if (part === '*' || part === '_') { tokens.push(part); continue; }
-    if (/[*_]/.test(part)) throw new Error('This verse uses unsupported lyric controls; edit its w: text.');
-    const pieces = part.match(/[^-]+-?/g) ?? [];
-    if (pieces.join('') !== part) throw new Error('This verse uses unsupported lyric controls; edit its w: text.');
+    const pieces = part.match(/[*_|]|[^*_|-]+-?/g) ?? [];
+    if (pieces.join('') !== part || pieces.some(piece => /^~|~-?$|~~/.test(piece))) throw unsupported();
     tokens.push(...pieces);
   }
   return tokens;
 }
 
-/** Move one syllable within a section. A refused edit returns the original ABC. */
-export function moveLyric(abc: string, char: number, verse: number, delta: number, single: boolean): { abc: string; message?: string; focusChar?: number } {
+const trailingStars = (tokens: string[], end = tokens.length) => {
+  let n = 0;
+  while (tokens[end - 1 - n] === '*') n++;
+  return n;
+};
+
+/** Reads one w: line the way abcjs's addWords spends it: a note or rest takes
+ *  `*` and `_` (a rest takes no word), and `|` holds everything up to a bar line.
+ *  `keep` values are how many `*` the source wrote before leaving the rest
+ *  implicit, so a rewrite stays as short as the original. */
+function readVerse(events: LyricEvent[], text: string) {
+  const words = readTokens(text);
+  const slots: Array<{ event: LyricEvent; token: LyricToken; text: string }> = [];
+  const tied = new Map<LyricEvent, string>();
+  const bars = new Map<LyricEvent, number>();
+  let at = 0, absorbed = 0, short = false;
+  for (const event of events) {
+    const next = words[at];
+    if (event.el_type === 'bar') {
+      if (next === '|') { bars.set(event, absorbed ? trailingStars(words, at) : Infinity); at++; }
+      absorbed = 0;
+      continue;
+    }
+    if (next === '|') absorbed++;
+    if (!event.pitches?.length) {
+      if (next === '_') throw new Error('This verse uses a melisma across a rest; edit its w: text.');
+      if (next === '*') at++;
+      continue;
+    }
+    const word = next === '|' ? '*' : next ?? '*';
+    if (next === undefined) short = true;
+    else if (next !== '|') at++;
+    if (!isAttack(event)) {
+      if (word !== '*' && word !== '_') throw new Error('This verse uses tied-note lyrics; edit its w: text.');
+      tied.set(event, word);
+    } else slots.push({ event, text: word, token: { text: word, rendered: emptyLyric } });
+  }
+  let tail: number | undefined;
+  if (at === words.length - 1 && words[at] === '|') tail = absorbed ? trailingStars(words, at) : Infinity;
+  else if (at < words.length) throw new Error('This verse has words beyond its notes; edit its w: text.');
+  return { slots, tied, bars, tail, end: short ? trailingStars(words) : Infinity };
+}
+
+const blankToken = (text = '*'): LyricToken => ({ text, rendered: emptyLyric });
+const joinTokens = (first: LyricToken, second: LyricToken): LyricToken => ({
+  // A hyphen would split the two onto separate notes again.
+  text: `${first.text.replace(/-$/, '')}~${second.text}`,
+  rendered: `${first.rendered.split('\u0000')[0]}\u00a0${second.rendered}`,
+});
+
+/** `ripple` and `single` move a syllable `delta` notes. The other two are the
+ *  explicit melisma/stacking actions: `join` acts on the note `delta` away,
+ *  `extend` counts `delta` from the end of the syllable's current melisma. */
+export type LyricMove = 'ripple' | 'single' | 'join' | 'extend';
+
+/** Edit one syllable within a section. A refused edit returns the original ABC. */
+export function moveLyric(abc: string, char: number, verse: number, delta: number, mode: LyricMove): { abc: string; message?: string; focusChar?: number } {
   try {
-    if (!Number.isInteger(delta) || !delta) return { abc };
+    if (!Number.isInteger(delta) || (!delta && mode !== 'join')) return { abc };
     const { lines, groups } = scoreLines(abc);
     const selected = groups.findIndex(group => group.events.some(event => event.startChar === char && isAttack(event)) && group.words[verse] !== undefined);
     if (selected < 0) throw new Error('This lyric cannot be moved; edit its w: text.');
@@ -173,60 +227,91 @@ export function moveLyric(abc: string, char: number, verse: number, delta: numbe
     while (first > 0 && groups[first - 1].section === section && groups[first - 1].words[verse] !== undefined) first--;
     while (last + 1 < groups.length && groups[last + 1].section === section && groups[last + 1].words[verse] !== undefined) last++;
     const domain = groups.slice(first, last + 1);
-    const slots: Array<{ event: LyricEvent; token: LyricToken }> = [];
-    for (const group of domain) {
-      const words = readTokens(lines[group.words[verse]]);
-      let at = 0;
-      for (const event of group.events) {
-        const next = words[at];
-        if (!event.pitches?.length) {
-          if (next === '_') throw new Error('This verse uses a melisma across a rest; edit its w: text.');
-          if (next === '*') at++;
-          continue;
-        }
-        const text = words[at++] ?? '*';
-        if (!isAttack(event)) { if (text !== '*') throw new Error('This verse uses tied-note lyrics; edit its w: text.'); continue; }
-        const rendered = renderedLyric(event, verse);
-        if ((text === '*' || text === '_') !== !rendered) throw new Error('This verse uses unsupported lyric controls; edit its w: text.');
-        slots.push({ event, token: { text, rendered } });
-      }
-      if (at < words.length) throw new Error('This verse has words beyond its notes; edit its w: text.');
+    const verses = domain.map(group => readVerse(group.events, lines[group.words[verse]]));
+    const slots = verses.flatMap(part => part.slots);
+    for (const slot of slots) {
+      const rendered = renderedLyric(slot.event, verse);
+      if ((slot.text === '*' || slot.text === '_') !== !rendered) throw new Error('This verse uses unsupported lyric controls; edit its w: text.');
+      slot.token.rendered = rendered;
     }
     const index = slots.findIndex(slot => slot.event.startChar === char);
-    const target = index + delta;
-    if (index < 0 || target < 0 || target >= slots.length) throw new Error('No free notes left in this section.');
     const tokens = slots.map(slot => slot.token);
-    if (!tokens[index].rendered) throw new Error('Select a syllable to move.');
-    if (single) {
-      if (tokens[index + 1]?.text === '_') throw new Error('A melisma cannot be moved alone; edit its w: text.');
+    if (index < 0 || !tokens[index].rendered) throw new Error('Select a syllable to move.');
+    let held = 0;
+    while (tokens[index + held + 1]?.text === '_') held++;
+    const offset = mode === 'extend' ? held + delta : delta;
+    const target = index + offset;
+    if (target < 0 || target >= slots.length) throw new Error('No free notes left in this section.');
+    let focus = target;
+    if (mode === 'join' || mode === 'extend') {
+      if (offset >= 0 && offset <= held) {
+        for (let i = target + 1; i <= index + held; i++) tokens[i] = blankToken();
+        if (!offset) tokens[index] = { ...tokens[index], rendered: tokens[index].rendered.replace(/\u0000_$/, '\u0000 ') };
+        focus = index;
+      } else {
+        const stack = !!tokens[target].rendered;
+        if (offset < 0 && tokens[target].text === '*') throw new Error('No syllable to join there.');
+        if (held && (stack || offset < 0)) throw new Error('Occupied note: move blocked.');
+        if (!stack && tokens[target].text !== '*') throw new Error('Occupied note: move blocked.');
+        for (let i = Math.min(target, index + held) + 1; i < Math.max(target, index); i++)
+          if (tokens[i].text !== '*') throw new Error('Occupied note: move blocked.');
+        if (stack) {
+          tokens[target] = offset > 0 ? joinTokens(tokens[index], tokens[target]) : joinTokens(tokens[target], tokens[index]);
+          tokens[index] = blankToken();
+        } else {
+          for (let i = index + held + 1; i <= target; i++) tokens[i] = blankToken('_');
+          focus = index;
+        }
+      }
+    } else if (mode === 'single') {
+      if (held) throw new Error('A melisma cannot be moved alone; remove it first.');
       const step = Math.sign(delta);
       for (let i = index + step; step > 0 ? i <= target : i >= target; i += step)
         if (tokens[i].text !== '*') throw new Error('Occupied note: move blocked.');
-      tokens[target] = tokens[index]; tokens[index] = { text: '*', rendered: emptyLyric };
+      tokens[target] = tokens[index]; tokens[index] = blankToken();
     } else if (delta > 0) {
       if (tokens.slice(-delta).some(token => token.text !== '*')) throw new Error('No free notes left in this section.');
-      tokens.splice(index, 0, ...Array.from({ length: delta }, () => ({ text: '*', rendered: emptyLyric })));
+      tokens.splice(index, 0, ...Array.from({ length: delta }, () => blankToken()));
       tokens.splice(-delta);
     } else {
       if (tokens.slice(target, index).some(token => token.text !== '*')) throw new Error('Occupied note: move blocked.');
       tokens.splice(target, -delta);
-      tokens.push(...Array.from({ length: -delta }, () => ({ text: '*', rendered: emptyLyric })));
+      tokens.push(...Array.from({ length: -delta }, () => blankToken()));
     }
     let slot = 0;
-    for (const group of domain) {
+    domain.forEach((group, part) => {
+      const { tied, bars, tail, end } = verses[part];
       const before = slot;
       const output: string[] = [];
-      let rests = 0;
+      let rests = 0, barStart = 0, glue = false;
+      // Drop `*` that a following `|`, or the end of the line, makes redundant.
+      const trim = (keep: number, floor: number) => {
+        for (let n = trailingStars(output); n > keep && output.length > floor; n--) output.pop();
+      };
       for (const event of group.events) {
+        if (event.el_type === 'bar') {
+          const keep = bars.get(event);
+          if (keep !== undefined) { trim(keep, barStart); output.push('|'); rests = 0; }
+          barStart = output.length;
+          continue;
+        }
         if (!event.pitches?.length) { rests++; continue; }
-        const token = isAttack(event) ? tokens[slot++].text : '*';
-        if (token === '*' || token === '_') output.push(...Array(rests).fill('*'));
-        output.push(token); rests = 0;
+        const token = isAttack(event) ? tokens[slot++] : undefined;
+        const text = token ? token.text : tied.get(event)!;
+        if (text === '*' || text === '_') output.push(...Array(rests).fill('*'));
+        // `la_` and `la _` draw differently, so a glued extender stays glued.
+        if (text === '_' && !rests && glue) output[output.length - 1] += '_';
+        else output.push(text);
+        glue = !!token?.rendered.endsWith('\u0000_');
+        rests = 0;
       }
-      if (tokens.slice(before, slot).some((token, i) => token.text !== slots[before + i].token.text))
-        lines[group.words[verse]] = `w:${output.join(' ')}`;
-    }
-    const result = lines.join(abc.includes('\r\n') ? '\r\n' : '\n');
+      if (tail !== undefined) { trim(tail, barStart); output.push('|'); }
+      // Only under the last verse: abcjs numbers verses per note, so a short line above another shifts it.
+      else if (verse === group.words.length - 1) trim(end, 0);
+      if (tokens.slice(before, slot).some((token, i) => token.text !== slots[before + i].text))
+        lines[group.words[verse]] = `w:${output.join(' ') || '*'}`;
+    });
+  const result = lines.join(abc.includes('\r\n') ? '\r\n' : '\n');
     const checked = scoreLines(result).groups;
     const after = checked.slice(first, last + 1).flatMap(group => group.events.filter(isAttack));
     if (after.length !== slots.length || after.some((event, i) => renderedLyric(event, verse) !== tokens[i].rendered))
@@ -240,6 +325,6 @@ export function moveLyric(abc: string, char: number, verse: number, delta: numbe
           (v !== verse || i < first || i > last) && renderedLyric(event, v) !== renderedLyric(other, v));
       });
     })) throw new Error('This verse uses unsupported lyric controls; edit its w: text.');
-    return { abc: result, focusChar: after[target].startChar };
+    return { abc: result, focusChar: after[focus].startChar };
   } catch (error) { return { abc, message: error instanceof Error ? error.message : String(error) }; }
 }

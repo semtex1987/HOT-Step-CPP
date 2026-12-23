@@ -170,7 +170,7 @@ Full manual control of caption, lyrics and music parameters. Flash supports opti
 | Supplied lead sheet | YuE2 tells you when a supplied sheet skips the planner. Clear it from the form or edit the style or lyrics to clear it and the replay noise seed. |
 | Latent import | Continue from a saved `.latent` file, with its embedded metadata. |
 | Backend-aware fields | BPM, duration, key, time signature, vocal gender and language show only where the active backend uses them. |
-| YuE2 lead sheet preview | Review, transpose or align lyrics by section before render, move syllables between notes with optional attachment lines, and download the score as `.abc`. |
+| YuE2 lead sheet preview | Review, transpose or align lyrics by section before render, move, stretch or stack syllables on notes with optional attachment lines, and download the score as `.abc`. |
 | Drafts | The form is mirrored to saved drafts on the server; load one from the Drafts fold under Generate. On YuE2 a draft can also be saved under a name. |
 
 ## Library, player and playlists

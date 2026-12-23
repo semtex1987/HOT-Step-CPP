@@ -16,7 +16,7 @@ import { formatClock } from '@/utils/format/format';
 import { ParamLabel } from '@/components/shared/controls/ParamLabel';
 import { Toggle } from '@/components/shared/controls/Toggle';
 import { useYue2LeadSheet } from '@/components/cover-studio/build/useYue2LeadSheet';
-import { alignLyrics, lyricAttachments, moveLyric, shiftToRequestedKey, transposeAbc } from './scoreTransforms';
+import { alignLyrics, lyricAttachments, moveLyric, shiftToRequestedKey, transposeAbc, type LyricMove } from './scoreTransforms';
 
 export interface Yue2ScorePreviewData {
   abc: string;
@@ -49,12 +49,13 @@ export const Yue2ScorePreviewModal: React.FC<Props> = ({ open, data, error, onCo
   const [lyricMessage, setLyricMessage] = useState('');
   const [lyricFocus, setLyricFocus] = useState<{ char: number; verse: number }>();
   const source = open ? data?.abc ?? '' : '';
-  const move = useCallback((char: number, verse: number, delta: number, single: boolean) => {
-    const result = moveLyric(source, char, verse, delta, single);
+  const move = useCallback((char: number, verse: number, delta: number, mode: LyricMove) => {
+    const result = moveLyric(source, char, verse, delta, mode);
     const messages: Record<string, string> = {
       'Occupied note: move blocked.': t('createPanel.scoreLyricOccupied', 'Occupied note: move blocked.'),
       'No free notes left in this section.': t('createPanel.scoreLyricNoSpace', 'No free notes left in this section.'),
-      'A melisma cannot be moved alone; edit its w: text.': t('createPanel.scoreLyricMelisma', 'A melisma cannot be moved alone; edit its w: text.'),
+      'A melisma cannot be moved alone; remove it first.': t('createPanel.scoreLyricMelisma', 'A melisma cannot be moved alone; remove it first with Alt+Shift+Left.'),
+      'No syllable to join there.': t('createPanel.scoreLyricNoJoin', 'No syllable to join there.'),
       'This verse uses a melisma across a rest; edit its w: text.': t('createPanel.scoreLyricMelismaRest', 'This verse uses a melisma across a rest; edit its w: text.'),
       'This verse uses unsupported lyric controls; edit its w: text.': t('createPanel.scoreLyricUnsupported', 'This verse uses unsupported lyric controls; edit its w: text.'),
       'This verse uses tied-note lyrics; edit its w: text.': t('createPanel.scoreLyricTie', 'This verse uses tied-note lyrics; edit its w: text.'),
@@ -72,7 +73,7 @@ export const Yue2ScorePreviewModal: React.FC<Props> = ({ open, data, error, onCo
   const lyricEdit = useMemo(() => ({
     attachments: lyricAttachments(source),
     showLines, focus: lyricFocus, onMove: move,
-    instruction: t('createPanel.scoreLyricInstruction', 'use left or right arrow to move; hold Alt to move alone'),
+    instruction: t('createPanel.scoreLyricInstruction', 'use left or right arrow to move; hold Alt to move alone, Alt+Shift to stretch or stack'),
   }), [source, showLines, lyricFocus, move, t]);
   const { notation, audio } = useYue2LeadSheet({
     abc: source,
@@ -173,7 +174,7 @@ export const Yue2ScorePreviewModal: React.FC<Props> = ({ open, data, error, onCo
                   {data.health.sections.length ? ` · ${data.health.sections.join(' → ')}` : ''}
                 </span>
               </div>
-              <Toggle checked={showLines} onChange={setShowLines} size="sm" aria-label={t('createPanel.scoreLyricLines', 'Syllable attachment lines')} label={t('createPanel.scoreLyricLines', 'Syllable attachment lines')} info={t('createPanel.scoreLyricLinesInfo', 'Show lines from syllables to notes. Drag or use arrow keys to move; hold Alt to move one syllable alone.')} />
+              <Toggle checked={showLines} onChange={setShowLines} size="sm" aria-label={t('createPanel.scoreLyricLines', 'Syllable attachment lines')} label={t('createPanel.scoreLyricLines', 'Syllable attachment lines')} info={t('createPanel.scoreLyricLinesInfo', 'Show lines from syllables to notes. Drag or use arrow keys to move; hold Alt to move one syllable alone. Hold Alt+Shift to stretch a syllable over the next notes or stack two on one note.')} />
               {notation}
               {lyricMessage && <p role="status" className="text-xs text-amber-700 dark:text-amber-300">{lyricMessage}</p>}
               {audio}

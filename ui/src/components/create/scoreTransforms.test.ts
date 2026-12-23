@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { alignLyrics, lyricAttachments, moveLyric, requestedScoreKey, shiftToRequestedKey, transposeAbc } from './scoreTransforms';
+import { alignLyrics, lyricAttachments, moveLyric, type LyricMove, requestedScoreKey, shiftToRequestedKey, transposeAbc } from './scoreTransforms';
 
 test('transposes accidentals, chords, octave and key with the existing score transposer', () => {
   const score = 'X:1\nM:4/4\nL:1/4\nK:D\n"D7/F#"F =F c B|\n';
@@ -55,37 +55,88 @@ test('requested key uses the shortest shift and refuses a mode change', () => {
 test('moves lyrics across lines, checks slack and preserves another verse', () => {
   const abc = 'X:1\nV:Vocal\nK:C\n% Verse\nV:Vocal\nC D|\nw:one two\nw:red blue\nE F|\nw:three *\nw:green gold\n';
   const two = lyricAttachments(abc).find(item => item.text === 'two' && item.verse === 0)!;
-  const moved = moveLyric(abc, two.char, 0, 1, false);
+  const moved = moveLyric(abc, two.char, 0, 1, 'ripple');
   assert.equal(moved.message, undefined);
   assert.match(moved.abc, /w:one \*\nw:red blue\nE F\|\nw:two three\nw:green gold/);
   const shifted = lyricAttachments(moved.abc).find(item => item.text === 'two' && item.verse === 0)!;
-  const back = moveLyric(moved.abc, shifted.char, 0, -1, false);
+  const back = moveLyric(moved.abc, shifted.char, 0, -1, 'ripple');
   assert.equal(back.abc, abc);
-  assert.match(moveLyric(abc, two.char, 0, 2, false).message!, /free notes/);
-  assert.match(moveLyric(abc, two.char, 0, 1, true).message!, /Occupied/);
+  assert.match(moveLyric(abc, two.char, 0, 2, 'ripple').message!, /free notes/);
+  assert.match(moveLyric(abc, two.char, 0, 1, 'single').message!, /Occupied/);
 });
 
 test('skips rests without consuming a pending skip and refuses unsupported controls', () => {
   const abc = 'X:1\nV:Vocal\nK:C\nV:Vocal\nA z B C D|\nw:la * * da *\n';
   const da = lyricAttachments(abc).find(item => item.text === 'da')!;
-  const moved = moveLyric(abc, da.char, 0, 1, true);
+  const moved = moveLyric(abc, da.char, 0, 1, 'single');
   assert.equal(moved.message, undefined);
   assert.match(moved.abc, /w:la \* \* \* da/);
   const next = lyricAttachments(moved.abc).find(item => item.text === 'da')!;
-  assert.equal(moveLyric(moved.abc, next.char, 0, -1, true).abc, abc);
-  const unsupported = abc.replace('la * * da *', 'la | da');
-  const la = lyricAttachments(unsupported).find(item => item.text === 'la')!;
-  assert.match(moveLyric(unsupported, la.char, 0, 1, false).message!, /unsupported/);
-  const melisma = abc.replace('la * * da *', 'la _ * da *');
-  const melismaLa = lyricAttachments(melisma).find(item => item.text === 'la')!;
-  assert.match(moveLyric(melisma, melismaLa.char, 0, 1, false).message!, /melisma/);
+  assert.equal(moveLyric(moved.abc, next.char, 0, -1, 'single').abc, abc);
+  const unsupported = abc.replace('la * * da *', 'la \\- da');
+  const la = lyricAttachments(unsupported)[0];
+  assert.match(moveLyric(unsupported, la.char, 0, 1, 'ripple').message!, /unsupported/);
 });
 
 test('keeps tied notes outside the index and preserves CRLF', () => {
   const abc = 'X:1\r\nV:Vocal\r\nK:C\r\n% Verse\r\nV:Vocal\r\nC- C D E|\r\nw:one * two *\r\n';
   const two = lyricAttachments(abc).find(item => item.text === 'two')!;
-  const moved = moveLyric(abc, two.char, 0, 1, true);
+  const moved = moveLyric(abc, two.char, 0, 1, 'single');
   assert.equal(moved.message, undefined);
   assert.match(moved.abc, /w:one \* \* two\r\n/);
   assert.equal(moved.abc.replace(/\r\n/g, '').includes('\n'), false);
+});
+
+const verse = (words: string, notes = 'C D E F|G A B c|') => `X:1\nL:1/4\nK:C\n% Verse\nV:Vocal\n${notes}\nw:${words}\n`;
+const edit = (abc: string, text: string, delta: number, mode: LyricMove) => {
+  const hit = lyricAttachments(abc).find(item => item.text === text && item.verse === 0)!;
+  return moveLyric(abc, hit.char, 0, delta, mode);
+};
+
+test('stretches a syllable into a melisma and takes it back', () => {
+  const abc = verse('one * * two * * * *');
+  const once = edit(abc, 'one', 1, 'extend');
+  assert.equal(once.abc, verse('one _ * two * * * *'));
+  const twice = edit(once.abc, 'one', 1, 'extend');
+  assert.equal(twice.abc, verse('one _ _ two * * * *'));
+  assert.match(edit(twice.abc, 'one', 1, 'extend').message!, /Occupied/);
+  assert.match(edit(twice.abc, 'one', 1, 'single').message!, /melisma/);
+  assert.equal(edit(edit(twice.abc, 'one', -1, 'extend').abc, 'one', -1, 'extend').abc, abc);
+  assert.equal(edit(twice.abc, 'one', 0, 'join').abc, abc);
+  assert.equal(edit(abc, 'one', 2, 'join').abc, twice.abc);
+});
+
+test('stacks two syllables on one note with ~, keeping their order', () => {
+  const abc = verse('walk- ing * home * * * *');
+  const right = edit(abc, 'walk', 1, 'extend');
+  assert.equal(right.abc, verse('* walk~ing * home * * * *'));
+  const left = edit(abc, 'ing', -1, 'extend');
+  assert.equal(left.abc, verse('walk~ing * * home * * * *'));
+  assert.equal(lyricAttachments(left.abc)[0].text, 'walk\u00a0ing');
+  assert.equal(edit(abc, 'ing', 2, 'join').abc, verse('walk- * * ing~home * * * *'));
+  assert.match(edit(abc, 'home', -1, 'extend').message!, /No syllable/);
+  assert.match(edit(abc, 'walk', 3, 'join').message!, /Occupied/);
+});
+
+test('round-trips a verse with _, * and | and leaves the other verse byte for byte', () => {
+  const second = 'w:red * * * blue * * *';
+  for (const words of ['la _ * | da _ |', 'la_ * | da', 'la * * | da *', 'la | | * da', 'la|da * *']) {
+    const abc = verse(`${words}\n${second}`, 'C D E F|G A B c|d e f g|');
+    const moved = edit(abc, 'da', 1, 'ripple');
+    assert.equal(moved.message, undefined, words);
+    assert.ok(moved.abc.includes(second), words);
+    const back = edit(moved.abc, 'da', -1, 'ripple');
+    assert.equal(back.message, undefined, words);
+    assert.deepEqual(lyricAttachments(back.abc), lyricAttachments(abc), words);
+  }
+  const abc = verse('la _ * | da _');
+  const moved = edit(abc, 'da', 1, 'ripple');
+  assert.equal(moved.abc, verse('la _ * | * da _'));
+  assert.equal(edit(moved.abc, 'da', -1, 'ripple').abc, abc);
+});
+
+test('keeps a melisma over a tie, and refuses one across a rest', () => {
+  const tied = verse('la _ da * *', 'C- C D E F|');
+  assert.equal(edit(tied, 'da', 1, 'single').abc, verse('la _ * da *', 'C- C D E F|'));
+  assert.match(edit(verse('la _ da', 'C z D E|'), 'da', 1, 'ripple').message!, /across a rest/);
 });
