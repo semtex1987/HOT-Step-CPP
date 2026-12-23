@@ -1034,6 +1034,17 @@ mean 0.97 s on scores of up to 2,883 tokens and 1.8 s on scores of 3,442 to 5,51
 rank 32). Its label table is written on the card; building it on the host and uploading it had
 taken a quarter of the step (1.29 s and 2.5 s before).
 
+The whole-vocabulary head needs 3.2 MB for each row it scores, and the graph allocator keeps its
+largest buffer for the rest of the run, so one long score used to set the peak for every later step.
+A window of more than 3,072 rows now takes its head 256 rows at a time (`FLASH_HEAD_WHOLE` and
+`FLASH_HEAD_PIECE` in `flash-lm-train-stack.h`). Peak above idle at rank 32 on an RTX 5090: 16.4 GB
+with scores of up to 2,883 tokens (head whole), 15.0 GB with scores of up to 5,345 in pieces; with
+the head whole, scores of up to 5,514 took 25.7 GB. On a card cut to 24 GB by a memory ballast, 50
+steps on the 5,345-token set had none over 1.4 times its song's median, and the longest song took
+2.7 s a step; with the head whole that song spilled into system memory and took 19 s. The limit is
+a constant because the pieces round differently: read from free VRAM, one album would train to
+different bytes on different cards.
+
 Joint runs (`--dit`) take the LM and DiT steps at once when CUDA reports 8 GB free with both
 models loaded, so on a card of about 19 GB or more. `FLASH_NO_OVERLAP=1` keeps them in turn; the
 adapters and states are the same bytes either way. On Windows CUDA's free figure leaves out what

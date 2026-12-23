@@ -33,6 +33,17 @@
 
 #define FLASH_TRAIN_NODES 32768
 
+// The whole-vocabulary head costs 1.07 MB a row for the labels, and twice that again for the logits
+// and their gradient, which the graph allocator then keeps for the rest of the run: 17 GB of labels
+// and head for a 5,500-token score, past a 24 GB card with the model. A window of more rows than
+// FLASH_HEAD_WHOLE takes its head FLASH_HEAD_PIECE rows at a time instead. 3,072 because a rank 32
+// run then needs about 17 GB at most, which leaves a 24 GB card room for a desktop; at 4,096 it
+// would need about 20. The loss and the gradients are the same sums, but the GEMMs round
+// differently, so the adapter's bytes change with these two numbers. Keep them constants: read from
+// the card's free memory, one album would train to different bytes on different cards.
+#define FLASH_HEAD_WHOLE 3072
+#define FLASH_HEAD_PIECE 256
+
 // ---------------------------------------------------------------------------------------
 // Step profile, on when FLASH_TRAIN_PROFILE is set: wall time per bucket, per step. Each
 // graph compute is timed by its label (layer kind and direction) and synchronised; "graph
@@ -512,6 +523,7 @@ struct FlashTrainWindow {
     FlashWindowInputs               in;
     ggml_tensor *                   tok   = nullptr;  // I32 [n]
     ggml_tensor *                   labels = nullptr;  // F32 [scored rows, n]: backward, or forward-only with a head
+    std::vector<int32_t>            targets;  // a head taken in pieces: labels holds one piece's rows, these are all of them
     std::vector<ggml_tensor *>      h;                // checkpoints [n_embd, n]
     ggml_tensor *                   write = nullptr, *dwrite = nullptr;
     ggml_tensor *                   grad[2] = { nullptr, nullptr };
@@ -537,7 +549,8 @@ static ggml_tensor * flash_train_h(const FlashTrainWindow * w, int i) {
 
 // keep: every layer input stays for the backward. backward: gradient buffers and labels.
 // head: the rows the loss scores (kept by the caller), or null for every row. A forward-only
-// window with a head also gets labels, for flash_train_window_loss (held-out loss).
+// window with a head also gets labels, for flash_train_window_loss (held-out loss). Without a
+// head, more than FLASH_HEAD_WHOLE rows get the labels of one piece.
 static bool flash_train_window_init(FlashTrainWindow * w, const FlashLM * m, ggml_backend_t backend, int n, int prefix,
                                     bool keep, bool backward, const FlashTrainHead * head = nullptr) {
     FlashProfScope ps("window init");
@@ -566,7 +579,8 @@ static bool flash_train_window_init(FlashTrainWindow * w, const FlashLM * m, ggm
         w->grad[1] = ggml_new_tensor_2d(c, GGML_TYPE_F32, m->n_embd, n);
     }
     if (backward || head) {
-        w->labels = ggml_new_tensor_2d(c, GGML_TYPE_F32, head ? (int64_t) head->ids.size() : m->n_vocab, n);
+        w->labels = ggml_new_tensor_2d(c, GGML_TYPE_F32, head ? (int64_t) head->ids.size() : m->n_vocab,
+                                       !head && n > FLASH_HEAD_WHOLE ? FLASH_HEAD_PIECE : n);
     }
     const int64_t conv_ch = flash_lm_conv_channels(m), S = m->d_inner / m->dt_rank;
     for (int i = 0; i < L; i++) {
@@ -632,7 +646,13 @@ static bool flash_train_window_set(FlashTrainWindow * w, const FlashLM * m, cons
         }
     }
     ggml_backend_tensor_set(w->tok, tokens, 0, ggml_nbytes(w->tok));
-    if (targets && w->labels && !soft_ids) {
+    if (targets && w->labels && w->labels->ne[1] < w->n) {
+        if (soft_ids) {
+            fprintf(stderr, "[Flash-Train] soft labels need a window of at most %d rows\n", FLASH_HEAD_WHOLE);
+            return false;
+        }
+        w->targets.assign(targets, targets + w->n);  // flash_train_head writes each piece's rows
+    } else if (targets && w->labels && !soft_ids) {
         flash_train_onehot(w->labels, w->head, targets, w->n);
     } else if (targets && w->labels) {
         const size_t       rows = (size_t) w->labels->ne[0];
@@ -932,6 +952,53 @@ static bool flash_train_forward(FlashTrainExec * x, const FlashLM * m, const Fla
     return true;
 }
 
+// The head and the mean cross-entropy of a window whose last layer's output is h: whole, or
+// FLASH_HEAD_PIECE rows at a time when the window's labels hold only that many. grad, when given,
+// takes the loss's gradient on h.
+static bool flash_train_head(FlashTrainExec * x, const FlashLM * m, const FlashTrainWindow * w, ggml_tensor * h,
+                             ggml_tensor * grad, float * loss) {
+    const int piece = (int) w->labels->ne[1];
+    double    sum   = 0;
+    for (int o = 0; o < w->n; o += piece) {
+        const int       rows  = std::min(piece, w->n - o);
+        const bool      whole = rows == w->n;
+        FlashTrainCtx   c;
+        FlashParamGuard pg(grad ? h : nullptr);
+        auto            part = [&](ggml_tensor * t, int first) {
+            return whole ? t : ggml_view_2d(c.ctx, t, t->ne[0], rows, t->nb[1], (size_t) first * t->nb[1]);
+        };
+        if (!whole && !x->dry) {
+            flash_train_onehot(w->labels, w->head, w->targets.data() + o, rows);
+        }
+        ggml_tensor * l = flash_lt_head_loss(m, c.ctx, part(h, o), part(w->labels, 0), w->head ? w->head->w : nullptr);
+        if (!whole) {
+            l = ggml_scale(c.ctx, l, (float) rows / (float) w->n);  // the piece's share of the window's mean
+        }
+        ggml_cgraph * gf = ggml_new_graph_custom(c.ctx, FLASH_TRAIN_NODES, grad != nullptr);
+        if (grad) {
+            ggml_set_loss(l);
+        }
+        ggml_set_output(l);
+        ggml_build_forward_expand(gf, l);
+        if (grad) {
+            ggml_build_backward_expand(c.ctx, gf, nullptr);
+            ggml_build_forward_expand(gf, ggml_cpy(c.ctx, part(ggml_graph_get_grad(gf, h), o), part(grad, o)));
+        }
+        if (!flash_train_compute(x, gf, grad != nullptr, grad ? "head backward" : "window loss")) {
+            return false;
+        }
+        if (loss && !x->dry) {
+            float v = 0;
+            ggml_backend_tensor_get(l, &v, 0, sizeof(float));
+            sum += v;
+        }
+    }
+    if (loss && !x->dry) {
+        *loss = (float) sum;
+    }
+    return true;
+}
+
 // Backward after flash_train_forward on the same window (keep = true). Adds the LoRA
 // gradients into a->grad and returns the mean cross-entropy loss in *loss.
 static bool flash_train_backward(FlashTrainExec * x, const FlashLM * m, FlashTrainAdapter * a, FlashTrainWindow * w,
@@ -946,22 +1013,8 @@ static bool flash_train_backward(FlashTrainExec * x, const FlashLM * m, FlashTra
     if (!x->dry) {
         ggml_backend_tensor_memset(w->dwrite, 0, 0, ggml_nbytes(w->dwrite));
     }
-    {
-        FlashTrainCtx   c;
-        FlashParamGuard pg(w->h[L]);
-        ggml_tensor *   l  = flash_lt_head_loss(m, c.ctx, w->h[L], w->labels, w->head ? w->head->w : nullptr);
-        ggml_cgraph *   gf = ggml_new_graph_custom(c.ctx, FLASH_TRAIN_NODES, true);
-        ggml_set_loss(l);
-        ggml_set_output(l);
-        ggml_build_forward_expand(gf, l);
-        ggml_build_backward_expand(c.ctx, gf, nullptr);
-        ggml_build_forward_expand(gf, ggml_cpy(c.ctx, ggml_graph_get_grad(gf, w->h[L]), w->grad[cur]));
-        if (!flash_train_compute(x, gf, true, "head backward")) {
-            return false;
-        }
-        if (loss && !x->dry) {
-            ggml_backend_tensor_get(l, loss, 0, sizeof(float));
-        }
+    if (!flash_train_head(x, m, w, w->h[L], w->grad[cur], loss)) {
+        return false;
     }
     for (int i = L - 1; i >= 0; i--) {
         const int  il      = w->order[i];
@@ -1029,19 +1082,7 @@ static bool flash_train_window_loss(FlashTrainExec * x, const FlashLM * m, const
         x->error = "window loss needs labels";
         return false;
     }
-    FlashTrainCtx c;
-    ggml_tensor * l  = flash_lt_head_loss(m, c.ctx, flash_train_h(w, (int) w->order.size()), w->labels,
-                                          w->head ? w->head->w : nullptr);
-    ggml_cgraph * gf = ggml_new_graph_custom(c.ctx, 64, false);
-    ggml_set_output(l);
-    ggml_build_forward_expand(gf, l);
-    if (!flash_train_compute(x, gf, false, "window loss")) {
-        return false;
-    }
-    if (!x->dry) {
-        ggml_backend_tensor_get(l, loss, 0, sizeof(float));
-    }
-    return true;
+    return flash_train_head(x, m, w, flash_train_h(w, (int) w->order.size()), nullptr, loss);
 }
 
 // Build every graph a step uses on a tiny window and check the backend runs all of it.
