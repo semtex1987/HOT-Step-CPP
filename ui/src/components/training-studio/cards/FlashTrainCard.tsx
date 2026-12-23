@@ -17,11 +17,11 @@ import { Toggle } from '@/components/shared/controls/Toggle';
 import { Yue2SplitChart } from '@/components/training-studio/charts/Yue2SplitChart';
 import { TrainingEtaLine } from '@/components/training-studio/charts/TrainingEtaLine';
 import {
-  FLASH_FIELDS, flashActivePreset, flashAdapterBytes, flashChanged, flashDefaults, flashPlanScoreDefault, flashParallelNeedGb, flashPresetEdits, flashRecipeError,
-  flashRecipeOf, flashTrainRequest, type FlashEdits, type FlashNumericKey,
+  FLASH_FIELDS, flashActivePreset, flashAdapterBytes, flashChanged, flashDefaults, flashHotRecipe, flashOldEdits, flashPlanScoreDefault, flashParallelNeedGb,
+  flashPresetEdits, flashPresetLoad, flashPresetSnapshot, flashRecipeError, flashRecipeOf, flashTrainRequest, type FlashEdits, type FlashNumericKey,
 } from '@/components/training-studio/lib/flashRecipe';
 import { trainingRunEta } from '@/components/training-studio/lib/trainingRunEta';
-import { ChangedSettingsRow, useNamedPresets, UserPresetRow } from '@/components/training-studio/lib/trainingUserPresets';
+import { ChangedSettingsRow, readStored, useNamedPresets, UserPresetRow } from '@/components/training-studio/lib/trainingUserPresets';
 import { PreviewField, TrainingPresetChoice, TrainingPreviewSettings, TrainingRunPicker } from '@/components/training-studio/panels/TrainingPreviewPanel';
 import { FlashCheckpointLadder } from '@/components/training-studio/runs/FlashCheckpointLadder';
 import { FlashTargetSummary } from '@/components/training-studio/runs/FlashTargetSummary';
@@ -52,13 +52,14 @@ type PreviewEdits = Partial<FlashPreviewOptions>;
 export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const { t } = useTranslation();
   const { status, datasetId, busy, training } = view;
-  const [edits, setEdits] = usePersistedState<FlashEdits>(`hs-flash-edits:${datasetId}`, {});
+  // Null until this form is first edited: `hs-flash-edits` held changes from Balanced, the starting point before HOT-Approved.
+  const [formEdits, setFormEdits] = usePersistedState<FlashEdits | null>(`hs-flash-form:${datasetId}`, null);
   const [previewEdits, setPreviewEdits] = usePersistedState<PreviewEdits>(`hs-flash-preview-edits:${datasetId}`, {});
   const [gpuUuid, setGpuUuid] = usePersistedState<string>(`hs-flash-gpu:${datasetId}`, '');
   const [lmPick, setLmPick] = useState('');
   const [resumeRun, setResumeRun] = useState('');
-  /** Stop the DiT with Music, for the picked run only: a new run's setting is one of the edits. */
-  const [resumeDitStop, setResumeDitStop] = useState<boolean>();
+  /** Edits to the picked run's resume, apart from the new-run form's. */
+  const [resumeEdits, setResumeEdits] = useState<FlashEdits>({});
   const [trainDit, setTrainDit] = useState(true);
   const [ditModePick, setDitModePick] = useState<FlashDitMode>();
   const [ditRun, setDitRun] = useState('');
@@ -106,7 +107,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const gpus = gpuQuery.data?.gpus ?? [];
   const presets = useNamedPresets<FlashEdits>({
     storageKey: 'hs-flash-training-presets', fileKind: 'flash-training-preset', excluded: NO_EXCLUDED,
-    snapshot: () => ({ ...edits }),
+    snapshot: () => flashPresetSnapshot(recipe, edits),
   });
   if (!status) return null;
 
@@ -118,17 +119,15 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const resuming = !!saved;
   const jointResume = saved?.dit?.mode === 'together';
   const stored = active ?? saved;
-  const planDefault = flashPlanScoreDefault({ batch, stored: !!stored, hasAbc: !!status.prepared?.hasAbc });
-  const defaults: FlashRecipe = { ...flashDefaults(status, stored ? stored.recipe.window : edits.window,
-    stored ? stored.recipe.scoreEvery ?? FLASH_LEGACY_ABC_SETTINGS.scoreEvery : edits.scoreEvery), planScore: { enabled: planDefault } };
-  // Joint runs pin the step budget as soon as both trainers start.
+  const newEdits = (previous: FlashEdits | null) => previous ?? flashOldEdits(status, readStored(`hs-flash-edits:${datasetId}`, {}));
+  const edits = resuming ? resumeEdits : newEdits(formEdits);
+  const setEdits = (next: (previous: FlashEdits) => FlashEdits) => resuming ? setResumeEdits(next) : setFormEdits(previous => next(newEdits(previous)));
   const recipe: FlashRecipe = active?.recipe ?? (resuming
     ? { ...saved.recipe, abcDropout: saved.recipe.abcDropout ?? FLASH_LEGACY_ABC_SETTINGS.abcDropout,
-      scoreEvery: saved.recipe.scoreEvery ?? FLASH_LEGACY_ABC_SETTINGS.scoreEvery, steps: jointResume ? saved.recipe.steps : edits.steps ?? saved.recipe.steps, saveEvery: edits.saveEvery ?? saved.recipe.saveEvery,
-      ditScoreStop: resumeDitStop ?? saved.recipe.ditScoreStop,
-      ...(edits.ditSteps ?? saved.recipe.ditSteps ? { ditSteps: edits.ditSteps ?? saved.recipe.ditSteps } : {}),
-      ...(edits.ditSaveEvery ?? saved.recipe.ditSaveEvery ? { ditSaveEvery: edits.ditSaveEvery ?? saved.recipe.ditSaveEvery } : {}) }
+      scoreEvery: saved.recipe.scoreEvery ?? FLASH_LEGACY_ABC_SETTINGS.scoreEvery, ...resumeEdits }
     : flashRecipeOf(status, edits));
+  const planDefault = flashPlanScoreDefault({ batch, stored: !!stored, hasAbc: !!status.prepared?.hasAbc, hot: flashHotRecipe(recipe) });
+  const defaults: FlashRecipe = { ...flashDefaults(status, recipe.adapterType), planScore: { enabled: planDefault } };
   const preview: FlashPreviewOptions = active?.preview ?? { ...status.previewDefaults, ...previewEdits, ...(resuming ? {
     adapterScale: saved.preview.adapterScale, seed: saved.preview.seed,
     songId: saved.preview.songId, lyricsSource: saved.preview.lyricsSource, baseline: saved.preview.baseline,
@@ -178,7 +177,14 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const resetPreview = (key: keyof FlashPreviewOptions) => () => setPreviewEdits(previous => { const next = { ...previous }; delete next[key]; return next; });
   const previewEdited = (key: keyof FlashPreviewOptions) => !locked && !(resuming && ['adapterScale', 'seed', 'songId', 'lyricsSource', 'baseline'].includes(key)) && previewEdits[key] !== undefined && previewEdits[key] !== status.previewDefaults[key];
   const scoreEvery = status.prepared?.hasAbc ? recipe.scoreEvery ?? 0 : 0;
-  const activePreset = flashActivePreset(recipe, tokens, scoreEvery);
+  // HOT-Approved trains both models together, or independently on a GPU without room for both or a worker's of unknown size.
+  const activePreset = flashActivePreset(recipe, tokens, scoreEvery,
+    flashHotRecipe(recipe) && planEnabled && alongsideSelected && (joint ? !jointUnavailable : !jointFits));
+  const pickPreset = (id: typeof FLASH_PRESET_IDS[number]) => {
+    setEdits(previous => flashPresetEdits(id, previous, tokens, recipe.window, scoreEvery));
+    if (id === 'hot-approved') { setTrainDit(true); setDitModePick(undefined); }
+  };
+  const recipeKey = (settings: FlashEdits) => JSON.stringify(Object.entries(flashRecipeOf(status, settings)).sort());
   const adapterType = recipe.adapterType ?? FLASH_RECIPE_DEFAULTS.adapterType;
   const adapterBytes = flashAdapterBytes(recipe);
   const mainFields: FlashNumericKey[] = ['steps', 'saveEvery', 'learningRate',
@@ -280,7 +286,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
         <div className="flex flex-col gap-1">
           <TrainingRunPicker label={t('trainingStudio.yue2.method.resumePrevious', 'Resume a previous run')}
             info={t('trainingStudio.flash.resumeInfo', 'Continue from the newest saved state with the original recipe and songs. You can change the save interval. The step budget is locked once DiT training has started.')}
-            value={batch ? '' : resumeRun} disabled={busy || batch} onChange={run => { setResumeRun(run); setResumeDitStop(undefined); }}
+            value={batch ? '' : resumeRun} disabled={busy || batch} onChange={run => { setResumeRun(run); setResumeEdits({}); }}
             options={[{ value: '', label: t('trainingStudio.yue2.method.resumeStartNew', 'Start a new run') },
               ...status.runs.map(r => ({ value: r.run, label: `${r.run} · ${r.step}/${r.steps} · ${r.state}`, disabled: !r.resumable }))]} />
           {resuming && !resumable && !busy && <p role="alert" className="text-xs text-amber-600">{t('trainingStudio.flash.resumeInvalid', 'This run has no saved state to continue from.')}</p>}
@@ -318,25 +324,25 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
 
       <div className="mt-4">
         <ParamLabel label={t('trainingStudio.yue2.method.preset', 'Preset')} className="text-[10px] font-medium text-zinc-500 uppercase tracking-wider"
-          info={t('trainingStudio.flash.presetInfo', 'HOT-Approved selects LoRA and sets a fixed step budget, save interval, rank and alpha. Fast, Balanced and Thorough set the budget in passes over the prepared album.')} />
+          info={t('trainingStudio.flash.presetInfo', 'HOT-Approved is where a new form starts: LoRA at rank 64, up to 2,000 steps, Plan & score, Train DiT with both models together if the GPU has room, and the Target stop rule with both stops on. Fast, Balanced and Thorough set a budget in passes over the prepared album.')} />
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mt-2">
           {FLASH_PRESET_IDS.map(id => <TrainingPresetChoice key={id} disabled={recipeLocked || (id !== 'hot-approved' && tokens <= 0)} selected={activePreset === id}
-            onClick={() => setEdits(previous => ({ ...previous, ...flashPresetEdits(id, tokens, recipe.window, scoreEvery) }))}>
+            onClick={() => pickPreset(id)}>
             <span className="text-base font-bold">{id === 'hot-approved' ? t('trainingStudio.flash.preset.hot-approved', 'HOT-Approved')
               : t(`trainingStudio.flash.preset.${id}`, id[0].toUpperCase() + id.slice(1))}</span>
             <span className="text-xs text-zinc-500">{id === 'hot-approved'
-              ? t('trainingStudio.flash.presetSteps', '{{n}} steps', { n: FLASH_HOT_APPROVED.steps })
+              ? t('trainingStudio.flash.presetSteps', 'up to {{n}} steps', { n: FLASH_HOT_APPROVED.steps })
               : t('trainingStudio.flash.presetPasses', '{{n}} passes', { n: FLASH_PRESET_PASSES[id] })}</span>
             {!FLASH_PRESET_HEARD[id] && <span className="text-[10px] text-amber-600 dark:text-amber-400">{t('trainingStudio.flash.unheard', 'not heard yet')}</span>}
           </TrainingPresetChoice>)}
         </div>
         <UserPresetRow state={presets} busy={recipeLocked}
-          info={t('trainingStudio.flash.userPresetInfo', 'Save and share recipe settings. A preset holds the values you changed from the defaults.')}
-          isActive={p => JSON.stringify(p.settings) === JSON.stringify(edits)}
-          onLoad={p => setEdits({ ...p.settings })} />
+          info={t('trainingStudio.flash.userPresetInfo', 'Save and share recipe settings: the budget, adapter, stop rule and whatever else you changed. Train DiT and the training mode are not part of a preset.')}
+          isActive={p => recipeKey(flashPresetLoad(status, p.settings)) === recipeKey(edits)}
+          onLoad={p => setEdits(() => flashPresetLoad(status, p.settings))} />
         <ChangedSettingsRow disabled={recipeLocked}
           changed={changed.map(([key, value]) => [key, value])}
-          onReset={key => resetEdit(key as keyof FlashRecipe)} onResetAll={() => setEdits({})} />
+          onReset={key => resetEdit(key as keyof FlashRecipe)} onResetAll={() => setEdits(() => ({}))} />
       </div>
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mt-3">
@@ -380,7 +386,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
           onChange={enabled => enabled === planDefault ? resetEdit('planScore') : setEdit('planScore', { enabled })}
           label={t('trainingStudio.flash.planScore', 'Plan & score')}
           aria-label={t('trainingStudio.flash.planScore', 'Plan & score')}
-          info={t('trainingStudio.flash.planScoreInfo', 'Train a separate plan and ABC score adapter before music. On by default when the dataset has prepared ABC scores; a batch decides per dataset.')}/>
+          info={t('trainingStudio.flash.planScoreInfo', 'Train a separate plan and ABC score adapter before music. It needs prepared ABC scores. On by default when the dataset has them and with HOT-Approved; a batch decides per dataset.')}/>
         {planNeedsScores && <p role="alert" className="text-xs text-amber-600 dark:text-amber-400">
           {t('trainingStudio.flash.planScoreNeedsScores', 'Prepare ABC scores or turn off Plan & score to start training.')}
         </p>}
@@ -390,9 +396,9 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
           info={t('trainingStudio.flash.stopOnInfo', 'Fixed budget trains every part for the steps you set. Target stops the parts that have a reliable meter when the meter says more training no longer helps; the step budget stays the ceiling.')}
           onReset={!recipeLocked && edits.stopOn !== undefined && edits.stopOn !== defaults.stopOn ? () => resetEdit('stopOn') : undefined}>
           <StyledSelect accent="amber" className="w-full" disabled={recipeLocked || dispatching} value={stopOn}
-            onChange={value => value === 'target' ? setEdit('stopOn', 'target') : resetEdit('stopOn')}
+            onChange={value => setEdit('stopOn', value === 'target' ? 'target' : 'budget')}
             options={[
-              { value: 'budget', label: t('trainingStudio.flash.stopBudget', 'Fixed budget (the default)') },
+              { value: 'budget', label: t('trainingStudio.flash.stopBudget', 'Fixed budget') },
               { value: 'target', label: t('trainingStudio.flash.stopTarget', 'Target: stop each part at its peak') },
             ]} />
           {stopOn === 'target' && <ul className="mt-2 space-y-1 text-[11px] text-zinc-600 dark:text-zinc-400" aria-live="polite">
@@ -415,7 +421,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
           label={t('trainingStudio.flash.scoreStop', 'Stop Music when it loses the score')}
           info={t('trainingStudio.flash.scoreStopInfo', 'Trained too long, the music stops playing the score written for it. This tests every save on two songs and stops the language model after two misses in a row. Every saved step stays, and you can resume the run later. Needs SheetSage2 from Models; without it, or if a test cannot tell, training goes on to the budget.')} />}
         {scoreStop && alongsideSelected && <Toggle accent="amber" disabled={busy || dispatching || ditStopSettled} checked={ditScoreStop} defaultValue={ditStopDefault}
-          onChange={on => resuming ? setResumeDitStop(on) : on ? resetEdit('ditScoreStop') : setEdit('ditScoreStop', false)}
+          onChange={on => setEdit('ditScoreStop', on)}
           label={t('trainingStudio.flash.ditScoreStop', 'Stop the DiT with Music')}
           info={t('trainingStudio.flash.ditScoreStopInfo', 'When the score test stops Music, the DiT stops at the same step. Off: the DiT trains on by itself to its own stop, and every saved step is played again with it. This acts only on that stop. If Music trains to its budget, the DiT keeps its own rule. To finish the DiT later, resume the run with this off.')} />}
         {alongsideSelected && <PreviewField

@@ -106,12 +106,27 @@ prepared with an older version.
 
 Choose a **preset**, check the **Training GPU**, and press **Start training**.
 
-| Preset | Training budget | Heard? |
+| Preset | What it sets | Heard? |
 |---|---|---|
-| HOT-Approved | LoRA, 2000 steps, save every 200, rank 64, alpha 64 | Yes |
+| HOT-Approved | LoRA, up to 2000 steps, save every 200, rank 64, alpha 64, and the settings below | Yes, at the full 2,000 steps. That test did not cover the early stops |
 | Fast | 5 passes | Not heard yet |
 | Balanced | 10 passes | Yes: the recipe that beat the base model by ear on two real albums |
 | Thorough | 15 passes | Not heard yet |
+
+A new form starts on **HOT-Approved**, for one dataset and for a batch. Pressing the
+preset brings a changed form back to it. It also sets:
+
+- **Plan & score** on. It needs prepared ABC scores: without them the card asks you to
+  prepare them or turn it off. A batch decides per dataset.
+- **Train DiT** on, with **Train both models together**. On a GPU without room for both
+  models, and on a training worker, it uses **Train both models independently**. For a
+  worker with 20 GB of VRAM or more you can pick together yourself.
+- **Stop rule** on **Target**, with **Stop Music when it loses the score** and **Stop the
+  DiT with Music** on. See [Target mode](#target-mode).
+
+The preset shows as selected only while all of these hold. **Fast**, **Balanced** and
+**Thorough** set the steps and the save interval. They use rank 32, alpha 32 and a fixed
+budget unless you have chosen your own.
 
 A music pass is the equivalent of training on every prepared music token once.
 Ten passes over a typical 13-song album take about 1,000 music steps. With ABC
@@ -135,8 +150,8 @@ adapter type and its own alpha. LoRA and DoRA use rank 16 for DiT.
 
 Under **Advanced** you can set weight decay, warm-up, window (tokens per step),
 training seed, hold-out songs, loop depth and targets. **Changed from defaults**
-lists what you moved, each with its own reset. Rank 32 and alpha 32 give an adapter
-scale of 1. Targets are **hard** (the token the audio model picked, the recipe
+lists what differs from HOT-Approved, each with its own reset. Equal rank and alpha
+give an adapter scale of 1. Targets are **hard** (the token the audio model picked, the recipe
 that passed) or **soft** (its top eight guesses, which lost the listening test).
 Hold-out is 1 by default on an album of five songs or more, and 0 on a smaller one.
 The held-out song (the last by id) does not train; at every save the trainer reads
@@ -144,7 +159,8 @@ its loss, so the curve shows when the LM stops improving on music it has not
 memorised. For a song with an ABC score the run's log records the score's loss too. Each
 held-out song is one fewer to learn from, and on two earlier albums the held-out
 loss ranked rungs the opposite way to the ear, so listen as well. Set it to 0 to
-train on every song. You can save your own presets and share them as files.
+train on every song. You can save your own presets and share them as files. Presets
+saved when a new form started on Balanced still load as the recipe they were.
 
 Two settings act only on tracks prepared with an ABC score. **ABC dropout** is the chance
 a music step trains such a track without its score. The default is 0.5. A track
@@ -168,7 +184,8 @@ run trains on this PC only; a batch can run on a training worker, see
 
 **Plan & score** trains a separate adapter before Music. It is on by default
 when the dataset has prepared ABC scores and at least one scored song outside
-the hold-out, and off otherwise. In a batch, each dataset follows that rule
+the hold-out. HOT-Approved also turns it on for a dataset without scores, and the
+card then asks for them. In a batch, each dataset follows that rule
 unless you turn the toggle off, which turns it off for every dataset. A saved
 preset that turns it off keeps it off. This phase trains the written plan and whole ABC scores, with a fixed budget of
 about 20 score passes per scored training song. Music then runs with the recipe
@@ -188,8 +205,8 @@ against them; see [Plan adapter copy guard](../adapters.md#plan-adapter-copy-gua
 
 ### Target mode
 
-The **Stop rule** on the Train card has two choices. **Fixed budget** is the
-default: every part trains for the steps you set. **Target** stops the parts that
+The **Stop rule** on the Train card has two choices. **Fixed budget** trains every
+part for the steps you set. **Target**, which HOT-Approved uses, stops the parts that
 have a meter when the meter says more training no longer helps. The step budget
 stays the ceiling, so a target run never trains longer than a fixed one. The
 Train card shows each likeness reading as it arrives and the kept Plan step once

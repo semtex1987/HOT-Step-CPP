@@ -2,62 +2,97 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { FLASH_PREVIEW_DEFAULTS, FLASH_RECIPE_DEFAULTS, type FlashStatusResponse } from '../../../../../server/src/contracts/flashTraining';
 import {
-  flashActivePreset, flashAdapterBytes, flashChanged, flashDefaults, flashPassesForSteps, flashPlanScoreDefault, flashPresetEdits, flashPreviewMode, flashRecipeError, flashRecipeOf, flashTrainRequest,
+  flashActivePreset, flashAdapterBytes, flashChanged, flashDefaults, flashHotRecipe, flashOldEdits, flashPassesForSteps, flashPlanScoreDefault, flashPresetEdits, flashPresetLoad, flashPresetSnapshot,
+  flashPreviewMode, flashRecipeError, flashRecipeOf, flashTrainRequest, type FlashEdits,
 } from './flashRecipe';
 
 const prepared = { songs: 13, tokens: 50_897, hasTopK: true, hasAbc: false, preparedAt: 'T', stale: false };
 const status = (p: typeof prepared | null = prepared, supported = true): Pick<FlashStatusResponse, 'defaults' | 'prepared' | 'parallel'> =>
   ({ defaults: FLASH_RECIPE_DEFAULTS, prepared: p, parallel: { minVramMb: 20480, vramMb: 32768, supported } });
 
-test('with an album prepared, steps default to ten passes and save a quarter of them', () => {
-  const d = flashDefaults(status());
-  assert.equal(d.steps, 994);
-  assert.equal(d.saveEvery, 250);
-  assert.equal(d.rank, 32);
-  assert.equal(d.holdout, 1, 'a 13-song album holds one out');
+/** A pass preset on an untouched form, and that form as it opened before HOT-Approved was the starting point. */
+const pass = (id: 'fast' | 'balanced' | 'thorough', edits: FlashEdits = {}, tokens = prepared.tokens, scoreEvery = 0) => flashPresetEdits(id, edits, tokens, 512, scoreEvery);
+const wasDefault = { ...FLASH_RECIPE_DEFAULTS, steps: 994, saveEvery: 250, scoreStop: true, ditScoreStop: true };
+
+test('a new form is HOT-Approved, prepared or not, and a click on the preset goes back to it', () => {
+  for (const s of [status(), status(null)]) {
+    const d = flashDefaults(s);
+    assert.deepEqual([d.steps, d.saveEvery, d.rank, d.alpha, d.adapterType, d.stopOn, d.scoreStop, d.ditScoreStop], [2000, 200, 64, 64, 'lora', 'target', true, true]);
+    assert.equal(flashHotRecipe(d), true);
+  }
+  const moved: FlashEdits = { steps: 500, saveEvery: 100, rank: 8, alpha: 4, adapterType: 'dora', stopOn: 'budget', scoreStop: false, ditScoreStop: false, planScore: { enabled: false } };
+  for (const [key, value] of Object.entries(moved)) if (key !== 'planScore') assert.equal(flashHotRecipe(flashRecipeOf(status(), { [key]: value })), false, key);
+  const clicked = flashPresetEdits('hot-approved', { ...moved, learningRate: 1e-4 }, prepared.tokens, 512);
+  assert.deepEqual(clicked, { learningRate: 1e-4 }, 'only its own settings move');
+  assert.equal(flashHotRecipe(flashRecipeOf(status(), clicked)), true);
+});
+
+test('the hold-out follows the album, and LoKr keeps its alpha at its dim', () => {
+  assert.equal(flashDefaults(status()).holdout, 1, 'a 13-song album holds one out');
   assert.equal(flashDefaults(status({ ...prepared, songs: 4 })).holdout, 0, 'a small album holds none out');
-  assert.equal(d.targets, 'hard');
+  assert.equal(flashRecipeOf(status(), { adapterType: 'lokr' }).alpha, 32);
+  assert.equal(flashRecipeOf(status(), { adapterType: 'dora' }).alpha, 64);
 });
 
-test('nothing prepared keeps the contract steps; the step budget is clamped to 300..3000', () => {
-  assert.equal(flashDefaults(status(null)).steps, 1000);
-  assert.equal(flashPresetEdits('fast', 1000, 512).steps, 300);
-  assert.equal(flashPresetEdits('thorough', 10_000_000, 512).steps, 3000);
-  assert.deepEqual(flashPresetEdits('balanced', 0, 512), {});
-});
-
-test('Fast, Balanced and Thorough are 5, 10 and 15 passes, and the form recognises them', () => {
-  const steps = (id: 'fast' | 'balanced' | 'thorough') => flashPresetEdits(id, 50_897, 512).steps;
-  assert.deepEqual([steps('fast'), steps('balanced'), steps('thorough')], [497, 994, 1491]);
-  const r = flashRecipeOf(status(), flashPresetEdits('thorough', 50_897, 512));
+test('Fast, Balanced and Thorough are 5, 10 and 15 passes of the recipe they always were, and the form recognises them', () => {
+  assert.deepEqual([pass('fast').steps, pass('balanced').steps, pass('thorough').steps], [497, 994, 1491]);
+  assert.deepEqual(flashRecipeOf(status(), pass('balanced')), wasDefault);
+  const r = flashRecipeOf(status(), pass('thorough'));
   assert.equal(flashActivePreset(r, 50_897), 'thorough');
   assert.equal(flashActivePreset(flashRecipeOf(status(), { steps: 1000 }), 50_897), null);
+  assert.equal(flashRecipeOf(status(), pass('fast', { rank: 16, stopOn: 'target' })).rank, 16, 'a choice made on the form stays');
+  assert.equal(flashRecipeOf(status(), pass('fast', { rank: 16, stopOn: 'target' })).stopOn, 'target');
+  assert.equal(pass('fast', {}, 1000).steps, 300, 'clamped to 300..3000');
+  assert.equal(pass('thorough', {}, 10_000_000).steps, 3000);
+  assert.deepEqual(pass('balanced', {}, 0), {});
 });
 
 test('a scored album budgets score steps and shows the music passes', () => {
   const scored = status({ ...prepared, hasAbc: true });
-  const recipe = flashRecipeOf(scored, {});
+  const recipe = flashRecipeOf(scored, pass('balanced', {}, prepared.tokens, 5));
   assert.equal(recipe.steps, 1242);
   assert.equal(recipe.saveEvery, 300);
   assert.equal(flashActivePreset(recipe, prepared.tokens, recipe.scoreEvery), 'balanced');
   assert.equal(flashPassesForSteps(prepared.tokens, recipe.window, recipe.steps, recipe.scoreEvery),
     flashPassesForSteps(prepared.tokens, recipe.window, 994));
-  assert.equal(flashPresetEdits('thorough', prepared.tokens, recipe.window, recipe.scoreEvery).steps, 1863);
-  assert.equal(flashRecipeOf(scored, { scoreEvery: 0 }).steps, 994);
-  assert.equal(flashRecipeOf(scored, { scoreEvery: 2 }).steps, 1988);
-  assert.equal(flashRecipeOf(scored, { steps: 1000 }).steps, 1000);
+  assert.equal(pass('thorough', {}, prepared.tokens, recipe.scoreEvery).steps, 1863);
 });
 
-test('editing steps alone moves the save interval with it; an edited interval stays', () => {
-  assert.equal(flashRecipeOf(status(), { steps: 2000 }).saveEvery, 500);
+test('the save interval stays when the steps change, and never exceeds them', () => {
+  assert.equal(flashRecipeOf(status(), { steps: 1500 }).saveEvery, 200);
+  assert.equal(flashRecipeOf(status(), { steps: 100 }).saveEvery, 100);
   assert.equal(flashRecipeOf(status(), { steps: 2000, saveEvery: 100 }).saveEvery, 100);
 });
 
-test('Plan & score is on by default for scored datasets and batches; only a change from that is listed', () => {
-  assert.equal(flashPlanScoreDefault({ batch: false, stored: false, hasAbc: true }), true);
-  assert.equal(flashPlanScoreDefault({ batch: false, stored: false, hasAbc: false }), false);
-  assert.equal(flashPlanScoreDefault({ batch: true, stored: false, hasAbc: false }), true, 'the server decides per dataset');
-  assert.equal(flashPlanScoreDefault({ batch: false, stored: true, hasAbc: true }), false, 'a run keeps its own recipe');
+test('presets and forms saved before HOT-Approved was the starting point keep their recipe', () => {
+  const load = (settings: FlashEdits, s = status()) => flashRecipeOf(s, flashPresetLoad(s, settings));
+  assert.deepEqual(load({ rank: 16 }), { ...wasDefault, rank: 16 });
+  assert.deepEqual(load({ steps: 2000 }), { ...wasDefault, steps: 2000, saveEvery: 500 });
+  assert.equal(load({ rank: 16 }, status({ ...prepared, hasAbc: true })).steps, 1242);
+  assert.equal(load({ scoreEvery: 2 }, status({ ...prepared, hasAbc: true })).steps, 1988);
+  assert.equal(load({}, status(null)).steps, 1000);
+  const oldHot: FlashEdits = { steps: 2000, saveEvery: 200, rank: 64, alpha: 64, adapterType: 'lora' };
+  assert.equal(load(oldHot).stopOn, 'budget');
+  // A form is not a saved preset: one left untouched or on HOT-Approved is on HOT-Approved as it is now.
+  assert.deepEqual(flashOldEdits(status(), {}), {});
+  assert.equal(flashHotRecipe(flashRecipeOf(status(), flashOldEdits(status(), oldHot))), true);
+  assert.deepEqual(flashRecipeOf(status(), flashOldEdits(status(), { rank: 16 })), { ...wasDefault, rank: 16 });
+});
+
+test('a preset saved now names its settings, so it loads as the recipe it was saved from', () => {
+  for (const edits of [{}, { learningRate: 1e-4 }, { steps: 100 }, { adapterType: 'lokr' }, { stopOn: 'budget' }, pass('fast')] as FlashEdits[]) {
+    const recipe = flashRecipeOf(status(), edits);
+    assert.deepEqual(flashRecipeOf(status(), flashPresetLoad(status(), flashPresetSnapshot(recipe, edits))), recipe);
+  }
+  assert.equal(flashPresetSnapshot(flashDefaults(status()), {}).stopOn, 'target');
+});
+
+test('Plan & score is on by default for scored datasets, HOT-Approved and batches; only a change from that is listed', () => {
+  assert.equal(flashPlanScoreDefault({ batch: false, stored: false, hasAbc: true, hot: false }), true);
+  assert.equal(flashPlanScoreDefault({ batch: false, stored: false, hasAbc: false, hot: false }), false);
+  assert.equal(flashPlanScoreDefault({ batch: false, stored: false, hasAbc: false, hot: true }), true, 'the card then asks for scores');
+  assert.equal(flashPlanScoreDefault({ batch: true, stored: false, hasAbc: false, hot: false }), true, 'the server decides per dataset');
+  assert.equal(flashPlanScoreDefault({ batch: false, stored: true, hasAbc: true, hot: true }), false, 'a run keeps its own recipe');
   const on = { ...flashDefaults(status()), planScore: { enabled: true } };
   assert.deepEqual(flashChanged(flashRecipeOf(status(), {}), on), [], 'the default is not sent, so a batch can decide per dataset');
   assert.deepEqual(flashChanged(flashRecipeOf(status(), { planScore: { enabled: false } }), on), [['planScore', false]]);
@@ -67,8 +102,9 @@ test('Plan & score is on by default for scored datasets and batches; only a chan
 test('changed-from-defaults lists only what moved, in form order', () => {
   const defaults = flashDefaults(status());
   assert.deepEqual(flashChanged(defaults, defaults), []);
-  const r = flashRecipeOf(status(), { rank: 64, targets: 'soft', depth: 3 });
-  assert.deepEqual(flashChanged(r, defaults), [['rank', 64], ['depth', 3], ['targets', 'soft']]);
+  const r = flashRecipeOf(status(), { rank: 32, targets: 'soft', depth: 3 });
+  assert.deepEqual(flashChanged(r, defaults), [['rank', 32], ['depth', 3], ['targets', 'soft']]);
+  assert.deepEqual(flashChanged(flashRecipeOf(status(), { stopOn: 'budget' }), defaults), [['stopOn', 'budget']]);
 });
 
 test('validation names the first bad field', () => {
@@ -80,7 +116,7 @@ test('validation names the first bad field', () => {
   assert.equal(flashRecipeError({ ...ok, learningRate: NaN }, FLASH_PREVIEW_DEFAULTS), 'Learning rate');
 });
 
-test('adapter type reaches the request and HOT-Approved selects LoRA', () => {
+test('adapter type reaches the request', () => {
   const recipe = flashRecipeOf(status(), { adapterType: 'lokr', lokrDim: 64, lokrFactor: 8 });
   const preview = FLASH_PREVIEW_DEFAULTS;
   assert.equal(flashTrainRequest({ recipe, preview }).recipe.adapterType, 'lokr');
@@ -90,10 +126,6 @@ test('adapter type reaches the request and HOT-Approved selects LoRA', () => {
   assert.equal(flashAdapterBytes({ ...recipe, lokrFactor: 0 }), null);
   assert.equal(flashRecipeError({ ...recipe, adapterType: 'dora', alpha: 0 }, preview), 'DoRA needs alpha above 0');
   assert.equal(flashRecipeError({ ...recipe, lokrFactor: 0 }, preview), 'LoKr factor');
-  const hot = flashRecipeOf(status(), { ...recipe, ...flashPresetEdits('hot-approved', prepared.tokens, recipe.window) });
-  assert.equal(hot.adapterType, 'lora');
-  assert.equal(flashActivePreset(hot, prepared.tokens), 'hot-approved');
-  assert.equal(flashActivePreset({ ...hot, adapterType: 'dora' }, prepared.tokens), null);
 });
 
 test('previews run beside training only when asked and the card has room', () => {
@@ -103,10 +135,10 @@ test('previews run beside training only when asked and the card has room', () =>
   assert.equal(flashPreviewMode(status(), { ...FLASH_PREVIEW_DEFAULTS, enabled: false }), 'off');
 });
 
-test('a resume sends the run and only the step budget; a new run sends the whole recipe', () => {
+test('a resume sends the run and only what may change; a new run sends the whole recipe', () => {
   const recipe = flashDefaults(status());
   const resume = flashTrainRequest({ recipe, preview: FLASH_PREVIEW_DEFAULTS, resumeRun: 'r1' });
-  assert.deepEqual(resume.recipe, { steps: recipe.steps, saveEvery: recipe.saveEvery });
+  assert.deepEqual(resume.recipe, { steps: recipe.steps, saveEvery: recipe.saveEvery, ditScoreStop: true });
   assert.equal(resume.resumeRun, 'r1');
   const fresh = flashTrainRequest({ recipe, preview: FLASH_PREVIEW_DEFAULTS, gpuUuid: 'GPU-1' });
   assert.deepEqual(fresh.recipe, recipe);

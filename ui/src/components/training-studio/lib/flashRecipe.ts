@@ -1,5 +1,5 @@
-// flashRecipe.ts — the Flash LM train form as pure logic: defaults derived from
-// the prepared album, presets, "changed from defaults", validation and the
+// flashRecipe.ts — the Flash LM train form as pure logic: its starting point
+// (HOT-Approved), presets, "changed from defaults", validation and the
 // request. No React, so trainingStudio's form rules are unit-tested.
 
 import {
@@ -43,33 +43,64 @@ export const FLASH_FIELDS: ReadonlyArray<{ key: FlashNumericKey; label: string; 
 
 export type FlashEdits = Partial<FlashRecipe>;
 
-/** The form with nothing edited: the T2 recipe, with steps and save-every sized to the prepared album (Balanced: 10 passes). */
-export function flashDefaults(status: Pick<FlashStatusResponse, 'defaults' | 'prepared'>, window = status.defaults.window, scoreEvery = status.defaults.scoreEvery): FlashRecipe {
-  const tokens = status.prepared?.tokens ?? 0;
-  const steps = tokens > 0
-    ? flashStepsForPasses(tokens, window, FLASH_PRESET_PASSES.balanced, status.prepared?.hasAbc ? scoreEvery : 0)
-    : status.defaults.steps;
-  return { ...status.defaults, steps, saveEvery: flashSaveEveryFor(steps), holdout: flashHoldoutFor(status.prepared?.songs) };
+type FormStatus = Pick<FlashStatusResponse, 'defaults' | 'prepared'>;
+const HOT_KEYS = Object.keys(FLASH_HOT_APPROVED) as Array<keyof typeof FLASH_HOT_APPROVED>;
+/** What the pass presets were heard with, and every form started from before HOT-Approved was the starting point. */
+const PASS_BASE = { rank: FLASH_RECIPE_DEFAULTS.rank, alpha: FLASH_RECIPE_DEFAULTS.alpha, stopOn: FLASH_RECIPE_DEFAULTS.stopOn };
+
+/** The form with nothing edited: HOT-Approved. LoKr keeps alpha at its dim, a scale of 1, as HOT-Approved's is for LoRA. */
+export function flashDefaults(status: FormStatus, adapterType?: FlashRecipe['adapterType']): FlashRecipe {
+  return { ...status.defaults, ...FLASH_HOT_APPROVED, ...(adapterType === 'lokr' ? { alpha: status.defaults.alpha } : {}),
+    holdout: flashHoldoutFor(status.prepared?.songs) };
 }
 
-/** Defaults, then the edits. A step count edited without a save interval keeps the interval a quarter of it. */
-export function flashRecipeOf(status: Pick<FlashStatusResponse, 'defaults' | 'prepared'>, edits: FlashEdits): FlashRecipe {
-  const base = flashDefaults(status, edits.window, edits.scoreEvery);
-  const merged = { ...base, ...edits };
-  return edits.steps !== undefined && edits.saveEvery === undefined ? { ...merged, saveEvery: flashSaveEveryFor(merged.steps) } : merged;
+/** Defaults, then the edits. The save interval follows a step count edited below it. */
+export function flashRecipeOf(status: FormStatus, edits: FlashEdits): FlashRecipe {
+  const merged = { ...flashDefaults(status, edits.adapterType), ...edits };
+  return edits.saveEvery === undefined && merged.steps < merged.saveEvery ? { ...merged, saveEvery: merged.steps } : merged;
 }
 
-/** Pass presets change the budget. HOT-Approved also sets the adapter rank and scale. */
-export function flashPresetEdits(id: FlashPresetId, tokens: number, window: number, scoreEvery = 0): FlashEdits {
-  if (id === 'hot-approved') return FLASH_HOT_APPROVED;
-  const steps = tokens > 0 ? flashStepsForPasses(tokens, window, FLASH_PRESET_PASSES[id], scoreEvery) : 0;
-  return steps ? { steps, saveEvery: flashSaveEveryFor(steps) } : {};
+/** The edits after a click on a preset. HOT-Approved drops the edits to its own settings. A pass preset sets the budget and,
+ *  where the form has no choice of its own, the rank, alpha and stop rule it was heard with. */
+export function flashPresetEdits(id: FlashPresetId, edits: FlashEdits, tokens: number, window: number, scoreEvery = 0): FlashEdits {
+  if (id === 'hot-approved') {
+    const next = { ...edits };
+    for (const key of [...HOT_KEYS, 'planScore'] as const) delete next[key];
+    return next;
+  }
+  if (tokens <= 0) return edits;
+  const steps = flashStepsForPasses(tokens, window, FLASH_PRESET_PASSES[id], scoreEvery);
+  return { ...PASS_BASE, ...edits, steps, saveEvery: flashSaveEveryFor(steps) };
 }
 
-/** Match all four HOT-Approved fields, or the step count for a pass preset. */
-export function flashActivePreset(recipe: FlashRecipe, tokens: number, scoreEvery = 0): FlashPresetId | null {
-  const { steps, saveEvery, rank, alpha, adapterType } = FLASH_HOT_APPROVED;
-  if ((recipe.adapterType ?? FLASH_RECIPE_DEFAULTS.adapterType) === adapterType && recipe.steps === steps && recipe.saveEvery === saveEvery && recipe.rank === rank && recipe.alpha === alpha) return 'hot-approved';
+/** What a saved preset holds: HOT-Approved's settings as they stand, so it means the same if the starting point moves again,
+ *  and the edits. */
+export function flashPresetSnapshot(recipe: FlashRecipe, edits: FlashEdits): FlashEdits {
+  return { ...Object.fromEntries(HOT_KEYS.map(key => [key, recipe[key]])), ...edits };
+}
+
+/** A saved preset as form edits. One from before HOT-Approved was the starting point left out whatever matched Balanced,
+ *  so that is filled in; a newer one names those settings itself. */
+export function flashPresetLoad(status: FormStatus, settings: FlashEdits): FlashEdits {
+  const { window, scoreEvery } = { ...status.defaults, ...settings };
+  const steps = settings.steps ?? flashPresetEdits('balanced', {}, status.prepared?.tokens ?? 0, window, status.prepared?.hasAbc ? scoreEvery : 0).steps
+    ?? status.defaults.steps;
+  return { ...PASS_BASE, steps, saveEvery: flashSaveEveryFor(steps), ...settings };
+}
+
+/** The edits a browser kept from before HOT-Approved was the starting point. An untouched form, or one on HOT-Approved as it
+ *  was then, is on HOT-Approved now; any other keeps its recipe. */
+export function flashOldEdits(status: FormStatus, old: FlashEdits): FlashEdits {
+  const wasHot = (['steps', 'saveEvery', 'rank', 'alpha', 'adapterType'] as const).every(key => old[key] === FLASH_HOT_APPROVED[key]);
+  return wasHot || !Object.keys(old).length ? old : flashPresetLoad(status, old);
+}
+
+/** Every HOT-Approved setting the recipe holds; Plan & score and the DiT are the form's to add. */
+export const flashHotRecipe = (recipe: FlashRecipe): boolean => HOT_KEYS.every(key => recipe[key] === FLASH_HOT_APPROVED[key]);
+
+/** `hot`: the whole form is on HOT-Approved. A pass preset matches on its step count. */
+export function flashActivePreset(recipe: FlashRecipe, tokens: number, scoreEvery = 0, hot = false): FlashPresetId | null {
+  if (hot) return 'hot-approved';
   if (tokens <= 0) return null;
   for (const id of FLASH_PRESET_IDS) {
     if (id !== 'hot-approved' && flashStepsForPasses(tokens, recipe.window, FLASH_PRESET_PASSES[id], scoreEvery) === recipe.steps) return id;
@@ -111,10 +142,10 @@ function validLokr(dim: number, factor: number): boolean {
     && Number.isInteger(factor) && factor >= -1 && factor !== 0 && factor <= FLASH_LOKR_LIMIT;
 }
 
-/** Plan & score is on by default for a dataset with prepared ABC scores, and in a batch, where the
- *  server decides per dataset. A run's own recipe says what it did, so a stored run defaults to off. */
-export function flashPlanScoreDefault(o: { batch: boolean; stored: boolean; hasAbc: boolean }): boolean {
-  return !o.stored && (o.batch || o.hasAbc);
+/** Plan & score is on by default for a dataset with prepared ABC scores, on HOT-Approved, and in a batch, where
+ *  the server decides per dataset. A run's own recipe says what it did, so a stored run defaults to off. */
+export function flashPlanScoreDefault(o: { batch: boolean; stored: boolean; hasAbc: boolean; hot: boolean }): boolean {
+  return !o.stored && (o.batch || o.hasAbc || o.hot);
 }
 
 /** Settings whose value differs from the defaults, in form order. */

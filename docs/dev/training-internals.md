@@ -1128,6 +1128,12 @@ current corpus and checkpoint files on disk.
 - **Steps.** The UI computes steps from passes (steps = passes * tokens / window, clamped 300 to
   3,000; Fast, Balanced and Thorough are 5, 10 and 15 passes). The server defaults a missing
   `steps` to ten passes and validates every field (`resolveFlashRecipe`).
+- **Two sets of defaults (HOTSTEP-1793).** The Train form starts from `FLASH_HOT_APPROVED`
+  (`flashDefaults` in the UI's `flashRecipe.ts`), and its edits are changes from that.
+  `FLASH_RECIPE_DEFAULTS` stays what a stored run or an API request falls back to: rank 32 and a
+  fixed budget. Edits and user presets saved before the switch were changes from Balanced;
+  `flashPresetLoad` and `flashOldEdits` fill in what those left out. A preset saved now names every
+  HOT-Approved field itself (`flashPresetSnapshot`), so moving the starting point again is safe.
 - **Stop and resume.** The job's cancel writes `STOP` into the run folder once the trainer has
   loaded (the Windows server cannot send Ctrl+C to a child), waits for exit 130 and marks the run
   `stopped`; before `load` it kills the child. `resumeRun` continues from the newest state with
