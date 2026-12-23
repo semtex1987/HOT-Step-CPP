@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -37,11 +38,13 @@
 // graph compute is timed by its label (layer kind and direction) and synchronised; "graph
 // check + alloc" is the supports_op walk and the allocator; the rest are host work (window
 // buffers, label rows, gradient zeroing). The run loop owns the steps (flash_train_prof_step).
+// Each thread fills its own step's buckets, since a joint run may take its LM and DiT steps at
+// once; each step's times then include waiting for the other's work on the card.
 // Off, it costs one bool test per call and nothing else changes.
 
 struct FlashTrainProf {
     bool                                            on = getenv("FLASH_TRAIN_PROFILE") != nullptr;
-    std::map<std::string, double>                   step;  // this step's buckets
+    std::mutex                                      mu;    // sum, steps, wall
     std::map<std::string, std::map<std::string, double>> sum;  // per step kind, over the counted steps
     std::map<std::string, int>                      steps;
     std::map<std::string, double>                   wall;
@@ -50,6 +53,12 @@ struct FlashTrainProf {
 static FlashTrainProf & flash_train_prof() {
     static FlashTrainProf p;
     return p;
+}
+
+// This thread's step so far.
+static std::map<std::string, double> & flash_train_prof_buckets() {
+    static thread_local std::map<std::string, double> b;
+    return b;
 }
 
 // Reads the clock only while profiling.
@@ -64,7 +73,7 @@ struct FlashProfScope {
     }
     ~FlashProfScope() {
         if (on) {
-            flash_train_prof().step[key] +=
+            flash_train_prof_buckets()[key] +=
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         }
     }
@@ -89,13 +98,14 @@ static void flash_train_prof_step(const char * kind, double ms, bool count) {
         return;
     }
     if (count) {
-        for (const auto & b : p.step) {
+        std::lock_guard<std::mutex> lock(p.mu);
+        for (const auto & b : flash_train_prof_buckets()) {
             p.sum[kind][b.first] += b.second;
         }
         p.steps[kind]++;
         p.wall[kind] += ms;
     }
-    p.step.clear();
+    flash_train_prof_buckets().clear();
 }
 
 // One table per step kind: mean ms per step for each bucket and its share of the step.

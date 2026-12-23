@@ -38,7 +38,7 @@
 // (flash-lm-train-stack.h), the first step left out as warm-up.
 //
 // Joint mode: flash-lm-train --dit runs the same session (FlashDitSession below) beside its own
-// LM adapter, one DiT step after each LM step, with this trainer's defaults for the recipe. Its
+// LM adapter, one DiT step to each LM step, with this trainer's defaults for the recipe. Its
 // folder, files, state and dit events are this trainer's; the run control is the LM's
 // (flash-lm-train-run.h). flash-lm-train-run.h includes this file between its helpers and its
 // command, so either file may be included first: this one starts with that one, and its body
@@ -116,15 +116,16 @@ static bool flash_dit_read_latents(const std::string & path, size_t frames, std:
 }
 
 // One DiT adapter in training: what flash-dit-train runs on its own, and what flash-lm-train --dit
-// steps after each of its own steps. Init loads the songs, encodes their text, loads the model
+// steps with each of its own steps. Init loads the songs, encodes their text, loads the model
 // and the adapter and reads --resume; step and save are one step and one save; run control
-// (stops, pauses, events other than dit) is the caller's.
+// (stops, pauses, events other than dit) is the caller's. A step may run on another thread than
+// the caller's as long as nothing else uses the session or its backend meanwhile.
 struct FlashDitSession {
     FlashDitArgs                g;
     bool                        joint = false;  // stepped by flash-lm-train --dit
     int                         kind = 0, dim = 0, start = 0, last_saved = 0;
     double                      ema = 0;
-    ggml_backend_t              be  = nullptr;  // the caller's
+    ggml_backend_t              be  = nullptr;  // the caller's; x.backend is the same one
     std::vector<FlashDitSong>   songs;
     FlashDitTrain               m;
     FlashDitAdapter             a;
@@ -137,6 +138,7 @@ struct FlashDitSession {
     std::mt19937_64             rng;
     std::mt19937                time_rng;
     std::string                 ident, last_adapter, last_state;  // the newest save: what a stop continues from
+    std::string                 lines;                            // the last step's stdout lines, the caller's to print
     FILE *                      logf = nullptr;
 };
 
@@ -378,14 +380,15 @@ static bool flash_dit_session_init(FlashDitSession * s, ggml_backend_t be) {
     return true;
 }
 
-// Step `step` of g.steps: its windows, the AdamW update, the dit event and the log line.
+// Step `step` of g.steps: its windows, the AdamW update and the log line. The step's stdout lines
+// (the dit event among them) are left in s->lines.
 static bool flash_dit_session_step(FlashDitSession * s, int step) {
     const FlashDitArgs & g    = s->g;
     auto                 fail = [&](const char * what) {
         fprintf(stderr, "flash-dit-train: %s: %s\n", what, s->x.error.c_str());
         return false;
     };
-    flash_train_prof().step.clear();  // the save before it is not the step's
+    flash_train_prof_buckets().clear();  // the save before it is not the step's
     Timer t;
     flash_dit_adapter_zero_grad(&s->a);
     double loss_sum = 0, time_sum = 0;
@@ -465,11 +468,12 @@ static bool flash_dit_session_step(FlashDitSession * s, int step) {
     }
     const double ms = t.ms();
     flash_train_prof_step("dit", ms, step > s->start + 1);
-    printf("%sstep %d/%d loss %.4f (avg %.4f) lr %.2e last %s %.0f ms\n", s->joint ? "DiT " : "", step, g.steps, loss,
-           s->ema, lr, which, ms);
-    printf("{\"stage\":\"dit\",\"step\":%d,\"total\":%d,\"loss\":%.6f,\"avg\":%.6f,\"lr\":%.3e,\"step_ms\":%.0f%s}\n", step,
-           g.steps, loss, s->ema, lr, ms, ev);
-    fflush(stdout);
+    char out[640];
+    snprintf(out, sizeof(out),
+             "%sstep %d/%d loss %.4f (avg %.4f) lr %.2e last %s %.0f ms\n"
+             "{\"stage\":\"dit\",\"step\":%d,\"total\":%d,\"loss\":%.6f,\"avg\":%.6f,\"lr\":%.3e,\"step_ms\":%.0f%s}\n",
+             s->joint ? "DiT " : "", step, g.steps, loss, s->ema, lr, which, ms, step, g.steps, loss, s->ema, lr, ms, ev);
+    s->lines = out;
     if (s->logf) {
         fprintf(s->logf, "{\"step\": %d, \"loss\": %.6f, \"lr\": %.3e, \"last\": \"%s\", \"ms\": %.0f%s}\n", step, loss, lr,
                 which, ms, norms);
@@ -651,6 +655,8 @@ static int cmd_flash_dit_train(int argc, char ** argv) {
         if (!flash_dit_session_step(&s, step)) {
             return 1;
         }
+        fputs(s.lines.c_str(), stdout);
+        fflush(stdout);
         const bool cadence = step % g.save_every == 0 || step == g.steps;
         const bool pause   = step == g.pause_at;  // before --steps, checked at start
         if (cadence || pause) {

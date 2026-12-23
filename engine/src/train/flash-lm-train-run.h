@@ -83,8 +83,12 @@
 //   {"stage":"cancelled","step":n,"resume":state path or null before any step}  exit 130
 //   {"stage":"done","step":n}                           exit 0
 // --dit <dit.gguf> --dit-out <dir> [--dit-resume <state>] (the joint mode) trains a DiT adapter in
-// the same process, flash-dit-train-run.h's session: after each LM step one DiT step, with its
-// {"stage":"dit",...} event as flash-dit-train prints it. Every save writes the DiT's adapter and
+// the same process, flash-dit-train-run.h's session: one DiT step to each LM step, with its
+// {"stage":"dit",...} event after the LM's as flash-dit-train prints it. On CUDA with enough free
+// VRAM at the start the two steps run at once, the DiT's on its own thread and backend instance;
+// otherwise, or with FLASH_NO_OVERLAP set, the DiT's follows the LM's. The adapters and states are
+// the same bytes either way. At once, each event's step_ms is its own step's wall time beside the
+// other, so a pair takes about the longer of the two, not their sum. Every save writes the DiT's adapter and
 // state first, then the LM's, and the one checkpoint event adds "dit_adapter" and "dit_state";
 // paused and cancelled add "dit_resume" (a path, or null). One step counter, one STOP (this
 // run's <out>), one load event and held-out pass (the LM's). A joint resume passes both states,
@@ -124,12 +128,19 @@
 #include <csignal>
 #include <cstdio>
 #include <filesystem>
+#include <future>
 #include <random>
 #include <sstream>
 #include <string>
 #include <vector>
 
 static volatile std::sig_atomic_t g_flash_train_stop = 0;
+
+// Free VRAM, in GB with both models loaded, for a joint run to take its LM and DiT steps at once:
+// a card of about 19 GB or more. The longest songs tried peaked at 15.1 GB above idle at once and
+// 14.7 GB in turn. On Windows CUDA's free figure leaves out what other programs hold, so this
+// tells a small card from a large one, not a busy card from an idle one.
+#define FLASH_OVERLAP_FREE_GB 8.0
 
 struct FlashTrainSong {
     std::string          id;
@@ -539,7 +550,7 @@ static void flash_train_usage() {
             "  norms every N steps (0 = off).\n"
             "  --adapter-type: lora (default), dora (LoRA plus a trained magnitude per output row) or\n"
             "  lokr (Kronecker factors: --lokr-dim, default --rank, and --lokr-factor, -1 = no cap).\n"
-            "  --dit trains a DiT adapter too, in this process: one DiT step after each LM step, with\n"
+            "  --dit trains a DiT adapter too, in this process: one DiT step to each LM step, with\n"
             "  flash-dit-train's recipe defaults and this run's steps, saves, pause, stop, adapter type,\n"
             "  LoKr shape, trigger and --stats-every. Its files go to --dit-out as flash-dit-train writes\n"
             "  them; a resume names both states (--resume, --dit-resume, of one step), and --dit-out\n"
@@ -1170,6 +1181,26 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
            flash_train_json_str(ggml_backend_name(be)).c_str(), n_train, g.holdout);
     fflush(stdout);
 
+    // Joint: the DiT's steps beside the LM's when the card has the room. The DiT moves to a second
+    // backend instance on the same device, with its own stream and pools; its buffers belong to the
+    // device, so what it has loaded stays. CUDA only: no other backend was tried with two threads.
+    ggml_backend_t be_dit = nullptr;
+    if (dit.joint && start < dit_stop) {
+        ggml_backend_dev_t dev    = ggml_backend_get_device(be);
+        size_t             free_b = 0, total_b = 0;
+        ggml_backend_dev_memory(dev, &free_b, &total_b);
+        const double free_gb = (double) free_b / (1024.0 * 1024.0 * 1024.0);
+        if (!getenv("FLASH_NO_OVERLAP") && !strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") &&
+            free_gb >= FLASH_OVERLAP_FREE_GB) {
+            be_dit = ggml_backend_dev_init(dev, nullptr);
+        }
+        if (be_dit) {
+            dit.be = dit.x.backend = be_dit;
+        }
+        printf("flash-lm-train: DiT steps run %s the LM's (CUDA reports %.1f GB free)\n", be_dit ? "beside" : "after", free_gb);
+        fflush(stdout);
+    }
+
     // ── steps ──
     FILE *         logf = fopen((g.out + "/train_log.jsonl").c_str(), "ab");
     auto   fail        = [&](const char * what) {
@@ -1318,6 +1349,9 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         if (dit.joint) {
             flash_dit_session_free(&dit);
         }
+        if (be_dit) {
+            ggml_backend_free(be_dit);
+        }
         ggml_backend_free(be);
         return code;
     };
@@ -1375,7 +1409,14 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         if (stop_requested()) {
             return cancel(step - 1);
         }
-        flash_train_prof().step.clear();  // the save and held-out pass before it are not the step's
+        flash_train_prof_buckets().clear();  // the save and held-out pass before it are not the step's
+        // Beside the LM's step: everything from here to the get() below leaves dit alone. A return
+        // in between waits for the thread, as the future's destructor does.
+        const bool        dit_step = dit.joint && step <= dit_stop;
+        std::future<bool> dit_done;
+        if (dit_step && be_dit) {
+            dit_done = std::async(std::launch::async, flash_dit_session_step, &dit, step);
+        }
         Timer t;
         // A score step trains a window of a song's score over every row, as the score stage
         // samples it; a music step a window of its music, after the score on the coin's say.
@@ -1508,8 +1549,12 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         if (logf) {
             fflush(logf);
         }
-        if (dit.joint && step <= dit_stop && !flash_dit_session_step(&dit, step)) {
-            return 1;
+        if (dit_step) {
+            if (!(be_dit ? dit_done.get() : flash_dit_session_step(&dit, step))) {
+                return 1;
+            }
+            fputs(dit.lines.c_str(), stdout);
+            fflush(stdout);
         }
         // The DiT's last step is a save point, so its final adapter pairs with an LM save.
         const bool cadence = step % g.save_every == 0 || step == g.steps || (dit.joint && step == dit_stop);

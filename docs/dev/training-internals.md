@@ -1034,6 +1034,18 @@ mean 0.97 s on scores of up to 2,883 tokens and 1.8 s on scores of 3,442 to 5,51
 rank 32). Its label table is written on the card; building it on the host and uploading it had
 taken a quarter of the step (1.29 s and 2.5 s before).
 
+Joint runs (`--dit`) take the LM and DiT steps at once when CUDA reports 8 GB free with both
+models loaded, so on a card of about 19 GB or more. `FLASH_NO_OVERLAP=1` keeps them in turn; the
+adapters and states are the same bytes either way. On Windows CUDA's free figure leaves out what
+other programs hold, so a busy card still counts as free. RTX 5090, rank 64, a score step every
+5, `nvidia-smi` sampled every 100 ms:
+
+| Songs | Joint step in turn | At once | Peak above idle in turn | At once |
+|---|---:|---:|---:|---:|
+| Scores up to 2,883 tokens | 1,023 ms | 804 ms | 14.2 GB | 14.4 GB |
+| Scores of 3,442 to 5,514 tokens | 1,388 ms | 1,115 ms | 14.7 GB | 15.1 GB |
+| Scores up to 2,883 tokens, DoRA | 1,159 ms | 893 ms | 13.9 GB | 14.6 GB |
+
 Side by side, both slow down: the render took 260 s against 99 s alone, and the median
 training step went from 1.7 s to 4.1 s. The Flash pipeline frees each stage's weights
 before the next, so the render's peak is one stage's, not the three together. A Q8_0

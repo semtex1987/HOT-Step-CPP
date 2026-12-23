@@ -322,9 +322,10 @@ static std::vector<int64_t> flash_site_shape(const FlashLoraPair & p, const ggml
 }
 
 // True while a trainer builds a graph it will differentiate (FlashSiteBackward). It only picks
-// how DoRA's rescale is built; both forms compute the same bits.
+// how DoRA's rescale is built; both forms compute the same bits. One per thread: a joint run may
+// build an LM graph and a DiT graph at once (flash-lm-train-run.h).
 static bool & flash_site_backward() {
-    static bool on = false;
+    static thread_local bool on = false;
     return on;
 }
 
