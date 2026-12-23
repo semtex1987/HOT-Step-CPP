@@ -29,3 +29,13 @@ test('secondary key breaks ties only', () => {
   assert.equal(ids(sortSongs(list, { key: 'rating', dir: 'desc', then: 'date' })), 'b,d,a,c');
 });
 test('does not mutate the input', () => { const before = ids(list); sortSongs(list, { key: 'name', dir: 'asc', then: 'none' }); assert.equal(ids(list), before); });
+
+test('name uses the displayed artist for primary and secondary sorting', () => {
+  const songs = [
+    s('z', 'Alpha', { artistName: 'Zulu', rating: 3 }),
+    s('a', 'Zulu - Sonnet', { artistName: 'Alpha', rating: 3 }),
+    s('b', 'Bravo', { artistName: 'Bravo', rating: 3 }),
+  ];
+  assert.equal(ids(sortSongs(songs, { key: 'name', dir: 'asc', then: 'none' })), 'a,b,z');
+  assert.equal(ids(sortSongs(songs, { key: 'rating', dir: 'desc', then: 'name' })), 'a,b,z');
+});

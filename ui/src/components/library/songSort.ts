@@ -1,6 +1,7 @@
 // songSort.ts — sort order for the Generations and Library lists (#469).
 // Only keys stored per song: title, created_at, duration, rating.
 import type { Song } from '@/types';
+import { displayTitle } from '@/utils/songDisplay';
 
 export type SortKey = 'name' | 'date' | 'duration' | 'rating';
 export interface SortSpec { key: SortKey; dir: 'asc' | 'desc'; then: SortKey | 'none' }
@@ -14,7 +15,7 @@ const THEN_DIR: Record<SortKey, 'asc' | 'desc'> = { name: 'asc', date: 'desc', d
 
 function value(s: Song, key: SortKey): string | number | null {
   switch (key) {
-    case 'name': return (s.title || '').toLowerCase();
+    case 'name': return displayTitle(s).toLowerCase();
     case 'rating': return s.rating ?? null;
     case 'date': {
       const t = s.created_at ? Date.parse(s.created_at.replace(' ', 'T') + 'Z') : s.createdAt ? new Date(s.createdAt).getTime() : NaN;
