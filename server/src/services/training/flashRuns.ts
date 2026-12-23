@@ -9,7 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
-  FlashDitMode, FlashDitTarget, FlashLossPoint, FlashTargetResult, FlashPlanMeterPoint, FlashPreviewOptions, FlashRecipe, FlashRungAdapters, FlashRunState, FlashRunSummary,
+  FlashDitMode, FlashDitTarget, FlashLossPoint, FlashScoreStopBlock, FlashTargetResult, FlashPlanMeterPoint, FlashPreviewOptions, FlashRecipe, FlashRungAdapters, FlashRunState, FlashRunSummary,
 } from '../../contracts/flashTraining.js';
 import { flashAdapterRoot, flashRunDir, flashDitRunDir, flashAdapterFile } from './flashTrain.js';
 import type { FlashFollowRecord } from './flashFollow.js';
@@ -47,7 +47,12 @@ export interface FlashRunManifest {
     plan: FlashPlanPhase;
     music: { steps: number };
   };
-  dit?: { encoderId: string; mode?: FlashDitMode; state: 'pending' | 'running' | 'finished'; target?: FlashDitTarget };
+  /** `alone`: the step it finished at by itself, after the score test had stopped the LM. Every LM step is then heard with it. */
+  dit?: { encoderId: string; mode?: FlashDitMode; state: 'pending' | 'running' | 'finished'; target?: FlashDitTarget; alone?: number };
+  /** The save the score test stopped the LM at. A resume finishes the DiT; once that is done, the next one trains the LM on. */
+  lmStop?: number;
+  /** Why the score test could not judge the run. */
+  scoreStopBlocked?: FlashScoreStopBlock;
   previewPrompt?: FlashPreviewPrompt;
   /** The LM file the run trained on. */
   lm: string;
@@ -109,6 +114,10 @@ export function flashDitAdapterAt(ditDir: string, step: number): string | undefi
   const at = flashAdapterSteps(ditDir).filter(s => s <= step).at(-1);
   return at === undefined ? undefined : flashAdapterFile(ditDir, at);
 }
+
+/** The DiT adapter an LM step is used with: the finished one when the DiT trained on after the LM stopped, else as above. */
+export const flashPairedDit = (run: string, dit: NonNullable<FlashRunManifest['dit']>, step: number): string | undefined =>
+  flashDitAdapterAt(flashDitRunDir(run), Math.max(step, dit.alone ?? 0));
 
 /** Move the adapter and state files saved after `from` into `<dir>/orphaned-<tag>`, and return how many moved. The DiT
  *  saves before the LM, so an interruption can leave a DiT rung the LM never reached; a resume that stops the DiT
@@ -197,7 +206,7 @@ export function flashRungAdapters(run: string, dir: string, manifest: FlashRunMa
   return {
     flashLmAdapter: flashAdapterFile(flashMusicDir(dir, !!manifest.phases), step),
     flashPlanAdapter: flashPlanAdapter(dir, manifest) ?? '',
-    flashDitAdapter: manifest.dit ? flashDitAdapterAt(flashDitRunDir(run), step) ?? '' : '',
+    flashDitAdapter: manifest.dit ? flashPairedDit(run, manifest.dit, step) ?? '' : '',
   };
 }
 
@@ -265,16 +274,18 @@ export function flashRunState(r: FlashRunInfo, live: boolean): FlashRunState {
   if (live) return 'running';
   const last = r.steps[r.steps.length - 1] ?? 0;
   if (r.manifest.outcome === 'failed') return 'failed';
-  if (last >= r.manifest.recipe.steps && (!r.manifest.dit || r.manifest.dit.state === 'finished')) return 'finished';
+  if ((last >= r.manifest.recipe.steps || r.manifest.lmStop !== undefined) && (!r.manifest.dit || r.manifest.dit.state === 'finished')) return 'finished';
   return r.manifest.outcome === 'stopped' || last > 0 ? 'stopped' : 'failed';
 }
 
 /** The readings and stops of a target-mode run; undefined for a fixed-budget run. */
-export function flashTargetResult(m: Pick<FlashRunManifest, 'recipe' | 'phases' | 'dit'>, done: boolean, lmSteps: readonly number[]): FlashTargetResult | undefined {
+export function flashTargetResult(m: Pick<FlashRunManifest, 'recipe' | 'phases' | 'dit' | 'lmStop' | 'scoreStopBlocked'>, done: boolean, lmSteps: readonly number[]): FlashTargetResult | undefined {
   if (m.recipe.stopOn !== 'target') return undefined;
   const plan = m.phases?.plan;
   return {
-    steps: m.recipe.steps, musicDone: (lmSteps.at(-1) ?? 0) >= m.recipe.steps, done,
+    steps: m.recipe.steps, musicDone: m.lmStop !== undefined || (lmSteps.at(-1) ?? 0) >= m.recipe.steps, done,
+    ...(m.recipe.scoreStop ? { scoreStop: true } : {}), ...(m.lmStop !== undefined ? { musicStop: m.lmStop } : {}),
+    ...(m.scoreStopBlocked ? { scoreStopBlocked: m.scoreStopBlocked } : {}),
     ...(plan?.recipe.stopOn === 'target' ? { plan: { curve: plan.target?.curve ?? [], ...(plan.checkpointStep !== undefined ? { step: plan.checkpointStep } : {}) } } : {}),
     ...(m.dit ? { dit: { budget: Math.min(m.recipe.steps, m.recipe.ditSteps ?? m.recipe.steps), curve: m.dit.target?.curve ?? [], ...(m.dit.target?.stop !== undefined ? { stop: m.dit.target.stop } : {}) } } : {}),
   };
@@ -286,7 +297,8 @@ export function flashRunSummary(r: FlashRunInfo, live: boolean): FlashRunSummary
   return {
     run: r.run, lm: r.manifest.lm, state, startedAt: r.manifest.createdAt, updatedAt: r.updatedAt, steps: r.manifest.recipe.steps, step,
     ...(flashTargetResult(r.manifest, state === 'finished', r.steps) ? { target: flashTargetResult(r.manifest, state === 'finished', r.steps) } : {}),
-    resumable: !live && state !== 'finished' && (r.stateSteps.length > 0 || !!r.manifest.phases && !step), checkpoints: r.steps.length, recipe: r.manifest.recipe, preview: r.manifest.preview,
+    // A run the score test stopped is finished, and its LM can still train on.
+    resumable: !live && (state !== 'finished' || r.manifest.lmStop !== undefined) && (r.stateSteps.length > 0 || !!r.manifest.phases && !step), checkpoints: r.steps.length, recipe: r.manifest.recipe, preview: r.manifest.preview,
     ...(r.manifest.dit ? { dit: { ...r.manifest.dit, checkpoints: flashAdapterSteps(flashDitRunDir(r.run)).map(step => {
       const dir = flashDitRunDir(r.run);
       const file = `step${String(step).padStart(6, '0')}.wav`;

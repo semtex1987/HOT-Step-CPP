@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { FlashFollowReading } from '../../contracts/flashTraining.js';
-import { compareFollow, flashFollowResult, followNotes, type FollowNote, type FollowNotes } from './flashFollow.js';
+import { compareFollow, flashFollowResult, flashFollowStops, followNotes, type FollowNote, type FollowNotes } from './flashFollow.js';
 
 // 60 bars of 2 s at 120 bpm, a note every half second, picked by a seed.
 const NAMES = ['C', 'D', 'E', 'F', 'G', 'A', 'B'];
@@ -56,4 +56,22 @@ test('marks: both songs, ties, a late singer, and songs that cannot judge', () =
   assert.deepEqual(marks([r(null, 0.9, null)], [r(null, 0.9, null)], [r(null, 0.4, null)]).steps.map(s => s.mark), ['follows', 'loses'], 'an instrumental is judged on its instruments');
   assert.equal(flashFollowResult({ songs: [], readings: { 5: [good, good] } }, [5]), undefined, 'nothing is marked before the base LM is tested');
   assert.deepEqual(marks([good, good]).steps, []);
+});
+
+test('the stop needs two misses in a row, and a missing answer breaks the row', () => {
+  const r = (vocal: number, error?: string): FlashFollowReading => ({ seed: 1, vocal, instruments: 0.9, late: 0.3, ...(error ? { error } : {}) });
+  const good = [r(0.95), r(0.95)], half = [r(0.95), r(0.5)], bad = [r(0.5), r(0.5)], none = [r(0, 'x'), r(0, 'x')];
+  /** The save a run with these readings stops at. */
+  const stopsAt = (base: FlashFollowReading[], ...saves: Array<FlashFollowReading[] | undefined>) => {
+    const steps = saves.map((_, i) => (i + 1) * 200);
+    const result = flashFollowResult({ songs: [], readings: { 0: base, ...Object.fromEntries(saves.flatMap((s, i) => s ? [[steps[i], s]] : [])) } }, steps);
+    return steps.find((_, i) => flashFollowStops(result, steps.slice(0, i + 1)));
+  };
+  assert.equal(stopsAt(good, good, half, bad, good), 600);
+  assert.equal(stopsAt(good, good, bad, good, bad, bad), 1000, 'one bad save is forgiven');
+  assert.equal(stopsAt(good, bad), undefined);
+  assert.equal(stopsAt(good, bad, none, bad), undefined);
+  assert.equal(stopsAt(good, bad, undefined, bad, bad), 800);
+  assert.equal(stopsAt(bad, bad, bad, bad), undefined, 'a base LM that loses the songs too judges nothing');
+  assert.equal(flashFollowStops(undefined, [200, 400]), false);
 });

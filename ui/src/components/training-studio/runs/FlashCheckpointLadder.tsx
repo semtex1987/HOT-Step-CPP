@@ -70,9 +70,10 @@ const FLASH_FAMILY: ScoredLadderFamily<FlashLadderResponse> = {
   scoreboardFormula: t => t('trainingStudio.mm3.scoreboardFormula', 'Overall = (likeness + (6 − corruption)) / 2.'),
   captionLabel: t => p => p.base ? t('trainingStudio.flash.takeBase', 'Base model') : t('trainingStudio.flash.takeRung', 'Adapter'),
   takeNote: t => p => {
-    const ended = (p as FlashLadderPreview).endedOnItsOwn;
-    return ended === true ? t('trainingStudio.flash.endedOnItsOwn', 'This preview ended on its own')
-      : ended === false ? t('trainingStudio.flash.hitLimit', 'This preview hit the length limit') : undefined;
+    const { endedOnItsOwn: ended, ditStep } = p as FlashLadderPreview;
+    return [ditStep && t('trainingStudio.flash.finishedDit', 'Heard with the finished DiT (step {{step}})', { step: ditStep }),
+      ended === true ? t('trainingStudio.flash.endedOnItsOwn', 'This preview ended on its own')
+        : ended === false && t('trainingStudio.flash.hitLimit', 'This preview hit the length limit')].filter(Boolean).join(' · ') || undefined;
   },
   intro: (ladder, blind) => <FlashFollowPanel ladder={ladder} blind={blind} />,
   rungMark: (ladder, step) => <FlashFollowBadge follow={ladder.follow} step={step} />,

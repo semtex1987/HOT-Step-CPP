@@ -144,3 +144,10 @@ export function flashFollowResult(record: FlashFollowRecord | undefined, steps: 
   });
   return { base: songsOf(base), steps: marked, lastFollowing: marked.filter(s => s.mark === 'follows').at(-1)?.step };
 }
+
+/** Target mode's stop, read at the last of `saves`: it and the save before it no longer follow the score.
+ *  One bad save can be luck. A save the test could not judge breaks the row, so a missing answer never stops a run. */
+export function flashFollowStops(follow: FlashFollowResult | undefined, saves: readonly number[]): boolean {
+  const row = saves.slice(-2).map(step => follow?.steps.find(s => s.step === step)?.mark);
+  return row.length === 2 && row.every(mark => mark === 'partly' || mark === 'loses');
+}

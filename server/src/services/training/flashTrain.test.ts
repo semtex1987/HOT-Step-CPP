@@ -148,9 +148,11 @@ test('joint training and joint parallel previews have separate VRAM floors', () 
   assert.equal(flashPreviewMode(on, Infinity, 'independent'), 'pause');
   assert.equal(flashPreviewMode({ ...on, enabled: false }, Infinity, 'together'), 'off');
   // Target mode pauses a joint run at every save to read the DiT's loss, so its previews pause too (HOTSTEP-1759).
-  assert.equal(flashPreviewMode(on, Infinity, 'together', 'target'), 'pause');
-  assert.equal(flashPreviewMode(on, Infinity, 'together', 'budget'), 'parallel');
-  assert.equal(flashPreviewMode({ ...on, enabled: false }, Infinity, 'together', 'target'), 'off');
+  assert.equal(flashPreviewMode(on, Infinity, 'together', { stopOn: 'target' }), 'pause');
+  assert.equal(flashPreviewMode(on, Infinity, undefined, { stopOn: 'target' }), 'parallel');
+  assert.equal(flashPreviewMode(on, Infinity, undefined, { stopOn: 'target', scoreStop: true }), 'pause', 'the score test pauses at every save');
+  assert.equal(flashPreviewMode(on, Infinity, 'together', { stopOn: 'budget' }), 'parallel');
+  assert.equal(flashPreviewMode({ ...on, enabled: false }, Infinity, 'together', { stopOn: 'target' }), 'off');
 });
 
 test('pause mode stops at every save but the last, so no rung is lost', () => {
@@ -181,6 +183,10 @@ test('stopOn defaults to budget and a resume keeps the recorded mode', () => {
   assert.equal(resumeRecipe(target, { stopOn: 'budget' }).stopOn, 'target');
   assert.throws(() => resolveFlashRecipe({ stopOn: 'loss' }), /stopOn/);
   assert.throws(() => resolveFlashRecipe({ stopOn: null }), /stopOn/);
+  assert.equal(target.scoreStop, true, 'the score stop is on in target mode');
+  assert.equal(resolveFlashRecipe({ stopOn: 'target', scoreStop: false }).scoreStop, false);
+  assert.equal('scoreStop' in resolveFlashRecipe({ scoreStop: true }), false, 'a fixed budget has no stop');
+  assert.throws(() => resolveFlashRecipe({ stopOn: 'target', scoreStop: 1 }), /scoreStop/);
 });
 
 test('a recipe without stopOn builds the original trainer argv byte for byte', () => {

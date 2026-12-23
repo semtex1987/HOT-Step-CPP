@@ -126,6 +126,9 @@ export interface FlashRecipe {
   planScore?: { enabled: boolean };
   /** Plan & score stopping rule. Absent on runs and presets saved before target mode. */
   stopOn?: 'budget' | 'target';
+  /** Target mode only: test every save against its written score and stop the LM after two in a row that no
+   *  longer follow it. On for new target-mode runs; absent on runs from before the test, which train on. */
+  scoreStop?: boolean;
   /** The DiT's own last step, from 1 to `steps`, when Train DiT is on. Absent: the DiT trains for `steps`.
    *  Together, the DiT stops here while the LM goes on; a resume may name another value at a save. */
   ditSteps?: number;
@@ -133,7 +136,7 @@ export interface FlashRecipe {
   ditSaveEvery?: number;
 }
 
-export const FLASH_RECIPE_DEFAULTS: Required<Omit<FlashRecipe, 'planScore' | 'ditSteps' | 'ditSaveEvery'>> = {
+export const FLASH_RECIPE_DEFAULTS: Required<Omit<FlashRecipe, 'planScore' | 'scoreStop' | 'ditSteps' | 'ditSaveEvery'>> = {
   steps: 1000, saveEvery: 250, rank: 32, alpha: 32, learningRate: 8e-5, weightDecay: 0,
   adapterType: 'lora', lokrDim: 32, lokrFactor: 8,
   warmup: 25, window: 512, depth: 2, seed: 1, holdout: 1, targets: 'hard', abcDropout: 0.5, scoreEvery: 5, stopOn: 'budget',
@@ -164,12 +167,22 @@ export interface FlashDitTarget {
   stop?: number;
 }
 
+/** Why the score test could not judge a run, which then trains to its budget: SheetSage2 is missing, the LM writes no
+ *  scores, the base LM loses both songs too, or a test failed. */
+export type FlashScoreStopBlock = FlashFollowProblem | 'base' | 'error';
+
 /** What a target-mode run did, for the Train card and the Review ladder. Absent on fixed-budget runs. */
 export interface FlashTargetResult {
-  /** Music's budget: it always trains to it, once the run has finished. */
+  /** Music's budget, which it trains to unless the score test stops it. */
   steps: number;
-  /** Music reached its budget (the LM's last saved step). Until then it is still training, or was interrupted. */
+  /** Music reached its budget (the LM's last saved step) or its stop. Until then it is still training, or was interrupted. */
   musicDone: boolean;
+  /** The score test is on for this run. */
+  scoreStop?: boolean;
+  /** The save Music stopped at: it and the one before no longer followed the score. */
+  musicStop?: number;
+  /** Why the score test did not judge the run. */
+  scoreStopBlocked?: FlashScoreStopBlock;
   /** The whole run finished: the DiT, if any, reached its budget or stop too. */
   done: boolean;
   /** Plan & score ran: its likeness readings, and the step it kept (0 = the base plan; absent until chosen). */
@@ -339,7 +352,7 @@ export interface FlashRunSummary {
   recipe: FlashRecipe;
   preview: FlashPreviewOptions;
   target?: FlashTargetResult;
-  dit?: { encoderId: string; mode?: FlashDitMode; state: 'pending' | 'running' | 'finished'; target?: FlashDitTarget; checkpoints: Array<{ step: number; ref: string; previewUrl?: string }> };
+  dit?: { encoderId: string; mode?: FlashDitMode; state: 'pending' | 'running' | 'finished'; target?: FlashDitTarget; alone?: number; checkpoints: Array<{ step: number; ref: string; previewUrl?: string }> };
 }
 
 export interface FlashTrainingLm {
@@ -429,6 +442,8 @@ export interface FlashLadderPreview {
   extra: boolean;
   /** true: the LM wrote its stop token. false: it hit the length or context limit. null: not recorded. */
   endedOnItsOwn: boolean | null;
+  /** The finished DiT it was heard with, on a run whose LM stopped first and whose DiT trained on. */
+  ditStep?: number;
   /** Cleanup removed the audio. */
   pruned?: boolean;
 }

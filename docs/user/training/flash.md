@@ -199,7 +199,7 @@ Music checkpoint and preview interval.
 | Part | Target mode | Meter |
 |---|---|---|
 | Plan & score | Stops when its likeness stops improving. | At each save it writes plans and scores for three held-out songs and one Lyric Studio prompt, and rates them against this album and against other albums. The reading is the gain over the base plan, with its standard error. |
-| Music | Trains to the full budget. | None. The loss and the likeness meter we tried did not agree with the ear. |
+| Music | Stops when it no longer follows its written score. | The [score check](#score-check) at each save, on two songs. |
 | DiT | Stops when its training loss has levelled off. | The loss, cleaned of which song and flow time each step drew, read over 100-step blocks. |
 
 **Plan & score** keeps the earliest save whose gain is within one standard error
@@ -218,6 +218,23 @@ where the last 500 steps made under 15% of the whole fall in loss. In a
 together run the LM goes on; in an independent run the DiT trains no further.
 The run's ladder, on Train and on Review, shows each reading and where each part stopped.
 
+**Music** is tested at each save. Two saves in a row that do not follow the score
+stop the language model; one bad save can be luck. Every saved step stays, and the
+ladder names the last one that follows the score as the place to start listening.
+The DiT then trains on by itself to its own stop, and every saved step gets a new
+preview with the finished DiT. The earlier previews stay too.
+
+- Turn it off with **Stop Music when it loses the score**. It is on by default in
+  target mode, and a fixed budget never uses it.
+- A missing answer never stops a run. If SheetSage2 is not installed, the base
+  model loses the same songs or a test fails, Music trains to its budget and the
+  ladder says why.
+- Each save pauses training for the test. On an RTX 5090 that took two to three
+  minutes a save, plus three at the first one to read the base model.
+- To train the language model on after such a stop, pick the run under **Resume a
+  previous run**. It goes to the full budget without the test, and the finished DiT
+  stays as it is.
+
 What the evidence says:
 
 - **Plan & score.** On four albums the likeness curve had its knee at the first
@@ -228,7 +245,9 @@ What the evidence says:
   steps rather than finding an exact best save.
 - **Music.** A meter built on the music tokens could tell albums apart but
   stopped at a save the ear scored 0.33 below the full budget on likeness and 0.5
-  on quality. Music keeps its fixed budget.
+  on quality, so it was dropped. The score test asks another question: does the
+  song still play the tune written for it? Its pass lines were set on songs also
+  judged by ear. It says nothing about likeness.
 - **DiT.** In a blind test on three albums the DiT adapter raised quality
   (about 2.4 without it, 3.6 with it) and did not change likeness. A DiT stopped
   at its loss plateau scored the same as one trained to 2,000 steps, and a DiT
@@ -236,9 +255,9 @@ What the evidence says:
   step 1,200 and the budget on 11 finished runs, never earlier than the plateaus
   that test heard.
 
-Target mode with **Train both models together** pauses at every save to read the
-DiT loss, so previews pause training too, even on a large card. A resumed run
-keeps its stop rule and the DiT stop it chose.
+Target mode pauses at every save while it tests the score, or reads the DiT loss of
+a **Train both models together** run, so previews pause training too, even on a
+large card. A resumed run keeps its stop rule and the DiT stop it chose.
 
 ## Train multiple
 

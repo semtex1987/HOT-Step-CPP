@@ -130,6 +130,8 @@ test('the stop rule shows as changed only for target, and is sent with a new run
   const recipe = { ...FLASH_RECIPE_DEFAULTS, steps: 2000, saveEvery: 250 };
   assert.deepEqual(flashChanged(recipe, recipe), []);
   assert.deepEqual(flashChanged({ ...recipe, stopOn: 'target' }, recipe), [['stopOn', 'target']]);
+  assert.deepEqual(flashChanged({ ...recipe, stopOn: 'target', scoreStop: false }, recipe), [['stopOn', 'target'], ['scoreStop', false]]);
+  assert.deepEqual(flashChanged({ ...recipe, scoreStop: false }, recipe), [], 'a fixed budget has no score stop to change');
   assert.equal(flashTrainRequest({ recipe: { ...recipe, stopOn: 'target' }, preview: FLASH_PREVIEW_DEFAULTS }).recipe?.stopOn, 'target');
   assert.equal('stopOn' in flashTrainRequest({ recipe: { ...recipe, stopOn: 'target' }, preview: FLASH_PREVIEW_DEFAULTS, resumeRun: 'r' }).recipe!, false);
 });

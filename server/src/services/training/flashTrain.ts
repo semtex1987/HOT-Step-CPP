@@ -157,6 +157,8 @@ export function resolveFlashRecipe(input: unknown, prepared?: { tokens: number; 
   const planDefault = planScore === undefined && !!prepared?.hasAbc && (scoredTrainingSongs?.({ holdout, window }) ?? 0) > 0;
   const stopOn = b.stopOn === undefined ? FLASH_RECIPE_DEFAULTS.stopOn : b.stopOn;
   if (stopOn !== 'budget' && stopOn !== 'target') throw new Error('stopOn must be budget or target');
+  const scoreStop = b.scoreStop ?? true;
+  if (typeof scoreStop !== 'boolean') throw new Error('scoreStop must be true or false');
   return {
     ...(planScore === undefined ? planDefault ? { planScore: { enabled: true } } : {} : { planScore: { enabled: planEnabled! } }),
     steps, saveEvery, rank: adapterType === 'lokr' ? FLASH_RECIPE_DEFAULTS.rank : num(b, 'rank', FLASH_RECIPE_DEFAULTS.rank),
@@ -164,6 +166,7 @@ export function resolveFlashRecipe(input: unknown, prepared?: { tokens: number; 
     learningRate: num(b, 'learningRate', FLASH_RECIPE_DEFAULTS.learningRate), weightDecay: num(b, 'weightDecay', FLASH_RECIPE_DEFAULTS.weightDecay),
     warmup: num(b, 'warmup', FLASH_RECIPE_DEFAULTS.warmup), window, depth, seed: num(b, 'seed', FLASH_RECIPE_DEFAULTS.seed), holdout, targets,
     abcDropout: num(b, 'abcDropout', FLASH_RECIPE_DEFAULTS.abcDropout), scoreEvery, stopOn,
+    ...(stopOn === 'target' ? { scoreStop } : {}),
     ...ditStepsOf(b, steps),
   };
 }
@@ -229,10 +232,11 @@ export function resumePreview(stored: FlashPreviewOptions, asked: unknown): Flas
 // ── preview mode ─────────────────────────────────────────────────────────
 
 /** Previews render beside training when the card holds both (measured peaks, contracts/flashTraining.ts), else they pause it.
- *  A joint run in target mode pauses at every save for the DiT stop decision, so its previews pause with it. */
-export function flashPreviewMode(preview: Pick<FlashPreviewOptions, 'enabled' | 'parallel'>, vramMB: number | null, ditMode?: FlashDitMode, stopOn?: FlashRecipe['stopOn']): 'parallel' | 'pause' | 'off' {
+ *  A target-mode run that reads the DiT's loss (joint) or tests the score at every save pauses there, so its previews pause with it. */
+export function flashPreviewMode(preview: Pick<FlashPreviewOptions, 'enabled' | 'parallel'>, vramMB: number | null, ditMode?: FlashDitMode,
+  recipe: Pick<FlashRecipe, 'stopOn' | 'scoreStop'> = {}): 'parallel' | 'pause' | 'off' {
   if (!preview.enabled) return 'off';
-  if (ditMode === 'independent' || (ditMode === 'together' && stopOn === 'target')) return 'pause';
+  if (ditMode === 'independent' || (recipe.stopOn === 'target' && (ditMode === 'together' || recipe.scoreStop))) return 'pause';
   const minVramMb = ditMode === 'together' ? FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB : FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB;
   return preview.parallel && vramMB !== null && vramMB >= minVramMb ? 'parallel' : 'pause';
 }

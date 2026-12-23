@@ -77,7 +77,18 @@ test('a run is its folder: state, log, blind letters, scores and cleanup', async
     assert.equal(stored.manifest.dit?.mode, 'together');
     assert.equal(runs.flashRunSummary(stored, false).dit?.mode, 'together');
     assert.equal(runs.flashRunState(runs.readFlashRun(run)!, false), 'finished');
-    runs.patchFlashManifest(dir, { dit: undefined });
+    // The score test stopped the LM at 300 of its budget. The DiT still has to finish; then the run is done, and the LM can train on.
+    write(train.flashStateFile(dir, 300), 's');
+    runs.patchFlashManifest(dir, { recipe: { ...stored.manifest.recipe, steps: 1000 }, lmStop: 300, outcome: 'stopped', dit: { encoderId: 'encoder-v2', state: 'pending', mode: 'together' } });
+    assert.equal(runs.flashRunState(runs.readFlashRun(run)!, false), 'stopped');
+    assert.equal(runs.flashRungAdapters(run, dir, runs.readFlashManifest(dir)!, 200).flashDitAdapter, '');
+    write(train.flashAdapterFile(ditDir, 700));
+    runs.patchFlashManifest(dir, { outcome: 'finished', dit: { encoderId: 'encoder-v2', state: 'finished', mode: 'together', alone: 700 } });
+    const early = runs.flashRunSummary(runs.readFlashRun(run)!, false);
+    assert.equal(early.state, 'finished'); assert.equal(early.resumable, true);
+    for (const step of [200, 300]) assert.equal(runs.flashRungAdapters(run, dir, runs.readFlashManifest(dir)!, step).flashDitAdapter, train.flashAdapterFile(ditDir, 700), 'every step plays with the DiT that finished alone');
+    fs.rmSync(train.flashAdapterFile(ditDir, 700)); fs.rmSync(train.flashStateFile(dir, 300));
+    runs.patchFlashManifest(dir, { recipe: stored.manifest.recipe, lmStop: undefined, outcome: undefined, dit: undefined });
     fs.rmSync(train.flashAdapterFile(dir, 300));
 
     // The trainer's log: the later line wins, the loss at a rung is a window mean, never a single noisy step.
@@ -191,6 +202,8 @@ test('a run is its folder: state, log, blind letters, scores and cleanup', async
     for (const t of [rec(0, true), rec(100, false), rec(200, false), rec(200, false, true, 77)]) preview.saveFlashTake(dir, t);
     assert.equal(preview.flashTakeDone(dir, 200, false, 424242), true);
     assert.equal(preview.flashTakeDone(dir, 300, false, 424242), false);
+    assert.equal(preview.flashTakeDone(dir, 200, false, 424242, 700), false, 'a finished DiT owes a take of its own');
+    assert.equal(preview.flashPreviewFile(200, false, 424242, false, 700), 'step000200-dit000700.wav');
     const takes = preview.listFlashPreviews(dir);
     assert.deepEqual(takes.map(t => t.file), ['base.wav', 'step000100.wav', 'step000200.wav', 'step000200-s77.wav']);
     assert.equal(takes[2].endedOnItsOwn, false); assert.equal(preview.isEndedOnItsOwn('<|im_end|>'), true); assert.equal(preview.isEndedOnItsOwn('length'), false);
@@ -283,6 +296,8 @@ test('a target-mode run reports its readings and stops, and a fixed-budget run r
   assert.deepEqual(flashTargetResult({ recipe: { ...recipe, stopOn: 'target', ditSteps: 1800 }, dit: { encoderId: 'e', mode: 'together', state: 'finished', target: { curve: [point], stop: 1400 } } }, false, [200, 2000]),
     { steps: 2000, musicDone: true, done: false, dit: { budget: 1800, curve: [point], stop: 1400 } });
   assert.deepEqual(flashTargetResult({ recipe: { ...recipe, stopOn: 'target' }, dit: { encoderId: 'e', state: 'running' } }, false, [])!.dit, { budget: 2000, curve: [] });
+  assert.deepEqual(flashTargetResult({ recipe: { ...recipe, stopOn: 'target', scoreStop: true }, lmStop: 800 }, true, [200, 800]),
+    { steps: 2000, musicDone: true, done: true, scoreStop: true, musicStop: 800 });
   const plan = { recipe: { ...recipe, stopOn: 'target' as const }, checkpointStep: 0, target: { curve: [{ step: 50, score: -0.1, se: 0.05, guard: 3, eligible: true }], reference: { signature: 's', prompts: [], base: [] } } };
   assert.deepEqual(flashTargetResult({ recipe: { ...recipe, stopOn: 'target' }, phases: { plan, music: { steps: 2000 } } }, true, [2000])!.plan,
     { curve: plan.target.curve, step: 0 });

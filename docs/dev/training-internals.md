@@ -900,7 +900,7 @@ The DiT stop can change at a save boundary, which is what a target-mode stop at 
 
 `recipe.stopOn` is `'budget'` (absent reads as budget) or `'target'`; the budget stays the ceiling for every part, and
 a recipe without the field builds the same trainer argv (`flashTrain.test.ts` pins it). The decision is the server's, at
-the save pauses (`--pause-at`); the trainers do not change. Music always trains to its budget.
+the save pauses (`--pause-at`); the trainers do not change.
 Plan and score step metrics use separate stream modes from Music, and the Train card
 plots them separately. The job phase identifies training, engine stop/restart and
 likeness measurement; its target summary reads the persisted run as it updates.
@@ -912,6 +912,17 @@ set, on up to three held-out prompts and one Lyric Studio prompt over two seeds,
 rung within one standard error of the best that has gained under `FLASH_PLAN_TARGET_GAIN_MARGIN` (0.015) since, confirmed
 by two more saves; a missing or non-finite standard error resets the run; a guard above `FLASH_COPY_LIMIT` caps it at the
 rung before (step 0 if none qualified yet); reaching the budget without a confirmed target keeps the budget rung. Step 0 means the base plan.
+
+**Music** (HOTSTEP-1789, `scoreStops` in `flashRunner.ts`, `flashFollowStops`). `recipe.scoreStop` is on for new target-mode
+runs and absent (off) on older ones. Every scheduled save runs `checkFlashStep`, the score check's own test, on the run's two
+songs, with the base LM first. Two marks in a row other than `follows` stop the LM. `unknown` or a missing reading breaks the
+row. A reason the test cannot answer is kept as `scoreStopBlocked`, and the LM trains to its budget. The stop writes
+`lmStop: <step>`. `finishDit` then runs `flash-dit-train` alone from the joint state (neither trainer's resume identity names
+the joint mode, so both states resume alone) to the DiT's plateau or budget, records `dit.alone: <step>`, and renders every
+saved LM step again with that DiT as `stepN-ditM.wav` beside the take from training. `flashPairedDit` pairs every LM step
+with it from then on. A run with `lmStop` is `finished` and still `resumable`: a resume finishes the DiT if that was cut
+short, else clears `lmStop`, turns `scoreStop` off and trains the LM alone to its budget, so the DiT's later files are never
+set aside as orphans.
 
 **DiT** (HOTSTEP-1759, `flashDitPlateau.ts`). The loss is `log(loss) ~ block + song + flow-time tenth` (least squares,
 100-step blocks, HOTSTEP-1729); the block effects are the cleaned curve. At a DiT save with at least ten whole blocks,

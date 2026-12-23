@@ -11,6 +11,8 @@
 //    `checkpoint` event queues a render. Pause: the trainer runs to the next save with
 //    `--pause-at` (exit 0), the engine comes back, the rung renders, the engine stops, and the
 //    next segment resumes exactly. A failed render never fails the run.
+//  - Target mode tests every save against its written score (flashFollowCheck.ts). Two misses in a row stop
+//    the LM; the DiT then trains to its own stop by itself, and every saved step is heard with it.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -20,7 +22,7 @@ import { execFile } from 'node:child_process';
 import * as abcEval from '../../../../tools/flash-abc-eval/features.mjs';
 import { config } from '../../config.js';
 import { buildGpuEnv, selectedGpuFreeMB } from '../gpuDevices.js';
-import { FLASH_DEFAULT_LATENT_ENCODER, type FlashDitTarget, type FlashPlanMeterPoint, type FlashPrepareRequest, type FlashPreviewOptions, type FlashRecipe } from '../../contracts/flashTraining.js';
+import { FLASH_DEFAULT_LATENT_ENCODER, type FlashDitTarget, type FlashPlanMeterPoint, type FlashPrepareRequest, type FlashPreviewOptions, type FlashRecipe, type FlashFollowMark, type FlashScoreStopBlock } from '../../contracts/flashTraining.js';
 import { MELODY, longestShared, type MelodyVoice } from '../backends/flash/abcCopy.js';
 import { flashBackend } from '../backends/flash/index.js';
 import { runOnGpuLane } from '../generation/gpuLane.js';
@@ -34,6 +36,8 @@ import {
 } from './flashTrain.js';
 import { relayFlashDitStep, runFlashDitStage } from './flashDitRunner.js';
 import { flashDitTargetAt, parseFlashDitLog } from './flashDitPlateau.js';
+import { flashFollowResult, flashFollowStops } from './flashFollow.js';
+import { checkFlashStep, flashFollowProblem } from './flashFollowCheck.js';
 import { flashScoredTrainingSongs, mergeFlashCorpusScores, saveFlashTrainingScores, readFlashCorpusTrigger, writeFlashDatasetJson, writeFlashSource, writeFlashSheetManifest, saveFlashSheetSidecars } from './flashPrepare.js';
 import { buildYue2SheetArgs, missingYue2SheetModels, readYue2AbcStatus, seedAbcManifestFromSidecars } from './yue2Sheet.js';
 import {
@@ -218,6 +222,10 @@ interface FlashState extends RelayState {
   jointOutputError?: string;
 }
 
+const FOLLOW_TEXT: Record<FlashFollowMark, string> = {
+  follows: 'follows the score', partly: 'partly follows the score', loses: 'loses the tune', unknown: 'could not be judged',
+};
+
 /** Jobs whose trainer has printed `load`; a STOP written before that is deleted at start. */
 const loaded = new Set<string>();
 
@@ -390,18 +398,28 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
   let planAdapter: string | undefined;
   let trainerDir = musicDir;
   const lm = opts.manifest.lm || FLASH_STOCK_LM;
-  const recipe: FlashRecipe = opts.manifest.recipe;
   const preview: FlashPreviewOptions = opts.manifest.preview;
   const dit = opts.manifest.dit;
-  const joint = dit?.mode === 'together';
-  const independent = !!dit && !joint;
+  /** The save the score test stopped the LM at, while the DiT may still have training left. */
+  let lmStop = opts.manifest.lmStop;
+  /** Resuming a run the score test stopped, with nothing left to finish: the LM trains on to its budget, untested. */
+  const goesOn = opts.resume && lmStop !== undefined && (!dit || dit.state === 'finished');
+  /** The DiT trains, or finished, by itself after such a stop. It is ahead of the LM, so the two never train side by side again. */
+  const apart = opts.resume && !!dit && (dit.alone !== undefined || (lmStop !== undefined && dit.state !== 'finished'));
+  if (goesOn) lmStop = undefined;
+  const recipe: FlashRecipe = goesOn ? { ...opts.manifest.recipe, scoreStop: false } : opts.manifest.recipe;
+  const joint = dit?.mode === 'together' && !apart;
+  const independent = !!dit && !joint && !apart;
   const ditDir = dit ? flashDitRunDir(opts.run) : undefined;
   /** The DiT's last step; the LM may train longer. Target mode lowers it when the DiT's loss levels off. */
   let ditStop = Math.min(recipe.steps, recipe.ditSteps ?? recipe.steps);
   /** Target mode's DiT readings, kept in the manifest beside the DiT's state. Absent when the DiT runs to its budget. */
   let ditTarget: FlashDitTarget | undefined = dit && recipe.stopOn === 'target' ? dit.target ?? { curve: [] } : undefined;
   if (ditTarget?.stop !== undefined) ditStop = Math.min(ditStop, ditTarget.stop);
-  const ditRecord = (state: NonNullable<FlashRunManifest['dit']>['state']) => ({ ...dit!, state, ...(ditTarget ? { target: ditTarget } : {}) });
+  /** The step the DiT finished at by itself, once it has. */
+  let ditAlone = dit?.alone;
+  const ditRecord = (state: NonNullable<FlashRunManifest['dit']>['state']) =>
+    ({ ...dit!, state, ...(ditTarget ? { target: ditTarget } : {}), ...(ditAlone ? { alone: ditAlone } : {}) });
   /** Read the DiT's loss at a save it has reached (and the LM too, in a joint run). When the last 500 steps gained little,
    *  the DiT stops here: the next joint segment passes `--dit-steps`, an independent stage trains no further. */
   const decideDitStop = (step: number): void => {
@@ -413,14 +431,14 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
     ditTarget = next;
     if (next.stop !== undefined) {
       ditStop = next.stop;
-      log(job, 'info', `The DiT's loss has levelled off at step ${step}: it stops here${joint ? ' and the LM goes on' : ''}.`);
+      log(job, 'info', `The DiT's loss has levelled off at step ${step}: it stops here${joint && lmStop === undefined ? ' and the LM goes on' : ''}.`);
     }
     patchFlashManifest(dir, { dit: ditRecord('running') });
   };
   /** The DiT state a joint segment resumes from at LM step `step`: the newest at or before it (the DiT's last when it had stopped). */
   const ditStateAt = (step: number) => step ? flashStateSteps(ditDir!).filter(s => s <= step).at(-1) ?? 0 : 0;
-  /** The DiT adapter paired with LM step `step`: its own, or the last it saved once it had stopped. */
-  const ditAdapterFor = (step: number) => flashDitAdapterAt(ditDir!, step) ?? flashAdapterFile(ditDir!, step);
+  /** The DiT adapter paired with LM step `step`: its own, the last it saved once it had stopped, or the one it finished alone. */
+  const ditAdapterFor = (step: number) => flashDitAdapterAt(ditDir!, Math.max(step, ditAlone ?? 0)) ?? flashAdapterFile(ditDir!, step);
   const mode = independent ? (preview.enabled ? 'pause' : 'off') : opts.previewMode;
   let prompt: FlashPreviewPrompt | undefined = opts.manifest.previewPrompt;
   const st: FlashState = { fatalMessage: '', doneSeen: false, lastStep: 0, totalSteps: recipe.steps, loaded: false, pausedAt: 0, resumeState: '', cancelledAt: 0 };
@@ -451,19 +469,19 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
   let pendingBase: FlashTake | undefined;
   let previewChain: Promise<void> = Promise.resolve();
 
-  const previewDir = joint ? ditDir! : dir;
+  const previewDir = () => joint || apart || ditAlone ? ditDir! : dir;
   /** A failed preview never fails training. */
-  const renderRung = async (step: number, ditAdapter = joint ? ditAdapterFor(step) : undefined): Promise<void> => {
-    if (!prompt || mode === 'off' || isCancelled(job) || flashTakeDone(previewDir, step, false, preview.seed)) return;
+  const renderRung = async (step: number, ditAdapter = joint || apart || ditAlone ? ditAdapterFor(step) : undefined): Promise<void> => {
+    if (!prompt || mode === 'off' || isCancelled(job) || flashTakeDone(previewDir(), step, false, preview.seed, ditAlone)) return;
     if (mode === 'pause') { job.phase = 'preview'; emitProgress(job); }  // beside training the phase stays `training`
     log(job, 'info', `Rendering the step ${step} preview.`);
     try {
       const take = await runOnGpuLane(async () => {
         await evictOtherFamilies('flash');
-        return renderFlashTake({ lm, prompt: prompt!, adapter: flashAdapterFile(musicDir, step), planAdapter, ditAdapter, step, seed: preview.seed, scale: preview.adapterScale,
+        return renderFlashTake({ lm, prompt: prompt!, adapter: flashAdapterFile(musicDir, step), planAdapter, ditAdapter, ditStep: ditAlone, step, seed: preview.seed, scale: preview.adapterScale,
           depth: recipe.depth, extra: false, loss: lossAt(readFlashLog(musicDir).loss, step), signal: job.controller.signal });
       }, { label: 'flash checkpoint preview', family: 'flash' });
-      saveFlashTake(previewDir, take);
+      saveFlashTake(previewDir(), take);
       log(job, 'info', `Step ${step} preview rendered in ${(take.record.ms / 1000).toFixed(0)} s${take.record.endedOnItsOwn === false ? ' (the music hit a length limit)' : ''}.`);
     } catch (err: any) {
       if (!isCancelled(job)) log(job, 'warn', `Preview at step ${step} failed; training goes on: ${err?.message || err}`);
@@ -553,7 +571,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
         try { prompt = resolveFlashPreviewPrompt(ds, await buildSamples(ds), preview); }
         catch (err: any) { log(job, 'warn', `No checkpoint previews: ${err?.message || err}`); }
       }
-      patchFlashManifest(dir, { lm, recipe, preview, previewMode: mode, ...(prompt ? { previewPrompt: prompt } : {}), outcome: undefined, error: undefined });
+      patchFlashManifest(dir, { lm, recipe, preview, previewMode: mode, ...(prompt ? { previewPrompt: prompt } : {}), lmStop, outcome: undefined, error: undefined });
     } else if (mode !== 'off' && !prompt) {
       try { prompt = resolveFlashPreviewPrompt(ds, await buildSamples(ds), preview); }
       catch (err: any) { log(job, 'warn', `No checkpoint previews: ${err?.message || err}`); }
@@ -720,18 +738,79 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
       if (problem) throw new Error(problem);
     }
     const resumableRungs = pairedSteps ? lmSteps.filter(step => step <= from && [...pairedSteps].some(paired => paired <= step)) : lmSteps;
-    const runDit = async (step: number) => {
+    /** Bring the DiT to LM step `step` and render the rung, or with `alone` train it to its own stop. */
+    const runDit = async (step: number, alone = false) => {
       if (!ditModel) return true;
       const ditManifest = ditRecord('running');
       patchFlashManifest(dir, { dit: ditManifest });
       const done = await runFlashDitStage(job, { out: ditDir!, corpus, dit: ditModel, lm: model.file,
-        lmAdapter: flashAdapterFile(musicDir, step), planAdapter, prompt, preview, depth: recipe.depth, gpuUuid: opts.gpuUuid,
-        recipe: { ...recipe, steps: ditStop, saveEvery: recipe.ditSaveEvery ?? recipe.saveEvery }, target: Math.min(step, ditStop), lmStep: step, trigger,
+        lmAdapter: flashAdapterFile(musicDir, step), planAdapter, prompt, preview: alone ? { ...preview, enabled: false } : preview, depth: recipe.depth, gpuUuid: opts.gpuUuid,
+        recipe: { ...recipe, steps: ditStop, saveEvery: recipe.ditSaveEvery ?? recipe.saveEvery }, target: alone ? ditStop : Math.min(step, ditStop), lmStep: step, trigger,
         ...(ditTarget && ditTarget.stop === undefined ? { onSave: (at: number) => { decideDitStop(at); return ditTarget?.stop !== undefined; } } : {}) });
       if (!done) patchFlashManifest(dir, { outcome: 'stopped', dit: ditRecord('pending') });
       return done;
     };
-    const lmAlreadyDone = opts.resume && (joint ? from : lmSteps.at(-1) ?? 0) >= recipe.steps;
+    /** After the score test stopped the LM: the DiT trains on to its own stop by itself, then every saved step plays with it. */
+    const finishDit = async (at: number) => {
+      if ((flashStateSteps(ditDir!).at(-1) ?? 0) < ditStop) {
+        log(job, 'info', `The DiT trains on by itself, to step ${ditStop} at most.`);
+        if (!await runDit(at, true)) return false;
+      }
+      const last = flashAdapterSteps(ditDir!).at(-1) ?? 0;
+      if (last > at) {
+        ditAlone = last;
+        patchFlashManifest(dir, { dit: ditRecord('running') });
+        for (const step of flashAdapterSteps(musicDir)) await renderRung(step);
+      }
+      return !isCancelled(job);
+    };
+
+    // ── the score test ──
+    let testing = recipe.stopOn === 'target' && recipe.scoreStop === true && lmStop === undefined;
+    const block = (why: FlashScoreStopBlock, text: string) => {
+      patchFlashManifest(dir, { scoreStopBlocked: why });
+      log(job, 'warn', `${text} The LM trains to its budget.`);
+      testing = why === 'error';  // a failed test may work at the next save; the other reasons last
+    };
+    /** Test the scheduled saves up to `at`. True when the LM is to stop there. Never throws, never stops on a missing answer. */
+    const scoreStops = async (at: number): Promise<boolean> => {
+      if (!testing || isCancelled(job)) return false;
+      const saves = flashAdapterSteps(musicDir).filter(step => step <= at && (step % recipe.saveEvery === 0 || step === recipe.steps));
+      job.phase = 'score-test'; emitProgress(job);
+      try {
+        const problem = flashFollowProblem(lm);
+        if (problem) {
+          block(problem, problem === 'transcriber' ? 'The score test needs SheetSage2, which is not installed.' : 'This LM writes no scores, so the score test cannot run.');
+          return false;
+        }
+        for (const step of [0, ...saves]) {
+          if (!readFlashManifest(dir)?.follow?.readings[step]) {
+            const t0 = Date.now();
+            await checkFlashStep(opts.run, step, job.controller.signal, (level, text) => log(job, level, text));
+            const mark = flashFollowResult(readFlashManifest(dir)?.follow, [step])?.steps[0]?.mark ?? 'unknown';
+            log(job, 'info', `Score test, ${step ? `step ${step} ${FOLLOW_TEXT[mark]}` : 'base LM read'} (${((Date.now() - t0) / 1000).toFixed(0)} s).`);
+          }
+          if (!step && !flashFollowResult(readFlashManifest(dir)?.follow, [])?.base.some(song => song.judges)) {
+            block('base', 'The base LM loses these scores too, so the score test cannot judge this run.');
+            return false;
+          }
+        }
+      } catch (err: any) {
+        if (!isCancelled(job)) block('error', `The score test at step ${at} failed: ${err?.message || err}.`);
+        return false;
+      }
+      patchFlashManifest(dir, { scoreStopBlocked: undefined });
+      return at < recipe.steps && flashFollowStops(flashFollowResult(readFlashManifest(dir)?.follow, saves), saves);
+    };
+    const stopLm = (at: number) => {
+      lmStop = at;
+      patchFlashManifest(dir, { lmStop });
+      const kept = flashFollowResult(readFlashManifest(dir)?.follow, flashAdapterSteps(musicDir))?.lastFollowing;
+      log(job, 'info', `Two saves in a row no longer follow the score, so the LM stops at step ${at}. `
+        + (kept ? `Step ${kept} is the last one that follows it: start listening there.` : 'No save followed it on both songs.'));
+    };
+
+    const lmAlreadyDone = opts.resume && (lmStop !== undefined || (joint ? from : lmSteps.at(-1) ?? 0) >= recipe.steps);
     if (!lmAlreadyDone) {
     // The base model once, while the engine is up and before the trainer takes the card. Held in
     // memory: the run folder is the trainer's to create.
@@ -750,7 +829,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
     // A resume owes the takes a stop cut short: a render in flight when the run was stopped, and any rung saved
     // by the stop itself. Pause mode renders them now (the engine is up); parallel mode queues them beside training.
     if (opts.resume && prompt && mode !== 'off') {
-      const owed = resumableRungs.filter(step => !flashTakeDone(previewDir, step, false, preview.seed));
+      const owed = resumableRungs.filter(step => !flashTakeDone(previewDir(), step, false, preview.seed, ditAlone));
       if (preview.baseline && !flashTakeDone(dir, 0, true, preview.seed)) {
         try {
           saveFlashTake(dir, await runOnGpuLane(async () => {
@@ -771,11 +850,13 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
         if (!await runDit(step)) return;
       }
     }
-    for (;;) {
+    // A stop can cut a save's test short, and the row of misses must not lose that save.
+    if (opts.resume && from && await scoreStops(from)) stopLm(from);
+    while (lmStop === undefined) {
       if (isCancelled(job)) break;
       // Target mode reads the DiT's loss at every save until it stops, so a joint segment ends at each one.
       const deciding = joint && !!ditTarget && ditTarget.stop === undefined && ditStop > from;
-      const pauseAt = independent || mode === 'pause' || deciding ? nextFlashPause(from, recipe.saveEvery, recipe.steps, joint ? ditStop : 0) : 0;
+      const pauseAt = independent || mode === 'pause' || deciding || testing ? nextFlashPause(from, recipe.saveEvery, recipe.steps, joint ? ditStop : 0) : 0;
       st.loaded = false; st.pausedAt = 0; st.resumeState = ''; st.cancelledAt = 0; st.fatalMessage = ''; st.jointOutputError = undefined; loaded.delete(job.id);
       const jointArgs = joint ? { model: ditModel!, out: ditDir!, resumeState: from ? flashStateFile(ditDir!, ditStateAt(from)) : undefined } : undefined;
       const args = buildFlashTrainArgs({ lm: model.file, corpus, out: musicDir, recipe: joint ? { ...recipe, ditSteps: ditStop } : recipe, resumeState, pauseAt, trigger, jointDit: jointArgs });
@@ -792,6 +873,7 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
         }
         resumeState = st.resumeState || flashStateFile(musicDir, st.pausedAt);
         from = st.pausedAt;
+        if (await scoreStops(from)) stopLm(from);
         continue;
       }
       break;
@@ -802,10 +884,13 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
       if (fs.existsSync(dir)) patchFlashManifest(dir, { outcome: 'stopped' });
       return;
     }
-    if (!st.doneSeen) throw new Error(st.fatalMessage || 'The trainer ended without finishing');
-    // Pause mode: the last rung renders now that the engine is up (parallel mode queued it at its checkpoint).
-    if (independent) { if (!await runDit(recipe.steps)) return; }
-    else if (mode === 'pause') await renderRung(recipe.steps);
+    if (lmStop === undefined) {
+      if (!st.doneSeen) throw new Error(st.fatalMessage || 'The trainer ended without finishing');
+      // Pause mode: the last rung renders now that the engine is up (parallel mode queued it at its checkpoint).
+      if (independent) { if (!await runDit(recipe.steps)) return; }
+      else if (mode === 'pause') await renderRung(recipe.steps);
+      await scoreStops(recipe.steps);  // for its mark
+    }
     if (isCancelled(job)) { patchFlashManifest(dir, { outcome: opts.manifest.dit ? 'stopped' : 'finished' }); return; }
     }
     if (lmAlreadyDone && !independent && prompt && mode !== 'off') {
@@ -814,6 +899,10 @@ export async function runFlashTrainJob(job: TrainingJob): Promise<void> {
     }
     if (independent && lmAlreadyDone) {
       for (const step of lmSteps) { if (!await runDit(step)) return; }
+    }
+    if (lmStop !== undefined && dit && !await finishDit(lmStop)) {
+      patchFlashManifest(dir, { outcome: 'stopped', dit: ditRecord('pending') });
+      return;
     }
     patchFlashManifest(dir, { outcome: 'finished', ...(dit ? { dit: ditRecord('finished') } : {}) });
     finishJob(job, 'done');

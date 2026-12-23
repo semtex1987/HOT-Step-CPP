@@ -27,7 +27,7 @@ import { flashFollowResult } from './flashFollow.js';
 import { flashFollowProblem, untestedFlashSteps } from './flashFollowCheck.js';
 import { flashAdapterFile, flashAdapterRoot, flashDitRunDir } from './flashTrain.js';
 import {
-  flashBlindLabels, flashDitAdapterAt, flashMusicAdapterStep, flashPlanAdapter, flashRungAdapters, flashRunLiveOnWorker, flashRunState, flashTargetResult, lossAt, listFlashRuns, patchFlashManifest, readFlashLog, readFlashRun, thin, type FlashRunInfo,
+  flashBlindLabels, flashMusicAdapterStep, flashPairedDit, flashPlanAdapter, flashRungAdapters, flashRunLiveOnWorker, flashRunState, flashTargetResult, lossAt, listFlashRuns, patchFlashManifest, readFlashLog, readFlashRun, thin, type FlashRunInfo,
 } from './flashRuns.js';
 import {
   extraSeed, flashPreviewDir, flashRunPrompt, flashTakeDone, listFlashPreviews, renderFlashTake, saveFlashTake,
@@ -138,9 +138,10 @@ async function renderLocked(datasetId: string, runName: string, step: number): P
   // A rung of a run that trained DiT alongside is heard as its rungs were, LM and DiT together.
   const ditDir = ditTakesDir(run);
   // A rung past the DiT's stop is heard with the DiT's last adapter, as its automatic preview was.
-  const ditAdapter = !base && ditDir ? flashDitAdapterAt(ditDir, step) : undefined;
+  const ditAdapter = !base && run.manifest.dit ? flashPairedDit(run.run, run.manifest.dit, step) : undefined;
+  const ditStep = ditAdapter ? run.manifest.dit?.alone : undefined;
   const takeDir = ditAdapter ? ditDir! : run.dir;
-  const extra = flashTakeDone(takeDir, step, base, preview.seed);
+  const extra = flashTakeDone(takeDir, step, base, preview.seed, ditStep);
   if (!reserveGpuForPreview()) throw fail(409, 'The GPU is busy with a training job or another preview; previews wait until it ends.');
   return runReservedPreview(() => runOnGpuLane(async () => {
     await evictOtherFamilies('flash');
@@ -148,7 +149,7 @@ async function renderLocked(datasetId: string, runName: string, step: number): P
     const take = await renderFlashTake({
       lm: run.manifest.lm,
       prompt, adapter: base ? undefined : flashAdapterFile(run.musicDir, step),
-      planAdapter: base ? undefined : flashPlanAdapter(run.dir, run.manifest), ditAdapter, step, seed, scale: preview.adapterScale,
+      planAdapter: base ? undefined : flashPlanAdapter(run.dir, run.manifest), ditAdapter, ditStep, step, seed, scale: preview.adapterScale,
       depth: recipe.depth, extra, loss: base ? undefined : lossAt(readFlashLog(run.musicDir).loss, step),
     });
     const { abc: _abc, ...saved } = saveFlashTake(takeDir, take);

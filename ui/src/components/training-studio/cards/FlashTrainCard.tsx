@@ -142,13 +142,17 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const ditMode = stored ? stored.dit?.mode ?? 'independent' : ditModePick ?? (jointFits ? 'together' : 'independent');
   const independent = alongsideSelected && ditMode === 'independent';
   const joint = alongsideSelected && ditMode === 'together';
-  const independentLive = !!liveRun?.dit && liveRun.dit.mode !== 'together';
+  // A joint run's DiT trains on by itself once the score test has stopped the LM.
+  const independentLive = !!liveRun?.dit && (liveRun.dit.mode !== 'together' || liveRun.target?.musicStop !== undefined);
   const jointUnavailable = joint && !remote && !jointFits;
   const parallelMinMb = joint ? FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB : status.parallel.minVramMb;
   const parallelNeedGb = joint ? parallelMinMb / 1024 : flashParallelNeedGb;
   const stopOn = recipe.stopOn ?? FLASH_RECIPE_DEFAULTS.stopOn;
-  // A joint run in target mode pauses at every save to read the DiT's loss, so its previews pause with it.
-  const mode = !preview.enabled ? 'off' : !independent && !(joint && stopOn === 'target') && preview.parallel && vramMb !== null && vramMb >= parallelMinMb ? 'parallel' : 'pause';
+  // Runs from before the score test do not have the field, and train on.
+  const scoreStop = stopOn === 'target' && (recipe.scoreStop ?? !stored);
+  // Target mode pauses at every save to read a joint DiT's loss or to test the score, so previews pause with it.
+  const meterPause = stopOn === 'target' && (joint || scoreStop);
+  const mode = !preview.enabled ? 'off' : !independent && !meterPause && preview.parallel && vramMb !== null && vramMb >= parallelMinMb ? 'parallel' : 'pause';
   const problem = flashRecipeError(recipe, preview);
   // A batch prepares each dataset on the server before it trains, so this one need not be ready yet.
   const ready = batch || (!!status.prepared && status.prepared.songs > 0 && !status.prepared.stale);
@@ -237,7 +241,10 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
       phaseLabel = flashCharts.trainer === 'dit' ? t('trainingStudio.assets.dit', 'DiT') : t('trainingStudio.assets.lm', 'LM');
     }
   }
-  if (job && phase === 'plan-score') {
+  if (job && phase === 'score-test') {
+    phaseLabel = t('trainingStudio.flash.scoreTesting', 'Testing the last save against its score');
+    progress = '';
+  } else if (job && phase === 'plan-score') {
     phaseLabel = t('trainingStudio.flash.planTraining', 'Training Plan & score');
     progress = job.total > 0 ? `${job.done}/${job.total}` : '';
   } else if (job && phase?.startsWith('plan-measuring')) {
@@ -270,6 +277,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
             options={[{ value: '', label: t('trainingStudio.yue2.method.resumeStartNew', 'Start a new run') },
               ...status.runs.map(r => ({ value: r.run, label: `${r.run} · ${r.step}/${r.steps} · ${r.state}`, disabled: !r.resumable }))]} />
           {resuming && !resumable && !busy && <p role="alert" className="text-xs text-amber-600">{t('trainingStudio.flash.resumeInvalid', 'This run has no saved state to continue from.')}</p>}
+          {saved?.target?.musicStop !== undefined && saved.state === 'finished' && <p className="text-xs text-zinc-500">{t('trainingStudio.flash.resumeScoreStop', 'The score test stopped this run at step {{step}}. Resuming trains Music on to its budget of {{steps}} steps without the test.', { step: saved.target.musicStop, steps: saved.steps })}</p>}
         </div>
         <div className="flex flex-col gap-1">
           <ParamLabel label={t('trainingStudio.flash.baseLm', 'Training LM')}
@@ -381,13 +389,20 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
             <li><strong>{t('trainingStudio.flash.planScore', 'Plan & score')}</strong>{': '}{planEnabled
               ? t('trainingStudio.flash.targetPlan', 'stops when its likeness to the album, measured against other albums at every save, stops improving, or when it starts copying a song.')
               : t('trainingStudio.flash.targetOff', 'off for this run.')}</li>
-            <li><strong>{t('trainingStudio.flash.musicPhase', 'Music')}</strong>{': '}{t('trainingStudio.flash.targetMusic', 'trains to the full step budget. No meter has yet agreed with the ear on when music has peaked.')}</li>
+            <li><strong>{t('trainingStudio.flash.musicPhase', 'Music')}</strong>{': '}{scoreStop
+              ? t('trainingStudio.flash.targetMusicScore', 'stops after two saves in a row that no longer follow the score written for them. The step budget stays the ceiling.')
+              : t('trainingStudio.flash.targetMusic', 'trains to the full step budget. No meter has yet agreed with the ear on when music has peaked.')}</li>
             <li><strong>{t('trainingStudio.assets.dit', 'DiT')}</strong>{': '}{alongsideSelected
               ? t('trainingStudio.flash.targetDit', 'stops once its training loss has levelled off (at least 1,000 steps in), while the LM goes on. The ear test heard no loss of quality against 2,000 steps.')
               : t('trainingStudio.flash.targetOff', 'off for this run.')}</li>
-            {joint && <li>{t('trainingStudio.flash.targetJointPause', 'Training together pauses at every save to read the DiT loss, so previews pause training too.')}</li>}
+            {scoreStop ? <li>{t('trainingStudio.flash.targetScorePause', 'Every save pauses training for a few minutes while two songs are played, written down and compared with their scores.')}</li>
+              : joint && <li>{t('trainingStudio.flash.targetJointPause', 'Training together pauses at every save to read the DiT loss, so previews pause training too.')}</li>}
           </ul>}
         </PreviewField>
+        {stopOn === 'target' && <Toggle accent="amber" disabled={recipeLocked || dispatching} checked={scoreStop} defaultValue={true}
+          onChange={on => on ? resetEdit('scoreStop') : setEdit('scoreStop', false)}
+          label={t('trainingStudio.flash.scoreStop', 'Stop Music when it loses the score')}
+          info={t('trainingStudio.flash.scoreStopInfo', 'Trained too long, the music stops playing the score written for it. This tests every save on two songs and stops the language model after two misses in a row. Every saved step stays, the DiT still finishes, and you can resume the language model later. Needs SheetSage2 from Models; without it, or if a test cannot tell, training goes on to the budget.')} />}
         {alongsideSelected && <PreviewField
           label={t('trainingStudio.flash.ditMode', 'Training mode')}
           info={t('trainingStudio.flash.ditModeInfo', 'Together keeps both models loaded. Independently alternates trainers at each save.')}>
@@ -428,7 +443,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
           ? t('trainingStudio.flash.modeParallel', 'Previews render beside training: this card has room for both ({{gb}} GB or more).', { gb: parallelNeedGb })
           : mode === 'pause'
             ? t('trainingStudio.flash.modePause', 'Previews pause training at each rung: it saves, stops, the rung renders, and training resumes exactly where it left off. {{why}}', {
-              why: preview.parallel && !independent && !remote && !(joint && stopOn === 'target') ? t('trainingStudio.flash.modeNoRoom', 'This card has {{have}} of the {{need}} GB needed to render beside training.', {
+              why: preview.parallel && !independent && !remote && !meterPause ? t('trainingStudio.flash.modeNoRoom', 'This card has {{have}} of the {{need}} GB needed to render beside training.', {
                 have: vramMb === null ? '?' : Math.round(vramMb / 1024), need: parallelNeedGb }) : '' })
             : t('trainingStudio.flash.modeOff', 'No previews: rungs are saved and can be rendered from the ladder afterwards.')}</p>}>
         {resuming && <p className="text-[11px] text-zinc-500 col-span-full">{t('trainingStudio.flash.resumePinned', 'A resumed run keeps the preview seed, strength, track and base take it started with, so its rungs stay comparable. Only whether previews run, and whether they run beside training, can change.')}</p>}

@@ -1,12 +1,18 @@
 // FlashTargetSummary.tsx — what a target-mode Flash run did: where Plan & score and the DiT stopped, and the
-// meter readings that decided it. Music always trains to its budget. A fixed-budget run shows nothing.
+// meter readings that decided it, and whether the score test stopped Music. A fixed-budget run shows nothing.
 import { useTranslation } from 'react-i18next';
-import type { FlashTargetResult } from '../../../../../server/src/contracts/flashTraining';
+import type { FlashScoreStopBlock, FlashTargetResult } from '../../../../../server/src/contracts/flashTraining';
 
 export function FlashTargetSummary({ target, running }: { target?: FlashTargetResult; running: boolean }) {
   const { t } = useTranslation();
   if (!target) return null;
-  const { plan, dit } = target;
+  const { plan, dit, musicStop, scoreStopBlocked: blocked } = target;
+  const untested: Record<FlashScoreStopBlock, string> = {
+    transcriber: t('trainingStudio.flash.scoreStopTranscriber', 'The score test did not run: SheetSage2 is not installed. Get it from Models.'),
+    'no-score': t('trainingStudio.flash.scoreStopNoScore', 'The score test did not run: this LM writes no scores.'),
+    base: t('trainingStudio.flash.scoreStopBase', 'The score test could not judge this run: the base model loses the same songs.'),
+    error: t('trainingStudio.flash.scoreStopError', 'A score test failed, so it could not stop Music. The job log says why.'),
+  };
   return <div className="mt-3 rounded-lg border border-zinc-300/70 dark:border-white/10 p-3 text-xs space-y-2" data-testid="flash-target-summary">
     <p className="font-semibold">{t('trainingStudio.flash.targetResult', 'Target mode')}</p>
     {plan && <div>
@@ -18,10 +24,13 @@ export function FlashTargetSummary({ target, running }: { target?: FlashTargetRe
         {plan.curve.map(p => `${p.step}: ${p.score === null || !p.eligible ? t('trainingStudio.flash.targetInvalid', 'invalid') : `${p.score >= 0 ? '+' : ''}${p.score.toFixed(2)} ± ${(p.se ?? 0).toFixed(2)}`}`).join(' · ')}
       </p>}
     </div>}
-    <p><strong>{t('trainingStudio.flash.musicPhase', 'Music')}</strong>{': '}{target.musicDone
-      ? t('trainingStudio.flash.targetMusicResult', 'trained to its budget of {{steps}} steps.', { steps: target.steps })
+    <p><strong>{t('trainingStudio.flash.musicPhase', 'Music')}</strong>{': '}{musicStop !== undefined
+      ? t('trainingStudio.flash.targetMusicStop', 'stopped at step {{step}}: two saves in a row no longer followed the score (budget {{budget}}).', { step: musicStop, budget: target.steps })
+      : target.musicDone ? t('trainingStudio.flash.targetMusicResult', 'trained to its budget of {{steps}} steps.', { steps: target.steps })
+      : running && target.scoreStop && !blocked ? t('trainingStudio.flash.targetMusicTesting', 'training; each save is tested against its written score, up to {{steps}} steps.', { steps: target.steps })
       : running ? t('trainingStudio.flash.targetMusicRunning', 'trains to its budget of {{steps}} steps.', { steps: target.steps })
         : t('trainingStudio.flash.targetMusicStopped', 'stopped before its budget of {{steps}} steps.', { steps: target.steps })}</p>
+    {blocked && musicStop === undefined && <p className="text-amber-600 dark:text-amber-400">{untested[blocked]}</p>}
     {dit && <div>
       <p><strong>{t('trainingStudio.assets.dit', 'DiT')}</strong>{': '}{dit.stop !== undefined
         ? t('trainingStudio.flash.targetDitStopped', 'stopped at step {{step}}, its loss had levelled off (budget {{budget}}).', { step: dit.stop, budget: dit.budget })

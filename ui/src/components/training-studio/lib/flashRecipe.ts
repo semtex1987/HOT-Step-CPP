@@ -7,7 +7,7 @@ import {
   type FlashPresetId, type FlashPreviewOptions, type FlashRecipe, type FlashStatusResponse, type FlashTrainRequest,
 } from '../../../../../server/src/contracts/flashTraining';
 
-export type FlashNumericKey = Exclude<keyof FlashRecipe, 'targets' | 'depth' | 'adapterType' | 'planScore' | 'stopOn' | 'ditSteps' | 'ditSaveEvery'>;
+export type FlashNumericKey = Exclude<keyof FlashRecipe, 'targets' | 'depth' | 'adapterType' | 'planScore' | 'stopOn' | 'scoreStop' | 'ditSteps' | 'ditSaveEvery'>;
 
 /** Every numeric flag `flash-lm-train` has. The server stays authoritative; these bounds only stop typos. */
 export const FLASH_FIELDS: ReadonlyArray<{ key: FlashNumericKey; label: string; info: string; min: number; max: number; step: number }> = [
@@ -124,6 +124,7 @@ export function flashChanged(recipe: FlashRecipe, defaults: FlashRecipe): Array<
     .filter(key => recipe[key] !== undefined && recipe[key] !== defaults[key]).map(key => [key, recipe[key]]);
   for (const key of ['ditSteps', 'ditSaveEvery'] as const) if (recipe[key] !== undefined) changed.push([key, recipe[key]]);
   if (recipe.stopOn && recipe.stopOn !== (defaults.stopOn ?? FLASH_RECIPE_DEFAULTS.stopOn)) changed.push(['stopOn', recipe.stopOn]);
+  if (recipe.stopOn === 'target' && recipe.scoreStop === false) changed.push(['scoreStop', false]);
   if (recipe.planScore && recipe.planScore.enabled !== (defaults.planScore?.enabled ?? false)) changed.push(['planScore', recipe.planScore.enabled]);
   return changed;
 }

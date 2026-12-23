@@ -84,6 +84,8 @@ export interface FlashRenderInput {
   planAdapter?: string;
   /** DiT rung used together with the fixed LM adapter. */
   ditAdapter?: string;
+  /** That DiT finished alone at this step: kept beside the take the rung had during training. */
+  ditStep?: number;
   step: number;
   seed: number;
   scale: number;
@@ -143,7 +145,7 @@ export async function renderFlashTake(input: FlashRenderInput): Promise<FlashTak
         id: `${input.step}-${input.seed}-${t0}`, step: input.step, base: !input.adapter && !input.ditAdapter, file: '', seconds: wavSeconds(wav),
         seed: input.seed, caption: input.prompt.caption, renderBase: lm, loss: input.loss,
         ms: Date.now() - t0, ts: Date.now(), extra: input.extra, endedOnItsOwn: isEndedOnItsOwn(musicEnd),
-        ...(detail.abc ? { abc: detail.abc } : {}),
+        ...(detail.abc ? { abc: detail.abc } : {}), ...(input.ditStep ? { ditStep: input.ditStep } : {}),
       },
     };
   } finally {
@@ -199,8 +201,8 @@ function wavSeconds(wav: Buffer): number {
 
 export const flashPreviewDir = (runDir: string) => path.join(runDir, 'previews');
 
-export function flashPreviewFile(step: number, base: boolean, seed: number, extra: boolean): string {
-  const stem = base ? 'base' : `step${String(step).padStart(6, '0')}`;
+export function flashPreviewFile(step: number, base: boolean, seed: number, extra: boolean, ditStep?: number): string {
+  const stem = base ? 'base' : `step${String(step).padStart(6, '0')}${ditStep ? `-dit${String(ditStep).padStart(6, '0')}` : ''}`;
   return extra ? `${stem}-s${seed}.wav` : `${stem}.wav`;
 }
 
@@ -210,7 +212,7 @@ export function saveFlashTake(runDir: string, take: FlashTake): FlashLadderPrevi
   // The run folder is the trainer's to create and the user's to delete: never bring it back for a late take.
   if (!fs.existsSync(runDir)) throw new Error('The run folder is gone; the take was not saved');
   fs.mkdirSync(dir, { recursive: true });
-  const file = flashPreviewFile(take.record.step, take.record.base, take.record.seed, take.record.extra);
+  const file = flashPreviewFile(take.record.step, take.record.base, take.record.seed, take.record.extra, take.record.ditStep);
   fs.writeFileSync(path.join(dir, file), take.wav);
   const record = { ...take.record, file };
   fs.writeFileSync(path.join(dir, `${file}.json`), JSON.stringify(record, null, 2), 'utf8');
@@ -231,9 +233,9 @@ export function listFlashPreviews(runDir: string): Array<FlashLadderPreview & { 
   }).sort((a, b) => a.step - b.step || Number(a.extra) - Number(b.extra) || a.ts - b.ts);
 }
 
-/** Has the run the fixed-seed take for this rung (or the base)? */
-export const flashTakeDone = (runDir: string, step: number, base: boolean, seed: number): boolean =>
-  fs.existsSync(path.join(flashPreviewDir(runDir), flashPreviewFile(step, base, seed, false)));
+/** Has the run the fixed-seed take for this rung (or the base), with the DiT that finished alone at `ditStep` if one did? */
+export const flashTakeDone = (runDir: string, step: number, base: boolean, seed: number, ditStep?: number): boolean =>
+  fs.existsSync(path.join(flashPreviewDir(runDir), flashPreviewFile(step, base, seed, false, ditStep)));
 
 /** A random seed for an extra take: never the run's fixed one. */
 export const extraSeed = (fixed: number): number => { for (;;) { const s = randomInt(1, 2 ** 31); if (s !== fixed) return s; } };
