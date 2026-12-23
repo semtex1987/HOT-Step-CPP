@@ -55,7 +55,7 @@ import { BottomSheet, useIsMobile } from '@/components/shared/overlays/BottomShe
 import { YUE2_BACKEND_ID } from '@/utils/lyrics/yue2CaptionSource';
 import { useBackendStore } from '@/stores/backendStore';
 import { ConfirmDialog } from '@/components/shared/overlays/ConfirmDialog';
-import { MeasureMetadataDialog } from '@/components/library/MeasureMetadataDialog';
+import { openMeasurementDialog } from '@/components/library/MeasureMetadataDialog';
 import { errorMessage } from '@/utils/format/errorMessage';
 import { emit } from '@/utils/appEvents';
 
@@ -372,7 +372,6 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [measureSongId, setMeasureSongId] = useState<string | null>(null);
   const [viewingScore, setViewingScore] = useState<string | null>(null);
   /** The word-placement editor is a modal of its own, opened from this menu.
    *  The row's song and the lines it opened with are held from the click until
@@ -738,7 +737,7 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
           <Item
             icon={<Tags size={14} />}
             label={t('metadata.measure', 'Measure BPM and key')}
-            onClick={() => act(() => setMeasureSongId(song.id))}
+            onClick={() => act(() => openMeasurementDialog(song.id))}
             disabled={!audioUrl}
           />
 
@@ -843,7 +842,6 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
       )}
       <ConfirmDialog isOpen={confirmDelete} title={t('songActions.deleteTitle', 'Delete track?')} message={t('songActions.deleteMessage', 'Delete “{{title}}”?', { title: song.title || t('songActions.untitled', 'Untitled track') })} confirmLabel={t('library.delete')} danger onCancel={() => setConfirmDelete(false)} onConfirm={() => { setConfirmDelete(false); onDelete?.(); }} />
       {viewingScore && <SongScoreModal title={song.title || t('songActions.viewScore', 'View ABC Score')} abc={viewingScore} onClose={() => setViewingScore(null)} />}
-      {measureSongId && <MeasureMetadataDialog key={measureSongId} songId={measureSongId} onClose={() => setMeasureSongId(null)} />}
 
       {editing && (
         <WordPlacementEditor

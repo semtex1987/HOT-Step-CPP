@@ -3,6 +3,7 @@ import ReactDOM from 'react-dom';
 import { skipToken, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Loader2, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { toast } from 'react-toastify';
 import type { MetadataMeasurementBackends } from '../../../../server/src/contracts/preferences';
 import { notify } from '@/components/shared/feedback/Toast';
 import { SelectRow } from '../settings/SettingsPrimitives';
@@ -18,6 +19,23 @@ import {
   useMeasurementDeviceControl, useMetadataMeasurementDefaults,
 } from './measureMetadataControls';
 import { useBackdropDismiss } from '@/components/shared/overlays/useBackdropDismiss';
+
+const REVIEW_MEASUREMENT = 'hotstep:review-measurement';
+
+export function openMeasurementDialog(songId: string) {
+  window.dispatchEvent(new CustomEvent(REVIEW_MEASUREMENT, { detail: songId }));
+}
+
+/** Lives above song menus so a background result can open from anywhere. */
+export function MeasurementReviewHost() {
+  const [songId, setSongId] = useState<string | null>(null);
+  useEffect(() => {
+    const open = (event: Event) => setSongId((event as CustomEvent<string>).detail);
+    window.addEventListener(REVIEW_MEASUREMENT, open);
+    return () => window.removeEventListener(REVIEW_MEASUREMENT, open);
+  }, []);
+  return songId ? <MeasureMetadataDialog key={songId} songId={songId} onClose={() => setSongId(null)} /> : null;
+}
 
 export function MetadataMeasurementSettings() {
   const { t } = useTranslation();
@@ -85,9 +103,18 @@ export const MeasureMetadataDialog: React.FC<{ songId: string; onClose: () => vo
     try {
       const fresh = await runMeasurement({ client, songId, backends, t });
       if (!visible.current) {
-        notify(t('metadata.measureReady', 'BPM and key estimates for {{title}} are ready. Reopen Measure BPM and key to review them.', {
+        const message = t('metadata.measureReady', 'BPM and key estimates for {{title}} are ready.', {
           title: fresh.result?.song.title,
-        }), 'success');
+        });
+        toast(({ closeToast }) => <div className="space-y-2">
+          <p>{message}</p>
+          <button type="button" className="font-semibold underline" onClick={() => {
+            // Keep the result available even if its inactive cache entry expired.
+            if (!client.getQueryData(measurementKey)) client.setQueryData(measurementKey, fresh);
+            openMeasurementDialog(songId);
+            closeToast();
+          }}>{t('metadata.measureReview', 'Review')}</button>
+        </div>, { type: 'success', autoClose: false, closeOnClick: false });
       }
     } catch (err) {
       if (!visible.current) {

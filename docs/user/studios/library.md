@@ -364,8 +364,8 @@ Essentia always runs on the CPU. It also measures a field if the selected model
 can't produce an estimate. The results show which detector supplied each value.
 
 Choose **Continue in background** to close the dialog and keep working. When
-the measurement finishes, a notification tells you to reopen **Measure BPM
-and key** for that track.
+the measurement finishes, select **Review** in the notification to reopen the
+result. The notification stays until you use or dismiss it.
 
 The dialog shows the saved values beside the measured estimates. Only
 **Replace saved values** writes the result, through the same metadata save

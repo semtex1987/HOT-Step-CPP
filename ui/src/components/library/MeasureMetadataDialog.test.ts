@@ -4,15 +4,17 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { parseHTML } from 'linkedom';
+import { ToastContainer, toast } from 'react-toastify';
 
 const { window, document } = parseHTML('<html><body><div id="root"></div></body></html>');
+Object.assign(document, { hasFocus: () => true });
 Object.assign(window, { location: new URL('http://localhost:3000/'), innerHeight: 800 });
 Object.assign(window.HTMLElement.prototype, {
   getBoundingClientRect: () => ({ top: 10, bottom: 40, left: 10, width: 160 }),
   scrollIntoView: () => {},
 });
-Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
-const { MeasureMetadataDialog } = await import('./MeasureMetadataDialog');
+Object.assign(globalThis, { window, document, CustomEvent: window.CustomEvent, IS_REACT_ACT_ENVIRONMENT: true });
+const { MeasureMetadataDialog, MeasurementReviewHost, openMeasurementDialog } = await import('./MeasureMetadataDialog');
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 
 async function scenario(run: (ctx: {
@@ -46,6 +48,8 @@ async function scenario(run: (ctx: {
   const root = createRoot(document.getElementById('root')!);
   const settle = () => new Promise(resolve => setTimeout(resolve, 30));
   const render = (open: boolean) => root.render(createElement(QueryClientProvider, { client },
+    createElement(ToastContainer, { closeOnClick: true }),
+    createElement(MeasurementReviewHost),
     open ? createElement(MeasureMetadataDialog, { songId: song.id, onClose: () => { closed++; render(false); } }) : null));
   const reopen = async () => {
     await act(async () => { render(true); await settle(); });
@@ -72,7 +76,7 @@ async function scenario(run: (ctx: {
       },
     });
   } finally {
-    await act(async () => root.unmount());
+    await act(async () => { toast.dismiss(); root.unmount(); });
     client.clear();
     globalThis.fetch = originalFetch;
   }
@@ -139,8 +143,8 @@ test('a manual edit made after measuring is preserved', async () => {
   });
 });
 
-test('a queued measurement can finish after closing and be reviewed on reopening', async () => {
-  await scenario(async ({ click, queue, calls, closed, reopen, waitForResult }) => {
+test('a queued measurement can finish after closing and be reviewed from the persistent toast', async () => {
+  await scenario(async ({ click, queue, calls, closed, waitForResult }) => {
     queue(2);
     await click('Measure BPM and key');
     assert.match(document.querySelector('[role="status"]')?.textContent || '', /GPU queue \(position 3\)/);
@@ -150,7 +154,10 @@ test('a queued measurement can finish after closing and be reviewed on reopening
     queue(null);
     await waitForResult();
     assert.equal(calls.some(c => c.method === 'PATCH'), false);
-    await reopen();
+    assert.equal(document.querySelector('[role="dialog"]'), null, 'completion does not open the dialog');
+    await act(async () => { openMeasurementDialog('track'); await new Promise(resolve => setTimeout(resolve, 30)); });
+    await click('Review');
+    assert.equal(document.querySelectorAll('[role="dialog"]').length, 1, 'review reuses the open dialog');
     assert.match(document.querySelector('tbody')?.textContent || '', /123/);
     await click('Replace saved values');
     assert.deepEqual(calls.filter(c => c.method === 'PATCH').map(c => c.body), [{ bpm: 123, key_scale: 'G Major' }]);

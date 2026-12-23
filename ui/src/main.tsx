@@ -14,6 +14,7 @@ import { startHeapWatch } from './utils/audio/heapWatch'
 import { ErrorBoundary } from './components/shared/feedback/ErrorBoundary'
 import { queryClient } from './queries/client'
 import { dropForeignSkin } from './themes/registry'
+import { MeasurementReviewHost } from './components/library/MeasureMetadataDialog'
 
 // Sampling the heap while we track down the idle out-of-memory crash. Costs one
 // timer every 30 seconds and prints one line.
@@ -40,6 +41,7 @@ createRoot(document.getElementById('root')!).render(
           {/* Above every modal and panel: an error raised inside one has to be
               readable while it is open. Still below ParamLabel's card. */}
           <ToastContainer closeOnClick pauseOnHover closeButton style={{ zIndex: 2147483000 }} />
+          <MeasurementReviewHost />
           <Suspense fallback={null}>
             {shellId === CLASSIC ? <Shell /> : <ShellHost shellId={shellId}><Shell /></ShellHost>}
           </Suspense>
