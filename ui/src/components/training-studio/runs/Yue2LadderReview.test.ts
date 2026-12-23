@@ -3,13 +3,13 @@
 // this project; run with the server's tsx:
 //   (cd server && node --import tsx --test ../ui/src/components/training-studio/Yue2LadderReview.test.ts)
 import assert from 'node:assert/strict';
-import { register } from 'node:module';
+import { registerCssStubLoader } from '../../../stores/cssStubLoader.mjs';
+import { MemoryStorage } from '@/services/preferencesTestFake';
 import test from 'node:test';
 import type { Yue2AitkRunRecord } from '@/services/trainingApi.js';
 
-// The component imports CSS, which the node loader cannot. Stub it for this file.
-register('data:text/javascript,' + encodeURIComponent(
-  'export async function load(url, ctx, next) { if (url.endsWith(".css")) return { format: "module", source: "export default {}", shortCircuit: true }; return next(url, ctx); }'));
+registerCssStubLoader();
+Object.assign(globalThis, { localStorage: new MemoryStorage() });
 const { ladderVisibility } = await import('./Yue2LadderReview.tsx');
 
 const checkpoints = [

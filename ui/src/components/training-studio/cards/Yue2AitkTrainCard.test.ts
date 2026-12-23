@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { register } from 'node:module';
+import { registerCssStubLoader } from '../../../stores/cssStubLoader.mjs';
+import { MemoryStorage } from '@/services/preferencesTestFake';
 import test from 'node:test';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -9,10 +10,8 @@ import { createQueryClient } from '@/queries/client';
 import { trainingQueries } from '@/queries/training-data/queries';
 import type { TrainingJobSummary } from '@/services/trainingApi';
 
-// The card imports CSS, which the node loader cannot. Stub it for this file.
-register('data:text/javascript,' + encodeURIComponent(
-  'export async function load(url, ctx, next) { if (url.endsWith(".css")) return { format: "module", source: "export default {}", shortCircuit: true }; return next(url, ctx); }'));
-Object.assign(globalThis, { React: await import('react') });
+registerCssStubLoader();
+Object.assign(globalThis, { localStorage: new MemoryStorage(), React: await import('react') });
 const { createPresetLoadGate, baselineFor, Yue2AitkTrainCard } = await import('./Yue2AitkTrainCard');
 
 async function mountChart(status: TrainingJobSummary['status'], cache?: unknown, replayStatus = 200) {

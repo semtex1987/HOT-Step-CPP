@@ -1,6 +1,8 @@
 // CheckpointLadder.test.ts — the shared ladder: slots, in-use, listen-only rungs.
 //   (cd server && node --import tsx --test ../ui/src/components/training-studio/CheckpointLadder.test.ts)
 import assert from 'node:assert/strict';
+import { registerCssStubLoader } from '../../../stores/cssStubLoader.mjs';
+import { MemoryStorage } from '@/services/preferencesTestFake';
 import { test } from 'node:test';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -9,7 +11,11 @@ import { parseHTML } from 'linkedom';
 import { renderToStaticMarkup } from 'react-dom/server';
 import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
-import { CheckpointLadder, checkpointRenderKey, useCheckpointRenderState, type CheckpointLadderRung } from './CheckpointLadder';
+import type { CheckpointLadderRung } from './CheckpointLadder';
+
+registerCssStubLoader();
+Object.assign(globalThis, { localStorage: new MemoryStorage(), React: await import('react') });
+const { CheckpointLadder, checkpointRenderKey, useCheckpointRenderState } = await import('./CheckpointLadder');
 
 await i18n.use(initReactI18next).init({ lng: 'en', fallbackLng: 'en', resources: {}, interpolation: { escapeValue: false } });
 

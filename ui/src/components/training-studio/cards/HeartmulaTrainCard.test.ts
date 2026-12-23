@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { register } from 'node:module';
+import { registerCssStubLoader } from '../../../stores/cssStubLoader.mjs';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -10,8 +10,7 @@ import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import { HEARTMULA_PREVIEW_DEFAULTS, HEARTMULA_RECIPE_DEFAULTS, type HeartmulaStatusResponse } from '../../../../../server/src/contracts/heartmulaTraining';
 
-register('data:text/javascript,' + encodeURIComponent(
-  'export async function load(url, ctx, next) { if (url.endsWith(".css")) return { format: "module", source: "export default {}", shortCircuit: true }; return next(url, ctx); }'));
+registerCssStubLoader();
 Object.assign(globalThis, { React: await import('react'), localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} } });
 const { HeartmulaTrainCard } = await import('./HeartmulaTrainCard');
 const { HeartmulaPrepareCard } = await import('./HeartmulaPrepareCard');

@@ -1,13 +1,19 @@
 // Mm3LadderRows.test.ts — the MM3 ladder's rungs and their actions.
 //   (cd server && node --import tsx --test ../ui/src/components/training-studio/Mm3LadderRows.test.ts)
 import assert from 'node:assert/strict';
+import { registerCssStubLoader } from '../../../stores/cssStubLoader.mjs';
+import { MemoryStorage } from '@/services/preferencesTestFake';
 import { test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import type { Mm3Ladder, Mm3LadderPreview } from '@/services/trainingApi';
-import { Mm3LadderRows, type Mm3ReviewState } from './Mm3LadderRows';
+import type { Mm3ReviewState } from './Mm3LadderRows';
+
+registerCssStubLoader();
+Object.assign(globalThis, { localStorage: new MemoryStorage(), React: await import('react') });
+const { Mm3LadderRows } = await import('./Mm3LadderRows');
 
 await i18n.use(initReactI18next).init({ lng: 'en', fallbackLng: 'en', resources: {}, interpolation: { escapeValue: false } });
 

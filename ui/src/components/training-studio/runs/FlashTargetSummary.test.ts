@@ -7,6 +7,8 @@ import { initReactI18next } from 'react-i18next';
 import { FlashTargetSummary } from './FlashTargetSummary';
 import type { FlashTargetResult } from '../../../../../server/src/contracts/flashTraining';
 
+Object.assign(globalThis, { React: await import('react') });
+
 await i18n.use(initReactI18next).init({ lng: 'en', resources: {}, interpolation: { escapeValue: false } });
 const target: FlashTargetResult = { steps: 200, musicDone: false, done: false, plan: { curve: [
   { step: 50, score: 0.2, se: 0.03, guard: 0, eligible: true },

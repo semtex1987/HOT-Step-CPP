@@ -1,6 +1,8 @@
 // FlashLadderRows.test.ts — the Flash ladder through the shared scored rows:
 // how each take ended, no loss beside a rung, "Use this rung".
 import assert from 'node:assert/strict';
+import { registerCssStubLoader } from '../../../stores/cssStubLoader.mjs';
+import { MemoryStorage } from '@/services/preferencesTestFake';
 import { test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -8,7 +10,11 @@ import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import type { FlashLadderPreview, FlashLadderResponse } from '../../../../../server/src/contracts/flashTraining';
 import { FLASH_RECIPE_DEFAULTS } from '../../../../../server/src/contracts/flashTraining';
-import { ScoredLadderRows, type ScoredPreview, type ScoredReviewState } from './ScoredLadderRows';
+import type { ScoredPreview, ScoredReviewState } from './ScoredLadderRows';
+
+registerCssStubLoader();
+Object.assign(globalThis, { localStorage: new MemoryStorage(), React: await import('react') });
+const { ScoredLadderRows } = await import('./ScoredLadderRows');
 
 await i18n.use(initReactI18next).init({ lng: 'en', fallbackLng: 'en', resources: {}, interpolation: { escapeValue: false } });
 

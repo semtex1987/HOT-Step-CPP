@@ -4,9 +4,14 @@
 // run with the server's tsx:
 //   (cd server && node --import tsx --test ../ui/src/components/training-studio/ReviewPanel.test.ts)
 import assert from 'node:assert/strict';
+import { registerCssStubLoader } from '../../../stores/cssStubLoader.mjs';
+import { MemoryStorage } from '@/services/preferencesTestFake';
 import test from 'node:test';
-import { awaitingReview, selectFinishable } from './ReviewPanel.tsx';
 import type { Yue2ReviewRow } from '@/services/trainingApi.js';
+
+registerCssStubLoader();
+Object.assign(globalThis, { localStorage: new MemoryStorage() });
+const { awaitingReview, selectFinishable } = await import('./ReviewPanel.tsx');
 
 function row(over: Partial<Yue2ReviewRow>): Yue2ReviewRow {
   return {

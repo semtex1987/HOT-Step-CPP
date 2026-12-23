@@ -10,7 +10,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { register } from 'node:module';
+import { registerCssStubLoader } from '../../../stores/cssStubLoader.mjs';
 import { test } from 'node:test';
 import type { ReactElement } from 'react';
 
@@ -18,9 +18,7 @@ const BASELINE = '863bd20b';
 // The last P1 commit: later slices may change these files on purpose, so the proof ends here.
 const P1_END = 'a130eeff';
 
-// The cards import CSS, which the node loader cannot. Stub it for this file.
-register('data:text/javascript,' + encodeURIComponent(
-  'export async function load(url, ctx, next) { if (url.endsWith(".css")) return { format: "module", source: "export default {}", shortCircuit: true }; return next(url, ctx); }'));
+registerCssStubLoader();
 const mem = new Map<string, string>();
 Object.assign(globalThis, {
   localStorage: { getItem: (k: string) => mem.get(k) ?? null, setItem: (k: string, v: string) => void mem.set(k, v), removeItem: (k: string) => void mem.delete(k) },
