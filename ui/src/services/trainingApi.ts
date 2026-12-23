@@ -32,7 +32,7 @@ import type {
   HeartmulaStatusResponse, HeartmulaTrainRequest,
 } from '../../../server/src/contracts/heartmulaTraining';
 import type {
-  FlashBatchRecipe, FlashDatasetAssets, FlashReviewRow, FlashLadderPreview, FlashLadderResponse, FlashPrepareRequest, FlashStatusResponse, FlashTrainRequest, FlashTrainStarted,
+  FlashBatchRecipe, FlashDatasetAssets, FlashReviewRow, FlashLadderPreview, FlashLadderResponse, FlashPreviewScoreResponse, FlashPrepareRequest, FlashStatusResponse, FlashTrainRequest, FlashTrainStarted,
 } from '../../../server/src/contracts/flashTraining';
 import { byNumber } from '@/utils/sort';
 
@@ -1512,6 +1512,11 @@ export function startFlashTraining(id: string, opts: FlashTrainRequest, target?:
 /** A Flash run's rungs, takes, scores, blind letters and loss: GET /datasets/:id/flash-previews?run=. */
 export function getFlashLadder(id: string, run: string, reqOpts?: ReadOptions): Promise<FlashLadderResponse> {
   return localRequest(`/datasets/${encodeURIComponent(id)}/flash-previews?run=${encodeURIComponent(run)}`, undefined, reqOpts);
+}
+
+export function getFlashPreviewScore(id: string, run: string, take: string, reqOpts?: ReadOptions): Promise<FlashPreviewScoreResponse> {
+  const query = new URLSearchParams({ run, take });
+  return localRequest(`/datasets/${encodeURIComponent(id)}/flash-previews/score?${query}`, { silent: true }, reqOpts);
 }
 
 /** One more take of a saved step (0 = the base model). Silent: the ladder shows the error. */

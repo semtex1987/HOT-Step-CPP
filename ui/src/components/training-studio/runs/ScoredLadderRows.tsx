@@ -98,6 +98,7 @@ export const ScoredLadderRows: React.FC<{
   showLoss?: boolean;
   /** A short line after a take's label, e.g. how its music ended. */
   takeNote?: (p: ScoredPreview) => string | undefined;
+  takeActions?: (p: ScoredPreview, blind: boolean) => ReactNode;
   /** A mark beside a saved rung's title. Never drawn while blind: it could give the step away. */
   rungMark?: (step: number) => ReactNode;
   header?: ReactNode;
@@ -109,17 +110,18 @@ export const ScoredLadderRows: React.FC<{
   pickError?: { step: number; message: string } | null;
   onRender: (step: number) => void;
   onUse: (step: number) => void;
-}> = ({ ladder, review, header, rendering, renderError, picking, pickError, onRender, onUse, useLabel, captionLabel, takeNote, rungMark, showLoss = true }) => {
+}> = ({ ladder, review, header, rendering, renderError, picking, pickError, onRender, onUse, useLabel, captionLabel, takeNote, takeActions, rungMark, showLoss = true }) => {
   const { t } = useTranslation();
   const { blind } = review;
   const label = (step: number) => ladder.blindLabels[step] ?? '';
   const { overall, best } = scoredOverall(ladder);
   const takeRows = (r: ScoredRung): PreviewTake[] => [...r.takes.map((p, i): PreviewTake => {
     const caption = captionLabel?.(p) ?? (p.kind === 'control' ? t('trainingStudio.mm3.previewControlCaption', 'Control caption') : t('trainingStudio.mm3.previewArtistCaption', 'Artist caption'));
-    if (p.pruned || !p.audioUrl) return { id: p.id, label: caption,
+    const actions = takeActions?.(p, blind);
+    if (p.pruned || !p.audioUrl) return { id: p.id, label: caption, actions,
       text: `${t('trainingStudio.refine.take', 'Take {{n}}', { n: i + 1 })}: ${t('trainingStudio.refine.audioPruned', 'audio removed by cleanup')}` };
     return {
-      id: p.id, src: p.audioUrl,
+      id: p.id, src: p.audioUrl, actions,
       downloadName: `${ladder.datasetName || 'preview'}_${r.base ? 'base' : blind ? `rung${label(r.step)}` : `step${r.step}`}_take${i + 1}_seed${p.seed}.wav`,
       label: `${caption} · ${t('trainingStudio.mm3.previewTake', '{{seconds}} s · seed {{seed}} · rendered in {{renderSeconds}} s', {
         seconds: p.seconds, seed: p.seed, renderSeconds: (p.ms / 1000).toFixed(0) })}${r.base ? '' : extraTake(p)

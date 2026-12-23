@@ -13,7 +13,7 @@ import * as queue from '../../services/training/labelingQueue.js';
 import { hasActivePipeline } from '../../services/training/pipelineRunner.js';
 import { trainingOp, TrainingOperationFailure } from '../../services/training/operations.js';
 import { flashPrepared, flashScoredTrainingSongs, readFlashCorpusTrigger } from '../../services/training/flashPrepare.js';
-import { deleteFlashRun, flashLadder, renderFlashLadderTake, setFlashReviewComplete, startFlashFollow } from '../../services/training/flashLadder.js';
+import { deleteFlashRun, flashLadder, flashPreviewScore, renderFlashLadderTake, setFlashReviewComplete, startFlashFollow } from '../../services/training/flashLadder.js';
 import { flashRunLiveOnWorker, flashRunSummary, flashStateSteps, listFlashRunsByDataset, readFlashRun } from '../../services/training/flashRuns.js';
 import { flashRunOrigin } from '../../services/training/yue2Mirror.js';
 import { yue2ReviewComplete, yue2RunFinished } from '../../services/training/yue2AitkRuns.js';
@@ -177,6 +177,10 @@ export function mountFlashTrainingRoutes(router: Router): void {
 
   /** GET /datasets/:id/flash-previews?run= */
   router.get('/datasets/:id/flash-previews', trainingOp(async req => flashLadder(String(req.params.id), String(req.query.run || ''))));
+
+  /** GET /datasets/:id/flash-previews/score?run=&take= */
+  router.get('/datasets/:id/flash-previews/score', trainingOp(async req =>
+    flashPreviewScore(String(req.params.id), String(req.query.run || ''), String(req.query.take || ''))));
 
   /** POST /datasets/:id/flash-previews/render — body { run, step }; step 0 = the base model. */
   router.post('/datasets/:id/flash-previews/render', trainingOp(async req => {

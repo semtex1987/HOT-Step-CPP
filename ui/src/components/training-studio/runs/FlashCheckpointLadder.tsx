@@ -14,6 +14,7 @@ import { useBackendStore } from '@/stores/backendStore';
 import { readJson } from '@/utils/storage/storageJson';
 import { FlashFollowBadge, FlashFollowPanel } from './FlashFollow';
 import { FlashTargetSummary } from './FlashTargetSummary';
+import { FlashPreviewScoreButton } from './FlashPreviewScore';
 import { ScoredCheckpointLadder, type ScoredLadderFamily } from './ScoredCheckpointLadder';
 
 const FLASH_FAMILY: ScoredLadderFamily<FlashLadderResponse> = {
@@ -75,6 +76,9 @@ const FLASH_FAMILY: ScoredLadderFamily<FlashLadderResponse> = {
       ended === true ? t('trainingStudio.flash.endedOnItsOwn', 'This preview ended on its own')
         : ended === false && t('trainingStudio.flash.hitLimit', 'This preview hit the length limit')].filter(Boolean).join(' · ') || undefined;
   },
+  takeActions: (ladder, preview, blind) => <FlashPreviewScoreButton
+    key={`${ladder.dataset.id}:${ladder.run}:${preview.id}`}
+    datasetId={ladder.dataset.id} run={ladder.run} preview={preview as FlashLadderPreview} blind={blind} />,
   intro: (ladder, blind) => <FlashFollowPanel ladder={ladder} blind={blind} />,
   rungMark: (ladder, step) => <FlashFollowBadge follow={ladder.follow} step={step} />,
   footer: ladder => <>

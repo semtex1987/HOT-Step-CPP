@@ -68,7 +68,7 @@ interface FlashSynthStatus extends AceJobStatus {
 }
 
 /** `abc` is the score the take was asked to play. It stays on this server: the ladder sends takes without it. */
-export type FlashTakeRecord = Omit<FlashLadderPreview, 'audioUrl'> & { abc?: string };
+export type FlashTakeRecord = Omit<FlashLadderPreview, 'audioUrl' | 'hasScore'> & { abc?: string };
 
 export interface FlashTake {
   wav: Buffer;
@@ -222,13 +222,17 @@ export function saveFlashTake(runDir: string, take: FlashTake): FlashLadderPrevi
 /** Records with audio, then the ones cleanup pruned (`pruned: true`, no audio). */
 export function listFlashPreviews(runDir: string): Array<FlashLadderPreview & { abc?: string }> {
   const dir = flashPreviewDir(runDir);
-  let names: string[];
-  try { names = fs.readdirSync(dir); } catch { return []; }
-  return names.filter(n => n.endsWith('.wav.json')).flatMap(n => {
+  let names: Set<string>;
+  try {
+    // Worker copies use ordinary files and folders. Do not follow links out of the run.
+    if (!fs.lstatSync(runDir).isDirectory() || !fs.lstatSync(dir).isDirectory()) return [];
+    names = new Set(fs.readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name));
+  } catch { return []; }
+  return [...names].filter(n => n.endsWith('.wav.json')).flatMap(n => {
     try {
-      const rec = JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8')) as FlashLadderPreview;
+      const rec = JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8')) as FlashTakeRecord;
       const file = n.slice(0, -5);
-      return [{ ...rec, file, ...(names.includes(file) ? {} : { pruned: true }) }];
+      return [{ ...rec, file, audioUrl: '', ...(names.has(file) ? {} : { pruned: true }) }];
     } catch { return []; }
   }).sort((a, b) => a.step - b.step || Number(a.extra) - Number(b.extra) || a.ts - b.ts);
 }

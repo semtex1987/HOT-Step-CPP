@@ -19,7 +19,7 @@ const repo = await import('./datasetsRepo.js');
 const { syncYue2Mirror } = await import('./yue2Mirror.js');
 const { flashDatasetOnWorker, flashRunLiveOnWorker, readFlashRun } = await import('./flashRuns.js');
 const { flashDitRunDir, flashRunDir } = await import('./flashTrain.js');
-const { deleteFlashRun, flashLadder } = await import('./flashLadder.js');
+const { deleteFlashRun, flashLadder, flashPreviewScore } = await import('./flashLadder.js');
 const { getDispatch, sameFlashRecipe, startDispatch, workerDatasetsDir, workerFlashMirrorFile, workerFlashMirrorManifest } = await import('./trainingWorkers.js');
 initDb();
 after(() => { closeDb(); fs.rmSync(root, { recursive: true, force: true }); });
@@ -123,6 +123,7 @@ const file = (text: string, mtimeMs = 1000): FakeFile => ({ buf: Buffer.from(tex
 test('a Flash worker run lands in both adapter folders, manifest last, reads running while live, and a delete here sticks', async () => {
   dataset('ds-album', 'album', path.join(root, 'src', 'album'));
   const name = 'album-20261216-231500';
+  const abc = 'X:1\nK:C\nCDEF|\n';
   const run: FakeFlash = { run: name, datasetId: 'ds-album', live: true, files: {
     'hotstep-run.json': file(manifest(name, 'ds-album')),
     'train_log.jsonl': file('{"step":10,"loss":2.5}\n'),
@@ -131,7 +132,7 @@ test('a Flash worker run lands in both adapter folders, manifest last, reads run
     'previews/step000010.wav.json': file('{"step":10}'),
     'dit/adapter-step000010.safetensors': file('DIT-10-weights'),
     'dit/previews/step000010.wav': file('WAV-DIT'),
-    'dit/previews/step000010.wav.json': file('{"step":10}'),
+    'dit/previews/step000010.wav.json': file(JSON.stringify({ id: 'paired-take', step: 10, abc })),
   } };
   // A failed rung holds the manifest back, so the run does not list half-copied.
   const fail = new Set(['dit/adapter-step000010.safetensors']);
@@ -154,6 +155,10 @@ test('a Flash worker run lands in both adapter folders, manifest last, reads run
     assert.deepEqual(listed?.steps, [10]);
     assert.deepEqual(listed?.stateSteps, []);
     assert.equal(flashRunLiveOnWorker(name), true);
+    const liveLadder = flashLadder('ds-album', name);
+    assert.equal(liveLadder.running, true);
+    assert.equal(liveLadder.previews.find(p => p.id === 'paired-take')?.hasScore, true);
+    assert.deepEqual(flashPreviewScore('ds-album', name, 'paired-take'), { abc });
 
     // A blind letter given here survives the worker's next manifest; the run ends there.
     const dir = flashRunDir(name);

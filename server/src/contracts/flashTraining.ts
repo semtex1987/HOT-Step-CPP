@@ -12,6 +12,7 @@
 //   POST   /datasets/:id/flash-prepare               <- FlashPrepareRequest, -> { jobId, job }  (202)
 //   POST   /datasets/:id/flash-train                 <- FlashTrainRequest,   -> FlashTrainStarted & { job }  (202)
 //   GET    /datasets/:id/flash-previews?run=         -> FlashLadderResponse
+//   GET    /datasets/:id/flash-previews/score?run=&take= -> FlashPreviewScoreResponse
 //   POST   /datasets/:id/flash-previews/render       <- { run, step }, -> { previews: FlashLadderPreview[] }  (step 0 = base)
 //   POST   /datasets/:id/flash-follow                <- { run }, -> { jobId, job }  (202; the score check)
 //   GET    /flash/preview?run=&file=                 -> audio bytes
@@ -453,6 +454,12 @@ export interface FlashLadderPreview {
   ditStep?: number;
   /** Cleanup removed the audio. */
   pruned?: boolean;
+  /** The take's saved record contains an ABC score. */
+  hasScore?: boolean;
+}
+
+export interface FlashPreviewScoreResponse {
+  abc: string;
 }
 
 /** How close one render came to its written score, as shares of the notes heard (server flashFollow.ts).

@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  cancelJob, finishYue2Ladders, getDataset, getJob, getWorkerMirror, jobStreamUrl, listDatasets,
+  cancelJob, finishYue2Ladders, getDataset, getFlashPreviewScore, getJob, getWorkerMirror, jobStreamUrl, listDatasets,
   listYue2AitkRuns, listYue2BatchesLocal, listYue2JointPreviewsLocal, pickLadderRun, scoreYue2Rung,
   setTrainingWorker, syncWorkerMirror,
 } from './trainingApi.js';
@@ -29,6 +29,7 @@ test('with a worker selected, run records/scores/finish/previews hit the local b
     await finishYue2Ladders([{ datasetId: 'ds1', refineRun: 'run1' }]);
     await listYue2BatchesLocal();
     await listYue2JointPreviewsLocal('ds1', 'run1');
+    await getFlashPreviewScore('ds1', 'run1', 'take1');
     const localCalls = urls.length;
     assert.ok(urls.every(u => u.startsWith('/api/training/') && !u.includes('/api/workers/')), `expected only local-base calls, got ${JSON.stringify(urls)}`);
 

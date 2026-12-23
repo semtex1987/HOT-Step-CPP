@@ -91,6 +91,7 @@ export interface PreviewTake {
   downloadName?: string;
   label: string;
   sublabel?: string;
+  actions?: ReactNode;
   /** Shown when the take cannot play (pending, failed, pruned). */
   text?: string;
 }
@@ -98,8 +99,8 @@ export interface PreviewTake {
 export const TrainingPreviewTakes: React.FC<{ takes: PreviewTake[] }> = ({ takes }) => takes.length === 0 ? null : (
   <div className="mt-2 flex flex-col gap-2">
     {takes.map(take => take.src
-      ? <PreviewPlayer key={take.id} src={take.src} downloadSrc={take.downloadSrc} downloadName={take.downloadName} label={take.label} sublabel={take.sublabel} />
-      : <div key={take.id} className="text-[11px] text-zinc-500">{take.text ?? take.label}</div>)}
+      ? <PreviewPlayer key={take.id} src={take.src} downloadSrc={take.downloadSrc} downloadName={take.downloadName} label={take.label} sublabel={take.sublabel} actions={take.actions} />
+      : <div key={take.id} className="text-[11px] text-zinc-500">{take.text ?? take.label}{take.actions}</div>)}
   </div>
 );
 

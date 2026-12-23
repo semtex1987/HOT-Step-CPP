@@ -368,6 +368,10 @@ beside training when that option is on and the selected GPU has room for both
 trainers and the render. Otherwise it pauses at each save to render. The ladder
 on **Review** plays the paired takes, and **Render more** uses both adapters too.
 
+On **Train** or **Review**, choose **Score** on a preview to hear its saved ABC
+score and compare it with the rendered take. Starting either player pauses the
+other. Older previews without a saved score show **No score saved**.
+
 ## Review
 
 The **Review** tab lists every Flash run with a saved rung, for every dataset,

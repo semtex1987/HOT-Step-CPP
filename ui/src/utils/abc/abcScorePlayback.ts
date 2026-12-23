@@ -38,19 +38,31 @@ type Controller = InstanceType<typeof abcjs.synth.SynthController>;
 // abcjs 6.7 leaves isLoading set if priming rejects. Its transport only removes
 // the spinner after a fulfilled play promise. Play and scrub both go through
 // runWhenReady, which is present at runtime but omitted from abcjs's types.
-export function createScoreController(): Controller {
+export function createScoreController() {
   const controller = new abcjs.synth.SynthController() as Controller & {
     isLoading: boolean;
+    isStarted: boolean;
     runWhenReady(action: (arg: unknown) => unknown, arg: unknown): Promise<unknown>;
   };
+  let playbackVersion = 0;
   const runWhenReady = controller.runWhenReady;
   controller.runWhenReady = async (action, arg) => {
+    const version = playbackVersion;
     try {
-      return await runWhenReady(action, arg);
+      return await runWhenReady(value => {
+        if (version === playbackVersion) return action(value);
+      }, arg);
     } catch (error) {
       controller.isLoading = false;
       reportScorePlaybackError(error);
     }
   };
-  return controller;
+  // abcjs pause() leaves isStarted set, so its next Play click would pause again.
+  return Object.assign(controller, {
+    pausePlayback() {
+      playbackVersion++; // Cancel a Play that is still waiting for the SoundFont.
+      controller.pause();
+      controller.isStarted = false;
+    },
+  });
 }

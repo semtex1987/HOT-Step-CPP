@@ -9,7 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod/v4';
-import type { FlashLadderPreview, FlashLadderResponse } from '../../contracts/flashTraining.js';
+import type { FlashLadderPreview, FlashLadderResponse, FlashPreviewScoreResponse } from '../../contracts/flashTraining.js';
 import { getDb } from '../../db/database.js';
 import { getSetting, setSetting } from '../../db/lireekDb.js';
 import { engineReady } from '../../engineState.js';
@@ -91,6 +91,30 @@ export const flashPreviewUrl = (run: string, file: string, stage: 'lm' | 'dit' =
  *  rung N together, into the DiT run folder; the LM folder then holds only the base take. */
 const ditTakesDir = (run: FlashRunInfo): string | null => run.manifest.dit ? flashDitRunDir(run.run) : null;
 
+function listedFlashPreviews(run: FlashRunInfo) {
+  const ditDir = ditTakesDir(run);
+  return [
+    ...listFlashPreviews(run.dir).map(record => ({ record, stage: 'lm' as const })),
+    ...(ditDir ? listFlashPreviews(ditDir).filter(p => !p.base).map(record => ({ record, stage: 'dit' as const })) : []),
+  ];
+}
+
+function previewSummary(run: string, { abc, ...preview }: ReturnType<typeof saveFlashTake>, stage: 'lm' | 'dit'): FlashLadderPreview {
+  return {
+    ...preview, hasScore: typeof abc === 'string' && !!abc.trim(),
+    audioUrl: preview.pruned ? '' : flashPreviewUrl(run, preview.file, stage),
+  };
+}
+
+/** Read the score recorded for a listed take, including takes copied back from a worker. */
+export function flashPreviewScore(datasetId: string, runName: string, takeId: string): FlashPreviewScoreResponse {
+  const { run } = runOf(datasetId, runName);
+  const take = listedFlashPreviews(run).find(({ record }) => record.id === takeId)?.record;
+  if (!take) throw fail(404, 'Preview take not found');
+  if (typeof take.abc !== 'string' || !take.abc.trim()) throw fail(404, 'No ABC score was saved for this take');
+  return { abc: take.abc };
+}
+
 /** GET /datasets/:id/flash-previews?run= */
 export function flashLadder(datasetId: string, runName: string): FlashLadderResponse {
   const { ds, run, running } = runOf(datasetId, runName);
@@ -106,11 +130,8 @@ export function flashLadder(datasetId: string, runName: string): FlashLadderResp
     reviewComplete: yue2ReviewComplete(run.dir),
     inUse: linked && run.steps.some(s => sameRef(linked, flashAdapterFile(run.musicDir, s))) ? linked : null,
     checkpoints: run.steps.map(step => ({ step, ref: flashAdapterFile(run.musicDir, step), loss: lossAt(log.loss, step) })),
-    previews: [
-      ...listFlashPreviews(run.dir).map(({ abc: _abc, ...p }) => ({ ...p, audioUrl: p.pruned ? '' : flashPreviewUrl(run.run, p.file) })),
-      ...(ditTakesDir(run) ? listFlashPreviews(ditTakesDir(run)!).filter(p => !p.base)
-        .map(({ abc: _abc, ...p }) => ({ ...p, audioUrl: p.pruned ? '' : flashPreviewUrl(run.run, p.file, 'dit') })) : []),
-    ].sort((a, b) => a.step - b.step || Number(a.extra) - Number(b.extra) || a.ts - b.ts),
+    previews: listedFlashPreviews(run).map(({ record, stage }) => previewSummary(run.run, record, stage))
+      .sort((a, b) => a.step - b.step || Number(a.extra) - Number(b.extra) || a.ts - b.ts),
     blindLabels: flashBlindLabels(run.dir, run.run, run.steps),
     scores: listFlashRungScores(ds.id, run.run),
     album: getFlashAlbumScore(run.run),
@@ -152,8 +173,7 @@ async function renderLocked(datasetId: string, runName: string, step: number): P
       planAdapter: base ? undefined : flashPlanAdapter(run.dir, run.manifest), ditAdapter, ditStep, step, seed, scale: preview.adapterScale,
       depth: recipe.depth, extra, loss: base ? undefined : lossAt(readFlashLog(run.musicDir).loss, step),
     });
-    const { abc: _abc, ...saved } = saveFlashTake(takeDir, take);
-    return [{ ...saved, audioUrl: flashPreviewUrl(run.run, saved.file, ditAdapter ? 'dit' : 'lm') }];
+    return [previewSummary(run.run, saveFlashTake(takeDir, take), ditAdapter ? 'dit' : 'lm')];
   }, { label: 'flash checkpoint preview', family: 'flash' }));
 }
 

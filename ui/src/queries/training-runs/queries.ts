@@ -20,6 +20,7 @@ const TR = {
   mm3Runs: 'training-runs/mm3-runs',
   mm3Ladder: 'training-runs/mm3-ladder',
   flashLadder: 'training-runs/flash-ladder',
+  flashPreviewScore: 'training-runs/flash-preview-score',
   narRuns: 'training-runs/nar-runs',
   arRuns: 'training-runs/ar-runs',
   jointRuns: 'training-runs/joint-runs',
@@ -79,6 +80,12 @@ export const runQueries = {
     queryFn: ({ signal }) => api.getFlashLadder(id, run, { signal }),
     // A rung and its take land while the run trains.
     refetchInterval: pollWhile<Awaited<ReturnType<typeof api.getFlashLadder>>>(data => !!data?.running, 5000),
+  }),
+  flashPreviewScore: (id: string, run: string, take: string) => queryOptions({
+    queryKey: serverKey(TR.flashPreviewScore, { id, filters: { run, take } }),
+    queryFn: ({ signal }) => api.getFlashPreviewScore(id, run, take, { signal }),
+    staleTime: Infinity,
+    retry: false,
   }),
   narRuns: (id: string) => queryOptions({
     queryKey: serverKey(TR.narRuns, { id }),

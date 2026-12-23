@@ -17,9 +17,13 @@ const fmt = (s: number) => formatClock(s);
 // their position.
 const RELEASE = 'preview-player-release';
 
+export function pausePreviewPlayers(): void {
+  emit(RELEASE);
+}
+
 // `downloadSrc` lets the player stream a small MP3 while the download link
 // still saves the original WAV.
-export const PreviewPlayer: React.FC<{ src: string; label?: string; sublabel?: string; downloadName?: string; downloadSrc?: string }> = ({ src, label, sublabel, downloadName, downloadSrc }) => {
+export const PreviewPlayer: React.FC<{ src: string; label?: string; sublabel?: string; downloadName?: string; downloadSrc?: string; actions?: React.ReactNode }> = ({ src, label, sublabel, downloadName, downloadSrc, actions }) => {
   const audio = useRef<HTMLAudioElement | null>(null);
   const resumeAt = useRef(0);
   const [playing, setPlaying] = useState(false);
@@ -34,7 +38,12 @@ export const PreviewPlayer: React.FC<{ src: string; label?: string; sublabel?: s
     const onMeta = () => { if (Number.isFinite(a.duration)) setDuration(a.duration); };
     const onPlay = () => { setPlaying(true); emit(RELEASE, a); };
     const onPause = () => setPlaying(false);
-    const onRelease = (e: Event) => { if ((e as CustomEvent).detail !== a) release(); };
+    const onRelease = (e: Event) => {
+      if ((e as CustomEvent).detail === a) return;
+      release();
+      // Reset the button even if load() cancels the queued pause event.
+      setPlaying(false);
+    };
     a.addEventListener('timeupdate', onTime); a.addEventListener('loadedmetadata', onMeta); a.addEventListener('durationchange', onMeta);
     a.addEventListener('play', onPlay); a.addEventListener('pause', onPause); a.addEventListener('ended', onPause);
     window.addEventListener(RELEASE, onRelease);
@@ -83,6 +92,7 @@ export const PreviewPlayer: React.FC<{ src: string; label?: string; sublabel?: s
         <button type="button" onClick={() => seek(time + 15)} className="px-2 py-0.5 rounded border border-zinc-300/70 dark:border-white/10 hover:bg-zinc-500/10">+15 s</button>
         {jumps.map(j => <button key={j.f} type="button" onClick={() => seek(j.t)} className="px-2 py-0.5 rounded border border-zinc-300/70 dark:border-white/10 hover:bg-zinc-500/10">{fmt(j.t)}</button>)}
         <span className="ml-1 text-zinc-500">shaded = last third</span>
+        {actions}
         {downloadName && <a href={downloadSrc ?? src} download={downloadName} className="ml-auto px-2 py-0.5 rounded border border-zinc-300/70 dark:border-white/10 hover:bg-zinc-500/10 flex items-center gap-1"><Download size={10} />download</a>}
       </div>
     </div>
