@@ -1025,9 +1025,14 @@ render, a 239-second song at seed 42 with the step-40 adapter, `nvidia-smi` samp
 
 Score steps (`--score-every`) add 2.1 GB to training, for the whole-vocabulary head at a
 256-token window: 10.4 GB peak above idle against 8.3 GB with music steps only (RTX 5090, BF16
-LM, window 512, depth 2, nothing else on the card). A score step takes a median 0.9 s; a music
-step 1.8 s, or 1.9 s with the score in its prefix. Training with score steps plus one render
-stays under the 20 GB parallel-preview threshold.
+LM, window 512, depth 2, nothing else on the card). In a joint run a score step takes a median
+0.32 s and a music step 0.55 s. Training with score steps plus one render stays under the 20 GB
+parallel-preview threshold.
+
+Plan & score runs (`--score-only --score-window 8192`) train whole scores. A score step takes a
+mean 0.97 s on scores of up to 2,883 tokens and 1.8 s on scores of 3,442 to 5,514 (RTX 5090,
+rank 32). Its label table is written on the card; building it on the host and uploading it had
+taken a quarter of the step (1.29 s and 2.5 s before).
 
 Side by side, both slow down: the render took 260 s against 99 s alone, and the median
 training step went from 1.7 s to 4.1 s. The Flash pipeline frees each stage's weights

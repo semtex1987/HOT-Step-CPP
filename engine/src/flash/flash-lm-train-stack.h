@@ -591,13 +591,25 @@ static bool flash_train_window_init(FlashTrainWindow * w, const FlashLM * m, ggm
     return true;
 }
 
+// One-hot label rows, written on the device: the table cleared, then a 1 at each row's id (its head
+// row with a head). A score window's table is its rows by the whole vocabulary, gigabytes of zeros
+// with one value a row: building it on the host and uploading it was a quarter of a score step.
+static void flash_train_onehot(ggml_tensor * labels, const FlashTrainHead * head, const int32_t * ids, int n) {
+    static const float one = 1.0f;
+    ggml_backend_tensor_memset(labels, 0, 0, ggml_nbytes(labels));
+    for (int t = 0; t < n; t++) {
+        const size_t at = (size_t) t * (size_t) labels->ne[0] + (size_t) (head ? head->row[ids[t]] : ids[t]);
+        ggml_backend_tensor_set(labels, &one, at * sizeof(float), sizeof(float));
+    }
+}
+
 // tokens: n window ids; targets: n next-token ids (backward only). Every token must be a row
 // of the vocabulary and every target a scored head row: the embedding lookup and the label
 // rows index with them unchecked.
 // soft_ids / soft_p (with targets): k vocabulary ids and their weights per target, row-major
 // [n, k]. The label row is the weights over their sum, so a row need not sum to 1; ids with
-// weight 0 are ignored. Without them the label row is one-hot on the target. A one-hot soft
-// row (weight 1 on the target) writes the same label bits as the hard path.
+// weight 0 are ignored. Without them the label row is one-hot on the target
+// (flash_train_onehot). A one-hot soft row (weight 1 on the target) writes the same label bits.
 static bool flash_train_window_set(FlashTrainWindow * w, const FlashLM * m, const int32_t * tokens,
                                    const int32_t * targets, const int32_t * soft_ids = nullptr,
                                    const float * soft_p = nullptr, int k = 0) {
@@ -610,15 +622,13 @@ static bool flash_train_window_set(FlashTrainWindow * w, const FlashLM * m, cons
         }
     }
     ggml_backend_tensor_set(w->tok, tokens, 0, ggml_nbytes(w->tok));
-    if (targets && w->labels) {
+    if (targets && w->labels && !soft_ids) {
+        flash_train_onehot(w->labels, w->head, targets, w->n);
+    } else if (targets && w->labels) {
         const size_t       rows = (size_t) w->labels->ne[0];
         std::vector<float> lab(rows * w->n, 0.0f);
         for (int t = 0; t < w->n; t++) {
-            float * dst = lab.data() + (size_t) t * rows;
-            if (!soft_ids) {
-                dst[row(targets[t])] = 1.0f;
-                continue;
-            }
+            float *         dst = lab.data() + (size_t) t * rows;
             const int32_t * id  = soft_ids + (size_t) t * k;
             const float *   p   = soft_p + (size_t) t * k;
             float           sum = 0.0f;
