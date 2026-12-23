@@ -1197,7 +1197,8 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         if (be_dit) {
             dit.be = dit.x.backend = be_dit;
         }
-        printf("flash-lm-train: DiT steps run %s the LM's (CUDA reports %.1f GB free)\n", be_dit ? "beside" : "after", free_gb);
+        printf("flash-lm-train: DiT steps run %s the LM's (%s reports %.1f GB free)\n", be_dit ? "beside" : "after",
+               ggml_backend_name(be), free_gb);
         fflush(stdout);
     }
 
