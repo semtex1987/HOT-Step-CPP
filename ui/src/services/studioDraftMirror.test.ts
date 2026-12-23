@@ -29,8 +29,13 @@ function harness(failNext?: (call: string) => Error | null, initialPointer: Draf
       doc.revision += 1; doc.body = structuredClone(body);
       return { document: { id, revision: doc.revision, body } };
     },
+    async remove(id: string, expectedRevision: number) {
+      if (docs.get(id)?.revision !== expectedRevision) throw conflict;
+      docs.delete(id);
+      return { removed: true };
+    },
   };
-  const store = { read: () => pointer, write: (v: DraftPointer) => { pointer = v; } };
+  const store = { read: () => pointer, write: (v: DraftPointer | null) => { pointer = v; } };
   const mirror = createDraftMirror({ api: api as never, pointer: store, onError: m => { error = m; } });
   /** Another editor (a second tab) on the same browser pointer and server. */
   const another = () => {
@@ -41,6 +46,63 @@ function harness(failNext?: (call: string) => Error | null, initialPointer: Draf
 }
 
 const body = (fields: Record<string, unknown>): StudioDraftBody => ({ studio: 'create', fields });
+
+const cover = (title: string): StudioDraftBody => ({ studio: 'cover', fields: { 'cover-studio-songTitle': title } });
+
+test('New cover detaches the autosave and drops pending writes for the previous cover', async () => {
+  const h = harness();
+  await h.mirror.save(cover('First'));
+  const saving = h.mirror.save(cover('First, revised'));
+  void h.mirror.save(cover('First, queued'));
+  h.mirror.detach();
+  await saving;
+  assert.equal(h.pointer(), null);
+  assert.deepEqual(h.docs.get('d1')?.body, cover('First, revised'));
+  await h.mirror.save(cover('Second'));
+  assert.deepEqual(h.calls, ['create', 'update d1@1', 'create']);
+  assert.deepEqual(h.docs.get('d2')?.body, cover('Second'));
+});
+
+test('New cover detaches the named save even after autosave created a working copy', async () => {
+  const h = harness();
+  await h.mirror.saveNamed(cover('First'), 'First named cover');
+  await h.mirror.save(cover('First, working copy'));
+  h.mirror.detach();
+  assert.equal(h.pointer(), null);
+  assert.equal(h.another().mirror.namedDraft(), null);
+  assert.equal(await h.mirror.saveNamed(cover('Second')), false);
+  await h.mirror.save(cover('Second'));
+  assert.equal(h.docs.get('d1')?.body.fields['cover-studio-draftName'], 'First named cover');
+  assert.deepEqual(h.docs.get('d2')?.body, cover('First, working copy'));
+  assert.deepEqual(h.docs.get('d3')?.body, cover('Second'));
+});
+
+test('renaming the loaded cover updates its Save target and keeps the working edits', async () => {
+  const h = harness();
+  await h.mirror.saveNamed(cover('First'), 'Original');
+  await h.mirror.save(cover('First, revised'));
+  await h.mirror.rename({ id: 'd1', ...h.docs.get('d1')! } as never, 'Renamed');
+  assert.equal(h.mirror.namedDraft()?.name, 'Renamed');
+  assert.equal(await h.mirror.saveNamed(cover('First, revised')), true);
+  assert.equal(h.docs.get('d1')?.body.fields['cover-studio-draftName'], 'Renamed');
+  assert.equal(h.docs.get('d1')?.body.fields['cover-studio-songTitle'], 'First, revised');
+  assert.equal(h.calls.at(-1), 'update d1@2');
+});
+
+test('deleting a loaded cover detaches it and keeps the current form available for a new save', async () => {
+  const h = harness();
+  await h.mirror.saveNamed(cover('First'), 'Original');
+  await h.mirror.save(cover('First, revised'));
+  await h.mirror.remove({ id: 'd1', ...h.docs.get('d1')! } as never, () => cover('First, revised'));
+  assert.equal(h.pointer(), null);
+  assert.equal(h.mirror.namedDraft(), null);
+  await h.mirror.save(cover('First, revised'));
+  assert.equal(h.docs.has('d1'), false);
+  assert.equal(h.docs.size, 1);
+  await h.mirror.save(cover('Second'));
+  assert.deepEqual(h.docs.get('d2')?.body, cover('First, revised'));
+  assert.deepEqual(h.docs.get('d3')?.body, cover('Second'));
+});
 
 test('first save creates, later saves update with the expected revision, unchanged bodies are skipped', async () => {
   const h = harness();

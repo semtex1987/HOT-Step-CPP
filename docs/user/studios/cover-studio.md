@@ -216,17 +216,25 @@ the mode and its sliders, launder settings, and the semantic bias when Match is 
    draft. If an autosave fails, your edits stay in this browser and the next
    change tries again.
 
-   Use **Load saved draft** at the top of Cover Studio, beside **Prepare** and
-   **Build** in YuE2. This is also where save and load messages appear. If
-   your current edits have yet to autosave, Cover Studio asks before replacing
-   the form. If a draft's uploaded source is missing, reupload the source.
-
-   In YuE2, ACE Music Flash and HeartMuLa, enter a draft name and choose **Save
-   as** to keep the current score and settings as a named snapshot. The name
-   and save status of the loaded draft appear in the same bar. Edits autosave
-   to a separate working copy. Use **Save** to update the loaded named draft.
+   Enter a cover name and choose **Save as** to keep the source, score, lyrics
+   and settings together. The name and save status appear in the same bar.
+   Edits autosave to a separate working copy. Use **Save** to update the named cover.
    If you switched the source, the first save clears results tied to the old
    source. When prompted, press **Save** again to include the current source results.
+
+   **Saved covers** shows the source, last modified date and last step for each
+   cover. Open a cover to return to its saved Prepare step or to Build.
+   Select the saved cover's engine first if Cover Studio asks. Reupload an
+   uploaded source if its file is missing. **Rename** changes the name.
+   **Duplicate** copies the saved preparation and settings. The copy starts
+   its own section build, with its own takes. **Delete** asks for confirmation
+   before removing the saved entry.
+
+   **New cover** clears the source, score and lyrics and returns to Prepare.
+   Your engine, adapter and voice choices carry over. If you have unsaved
+   work, Cover Studio asks before clearing the form. When a render saves
+   successfully, **Cover complete** appears above the workspace. Find the
+   rendered song in **Library**.
 3. Fix the analysis if Essentia got it wrong: the ÷2 / Detected / ×2 buttons and a
    free-text BPM box correct tempo halving or doubling, and a key dropdown
    overrides the detected key. The key override changes generation conditioning;

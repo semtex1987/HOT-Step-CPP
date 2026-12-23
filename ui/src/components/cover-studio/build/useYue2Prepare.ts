@@ -7,6 +7,7 @@ import {
 import { persist, restore } from '@/components/cover-studio/source/coverStudioUtils';
 
 export const PREPARE_DRAFT_KEY = 'cover-studio-prepareV2';
+export const PREPARE_STEP_KEY = 'cover-studio-prepareStep';
 const CUTS_KEY = 'cover-studio-scoreCuts';
 export type PrepareStep = 'structure' | 'lyrics' | 'ready';
 export type PrepareStructuralOp = StructureEdit | { kind: 'cut'; abc: string };
@@ -18,6 +19,7 @@ export interface PrepareInitial {
   abc: string;
   lyrics?: string;
   prepareV2?: unknown;
+  step?: unknown;
   cuts?: PrepareCut[];
 }
 interface Snapshot {
@@ -37,10 +39,12 @@ function seed(initial: PrepareInitial): Snapshot {
   // A pre-Prepare draft with cuts only has its edited score available.
   if (!savedMatches && initial.cuts?.some(cut => cut.removedMusic !== false)) delete doc.sourceAbc;
   const confirmed = structureConfirmed(doc);
+  const latest = !confirmed ? 'structure' : 'error' in exportPrepare(doc) ? 'lyrics' : 'ready';
+  const step = initial.step === 'structure' || initial.step === 'lyrics' && confirmed ? initial.step : latest;
   // Persisted cuts accompany the persisted score. A different source must
   // never inherit their disabled recording controls.
-  return { doc, cuts: structuredClone(saved != null && !savedMatches ? [] : initial.cuts ?? []), step: !confirmed ? 'structure'
-    : 'error' in exportPrepare(doc) ? 'lyrics' : 'ready', editingStructure: !confirmed, error: '' };
+  return { doc, cuts: structuredClone(saved != null && !savedMatches ? [] : initial.cuts ?? []),
+    step, editingStructure: !confirmed, error: '' };
 }
 
 /** The hook's synchronous owner. Each accepted operation is one history entry,
@@ -181,7 +185,7 @@ export function createYue2Prepare(initial: PrepareInitial) {
       state = seed({ ...source, abc: typeof fields['cover-studio-sheetAbc'] === 'string'
         ? fields['cover-studio-sheetAbc'] : source.abc,
         lyrics: typeof fields['cover-studio-lyrics'] === 'string' ? fields['cover-studio-lyrics'] : source.lyrics,
-        prepareV2: saved, cuts: rawCuts as PrepareCut[] | undefined });
+        prepareV2: saved, step: fields[PREPARE_STEP_KEY], cuts: rawCuts as PrepareCut[] | undefined });
       past = []; future = []; publish(); return true;
     },
   };
@@ -193,6 +197,7 @@ export function createYue2Prepare(initial: PrepareInitial) {
 export function useYue2Prepare(initial: PrepareInitial & { hasRecording?: boolean }) {
   const [owner, setOwner] = useState(() => ({ sourceKey: initial.sourceKey, controller: createYue2Prepare({ ...initial,
     prepareV2: initial.prepareV2 ?? restore('prepareV2', null),
+    step: restore('prepareStep', null),
     cuts: initial.cuts ?? (initial.prepareV2 === undefined ? restore('scoreCuts', []) : []) }) }));
   let active = owner;
   if (owner.sourceKey !== initial.sourceKey) {
@@ -204,9 +209,17 @@ export function useYue2Prepare(initial: PrepareInitial & { hasRecording?: boolea
   useEffect(() => {
     persist('prepareV2', snapshot.doc);
     persist('scoreCuts', snapshot.cuts);
-  }, [snapshot.doc, snapshot.cuts]);
+    persist('prepareStep', snapshot.step);
+  }, [snapshot.doc, snapshot.cuts, snapshot.step]);
   const recordingAvailable = !!initial.hasRecording && !snapshot.cuts.some(cut => cut.removedMusic !== false);
-  return { ...snapshot, ...controller, canUndo: controller.canUndo, canRedo: controller.canRedo,
+  const restoreDraft: typeof controller.restoreDraft = (fields, source) => {
+    if (source.sourceKey === active.sourceKey) return controller.restoreDraft(fields, source);
+    const next = createYue2Prepare(source);
+    if (!next.restoreDraft(fields, source)) return false;
+    setOwner({ sourceKey: source.sourceKey, controller: next });
+    return true;
+  };
+  return { ...snapshot, ...controller, restoreDraft, canUndo: controller.canUndo, canRedo: controller.canRedo,
     recordingSeekAvailable: recordingAvailable, recordingAlignmentAvailable: recordingAvailable,
-    draftFields: { [PREPARE_DRAFT_KEY]: snapshot.doc, [CUTS_KEY]: snapshot.cuts } };
+    draftFields: { [PREPARE_DRAFT_KEY]: snapshot.doc, [CUTS_KEY]: snapshot.cuts, [PREPARE_STEP_KEY]: snapshot.step } };
 }

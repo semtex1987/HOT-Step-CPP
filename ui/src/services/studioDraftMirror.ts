@@ -26,8 +26,8 @@ interface NamedDraft extends DraftPointer {
 type StoredDraftPointer = DraftPointer & { named?: NamedDraft };
 
 export interface DraftMirrorDeps {
-  api: Pick<typeof studioDraftsApi, 'create' | 'update'>;
-  pointer: { read(): StoredDraftPointer | null; write(value: StoredDraftPointer): void };
+  api: Pick<typeof studioDraftsApi, 'create' | 'update' | 'remove'>;
+  pointer: { read(): StoredDraftPointer | null; write(value: StoredDraftPointer | null): void };
   onError(message: string): void;
   onNamedError?(message: string): void;
   onNamedChange?(draft: NamedDraft | null): void;
@@ -95,6 +95,26 @@ export function createDraftMirror(deps: DraftMirrorDeps) {
   let epoch = 0;
   let loadSeq = 0;
   let loadController: AbortController | null = null;
+  let paused = false;
+  let detachedForm: string | undefined;
+
+  function cancelLoad() {
+    loadSeq++;
+    loadController?.abort();
+    loadController = null;
+  }
+
+  function detach(body?: StudioDraftBody) {
+    cancelLoad();
+    epoch++;
+    pending = null;
+    if (current && deps.pointer.read()?.id === current.id) deps.pointer.write(null);
+    current = null;
+    detachedForm = body && JSON.stringify(withoutName(body));
+    setNamed(null);
+    deps.onError('');
+    onNamedError('');
+  }
 
   function persist() {
     if (current) deps.pointer.write(named ? { ...current, named } : current);
@@ -107,7 +127,7 @@ export function createDraftMirror(deps: DraftMirrorDeps) {
   }
 
   async function drain(): Promise<void> {
-    while (pending) {
+    while (pending && !paused) {
       const { body } = pending;
       pending = null;
       const saved = JSON.stringify(body);
@@ -120,6 +140,7 @@ export function createDraftMirror(deps: DraftMirrorDeps) {
         else {
           try { document = (await deps.api.update(current.id, current.revision, body)).document; }
           catch (err) {
+            if (started !== epoch) continue;
             if (statusOf(err) !== HttpStatus.conflict && statusOf(err) !== HttpStatus.notFound) throw err;
             document = (await deps.api.create(body)).document;
             if (statusOf(err) === HttpStatus.conflict) notice = 'The saved draft changed elsewhere; your edits were saved as a new draft.';
@@ -138,31 +159,74 @@ export function createDraftMirror(deps: DraftMirrorDeps) {
     }
   }
 
+  function startDrain() {
+    if (!paused && pending) running ??= drain().finally(() => { running = null; });
+    return running ?? Promise.resolve();
+  }
+
+  async function withAutosavePaused(action: () => Promise<void>) {
+    paused = true;
+    try {
+      await running;
+      await action();
+    } finally {
+      paused = false;
+      void startDrain();
+    }
+  }
+
   return {
-    cancelLoad(): void { loadSeq++; loadController?.abort(); loadController = null; },
+    cancelLoad,
+    detach,
     /** Queue the latest body; resolves when everything queued so far is written or has failed. */
     save(body: StudioDraftBody): Promise<void> {
       const snapshot = withoutName(body);
-      if (!running && current?.saved === JSON.stringify(snapshot)) {
+      if (!running && (current?.saved ?? detachedForm) === JSON.stringify(snapshot)) {
         pending = null;
         return Promise.resolve();
       }
       pending = { body: snapshot };
-      running ??= drain().finally(() => { running = null; });
-      return running;
+      return startDrain();
     },
     /** Whether `body` differs from what this editor last saved (or nothing was saved yet). */
-    unsaved(body: StudioDraftBody): boolean { return current?.saved !== JSON.stringify(withoutName(body)); },
+    unsaved(body: StudioDraftBody): boolean { return (current?.saved ?? detachedForm) !== JSON.stringify(withoutName(body)); },
     namedDraft(): NamedDraft | null { return named; },
     /** Make a loaded draft this editor's draft. Queued and in-flight saves of the old form are dropped. */
     adopt(document: StudioDraftDocument, snapshot = withoutName(document.body)): void {
       epoch++;
       pending = null;
+      detachedForm = undefined;
       current = { id: document.id, revision: document.revision, saved: JSON.stringify(snapshot) };
       const name = studioDraftName(document.body);
       setNamed(name ? { ...current, name, sourceFields: draftSourceFields(document.body) } : null);
       deps.onError('');
       onNamedError('');
+    },
+    async rename(document: StudioDraftDocument, name: string): Promise<void> {
+      const fields = { ...document.body.fields, [draftNameKey(document.body.studio)]: name };
+      await withAutosavePaused(async () => {
+        const result = await deps.api.update(document.id, document.revision, { ...document.body, fields });
+        const revision = result.document.revision;
+        if (named?.id === document.id) {
+          if (current?.id === document.id) current = { ...current, revision };
+          setNamed({ ...named, name, revision });
+        } else if (current?.id === document.id) {
+          // A working autosave that gets a name must no longer receive autosaves.
+          if (named) {
+            current = { ...named };
+            persist();
+          } else {
+            current = { ...current, revision };
+            setNamed({ ...current, name, sourceFields: draftSourceFields(result.document.body) });
+          }
+        }
+      });
+    },
+    async remove(document: StudioDraftDocument, form: () => StudioDraftBody): Promise<void> {
+      await withAutosavePaused(async () => {
+        await deps.api.remove(document.id, document.revision);
+        if (current?.id === document.id || named?.id === document.id) detach(form());
+      });
     },
     /** A loaded form can supply defaults and normalize fields from older drafts. */
     captureNamedForm(saved: string): void {
@@ -269,9 +333,15 @@ export interface StudioDraftControl {
   load(id: string, apply: (body: StudioDraftBody) => void, refuse?: (body: StudioDraftBody) => string): Promise<boolean>;
 }
 
+export interface CoverDraftControl extends StudioDraftControl {
+  reset(apply: () => void, prompt: string): boolean;
+  rename(document: StudioDraftDocument, name: string): Promise<void>;
+  remove(document: StudioDraftDocument): Promise<void>;
+}
+
 /** Mirror `fields` into this editor's draft for `studio`. */
 export function useStudioDraftMirror(studio: StudioDraftBody['studio'], token: string | null | undefined,
-  fields: Record<string, unknown>, identity: Omit<StudioDraftBody, 'studio' | 'fields'> = {}): StudioDraftControl {
+  fields: Record<string, unknown>, identity: Omit<StudioDraftBody, 'studio' | 'fields'> = {}, hasContent = true): CoverDraftControl {
   const [error, setError] = useState('');
   const [namedError, setNamedError] = useState('');
   const [, setNamed] = useState<NamedDraft | null>(null);
@@ -289,10 +359,10 @@ export function useStudioDraftMirror(studio: StudioDraftBody['studio'], token: s
       restoringNamedForm.current = false;
       mirror.captureNamedForm(body);
     }
-    if (!token) return;
+    if (!token || !hasContent) return;
     timer.current = window.setTimeout(() => { void mirror.save(JSON.parse(body)); }, 1000);
     return () => window.clearTimeout(timer.current);
-  }, [mirror, token, body, named]);
+  }, [mirror, token, body, named, hasContent]);
   const list = useCallback(async () => token ? (await studioDraftsApi.list(studio)).documents : [], [token, studio]);
   const bodyRef = useRef(body);
   bodyRef.current = body;
@@ -310,5 +380,17 @@ export function useStudioDraftMirror(studio: StudioDraftBody['studio'], token: s
   }, [token, mirror]);
   const save = useCallback(() => token ? mirror.saveNamed(JSON.parse(bodyRef.current)) : Promise.resolve(false), [token, mirror]);
   const saveAs = useCallback((name: string) => token ? mirror.saveNamed(JSON.parse(bodyRef.current), name) : Promise.resolve(false), [token, mirror]);
-  return { error: namedError || error, list, load, save, saveAs, named: named && { name: named.name, dirty: named.saved !== body } };
+  return {
+    error: namedError || error, list, load, save, saveAs, named: named && { name: named.name, dirty: named.saved !== body },
+    reset(apply, prompt) {
+      if ((named && named.saved !== body || hasContent && mirror.unsaved(JSON.parse(body))) && !window.confirm(prompt)) return false;
+      window.clearTimeout(timer.current);
+      restoringNamedForm.current = false;
+      mirror.detach();
+      apply();
+      return true;
+    },
+    rename: mirror.rename,
+    remove: document => mirror.remove(document, () => JSON.parse(bodyRef.current)),
+  };
 }

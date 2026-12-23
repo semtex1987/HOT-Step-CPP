@@ -5,7 +5,7 @@ import { act, createElement, StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { structureHash } from '@/utils/lyrics/yue2Prepare';
 import { prepareV2Problem } from '../../../../../server/src/contracts/yue2Prepare';
-import { createYue2Prepare, PREPARE_DRAFT_KEY, useYue2Prepare, type PrepareInitial } from './useYue2Prepare';
+import { createYue2Prepare, PREPARE_DRAFT_KEY, PREPARE_STEP_KEY, useYue2Prepare, type PrepareInitial } from './useYue2Prepare';
 
 const abc = ['X:1', 'M:4/4', 'L:1/8', 'K:C',
   '% verse', 'V:Vocal', 'C8|D8|', 'V:Ins', 'C8|D8|',
@@ -47,6 +47,20 @@ test('step navigation keeps structure locked; one undo history restores the conf
   assert.ok(c.undo());
   assert.ok(c.applyStructuralOp({ kind: 'replace', abc: abc.replace('% verse', '% bridge') }));
   assert.equal(c.canRedo, false, 'a new operation drops the old redo branch');
+});
+
+test('a cover reopens at the saved Prepare step even after navigating back from Ready', () => {
+  const c = assigned();
+  assert.ok(c.confirmLyrics());
+  const doc = c.getSnapshot().doc;
+  for (const step of ['structure', 'lyrics', 'ready'] as const) {
+    assert.ok(c.restoreDraft({ [PREPARE_DRAFT_KEY]: doc, [PREPARE_STEP_KEY]: step }, initial));
+    assert.equal(c.getSnapshot().step, step);
+    assert.equal(c.getSnapshot().editingStructure, false);
+    assert.deepEqual(c.getSnapshot().doc, doc);
+  }
+  assert.ok(c.restoreDraft({ [PREPARE_DRAFT_KEY]: doc }, initial));
+  assert.equal(c.getSnapshot().step, 'ready');
 });
 
 test('repeating one verse makes three independent slots, with atomic undo, redo and reset', () => {

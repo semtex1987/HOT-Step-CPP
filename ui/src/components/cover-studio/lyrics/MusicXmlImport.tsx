@@ -7,7 +7,7 @@ interface Props {
   abc: string;
   disabled: boolean;
   /** `imported` carries the score's title and any lyrics, which the native score itself leaves out. */
-  onAbcChange: (abc: string, imported?: { title: string; lyrics: string; chords: MusicXmlResult['chords'] }) => void;
+  onAbcChange: (abc: string, imported?: { fileName: string; title: string; lyrics: string; chords: MusicXmlResult['chords'] }) => void;
   children: React.ReactNode;
   /** Shown at the right-hand end of the import button's row. */
   action?: React.ReactNode;
@@ -66,7 +66,7 @@ export const MusicXmlImport: React.FC<Props> = ({ abc, disabled, onAbcChange, ch
         return;
       }
       if (startingAbc.trim() && !window.confirm(t('cover.musicXml.replace'))) return;
-      onAbcChange(result.abc, { title: result.title, lyrics: result.lyrics, chords: result.chords });
+      onAbcChange(result.abc, { fileName: source.name, title: result.title, lyrics: result.lyrics, chords: result.chords });
       setWarnings(result.warnings);
       setParts([]);
       setFile(null);

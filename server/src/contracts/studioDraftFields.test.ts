@@ -16,6 +16,7 @@ const RECORDED: Record<string, string[]> = {
   'cover|null,o,': ['cover-studio-analysis', 'cover-studio-metadata', 'cover-studio-selectedPreset', 'cover-studio-scoreTempoScale', 'cover-studio-approvedSheet', 'cover-studio-buildLyricsDraft', 'cover-studio-coverGuide',
     'cover-studio-heartmulaTags', 'cover-studio-mm3Cover'],
   'cover|null,': ['cover-studio-prepareV2', 'cover-studio-leadSheetSource'],
+  'cover|': ['cover-studio-prepareStep'],
   'cover|s,': ['cover-studio-artistCaption', 'cover-studio-coverNoiseMethod', 'cover-studio-coverTimbreOverride', 'cover-studio-coverVocalLanguage',
     'cover-studio-lyrics', 'cover-studio-songArtist', 'cover-studio-songTitle', 'cover-studio-sourceAssetId', 'cover-studio-sourceAudioUrl',
     'cover-studio-sourceFileName', 'cover-studio-sourceLatentUrl', 'cover-studio-sourceSongId',
@@ -67,6 +68,11 @@ test('every draft key keeps its recorded studio and accepted value kinds', () =>
     assert.equal(studioForDraftKey(key), studio);
     assert.equal(draftFieldType(key), type);
   }
+});
+
+test('the cover draft accepts each Prepare step and rejects unknown steps', () => {
+  for (const step of ['structure', 'lyrics', 'ready']) assert.ok(validDraftField('cover-studio-prepareStep', step));
+  assert.equal(validDraftField('cover-studio-prepareStep', 'build'), false);
 });
 
 test('every Cover Studio field literal belongs to the cover draft allowlist', () => {

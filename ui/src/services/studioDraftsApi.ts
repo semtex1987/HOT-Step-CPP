@@ -5,18 +5,15 @@
 import type { PlaylistBody, StudioDraftBody } from '../../../server/src/contracts/studioDrafts';
 import type { DocumentImportReceipt, TypedDocument, WorkflowDocument } from '../../../server/src/contracts/workflow';
 import { apiClient, type ClientOptions, type ReadOptions } from './httpClient';
-import { readSnapshot, changed } from '@/queries/cover-lyrics/reads';
+import { readSnapshot, snapshotOptions, changed } from '@/queries/cover-lyrics/reads';
 import { getSessionEpoch } from '@/queries/keys';
 
 async function request<T>(url: string, method = 'GET', body?: unknown, options: ClientOptions = {}): Promise<T> {
   const target = { session: getSessionEpoch(), api: apiClient.baseUrl };
   const path = url.replace(/^\/api/, '');
   if (method === 'GET') return readSnapshot<T>('drafts', path, options);
-  // POST/PUT writes are silent: every caller renders its own inline error —
-  // the draft mirror's onError line and the playlist store's saveError status.
-  // `remove` has no production caller yet, so it keeps the global toast until
-  // a caller without inline UI is added.
-  const write = method === 'DELETE' ? options : { ...options, silent: true };
+  // Draft and playlist controls render their write errors inline.
+  const write = { ...options, silent: true };
   const result = method === 'DELETE' ? await apiClient.delete<T>(path, write)
     : method === 'PUT' ? await apiClient.put<T>(path, body, write)
     : await apiClient.post<T>(path, body, write);
@@ -28,6 +25,8 @@ const path = '/api/studio-drafts';
 const id = (value: string) => encodeURIComponent(value);
 export type PlaylistDocument = TypedDocument<PlaylistBody>;
 export type StudioDraftDocument = TypedDocument<StudioDraftBody>;
+export const coverDraftListOptions = () =>
+  snapshotOptions<{ documents: StudioDraftDocument[] }>('drafts', '/studio-drafts/drafts?studio=cover');
 
 export const studioDraftsApi = {
   playlist: (options: ReadOptions = {}) => request<{ document: PlaylistDocument | null }>(`${path}/playlist`, 'GET', undefined, options),

@@ -33,7 +33,7 @@ import {
   renderOwnsBusy, sourceDraftPending,
 } from '@/components/cover-studio/source/coverStudioUtils';
 import { useStudioDraftMirror } from '../../services/studioDraftMirror';
-import { StudioDraftPicker } from '@/components/shared/overlays/StudioDraftPicker';
+import { SavedCovers } from './SavedCovers';
 import { exportPrepare, structureHash, type PrepareV2 } from '@/utils/lyrics/yue2Prepare';
 import { normalizeAbc } from '../../../../server/src/contracts/yue2Prepare';
 import { LyricsSectionHighlight } from './lyrics/LyricsSectionHighlight';
@@ -128,6 +128,7 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
   const gp = useGlobalParamsStore.getState();
   const [settings] = usePersistedState<AppSettings>('ace-settings', DEFAULT_SETTINGS);
   const { capabilities } = useCapabilities();
+  const backendId = useBackendStore(s => s.activeBackendId);
   const audioTransformMode = capabilities?.features.cover === true && capabilities.features.coverAudioTransform === true;
   const yue2Mode = useBackendStore(s => s.activeBackendId === 'yue2');
   const heartmulaMode = useBackendStore(s => s.activeBackendId === 'heartmula');
@@ -322,6 +323,8 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
 
   // ── Generation ──
   const [isGenerating, setIsGenerating] = useState(false);
+  const [completedSource, setCompletedSource] = useState<string | null>(null);
+  const coverOpenRef = useRef(0);
   // The render workflow reports no percentage; the queue item carries the engine's.
   const genProgress = 0;
   const [genStage, setGenStage] = useState('');
@@ -364,7 +367,6 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
   // The preparation a replacing score pushed aside, to bring back.
   const [replaced, setReplaced] = useState<{ doc: PrepareV2; cuts: PrepareCut[]; sourceKey: string } | null>(null);
   const lastDocAbc = useRef(docAbc);
-  const pendingDraft = useRef<Record<string, unknown> | null>(null);
   useEffect(() => {
     // A score from outside the document replaces it; sheetAbc and the document already agree otherwise.
     if (normalizeAbc(sheetAbc) === docAbc) return;
@@ -377,13 +379,6 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
     lastDocAbc.current = docAbc;
     if (normalizeAbc(sheetAbc) !== docAbc) changeSheetAbc(docAbc);
   }, [docAbc]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => {
-    // A restored draft whose source key arrives a render later.
-    if (!pendingDraft.current) return;
-    const fields = pendingDraft.current;
-    pendingDraft.current = null;
-    prep.restoreDraft(fields, { sourceKey, abc: sheetAbc, lyrics });
-  }, [sourceKey]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (sourceResetKeyRef.current === sourceKey) return;
     sourceResetKeyRef.current = sourceKey;
@@ -507,14 +502,34 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
   useEffect(() => { persist('approvedSheet', approvedSheet); }, [approvedSheet]);
   // The editing fields, mirrored into this browser's revisioned server draft.
   // coverDraftId/Revision stay local: they point at the workflow's cover-draft.
+  const hasCover = !!(sourceFileName || sourceAudioUrl || sourceLatentUrl || songTitle || songArtist || lyrics ||
+    sheetAbc || docAbc || buildSessionId || artistCaption || mm3Cover.plank);
   const draft = useStudioDraftMirror('cover', token, { 'cover-studio-mm3Cover': mm3Cover, 'cover-studio-leadSheetSource': leadSheetSource, 'cover-studio-dettatoRepair': dettatoRepair, 'cover-studio-sheetScoreSource': sheetScoreSource, 'cover-studio-chordQuality': chordQuality, 'cover-studio-heartmulaTags': heartmulaTags, 'cover-studio-heartmulaSeed': heartmulaSeed, 'cover-studio-sa3Transform': sa3Transform, 'cover-studio-sa3Seed': sa3Seed, 'cover-studio-sa3Adapter': sa3Adapter, 'cover-studio-sourceFileName': sourceFileName, 'cover-studio-sourceAudioUrl': sourceAudioUrl, 'cover-studio-sourceAssetId': sourceAssetId, 'cover-studio-sourceSongId': sourceSongId, 'cover-studio-metadata': metadata, 'cover-studio-analysis': analysis, 'cover-studio-songArtist': songArtist, 'cover-studio-songTitle': songTitle, 'cover-studio-lyrics': lyrics, 'cover-studio-lyricsSource': lyricsSource, 'cover-studio-datasetAnalysis': datasetAnalysis, 'cover-studio-selectedArtistId': selectedArtistId, 'cover-studio-selectedPreset': selectedPreset, 'cover-studio-artistCaption': artistCaption, 'cover-studio-audioCoverStrength': audioCoverStrength, 'cover-studio-coverNoiseStrength': coverNoiseStrength, 'cover-studio-coverNoiseMethod': coverNoiseMethod, 'cover-studio-tempoScale': tempoScale, 'cover-studio-pitchShift': pitchShift, 'cover-studio-bpmCorrection': bpmCorrection, 'cover-studio-bpmOverride': bpmOverride, 'cover-studio-keyOverride': keyOverride, 'cover-studio-noFsq': noFsq, 'cover-studio-coverInstrumental': instrumental, 'cover-studio-sourceLatentUrl': sourceLatentUrl, 'cover-studio-coverVocalLanguage': vocalLanguage, 'cover-studio-coverTimbreOverride': timbreOverridePath, 'cover-studio-sepLevel': sepLevel,
     'cover-studio-sourceMode': sourceMode, 'cover-studio-advancedMode': advancedMode, 'cover-studio-pairMode': renderMode, 'cover-studio-yue2Ar': yue2Ar, 'cover-studio-yue2Nar': yue2Nar, 'cover-studio-coverVoices': coverVoices, 'cover-studio-keepChords': keepChords, 'cover-studio-instrumentalMode': instrumentalMode, 'cover-studio-coverTempoMode': coverTempoMode, 'cover-studio-coverBpm': coverBpm, 'cover-studio-coverKeyShift': coverKeyShift, 'cover-studio-flashVocalOctave': vocalOctave, 'cover-studio-coverCfgScale': coverCfgScale, 'cover-studio-coverGuide': coverGuide, 'cover-studio-coverLyricSchedule': coverLyricSchedule, 'cover-studio-captionMode': captionMode, 'cover-studio-sheetAbc': sheetAbc, 'cover-studio-scoreSections': scoreSections, ...prep.draftFields, 'cover-studio-scoreTempoScale': scoreTempoScale, 'cover-studio-sheetAudioUrl': sheetAudioUrl, 'cover-studio-approvedSheet': approvedSheet, 'cover-studio-selectedYue2ArtistId': selectedYue2ArtistId, 'cover-studio-selectedYue2LyricsSetId': selectedYue2LyricsSetId, 'cover-studio-coveringBand': coveringBand, 'cover-studio-buildMode': buildMode, 'cover-studio-buildSessionId': buildSessionId, 'cover-studio-buildLyricsDraft': buildLyricsDraft },
-    { ...(sourceAssetId ? { sourceAssetId } : {}), ...(sourceSongId ? { sourceSongId } : {}) });
+    { ...(backendId ? { backendId } : {}), ...(sourceAssetId ? { sourceAssetId } : {}), ...(sourceSongId ? { sourceSongId } : {}) }, hasCover);
+  const resetCoverActivity = () => {
+    coverOpenRef.current++;
+    sourceLookupRef.current++;
+    captionRequestRef.current++;
+    presetRequestRef.current++;
+    if (captionJobRef.current && token) void workflowApi.cancel(captionJobRef.current).catch(() => {});
+    if (coverWorkflowJobRef.current && token) void workflowApi.cancel(coverWorkflowJobRef.current).catch(() => {});
+    clearSheetActivity();
+    setBgCaptionPending(false);
+    setHeartmulaErrorOf(null);
+    setCompletedSource(null);
+    setScoreHighlight(null); setActiveSectionOf(null); playScore(null);
+    setScoreDetailsConfirm(false);
+    setReplaced(null);
+    scoreDraftRef.current = null;
+  };
   // Loading a draft sets the same state the controls edit. Its uploaded source
   // gets a fresh cover-draft from the stored analysis (no re-analysis, no job
   // beyond opening the source); nothing is generated.
   const applyDraft = (body: { fields: Record<string, unknown> }) => {
     const f = body.fields;
+    resetCoverActivity();
+    clearStems();
     setCoverDraftId(''); setCoverDraftRevision(0);
     const restoredSource = readLeadSheetSource(f['cover-studio-leadSheetSource']);
     setLeadSheetSource(restoredSource);
@@ -524,53 +539,47 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
     setSa3Transform(typeof f['cover-studio-sa3Transform'] === 'number' ? Math.max(0.1, Math.min(0.9, f['cover-studio-sa3Transform'])) : 0.3);
     setSa3Seed(typeof f['cover-studio-sa3Seed'] === 'number' ? f['cover-studio-sa3Seed'] : -1);
     setSa3Adapter(typeof f['cover-studio-sa3Adapter'] === 'string' ? f['cover-studio-sa3Adapter'] : '');
+    const nextAdvanced = !useOriginalRecording && f['cover-studio-advancedMode'] === true;
     const nextSourceKey = JSON.stringify([
-      f['cover-studio-sourceMode'] ?? 'audio',
-      f['cover-studio-sourceAudioUrl'] ?? sourceAudioUrl,
-      f['cover-studio-sourceSongId'] ?? sourceSongId,
-      f['cover-studio-sourceAssetId'] ?? sourceAssetId,
-      !useOriginalRecording && (f['cover-studio-advancedMode'] ?? advancedMode) && sepJobId,
-      !useOriginalRecording && (f['cover-studio-advancedMode'] ?? advancedMode) && sepStems?.length,
-      !useOriginalRecording && (f['cover-studio-advancedMode'] ?? advancedMode) && stemControls,
+      f['cover-studio-sourceMode'] ?? 'audio', f['cover-studio-sourceAudioUrl'] ?? '',
+      f['cover-studio-sourceSongId'] ?? '', f['cover-studio-sourceAssetId'] ?? '',
+      nextAdvanced ? null : false, nextAdvanced ? undefined : false, nextAdvanced ? [] : false,
     ]);
-    skipSourceResetRef.current = nextSourceKey !== sourceKey;
+    skipSourceResetRef.current = nextSourceKey !== sourceKeyRef.current;
     setSourceMode(Object.hasOwn(f, 'cover-studio-sourceMode') ? f['cover-studio-sourceMode'] as 'audio' | 'musicxml' : 'audio');
-    sourceLookupRef.current++;
-    captionRequestRef.current++;
     setHeartmulaTags((f['cover-studio-heartmulaTags'] as HeartmulaCoverTags) ?? EMPTY_HEARTMULA_TAGS);
     setHeartmulaSeed((f['cover-studio-heartmulaSeed'] as number) ?? -1);
-    if (Object.hasOwn(f, 'cover-studio-mm3Cover')) setMm3Cover(restoreMm3Cover(f['cover-studio-mm3Cover']));
-    setHeartmulaError('');
-    setCoverDraftId(''); setCoverDraftRevision(0);
-    if (Object.hasOwn(f, 'cover-studio-sourceFileName')) setSourceFileName(f['cover-studio-sourceFileName'] as never);
-    if (Object.hasOwn(f, 'cover-studio-sourceAudioUrl')) setSourceAudioUrl(f['cover-studio-sourceAudioUrl'] as never);
-    if (Object.hasOwn(f, 'cover-studio-sourceAssetId')) setSourceAssetId(f['cover-studio-sourceAssetId'] as never);
-    if (Object.hasOwn(f, 'cover-studio-sourceSongId')) setSourceSongId(f['cover-studio-sourceSongId'] as never);
-    if (Object.hasOwn(f, 'cover-studio-metadata')) setMetadata(f['cover-studio-metadata'] as never);
-    if (Object.hasOwn(f, 'cover-studio-analysis')) setAnalysis(f['cover-studio-analysis'] as never);
-    if (Object.hasOwn(f, 'cover-studio-songArtist')) setSongArtist(f['cover-studio-songArtist'] as never);
-    if (Object.hasOwn(f, 'cover-studio-songTitle')) setSongTitle(f['cover-studio-songTitle'] as never);
-    if (Object.hasOwn(f, 'cover-studio-lyrics')) setLyrics(f['cover-studio-lyrics'] as never);
-    if (Object.hasOwn(f, 'cover-studio-lyricsSource')) setLyricsSource(f['cover-studio-lyricsSource'] as never);
-    if (Object.hasOwn(f, 'cover-studio-datasetAnalysis')) setDatasetAnalysis(f['cover-studio-datasetAnalysis'] as never);
+    setMm3Cover(restoreMm3Cover(f['cover-studio-mm3Cover']));
+    setSourceFileName((f['cover-studio-sourceFileName'] as string) ?? '');
+    setSourceAudioUrl((f['cover-studio-sourceAudioUrl'] as string) ?? '');
+    setSourceAssetId((f['cover-studio-sourceAssetId'] as string) ?? '');
+    setSourceSongId((f['cover-studio-sourceSongId'] as string) ?? '');
+    setMetadata((f['cover-studio-metadata'] as AudioMetadata) ?? null);
+    setAnalysis((f['cover-studio-analysis'] as AudioAnalysis) ?? null);
+    setSongArtist((f['cover-studio-songArtist'] as string) ?? '');
+    setSongTitle((f['cover-studio-songTitle'] as string) ?? '');
+    const savedLyrics = (f['cover-studio-lyrics'] as string) ?? '';
+    setLyrics(savedLyrics);
+    setLyricsSource(f['cover-studio-lyricsSource'] === 'dataset-sidecar' ? 'dataset-sidecar' : null);
+    setDatasetAnalysis(f['cover-studio-datasetAnalysis'] === true);
     if (Object.hasOwn(f, 'cover-studio-selectedArtistId')) setSelectedArtistId(f['cover-studio-selectedArtistId'] as never);
     if (Object.hasOwn(f, 'cover-studio-selectedPreset')) setSelectedPreset(f['cover-studio-selectedPreset'] as never);
-    if (Object.hasOwn(f, 'cover-studio-artistCaption')) setArtistCaption(f['cover-studio-artistCaption'] as never);
+    setArtistCaption((f['cover-studio-artistCaption'] as string) ?? '');
     if (Object.hasOwn(f, 'cover-studio-audioCoverStrength')) setAudioCoverStrength(f['cover-studio-audioCoverStrength'] as never);
     if (Object.hasOwn(f, 'cover-studio-coverNoiseStrength')) setCoverNoiseStrength(f['cover-studio-coverNoiseStrength'] as never);
     if (Object.hasOwn(f, 'cover-studio-coverNoiseMethod')) setCoverNoiseMethod(f['cover-studio-coverNoiseMethod'] as never);
     if (Object.hasOwn(f, 'cover-studio-tempoScale')) setTempoScale(f['cover-studio-tempoScale'] as never);
     if (Object.hasOwn(f, 'cover-studio-pitchShift')) setPitchShift(f['cover-studio-pitchShift'] as never);
-    if (Object.hasOwn(f, 'cover-studio-bpmCorrection')) setBpmCorrection(f['cover-studio-bpmCorrection'] as never);
-    if (Object.hasOwn(f, 'cover-studio-bpmOverride')) setBpmOverride(f['cover-studio-bpmOverride'] as never);
-    if (Object.hasOwn(f, 'cover-studio-keyOverride')) setKeyOverride(f['cover-studio-keyOverride'] as never);
+    setBpmCorrection((f['cover-studio-bpmCorrection'] as number) ?? 1);
+    setBpmOverride((f['cover-studio-bpmOverride'] as number) ?? null);
+    setKeyOverride((f['cover-studio-keyOverride'] as string) ?? null);
     if (Object.hasOwn(f, 'cover-studio-noFsq')) setNoFsq(f['cover-studio-noFsq'] as never);
-    if (Object.hasOwn(f, 'cover-studio-coverInstrumental')) setInstrumental(f['cover-studio-coverInstrumental'] as never);
-    if (Object.hasOwn(f, 'cover-studio-sourceLatentUrl')) setSourceLatentUrl(f['cover-studio-sourceLatentUrl'] as never);
+    setInstrumental(f['cover-studio-coverInstrumental'] === true);
+    setSourceLatentUrl((f['cover-studio-sourceLatentUrl'] as string) ?? '');
     if (Object.hasOwn(f, 'cover-studio-coverVocalLanguage')) setVocalLanguage(f['cover-studio-coverVocalLanguage'] as never);
     if (Object.hasOwn(f, 'cover-studio-coverTimbreOverride')) setTimbreOverridePath(f['cover-studio-coverTimbreOverride'] as never);
     if (Object.hasOwn(f, 'cover-studio-sepLevel')) setSepLevel(f['cover-studio-sepLevel'] as never);
-    if (Object.hasOwn(f, 'cover-studio-advancedMode')) setAdvancedMode(f['cover-studio-advancedMode'] as never);
+    setAdvancedMode(f['cover-studio-advancedMode'] === true);
     if (Object.hasOwn(f, 'cover-studio-pairMode')) {
       const mode = f['cover-studio-pairMode'];
       modeChosen.current = true;
@@ -590,22 +599,23 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
     if (Object.hasOwn(f, 'cover-studio-coverGuide')) setCoverGuide({ ...COVER_GUIDE_DEFAULT, ...(f['cover-studio-coverGuide'] as object) });
     if (Object.hasOwn(f, 'cover-studio-coverLyricSchedule')) setCoverLyricSchedule(f['cover-studio-coverLyricSchedule'] as never);
     if (Object.hasOwn(f, 'cover-studio-captionMode')) setCaptionMode(f['cover-studio-captionMode'] as never);
-    if (Object.hasOwn(f, 'cover-studio-sheetAbc')) setSheetAbc(f['cover-studio-sheetAbc'] as never);
-    if (Object.hasOwn(f, 'cover-studio-scoreSections')) setScoreSections(f['cover-studio-scoreSections'] as never);
+    const savedPrepare = f[PREPARE_DRAFT_KEY] as PrepareV2 | undefined;
+    const savedAbc = (f['cover-studio-sheetAbc'] as string) ?? savedPrepare?.abc ?? '';
+    setSheetAbc(savedAbc);
+    setScoreSections((f['cover-studio-scoreSections'] as Yue2ScoreSection[]) ?? []);
     // The Prepare document and its cuts come back with the draft. A draft from
     // before version 2 has none and migrates from its saved score and lyrics;
     // a cut saved before merge, relabel and split has no removedMusic flag and
-    // counts as removing music. Their source key may arrive a render later.
-    const restoring = { ...f, 'cover-studio-sheetAbc': Object.hasOwn(f, 'cover-studio-sheetAbc') ? f['cover-studio-sheetAbc'] : sheetAbc,
-      'cover-studio-lyrics': Object.hasOwn(f, 'cover-studio-lyrics') ? f['cover-studio-lyrics'] : lyrics };
-    if (nextSourceKey === sourceKey) prep.restoreDraft(restoring, { sourceKey, abc: sheetAbc, lyrics });
-    else pendingDraft.current = restoring;
-    if (Object.hasOwn(f, 'cover-studio-scoreTempoScale')) setScoreTempoScale(f['cover-studio-scoreTempoScale'] as never);
-    if (Object.hasOwn(f, 'cover-studio-sheetAudioUrl')) setSheetAudioUrl(f['cover-studio-sheetAudioUrl'] as never);
-    if (Object.hasOwn(f, 'cover-studio-approvedSheet')) setApprovedSheet(f['cover-studio-approvedSheet'] as never);
+    // counts as removing music. The loaded document becomes the new source's owner.
+    const restoring = { ...f, 'cover-studio-sheetAbc': savedAbc, 'cover-studio-lyrics': savedLyrics,
+      ...(savedPrepare ? { [PREPARE_DRAFT_KEY]: { ...savedPrepare, sourceKey: nextSourceKey } } : {}) };
+    prep.restoreDraft(restoring, { sourceKey: nextSourceKey, abc: savedAbc, lyrics: savedLyrics });
+    setScoreTempoScale((f['cover-studio-scoreTempoScale'] as typeof scoreTempoScale) ?? { abc: '', factor: 1 });
+    setSheetAudioUrl((f['cover-studio-sheetAudioUrl'] as string) ?? '');
+    setApprovedSheet((f['cover-studio-approvedSheet'] as typeof approvedSheet) ?? null);
     if (Object.hasOwn(f, 'cover-studio-selectedYue2ArtistId')) setSelectedYue2ArtistId(f['cover-studio-selectedYue2ArtistId'] as never);
     if (Object.hasOwn(f, 'cover-studio-selectedYue2LyricsSetId')) setSelectedYue2LyricsSetId(f['cover-studio-selectedYue2LyricsSetId'] as never);
-    if (Object.hasOwn(f, 'cover-studio-coveringBand')) setCoveringBand(f['cover-studio-coveringBand'] as never);
+    setCoveringBand((f['cover-studio-coveringBand'] as string) ?? '');
     setBuildMode((f['cover-studio-buildMode'] ?? false) as never);
     setBuildSessionId((f['cover-studio-buildSessionId'] ?? '') as never);
     setBuildLyricsDraft((f['cover-studio-buildLyricsDraft'] ?? null) as never);
@@ -683,6 +693,8 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
   // ── "Send to Cover Studio" — load a library track as the cover source (#61) ──
   useEffect(() => {
     if (!coverSource || coverSourceConsumed(coverSource.timestamp)) return;
+    coverOpenRef.current++;
+    setCompletedSource(null);
     setSourceMode('audio');
     noteCoverSourceConsumed(coverSource.timestamp);
     const s = coverSource.song;
@@ -828,6 +840,8 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
   const handleFileSelected = async (file: File) => {
     if (!token) { showToast(t('cover.signInFirst')); return; }
     if (sourceChangeRef.current || sheetPreparing) return;
+    coverOpenRef.current++;
+    setCompletedSource(null);
     const existing = coverDraftId && coverDraftRevision
       ? { documentId: coverDraftId, revision: coverDraftRevision } : undefined;
     const choice = existing ? selectedSource : leadSheetSource;
@@ -1491,6 +1505,7 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
    *  fails the item. Resolves null on success, else the failure message. */
   const trackCoverRender = async (qId: string, start: () => Promise<{ job: { id: string } }>): Promise<string | null> => {
     let workflowId = '';
+    const opened = coverOpenRef.current;
     try {
       if (!token) throw new Error('Sign in first');
       const { job } = await start();
@@ -1514,6 +1529,9 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
       completeManualQueueItem(qId, { audioUrl: audio.audioUrls?.[0] || '', songId: audio.songIds?.[0],
         masteredAudioUrl: audio.masteredAudioUrl, noAdapterAudioUrl: audio.noAdapterAudioUrl,
         audioDuration: audio.duration, elapsedSeconds: result.elapsedSeconds });
+      if (audio.songIds?.length && opened === coverOpenRef.current) {
+        setCompletedSource(sourceKeyRef.current);
+      }
       showToast(t('cover.coverGenerated'));
       return null;
     } catch (err: any) {
@@ -1730,11 +1748,7 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
     if (queueItemId && cancelled) failManualQueueItem(queueItemId, 'Cancelled by user');
   };
 
-  const handleClearSource = () => {
-    sourceLookupRef.current++;
-    captionRequestRef.current++;
-    if (captionJobRef.current && token) void workflowApi.cancel(captionJobRef.current).catch(() => {});
-    if (coverWorkflowJobRef.current && token) void workflowApi.cancel(coverWorkflowJobRef.current).catch(() => {});
+  const clearSourceFields = () => {
     setSourceAssetId(''); setCoverDraftId(''); setCoverDraftRevision(0);
     setLeadSheetSource(undefined); setChordQuality(null);
     setSourceFileName(''); setSourceAudioUrl(''); setSourceSongId('');
@@ -1746,15 +1760,51 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
     clearStems();
   };
 
+  const handleClearSource = () => {
+    coverOpenRef.current++;
+    sourceLookupRef.current++;
+    captionRequestRef.current++;
+    if (captionJobRef.current && token) void workflowApi.cancel(captionJobRef.current).catch(() => {});
+    if (coverWorkflowJobRef.current && token) void workflowApi.cancel(coverWorkflowJobRef.current).catch(() => {});
+    setCompletedSource(null);
+    clearSourceFields();
+  };
+
+  const clearSheetActivity = () => {
+    sheetRequestRef.current++;
+    if (sheetJobRef.current && token) void yue2CoverApi.cancel(sheetJobRef.current).catch(() => {});
+    sheetJobRef.current = ''; setSheetJobId(''); setSheetJob(null); setSheetPreparing(false);
+    setSheetError('');
+  };
+
   const selectSourceMode = (mode: 'audio' | 'musicxml') => {
     if (mode === sourceMode) return;
     handleClearSource();
-    sheetRequestRef.current++;
-    setApprovedSheet(null); setSheetAbc(''); setScoreSections([]);
-    setSheetAudioUrl(''); setSheetError('');
-    if (sheetJobRef.current && token) void yue2CoverApi.cancel(sheetJobRef.current).catch(() => {});
-    sheetJobRef.current = ''; setSheetJobId(''); setSheetJob(null); setSheetPreparing(false);
+    clearSheetActivity();
+    setApprovedSheet(null); setSheetAbc(''); setScoreSections([]); setSheetAudioUrl('');
     setSourceMode(mode);
+  };
+
+  const newCover = () => draft.reset(() => {
+    resetCoverActivity();
+    clearSourceFields();
+    setSourceMode('audio');
+    setSourceLatentUrl('');
+    setApprovedSheet(null); setSheetAbc(''); setScoreSections([]); setSheetAudioUrl('');
+    setScoreTempoScale({ abc: '', factor: 1 });
+    prep.restoreDraft({}, { sourceKey, abc: '', lyrics: '' });
+    setBuildMode(false); setBuildSessionId(''); setBuildLyricsDraft(null);
+    setArtistCaption(''); setCaptionMode('custom');
+    setInstrumental(false);
+    setHeartmulaTags(EMPTY_HEARTMULA_TAGS);
+    setHeartmulaSeed(-1); setSa3Seed(-1);
+    setMm3Cover(restoreMm3Cover(null));
+  }, t('cover.projects.resetPrompt', 'Start a new cover and discard the unsaved changes to this cover?'));
+
+  const refuseCover = (body: { backendId?: string }) => {
+    if (!body.backendId || body.backendId === backendId) return '';
+    const engine = useBackendStore.getState().backends.find(item => item.id === body.backendId)?.displayName ?? body.backendId;
+    return t('cover.projects.switchEngine', 'Select {{engine}} before opening this cover.', { engine });
   };
 
   const handleClearArtist = () => {
@@ -1844,16 +1894,16 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
     <div className="flex flex-col w-full h-full bg-zinc-50 dark:bg-suno overflow-hidden">
       {/* Toast */}
 
-      <div className="flex shrink-0 flex-wrap items-end gap-x-4 gap-y-1 border-b border-zinc-200 dark:border-white/10 px-4 pt-2">
-        {yue2Mode && <div className="flex shrink-0 items-center gap-1">
-          {([[false, 'Prepare'], [true, 'Build']] as const).map(([on, label]) =>
+      <div className="shrink-0 border-b border-zinc-200 dark:border-white/10">
+        {yue2Mode && <div className="flex items-center gap-1 border-b border-zinc-200 px-4 pt-1 dark:border-white/10">
+          {([[false, t('cover.projects.prepare', 'Prepare')], [true, t('cover.projects.build', 'Build')]] as const).map(([on, label]) =>
             <button key={label} type="button" aria-pressed={buildMode === on} onClick={() => setBuildMode(on)}
               className={`-mb-px border-b-2 px-3 py-2 text-xs font-semibold ${buildMode === on
                 ? 'border-pink-500 text-pink-700 dark:text-pink-300' : 'border-transparent text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'}`}>{label}</button>)}
         </div>}
-        <div className="min-w-0 pb-1">
-          <StudioDraftPicker control={draft} textKey="cover-studio-songTitle" apply={applyDraft} namedSave={leadSheetMode} inline />
-        </div>
+        <SavedCovers control={draft} signedIn={!!token}
+          locked={sourceChanging || isUploading || isGenerating || sheetPreparing || scoreDetailsSaving || build.busy}
+          complete={completedSource === sourceKey} onNew={newCover} apply={applyDraft} refuse={refuseCover} />
       </div>
       {yue2Mode && buildMode && renderBuildPage()}
 
@@ -1881,6 +1931,9 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
           {!flashMode && sourceMode === 'musicxml' && <MusicXmlImport key={sourceKey} abc={sheetAbc} disabled={sheetPreparing}
             onAbcChange={(value, imported) => { sheetRequestRef.current++; setSheetAbc(value); setApprovedSheet(null);
               setScoreSections([]); setSheetScoreSource(null);
+              coverOpenRef.current++;
+              setCompletedSource(null);
+              if (imported) setSourceFileName(imported.fileName);
               if (!songTitle.trim()) setSongTitle(imported?.title ?? '');
               if (imported?.lyrics && !lyrics.trim()) setLyrics(imported.lyrics);
               // A score with lyrics is a vocal cover: Instrumental left on from an earlier
