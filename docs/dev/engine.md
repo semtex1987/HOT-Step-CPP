@@ -285,7 +285,7 @@ ace-train flash-lm-train --lm lm.gguf --corpus DIR --out DIR [--match <caption t
     [--holdout 3] [--rank 16] [--alpha 16] [--lr 1e-4] [--steps 2000] [--save-every 250]
     [--window 512] [--chunk 1024] [--depth 2] [--soft] [--abc-dropout 0.5]
     [--score-every 5] [--score-window 256] [--score-only] [--plan-every N]
-    [--device CUDA0] [--pause-at N] [--resume DIR/state-stepNNNNNN.bin]
+    [--history-dropout 0] [--device CUDA0] [--pause-at N] [--resume DIR/state-stepNNNNNN.bin]
 ```
 
 Each step trains one window of `--window` music tokens at a random offset in one
@@ -350,6 +350,16 @@ that position's whole distribution down, and the adapter wrote noise after `bpm:
 draw their song from their own hash stream and print and log as `plan` / `plan_loss`;
 held-out songs add `plan_ce`. Neither flag changes a run that does not set it, and both enter
 the state's identity line only when set.
+
+`--history-dropout p` (0 to below 1, default 0) is an experiment to make an adapter read its
+score. In training the true earlier music is in the context and already says what comes next, so
+the score adds little. With the flag, a music step replaces the fraction p of its window's input
+tokens with random music tokens, in spans of 25 to 200 (1 to 8 s); inside a span the lyrics and
+the score are the guide that is left. The targets, the detached prefix (earlier music included),
+score and plan steps and the held-out loss stay clean. The spans come from their own hash stream,
+so runs that differ only in p train the same music windows in the same order. The training loss
+is higher with it, since part of the input is noise: compare runs on the held-out numbers. A
+run without the flag is unchanged, and a state resumes only with the p it was saved with.
 
 `flash-corpus` takes an optional `lora` path and `lora_scale` per prompt line, so
 one prompt list renders the base model and every saved adapter with the same

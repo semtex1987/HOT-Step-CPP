@@ -37,6 +37,12 @@
 // whole distribution down and the plan stage writes noise from there. Without the flag nothing is
 // drawn or trained differently.
 //
+// History dropout: --history-dropout p (0, the default, never) replaces spans of 25 to 200 of a
+// music window's input tokens, the fraction p of the window in all, with random music tokens, so
+// inside a span the score and the lyrics are what is left to say what comes next. The targets, the
+// detached prefix (earlier music included), score and plan steps and the held-out loss stay clean.
+// The spans come from their own hash stream, so runs that differ only in p train the same windows.
+//
 // Held-out loss: before the first step and at every save, the held-out songs run forward
 // only, every music token once in --window windows after their prefix without a score,
 // against the same labels as training (soft with --soft). Printed and logged beside the
@@ -68,6 +74,7 @@
 // so two segments never share a folder. stdout carries one JSON object per event, beside the human lines:
 //   {"stage":"load","step":start,"total":steps,"device":...,"songs":n,"holdout":n}
 //   {"stage":"lm","step":n,"total":steps,"loss":l,"avg":ema,"lr":lr,"step_ms":ms}
+//      (with --history-dropout also "history": the share of the window's inputs replaced)
 //   {"stage":"score","step":n,"total":steps,"loss":l,"lr":lr,"step_ms":ms}   a score step
 //   {"stage":"plan","step":n,"total":steps,"loss":l,"lr":lr,"step_ms":ms}    a plan step
 //   {"stage":"holdout","step":n,"ce":ce,"tokens":n[,"ce_abc_off","ce_abc_on","score_ce","score_tokens"][,"plan_ce","plan_tokens"]}
@@ -284,6 +291,46 @@ static uint64_t flash_train_hash(uint64_t seed, uint64_t stream, uint64_t i) {
     return z ^ (z >> 31);
 }
 
+// --history-dropout: a copy of a window's input tokens in[0, n) with round(p * (n - lo)) of them
+// replaced by random music tokens, in spans of 25 to 200 at random places (two can touch).
+// in[0, lo) stays: at offset 0 the first input is the prefix's last token. A share too small for
+// one 25-token span becomes such a span with the chance that keeps the average. *covered gets the
+// number replaced.
+static std::vector<int32_t> flash_train_history_dropout(const int32_t * in, int n, int lo, double p, int music_first,
+                                                        int music_count, uint64_t seed, int * covered) {
+    std::vector<int32_t> out(in, in + n);
+    std::mt19937_64      r(seed);
+    const int            room = n - lo;
+    int                  left = (int) std::lround(p * room);
+    if (left < 25) {
+        left = (int) (r() % 25) < left ? std::min(25, room) : 0;
+    }
+    *covered = left;
+    std::vector<int> spans;
+    while (left > 0) {
+        int len = 25 + (int) (r() % 176);
+        if (left - len < 25) {
+            len = left <= 200 ? left : left - 25;  // never leave a rest shorter than a span
+        }
+        spans.push_back(len);
+        left -= len;
+    }
+    // The clean tokens before each span: sorted cuts of the clean total.
+    std::vector<int> cuts(spans.size());
+    for (int & c : cuts) {
+        c = (int) (r() % (uint64_t) (room - *covered + 1));
+    }
+    std::sort(cuts.begin(), cuts.end());
+    int done = lo;  // lo plus the spans so far
+    for (size_t i = 0; i < spans.size(); i++) {
+        for (int j = 0; j < spans[i]; j++) {
+            out[cuts[i] + done + j] = music_first + (int32_t) (r() % (uint64_t) music_count);
+        }
+        done += spans[i];
+    }
+    return out;
+}
+
 static std::string flash_train_json_str(const std::string & v) {
     std::string o = "\"";
     for (unsigned char c : v) {
@@ -452,7 +499,7 @@ struct FlashTrainArgs {
     int         lokr_dim = 0, lokr_factor = 8;  // lokr_dim 0: --rank
     std::string adapter_type = "lora";
     bool        soft  = false, score_only = false;
-    float       alpha = 16.0f, lr = 1e-4f, wd = 0.0f, abc_dropout = 0.5f;
+    float       alpha = 16.0f, lr = 1e-4f, wd = 0.0f, abc_dropout = 0.5f, history_dropout = 0.0f;
     uint64_t    seed  = 1;
 };
 
@@ -462,7 +509,7 @@ static void flash_train_usage() {
             "         [--holdout 3] [--rank 16] [--alpha 16] [--lr 1e-4] [--wd 0] [--steps 2000]\n"
             "         [--save-every 250] [--warmup 50] [--window 512] [--chunk 1024] [--depth 2] [--seed 1]\n"
             "         [--soft] [--abc-dropout 0.5] [--score-every 5] [--score-window 256] [--score-only]\n"
-            "         [--plan-every N]\n"
+            "         [--plan-every N] [--history-dropout 0]\n"
             "         [--device <name>] [--pause-at N] [--resume <state-stepN.bin>] [--stats-every N]\n"
             "         [--adapter-type lora|lokr|dora] [--lokr-dim N] [--lokr-factor 8] [--trigger <phrase>]\n"
             "         [--dit <dit.gguf> --dit-out <dir> [--dit-resume <dit state-stepN.bin>]\n"
@@ -478,6 +525,8 @@ static void flash_train_usage() {
             "  step; a --score-window as long as a score trains it whole.\n"
             "  --plan-every N (0 = never, else at least 2) makes every Nth step a plan step: the plan after\n"
             "  the chat prompt through </think>, over the whole vocabulary.\n"
+            "  --history-dropout p (0 to below 1) replaces the fraction p of a music window's input tokens\n"
+            "  with random music tokens, in spans of 25 to 200; targets and the prefix stay as they are.\n"
             "  --device picks a ggml device (CUDA0, Vulkan0, MTL0, CPU); default the best one.\n"
             "  --pause-at N saves at step N and exits 0. --resume continues from a saved state with the\n"
             "  same recipe and songs; --out defaults to the state's folder. <out>/STOP or Ctrl+C saves\n"
@@ -579,6 +628,7 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         else if (!strcmp(k, "--score-window")) g.score_window = atoi(next(k));
         else if (!strcmp(k, "--score-only")) g.score_only = true;
         else if (!strcmp(k, "--plan-every")) g.plan_every = atoi(next(k));
+        else if (!strcmp(k, "--history-dropout")) g.history_dropout = (float) atof(next(k));
         else if (!strcmp(k, "--device")) g.device = next(k);
         else if (!strcmp(k, "--pause-at")) g.pause_at = atoi(next(k));
         else if (!strcmp(k, "--resume")) g.resume = next(k);
@@ -619,7 +669,7 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
     if (g.lm.empty() || g.corpus.empty() || g.out.empty() || g.rank < 1 || g.steps < 1 || g.save_every < 1 ||
         g.window < 2 || g.chunk < 1 || g.holdout < 0 || g.pause_at < 0 || !(g.abc_dropout >= 0.0f && g.abc_dropout <= 1.0f) ||
         g.score_every < 0 || g.score_every == 1 || g.score_window < 2 || g.stats_every < 0 || g.plan_every < 0 ||
-        g.plan_every == 1 ||
+        g.plan_every == 1 || !(g.history_dropout >= 0.0f && g.history_dropout < 1.0f) ||
         flash_train_adapter_kind(g.adapter_type) < 0 || g.lokr_dim < 0 || g.lokr_dim > 65536 ||
         g.lokr_factor == 0 || g.lokr_factor < -1 || g.lokr_factor > 65536 ||
         g.dit_steps < 0 || g.dit_steps > g.steps || (g.dit_steps > 0 && g.dit.empty())) {
@@ -1049,6 +1099,10 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         if (g.score_only) {
             ident += " score_only=1";
         }
+        if (g.history_dropout > 0.0f) {
+            snprintf(b, sizeof(b), " history_dropout=%a", (double) g.history_dropout);
+            ident += b;
+        }
     }
     std::vector<ggml_tensor *> state_ts = params;
     state_ts.insert(state_ts.end(), mom_m.begin(), mom_m.end());
@@ -1111,11 +1165,12 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         return 1;
     };
     // A window's labels: token n_pre + o of seq onwards (music token o, or score token o), hard,
-    // or soft from the song's music labels.
+    // or soft from the song's music labels. `inputs` stands in for seq's own input tokens.
     auto set_window = [&](FlashTrainWindow * w, const FlashTrainSong & s, const int32_t * seq, int n_pre, int o,
-                          bool soft) {
+                          bool soft, const int32_t * inputs = nullptr) {
         const int P = n_pre - 1 + o;  // the window's first input predicts token o
-        return flash_train_window_set(w, &m, seq + P, seq + P + 1, soft ? s.soft_id.data() + (size_t) o * soft_k : nullptr,
+        return flash_train_window_set(w, &m, inputs ? inputs : seq + P, seq + P + 1,
+                                      soft ? s.soft_id.data() + (size_t) o * soft_k : nullptr,
                                       soft ? s.soft_p.data() + (size_t) o * soft_k : nullptr, soft_k);
     };
     // The detached prefix seq[0, P), chunk by chunk; each chunk leaves its state in the next
@@ -1317,7 +1372,8 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         // step's own count, so runs that differ only in --abc-dropout or --score-every train
         // the same music windows in the same order, and a resume needs no more state.
         // A plan step draws its song from its own stream (4), so runs without --plan-every are
-        // unchanged; it trains the whole plan, so it draws no offset.
+        // unchanged; it trains the whole plan, so it draws no offset. --history-dropout's spans are
+        // stream 5, by the music step's count like the coin.
         const bool             plan_step  = g.plan_every > 0 && step % g.plan_every == 0;
         const bool             score_on   = (g.score_every > 0 || g.score_only) && !scored.empty();
         const bool             score_step = !plan_step && score_on && (g.score_only || step % g.score_every == 0);
@@ -1338,9 +1394,18 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         const int       P     = n_pre - 1 + o;  // the window's first input predicts token o
         const bool      music = !plan_step && !score_step;
 
+        std::vector<int32_t> dropped;  // --history-dropout: the window's inputs with random spans
+        char                 hist[32] = "";
+        if (music && g.history_dropout > 0.0f) {
+            int covered = 0;
+            dropped     = flash_train_history_dropout(seq + P, W, o == 0, g.history_dropout, music_first, music_count,
+                                                      flash_train_hash(g.seed, 5, nth), &covered);
+            snprintf(hist, sizeof(hist), ",\"history\":%.3f", (double) covered / W);
+        }
+
         FlashTrainWindow win;
         if (!flash_train_window_init(&win, &m, be, W, P, true, true, music ? &head : nullptr) ||
-            !set_window(&win, s, seq, n_pre, o, music && g.soft)) {
+            !set_window(&win, s, seq, n_pre, o, music && g.soft, dropped.empty() ? nullptr : dropped.data())) {
             return 1;
         }
         float loss = 0;
@@ -1420,11 +1485,11 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
             ema = step == 1 ? loss : 0.98 * ema + 0.02 * loss;
             printf("step %d/%d loss %.4f (avg %.4f) lr %.2e song %s%s prefix %d %.0f ms\n", step, g.steps, loss, ema, lr,
                    s.id.c_str(), with_abc ? " with its score" : "", P, ms);
-            printf("{\"stage\":\"lm\",\"step\":%d,\"total\":%d,\"loss\":%.6f,\"avg\":%.6f,\"lr\":%.3e,\"step_ms\":%.0f%s}\n",
-                   step, g.steps, loss, ema, lr, ms, ev);
+            printf("{\"stage\":\"lm\",\"step\":%d,\"total\":%d,\"loss\":%.6f,\"avg\":%.6f,\"lr\":%.3e,\"step_ms\":%.0f%s%s}\n",
+                   step, g.steps, loss, ema, lr, ms, hist, ev);
             if (logf) {
-                fprintf(logf, "{\"step\": %d, \"loss\": %.6f, \"lr\": %.3e, \"song\": \"%s\", \"prefix\": %d, \"ms\": %.0f%s%s}\n",
-                        step, loss, lr, s.id.c_str(), P, ms, with_abc ? ", \"abc\": true" : "", norms);
+                fprintf(logf, "{\"step\": %d, \"loss\": %.6f, \"lr\": %.3e, \"song\": \"%s\", \"prefix\": %d, \"ms\": %.0f%s%s%s}\n",
+                        step, loss, lr, s.id.c_str(), P, ms, with_abc ? ", \"abc\": true" : "", hist, norms);
             }
         }
         fflush(stdout);
