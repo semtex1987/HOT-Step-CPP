@@ -27,11 +27,11 @@ int main() {
     }
     const std::vector<int32_t> before = song;
 
-    for (const int W : { 512, 256, 30, 10, 2 }) {
-        for (const double p : { 0.01, 0.1, 0.25, 0.5, 0.75, 0.95 }) {
-            const int steps = 4000;
-            double    share = 0;
-            int       lo_len = W, hi_len = 0, joined = 0, touched = 0, moved = 0;
+    for (const int W : { 512, 256, 30, 26, 25, 10, 2 }) {
+        for (const double p : { 0.001, 0.01, 0.1, 0.25, 0.5, 0.75, 0.95, 0.999 }) {
+            const int steps = 10000;
+            double    share = 0, want_share = 0;
+            int       lo_len = W, hi_len = 0, touched = 0, moved = 0;
             for (int step = 0; step < steps; step++) {
                 const int o = step % 4 ? step % (M - W + 1) : 0;  // offset 0 often: its first input is the prefix's
                 const int P = n_pre - 1 + o, lo = o == 0;
@@ -41,7 +41,9 @@ int main() {
                 const std::vector<int32_t> in2 = flash_train_history_dropout(song.data() + P, W, lo, p, random_first, random_count, h, &again);
                 CHECK((int) in.size() == W && in == in2 && covered == again, "W %d p %g step %d: not reproducible", W, p, step);
                 CHECK(!lo || in[0] == prefix_id, "W %d p %g step %d: the prefix token was replaced", W, p, step);
-                int n = 0, run = 0;
+                // A span is 25 to 200 tokens, or the whole of a shorter window.
+                const int room = W - lo, shortest = std::min(25, room);
+                int       n = 0, run = 0;
                 for (int i = 0; i <= W; i++) {
                     const bool drawn = i < W && in[i] >= random_first;
                     if (i < W) {
@@ -52,26 +54,30 @@ int main() {
                         n++;
                         run++;
                     } else if (run) {
+                        CHECK(run >= shortest && run <= 200, "W %d p %g step %d: %d replaced in a row", W, p, step, run);
                         lo_len = std::min(lo_len, run);
                         hi_len = std::max(hi_len, run);
-                        joined += run > 200;
                         run = 0;
                     }
                 }
                 CHECK(n == covered, "W %d p %g step %d: %d replaced, reported %d", W, p, step, n, covered);
-                const int want = (int) std::lround(p * (W - lo));
-                CHECK(want < 25 || covered == want, "W %d p %g step %d: covered %d, want %d", W, p, step, covered, want);
+                // Exact from one span up, but for the clean token between spans; below it, on average.
+                const double want = p * room;
+                const int    most = room * 25 / 26;
+                CHECK(want < shortest ? covered == 0 || covered == shortest : covered == std::min((int) std::lround(want), most),
+                      "W %d p %g step %d: covered %d of %d", W, p, step, covered, room);
+                want_share += (want < shortest ? want : std::min(want, (double) most)) / room;
                 touched += covered > 0;
                 moved += in != std::vector<int32_t>(song.begin() + P, song.begin() + P + W);
-                share += (double) covered / W;
+                share += (double) covered / room;
             }
             share /= steps;
+            want_share /= steps;
             CHECK(touched == moved, "W %d p %g: %d windows changed, %d reported", W, p, moved, touched);
-            CHECK(W < 25 || lo_len >= 25, "W %d p %g: a span of %d", W, p, lo_len);
-            // Below 25 tokens a window is one short span or none, so only its reach is checked.
-            CHECK(W < 30 || std::fabs(share - p) < 0.02, "W %d p %g: mean share %.3f", W, p, share);
-            printf("window %3d p %.2f: mean share %.3f, spans %d to %d (%d longer than 200, from spans that touch)\n", W, p,
-                   share, lo_len, hi_len, joined);
+            CHECK(std::fabs(share - want_share) < 0.02, "W %d p %g: mean share %.4f, want %.4f", W, p, share, want_share);
+            CHECK(p > 0.95 || std::fabs(share - p) < 0.025, "W %d p %g: mean share %.4f", W, p, share);
+            printf("window %3d p %.3f: mean share %.4f", W, p, share);
+            printf(hi_len ? ", spans %d to %d\n" : ", no span\n", lo_len, hi_len);
         }
     }
     // The labels are read from the song itself, one token on from the inputs.

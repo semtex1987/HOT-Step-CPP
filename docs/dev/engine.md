@@ -354,8 +354,9 @@ the state's identity line only when set.
 `--history-dropout p` (0 to below 1, default 0) is an experiment to make an adapter read its
 score. In training the true earlier music is in the context and already says what comes next, so
 the score adds little. With the flag, a music step replaces the fraction p of its window's input
-tokens with random music tokens, in spans of 25 to 200 (1 to 8 s); inside a span the lyrics and
-the score are the guide that is left. The targets, the detached prefix (earlier music included),
+tokens with random music tokens, in spans of 25 to 200 (1 to 8 s) with at least one clean token
+between them, which caps the share at 25/26; inside a span the lyrics and the score are the guide
+that is left. The targets, the detached prefix (earlier music included),
 score and plan steps and the held-out loss stay clean. The spans come from their own hash stream,
 so runs that differ only in p train the same music windows in the same order. The training loss
 is higher with it, since part of the input is noise: compare runs on the held-out numbers. A

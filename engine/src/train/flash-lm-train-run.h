@@ -292,18 +292,20 @@ static uint64_t flash_train_hash(uint64_t seed, uint64_t stream, uint64_t i) {
 }
 
 // --history-dropout: a copy of a window's input tokens in[0, n) with round(p * (n - lo)) of them
-// replaced by random music tokens, in spans of 25 to 200 at random places (two can touch).
-// in[0, lo) stays: at offset 0 the first input is the prefix's last token. A share too small for
-// one 25-token span becomes such a span with the chance that keeps the average. *covered gets the
-// number replaced.
+// replaced by random music tokens, in spans of 25 to 200 at random places, at least one clean
+// token apart (so at most 25/26 of them). in[0, lo) stays: at offset 0 the first input is the
+// prefix's last token. A share too small for one 25-token span (the whole of a shorter window)
+// becomes one with the chance that keeps the average. *covered gets the number replaced.
 static std::vector<int32_t> flash_train_history_dropout(const int32_t * in, int n, int lo, double p, int music_first,
                                                         int music_count, uint64_t seed, int * covered) {
     std::vector<int32_t> out(in, in + n);
     std::mt19937_64      r(seed);
-    const int            room = n - lo;
-    int                  left = (int) std::lround(p * room);
-    if (left < 25) {
-        left = (int) (r() % 25) < left ? std::min(25, room) : 0;
+    const int            room = n - lo, shortest = std::min(25, room);
+    const double         want = p * room;
+    // 25/26: even all spans at 25 leave a clean token between each two.
+    int                  left = std::min((int) std::lround(want), room * 25 / 26);
+    if (want < shortest) {
+        left = (double) (r() >> 11) * 0x1.0p-53 * shortest < want ? shortest : 0;
     }
     *covered = left;
     std::vector<int> spans;
@@ -315,18 +317,19 @@ static std::vector<int32_t> flash_train_history_dropout(const int32_t * in, int 
         spans.push_back(len);
         left -= len;
     }
-    // The clean tokens before each span: sorted cuts of the clean total.
+    // The clean tokens before each span: sorted cuts of the clean total less the one after each
+    // span but the last.
     std::vector<int> cuts(spans.size());
     for (int & c : cuts) {
-        c = (int) (r() % (uint64_t) (room - *covered + 1));
+        c = (int) (r() % (uint64_t) (room - *covered - (int) spans.size() + 2));
     }
     std::sort(cuts.begin(), cuts.end());
-    int done = lo;  // lo plus the spans so far
+    int done = lo;  // lo plus the spans so far, each with its clean token
     for (size_t i = 0; i < spans.size(); i++) {
         for (int j = 0; j < spans[i]; j++) {
             out[cuts[i] + done + j] = music_first + (int32_t) (r() % (uint64_t) music_count);
         }
-        done += spans[i];
+        done += spans[i] + 1;
     }
     return out;
 }
@@ -499,7 +502,8 @@ struct FlashTrainArgs {
     int         lokr_dim = 0, lokr_factor = 8;  // lokr_dim 0: --rank
     std::string adapter_type = "lora";
     bool        soft  = false, score_only = false;
-    float       alpha = 16.0f, lr = 1e-4f, wd = 0.0f, abc_dropout = 0.5f, history_dropout = 0.0f;
+    float       alpha = 16.0f, lr = 1e-4f, wd = 0.0f, abc_dropout = 0.5f;
+    double      history_dropout = 0.0;  // not a float: one just below 1 would round to 1
     uint64_t    seed  = 1;
 };
 
@@ -628,7 +632,15 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         else if (!strcmp(k, "--score-window")) g.score_window = atoi(next(k));
         else if (!strcmp(k, "--score-only")) g.score_only = true;
         else if (!strcmp(k, "--plan-every")) g.plan_every = atoi(next(k));
-        else if (!strcmp(k, "--history-dropout")) g.history_dropout = (float) atof(next(k));
+        else if (!strcmp(k, "--history-dropout")) {
+            const char * v   = next(k);
+            char *       end = nullptr;
+            g.history_dropout = strtod(v, &end);
+            if (end == v || *end || !(g.history_dropout >= 0.0 && g.history_dropout < 1.0)) {
+                fprintf(stderr, "flash-lm-train: --history-dropout takes a number from 0 to below 1, not \"%s\"\n", v);
+                return 2;
+            }
+        }
         else if (!strcmp(k, "--device")) g.device = next(k);
         else if (!strcmp(k, "--pause-at")) g.pause_at = atoi(next(k));
         else if (!strcmp(k, "--resume")) g.resume = next(k);
@@ -669,7 +681,7 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
     if (g.lm.empty() || g.corpus.empty() || g.out.empty() || g.rank < 1 || g.steps < 1 || g.save_every < 1 ||
         g.window < 2 || g.chunk < 1 || g.holdout < 0 || g.pause_at < 0 || !(g.abc_dropout >= 0.0f && g.abc_dropout <= 1.0f) ||
         g.score_every < 0 || g.score_every == 1 || g.score_window < 2 || g.stats_every < 0 || g.plan_every < 0 ||
-        g.plan_every == 1 || !(g.history_dropout >= 0.0f && g.history_dropout < 1.0f) ||
+        g.plan_every == 1 ||
         flash_train_adapter_kind(g.adapter_type) < 0 || g.lokr_dim < 0 || g.lokr_dim > 65536 ||
         g.lokr_factor == 0 || g.lokr_factor < -1 || g.lokr_factor > 65536 ||
         g.dit_steps < 0 || g.dit_steps > g.steps || (g.dit_steps > 0 && g.dit.empty())) {
@@ -1099,8 +1111,8 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
         if (g.score_only) {
             ident += " score_only=1";
         }
-        if (g.history_dropout > 0.0f) {
-            snprintf(b, sizeof(b), " history_dropout=%a", (double) g.history_dropout);
+        if (g.history_dropout > 0.0) {
+            snprintf(b, sizeof(b), " history_dropout=%a", g.history_dropout);
             ident += b;
         }
     }
@@ -1396,7 +1408,7 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
 
         std::vector<int32_t> dropped;  // --history-dropout: the window's inputs with random spans
         char                 hist[32] = "";
-        if (music && g.history_dropout > 0.0f) {
+        if (music && g.history_dropout > 0.0) {
             int covered = 0;
             dropped     = flash_train_history_dropout(seq + P, W, o == 0, g.history_dropout, music_first, music_count,
                                                       flash_train_hash(g.seed, 5, nth), &covered);
