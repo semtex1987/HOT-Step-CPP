@@ -139,7 +139,7 @@ function lyricTagBlocks(lyrics: string): Array<{ label: string; words: boolean }
 }
 
 export function withoutLyricSectionTags(lyrics: string): string {
-  return lyrics.replace(LYRIC_SECTION_TAG, '');
+  return lyrics.replace(/^(?:[^\S\r\n]*\[[^\]\r\n]+\])+/gm, '');
 }
 
 export function scoreLegibility(voices: { vocal: string[]; ins: string[] }, chords: Set<string>, sections: number, lyrics?: string, exempt: ReadonlySet<Yue2Check> = new Set()): Yue2ScoreLegibility {

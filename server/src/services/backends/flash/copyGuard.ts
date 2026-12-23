@@ -1,15 +1,17 @@
-// copyGuard.ts — the Flash score copy guard. A plan adapter can write a near-verbatim training
-// melody. Before the music renders, its plan and score are written alone (score_only) and checked
-// against the scores it trained on; a score sharing more than FLASH_COPY_LIMIT note steps with one
-// is written again on a new seed, up to FLASH_COPY_RETRIES times, then the attempt sharing the
-// fewest renders. The render itself is an ordinary one at the chosen seed: the engine writes the
-// same plan and score again, so a clean first attempt renders exactly what it would without the guard.
+// The Plan adapter can copy a training melody or write a long intro.
+// Flash checks the score before rendering, then renders normally with the chosen seed.
 import fs from 'node:fs';
 import path from 'node:path';
+import { scoreBarClock, scoreVocalNoteOnsets } from '../yue2/scoreClock.js';
+import { withoutLyricSectionTags } from '../yue2/scoreHealth.js';
 import { MELODY, abcCopyTokens, longestShared, type MelodyVoice } from './abcCopy.js';
 
 /** The measure tools/flash-abc-eval reports as `copy`: 2 of 128 renders at the plan budget passed it. */
 export const FLASH_COPY_LIMIT = 30;
+const FLASH_VOCAL_START_LIMIT_SECONDS = 40;
+const FLASH_SUNG_BAR_RUN = 3;
+// A malformed multibar rest can otherwise make the clock allocate an enormous grid.
+const FLASH_SCORE_MAX_BARS = 10_000;
 /** Score rewrites after the first attempt. Each costs one plan and score pass (about 15-30 s). */
 export const FLASH_COPY_RETRIES = 3;
 /** Written beside a plan adapter when its phase finishes: the ABC scores of the songs it trained on. */
@@ -48,26 +50,85 @@ export function flashGuardSeed(seed: number, k: number): number {
 
 export interface FlashGuardPick { seed: number; notes: number; song?: string; attempts: number }
 
-/** Write scores until one shares at most `limit` notes, or the retries run out; then the attempt
- *  that shares the fewest (the earliest on a tie). `write` returns the score written at a seed. */
+/** First note in three consecutive sounding Vocal bars. Null means no such run.
+ *  Undefined means the score could not be timed. */
+function flashVocalStart(abc: string): number | null | undefined {
+  try {
+    const bars = scoreBarClock(abc, true, { allowEmptyVocal: true, maxBars: FLASH_SCORE_MAX_BARS });
+    const onsets = scoreVocalNoteOnsets(abc, bars, { strict: true });
+    let run = 0;
+    for (const [i, onset] of onsets.entries()) {
+      run = onset === null ? 0 : run + 1;
+      if (run === FLASH_SUNG_BAR_RUN) return onsets[i - run + 1];
+    }
+    return null;
+  } catch {
+    return undefined;
+  }
+}
+
+function describeVocalStart(start: number | null | undefined): string {
+  if (start === undefined) return 'vocal timing unavailable';
+  if (start === null) return `vocals never start (no run of ${FLASH_SUNG_BAR_RUN} sung bars)`;
+  return `vocals start at ${start.toFixed(1)} s`;
+}
+
+interface FlashGuardAttempt {
+  pick: FlashGuardPick;
+  copyPassed: boolean;
+  vocalStart: number | null | undefined;
+}
+
+function isBetterAttempt(attempt: FlashGuardAttempt, best: FlashGuardAttempt): boolean {
+  if (attempt.copyPassed !== best.copyPassed) return attempt.copyPassed;
+  const start = attempt.vocalStart ?? Infinity;
+  const bestStart = best.vocalStart ?? Infinity;
+  if (start !== bestStart) return start < bestStart;
+  return attempt.pick.notes < best.pick.notes;
+}
+
+/** Write scores until one passes the applicable checks or the retries run out. */
 export async function guardFlashScore(o: {
-  seed: number; training: readonly ScoreTokens[]; write: (seed: number) => Promise<string>;
+  seed: number; lyrics?: string; training: readonly ScoreTokens[] | null; write: (seed: number) => Promise<string>;
   log: (level: 'INFO' | 'WARNING', text: string) => void; limit?: number; retries?: number;
 }): Promise<FlashGuardPick> {
   const limit = o.limit ?? FLASH_COPY_LIMIT, retries = o.retries ?? FLASH_COPY_RETRIES;
-  let best: FlashGuardPick | undefined;
+  const training = o.training?.length ? o.training : null;
+  const checkVocals = !!withoutLyricSectionTags(o.lyrics ?? '').trim();
+  if (!training && !checkVocals) {
+    o.log('INFO', '[Copy guard] Off: no training scores and no sung lyrics.');
+    return { seed: o.seed, notes: 0, attempts: 0 };
+  }
+  let best: FlashGuardAttempt | undefined;
   for (let k = 0; k <= retries; k++) {
     const seed = flashGuardSeed(o.seed, k);
-    const copy = flashScoreCopy(await o.write(seed), o.training);
+    const abc = await o.write(seed);
+    const copy = training ? flashScoreCopy(abc, training) : { notes: 0 };
+    const copyPassed = !training || copy.notes <= limit;
+    const vocalStart = checkVocals ? flashVocalStart(abc) : undefined;
+    // The clock adds fractional bar durations, so allow rounding error at the cutoff.
+    const late = vocalStart != null && vocalStart - FLASH_VOCAL_START_LIMIT_SECONDS > 1e-7;
+    const vocalsPassed = vocalStart !== null && !late;
     const pick = { seed, ...copy, attempts: k + 1 };
-    if (!best || pick.notes < best.notes) best = pick;
-    const shared = `${copy.notes} note steps shared with a training score${copy.song ? ` (${copy.song})` : ''}`;
-    if (copy.notes <= limit) {
-      o.log('INFO', `[Copy guard] Attempt ${k + 1}, seed ${seed}: ${shared}, at most ${limit}. Rendering.`);
+    const attempt = { pick, copyPassed, vocalStart };
+    if (!best || isBetterAttempt(attempt, best)) best = attempt;
+    const copyStatus = training
+      ? `${copy.notes} note steps shared with a training score${copy.song ? ` (${copy.song})` : ''}, ${copyPassed ? 'at most' : 'over'} ${limit}`
+      : 'copy check skipped (no training scores)';
+    const vocalStatus = checkVocals
+      ? ` ${describeVocalStart(vocalStart)}${late ? `, over ${FLASH_VOCAL_START_LIMIT_SECONDS} s` : ''}.`
+      : '';
+    const message = `[Copy guard] Attempt ${k + 1}, seed ${seed}: ${copyStatus}.${vocalStatus}`;
+    if (copyPassed && vocalsPassed) {
+      o.log('INFO', `${message} Rendering.`);
       return pick;
     }
-    o.log('WARNING', `[Copy guard] Attempt ${k + 1}, seed ${seed}: ${shared}, over ${limit}.${k < retries ? ' Writing the score again on a new seed.' : ''}`);
+    o.log('WARNING', `${message}${k < retries ? ' Writing the score again on a new seed.' : ' Rejected.'}`);
   }
-  o.log('WARNING', `[Copy guard] Every attempt shared over ${limit} note steps. Rendering the closest to clean: seed ${best!.seed}, ${best!.notes} note steps.`);
-  return { ...best!, attempts: retries + 1 };
+  const { pick: picked, vocalStart } = best!;
+  const failure = checkVocals ? 'Every attempt failed a score check' : `Every attempt shared over ${limit} note steps`;
+  const shared = training ? `, ${picked.notes} note steps` : '';
+  const vocals = checkVocals ? `, ${describeVocalStart(vocalStart)}` : '';
+  o.log('WARNING', `[Copy guard] ${failure}. Rendering the closest to clean: seed ${picked.seed}${shared}${vocals}.`);
+  return { ...picked, attempts: retries + 1 };
 }

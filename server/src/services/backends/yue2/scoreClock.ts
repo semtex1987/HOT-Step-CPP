@@ -25,7 +25,7 @@ const secondsPerWhole = (tempo: Tempo) => 60 / tempo.bpm / tempo.beatWholeNotes;
 
 /** Walk the active SheetSage M:/Q: fields over Vocal bars. Bars stay meter-sized;
  * tempo is piecewise: Q: lines apply from the next bar, inline [Q:] from its note position. */
-export function scoreBarClock(abc: string, inlineTempo = false): ScoreClockBar[] {
+export function scoreBarClock(abc: string, inlineTempo = false, { allowEmptyVocal = false, maxBars = Infinity } = {}): ScoreClockBar[] {
   const vocalIds = vocalVoiceIds(abc);
   const grid: Array<{ wholeStart: number; wholeEnd: number; meter: string }> = [];
   const marks: Array<Tempo & { whole: number }> = [];
@@ -60,13 +60,20 @@ export function scoreBarClock(abc: string, inlineTempo = false): ScoreClockBar[]
         meterWholeNotes = Number(inlineMeter[1]) / Number(inlineMeter[2]);
         continue;
       }
-      for (const segment of scoreBarSegments(part)) for (let i = 0; i < barsIn(segment); i++) {
-        grid.push({ wholeStart: wholeNotes, wholeEnd: wholeNotes + meterWholeNotes, meter });
-        wholeNotes += meterWholeNotes;
+      for (const segment of scoreBarSegments(part)) {
+        const count = barsIn(segment);
+        if (grid.length + count > maxBars) throw new Error('Score exceeds the Vocal bar budget.');
+        for (let i = 0; i < count; i++) {
+          grid.push({ wholeStart: wholeNotes, wholeEnd: wholeNotes + meterWholeNotes, meter });
+          wholeNotes += meterWholeNotes;
+        }
       }
     }
   }
-  if (!grid.length) throw new Error('Score has no Vocal bars.');
+  if (!grid.length) {
+    if (allowEmptyVocal) return [];
+    throw new Error('Score has no Vocal bars.');
+  }
   // Inline [Q:] can sit mid-bar, so its grid position needs note durations; abcjs has them.
   if (inlineTempo && abc.includes('[Q:')) {
     const { source, events } = vocalTimeline(abc, grid.length);
@@ -119,11 +126,16 @@ type AbcEvent = any;
 
 /** Vocal staff events with their score bar index and in-bar whole-note offset.
  * SheetSage puts Vocal on the first staff; Ins is a separate staff. */
-function vocalTimeline(abc: string, barCount: number) {
+function vocalTimeline(abc: string, barCount: number, strict = false) {
   const source = abc.split('\n').filter(line => line.trim()).join('\n');
   const tune = abcjs.parseOnly(source)[0];
   if (!tune) throw new Error('ABC parser returned no tune.');
   const events: Array<{ event: AbcEvent; bar: number; offset: number }> = [];
+  if (strict && (tune.warnings?.length || !tune.lines.some(line => line.staff?.some(staff =>
+    staff.voices?.some(voice => voice.some(event => event.el_type === 'note')))))) {
+    throw new Error('ABC parser could not read the score cleanly.');
+  }
+  if (!barCount) return { source, events, bars: 0 };
   // abcjs numbers staves in voice-declaration order; the Vocal voice is not
   // always the first one declared.
   const vocalIds = vocalVoiceIds(abc);
@@ -161,9 +173,10 @@ function vocalTimeline(abc: string, barCount: number) {
   return { source, events, bars: bar };
 }
 
-/** First sounding Vocal event in each score bar, using ABC note/rest durations. */
-export function scoreVocalNoteOnsets(abc: string, bars: ScoreClockBar[]): Array<number | null> {
-  const timeline = vocalTimeline(abc, bars.length);
+/** First sounding Vocal event in each score bar, using ABC note/rest durations.
+ *  Strict mode also rejects parser warnings and an empty tune. */
+export function scoreVocalNoteOnsets(abc: string, bars: ScoreClockBar[], { strict = false } = {}): Array<number | null> {
+  const timeline = vocalTimeline(abc, bars.length, strict);
   const onsets: Array<number | null> = Array(bars.length).fill(null);
   for (const { event, bar, offset } of timeline.events) {
     if (event.el_type !== 'note') continue;

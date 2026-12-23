@@ -392,22 +392,25 @@ working as long as the adapter is still installed.
 
 #### Plan adapter copy guard
 
-A Plan adapter can write a score that repeats a training melody note for note.
-With a Plan adapter selected and score writing on, Flash first writes the plan
-and score on their own and compares the score with the scores the adapter
-trained on. The measure is the longest run of melody note steps (interval and
-length) the score shares with any one of them, the `copy` figure of the ABC
-evaluation tool. Over 30 steps, the plan and score are written again on a new
-seed, up to 3 more times. The song then renders at the first clean seed, or at
-the attempt that shared the fewest steps, and the song's seed is that seed. The
-generation log has one `[Copy guard]` line per attempt.
+With a Plan adapter above strength 0 and score writing on, Flash checks the
+score it writes before rendering. A supplied score bypasses these checks.
 
-The check costs one plan and score pass per attempt before the music starts,
-about 15 to 30 seconds. A clean first attempt renders the same song the seed
-gives without the guard. The guard needs `training-scores.json` beside the Plan
-adapter, which a two-phase run writes when its plan phase finishes. Without it,
-or without a Plan adapter, nothing changes and the log says the guard is off.
-At Plan strength 0 the base LM writes the score, so the check is skipped.
+- **Copied melody.** Flash checks the longest run of melody note steps
+  shared with a training score. It rewrites the score if more than 30 steps
+  match. This check uses `training-scores.json` beside the Plan adapter.
+- **Late vocals.** When the lyrics contain words, Flash looks for three
+  consecutive sung bars. It rewrites the score if the first note of that run
+  comes after 40 seconds or if the run is missing. This check also works
+  without training scores. Empty or section-tag-only lyrics skip it. If
+  Flash can't read the score, it skips the vocal check for that attempt.
+
+Both checks share up to three rewrites on new seeds. Flash renders at the
+first clean seed. If every score fails, Flash prefers a score that passed the
+copy check, then the earliest vocal start, then the fewest copied steps. The
+song keeps the seed Flash chose. A clean first attempt keeps the requested
+seed and renders the same song. Each check pass takes about 15 to 30 seconds.
+The `[Copy guard]` lines in the generation log show the vocal timing and any
+reason for retrying.
 
 With an LM adapter selected and the Plan adapter slot empty, **Plan scale** multiplies the LM adapter strength
 while it writes the plan and ABC score. At 0 these stages use the base LM. At

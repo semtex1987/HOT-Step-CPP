@@ -616,29 +616,29 @@ async function generate(job: GenerationJob, ctx: GenerationContext): Promise<Gen
   job.stage = 'Starting ACE Music Flash';
   job.progress = 5;
   const planAdapter = adapters.plan_lora;
-  if (typeof planAdapter === 'string' && adapters.plan_lora_scale !== 0 && wire.abc !== false && !wire.score) {
-    const training = readFlashTrainingScores(planAdapter);
-    if (!training?.length) {
-      logGeneration(job.id, 'INFO', '[Copy guard] Off: the plan adapter has no training scores beside it.');
-    } else {
-      const pick = await guardFlashScore({
-        seed, training, log: (level, text) => logGeneration(job.id, level, text),
-        write: async attemptSeed => {
-          job.stage = 'Flash: checking the score';
-          const sub = await submitFlash({ ...wire, seed: attemptSeed, stream: false, compose_only: undefined, score_only: true });
-          job.aceJobId = sub.job_id;
-          ctx.attempt.engineJobIds.push(sub.job_id);
-          ctx.hooks.onEngineJob(sub.job_id);
-          await ctx.pollUntilDone(sub.job_id, job, ctx.signal);
-          return ((await aceClient.pollJob(sub.job_id)) as FlashStatus).abc ?? '';
-        },
-      });
-      wire.seed = pick.seed;
+  if (typeof planAdapter === 'string' && Number(adapters.plan_lora_scale) > 0 && wire.abc !== false && !wire.score) {
+    const pick = await guardFlashScore({
+      seed, lyrics, training: readFlashTrainingScores(planAdapter),
+      log: (level, text) => logGeneration(job.id, level, text),
+      write: async attemptSeed => {
+        ctx.signal.throwIfAborted();
+        job.stage = 'Flash: checking the score';
+        const sub = await submitFlash({ ...wire, seed: attemptSeed, stream: false, compose_only: undefined, score_only: true });
+        job.aceJobId = sub.job_id;
+        ctx.attempt.engineJobIds.push(sub.job_id);
+        ctx.hooks.onEngineJob(sub.job_id);
+        await ctx.pollUntilDone(sub.job_id, job, ctx.signal);
+        return ((await aceClient.pollJob(sub.job_id)) as FlashStatus).abc ?? '';
+      },
+    });
+    wire.seed = pick.seed;
+    if (pick.attempts) {
       ctx.attempt.effective.flashCopyGuard = { notes: pick.notes, attempts: pick.attempts };
     }
   }
   ctx.attempt.effective.seed = wire.seed;
   ctx.attempt.effective.flashStream = wire.stream;
+  ctx.signal.throwIfAborted();
   const { job_id: engineJob, streaming } = await submitFlash(wire);
   job.aceJobId = engineJob;
   // The live player (GET /api/generate/mm3/stream/:id) is shared with MM3 and keys on these.
