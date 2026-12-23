@@ -24,13 +24,14 @@ Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
 await i18n.use(initReactI18next).init({ lng: 'en', resources: {}, interpolation: { escapeValue: false } });
 
 /** A card for a scored, prepared album; `click` presses a preset, a switch or a button by its label. */
-async function open({ hasAbc = true, vramMb = 32_768, old = {}, batch = false }: { hasAbc?: boolean; vramMb?: number; old?: Record<string, unknown>; batch?: boolean } = {}) {
+async function open({ hasAbc = true, vramMb = 32_768, old = {}, batch = false, unprepared = false, missingSheetModels = [] }: { hasAbc?: boolean; vramMb?: number; old?: Record<string, unknown>; batch?: boolean; unprepared?: boolean; missingSheetModels?: string[] } = {}) {
   stored.clear();
   stored.set('hs-flash-edits:one', JSON.stringify(old));
   const status: FlashStatusResponse = {
     trainable: true, engineBackend: 'cuda', missingModels: [], lmModels: [{ filename: 'flash-lm-bf16.gguf', name: 'Flash LM' }],
-    latentEncoders: [{ id: 'e', name: 'E', installed: true }],
-    prepared: { songs: 13, tokens: 50_897, hasTopK: true, hasAbc, latentEncoderId: 'e', preparedAt: 'T', stale: false },
+    latentEncoders: [{ id: 'flash-latent-encoder-ms2-f16', name: 'E', installed: true }],
+    usableTracks: 13, tracksWithScores: hasAbc ? 13 : 0, missingSheetModels,
+    prepared: unprepared ? null : { songs: 13, tokens: 50_897, hasTopK: true, hasAbc, latentEncoderId: 'e', preparedAt: 'T', stale: false },
     defaults: FLASH_RECIPE_DEFAULTS, previewDefaults: FLASH_PREVIEW_DEFAULTS, parallel: { minVramMb: 20_480, vramMb, supported: true },
     runs: [], activeRun: null, remoteActive: false, ditModelInstalled: true, previewSongs: [],
   };
@@ -108,24 +109,43 @@ test('a GPU without room for both models trains them independently, still on HOT
   await card.close();
 });
 
-test('without ABC scores one dataset is asked for them, and a batch leaves Plan & score to each dataset', async () => {
+test('a new run writes missing scores even after another setting changes', async () => {
   const card = await open({ hasAbc: false });
-  assert.deepEqual(card.selected(), ['HOT-Approved']);
-  assert.match(card.text(), /Prepare ABC scores or turn off Plan & score/);
-  assert.equal(await card.start(), undefined);
+  assert.match(card.text(), /Start writes ABC scores first/);
+  assert.deepEqual((await card.start())!.recipe.planScore, { enabled: true });
+  await card.click('Balanced');
+  assert.equal(card.toggle('Plan & score'), 'true');
+  assert.deepEqual((await card.start())!.recipe.planScore, { enabled: true });
   await card.click('Plan & score');
-  assert.deepEqual(card.selected(), []);
-  assert.deepEqual((await card.start())!.recipe!.planScore, { enabled: false });
+  assert.deepEqual((await card.start())!.recipe.planScore, { enabled: false });
   await card.close();
+});
 
-  const batch = await open({ hasAbc: false, batch: true });
-  assert.deepEqual(batch.selected(), ['HOT-Approved']);
-  await batch.click('HOT-Approved');
+test('without SheetSage2, Start asks a single run to install it and lets a batch proceed', async () => {
+  const single = await open({ hasAbc: false, missingSheetModels: ['SheetSage2'] });
+  assert.match(single.text(), /Install SheetSage2/);
+  assert.equal(await single.start(), undefined);
+  await single.close();
+
+  const batch = await open({ hasAbc: false, batch: true, missingSheetModels: ['SheetSage2'] });
   const sent = (await batch.start())!;
-  assert.equal(sent.recipe!.planScore, undefined);
-  assert.equal(sent.recipe!.stopOn, 'target');
+  assert.deepEqual(sent.recipe.planScore, { enabled: true });
   assert.deepEqual([sent.trainDit, sent.ditMode], [true, 'together']);
   await batch.close();
+});
+
+test('a never-prepared dataset can use the fixed budget or defer a pass-based budget', async () => {
+  const card = await open({ hasAbc: false, unprepared: true });
+  assert.match(card.text(), /Start prepares the dataset and writes any missing ABC scores/);
+  assert.equal((await card.start())!.recipe.steps, 2000);
+  await card.click('Fast');
+  assert.deepEqual(card.selected(), ['Fast']);
+  assert.match(card.text(), /step budget will be set after Prepare/);
+  const sent = (await card.start())!;
+  assert.equal(sent.passPreset, 'fast');
+  assert.equal(sent.recipe.steps, undefined);
+  assert.equal(sent.recipe.saveEvery, undefined);
+  await card.close();
 });
 
 test('a form edited before HOT-Approved was the starting point keeps its recipe', async () => {

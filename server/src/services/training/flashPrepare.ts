@@ -2,9 +2,9 @@
 // server reads back from the corpus it wrote (song and token counts, soft-target files,
 // whether the dataset moved on since).
 //
-// The corpus is `<dataset folder>/flash-corpus`: flash-prepare claims that folder with one
-// directory create, so a re-run removes the old one first (runner). `source.json` beside the
-// manifest is ours: the fingerprint of the samples the corpus was made from.
+// The corpus is `<dataset folder>/flash-corpus`. The runner builds a replacement beside it,
+// then installs it on success. `source.json` beside the manifest holds the fingerprint
+// of the samples the corpus was made from.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -101,7 +101,7 @@ export function writeFlashDatasetJson(slug: string, samples: TrainingSample[], t
 
 /** `abc`: a hash of the song's score, absent without one, so a score added or changed later marks the corpus stale. */
 export interface SourceRow { id: string; bytes: number; mtimeS: number; caption: string; lyrics: string; abc?: string }
-interface Source { version: 1; preparedAt: string; samples: SourceRow[]; trigger?: string }
+interface Source { version: 1; preparedAt: string; samples: SourceRow[]; trigger?: string; scoresPending?: boolean }
 
 function sourceRows(samples: TrainingSample[], scoreOf: (s: TrainingSample) => string): SourceRow[] {
   return flashUsableSamples(samples).flatMap(s => {
@@ -117,9 +117,10 @@ function sourceRows(samples: TrainingSample[], scoreOf: (s: TrainingSample) => s
 }
 
 /** `rows`: writeFlashDatasetJson's `source`, the fingerprint from before the run. */
-export function writeFlashSource(slug: string, rows: SourceRow[], trigger = ''): void {
-  const source: Source = { version: 1, preparedAt: new Date().toISOString(), samples: rows, ...(trigger ? { trigger } : {}) };
-  const file = path.join(flashCorpusDir(slug), 'source.json');
+export function writeFlashSource(slug: string, rows: SourceRow[], trigger = '', scoresPending = false, dir = flashCorpusDir(slug)): void {
+  const source: Source = { version: 1, preparedAt: new Date().toISOString(), samples: rows, ...(trigger ? { trigger } : {}),
+    ...(scoresPending ? { scoresPending: true } : {}) };
+  const file = path.join(dir, 'source.json');
   fs.writeFileSync(`${file}.part`, JSON.stringify(source), 'utf8');
   fs.renameSync(`${file}.part`, file);
 }
@@ -128,10 +129,10 @@ export function writeFlashSource(slug: string, rows: SourceRow[], trigger = ''):
  *  into its manifest row, as flash-prepare would have, and its hash into `rows` (the fingerprint
  *  writeFlashSource stores), so the corpus carries the scores and does not read as stale.
  *  A row that already has a score keeps it. Returns how many rows gained one. */
-export function mergeFlashCorpusScores(slug: string, samples: TrainingSample[], rows: SourceRow[]): number {
+export function mergeFlashCorpusScores(slug: string, samples: TrainingSample[], rows: SourceRow[], dir = flashCorpusDir(slug)): number {
   const key = (file: string) => path.resolve(file).toLowerCase();
   const byAudio = new Map(flashUsableSamples(samples).map(s => [key(s.audioPath), s]));
-  const file = path.join(flashCorpusDir(slug), 'manifest.jsonl');
+  const file = path.join(dir, 'manifest.jsonl');
   let merged = 0;
   const lines = fs.readFileSync(file, 'utf8').split('\n').map(line => {
     if (!line.trim()) return line;
@@ -149,6 +150,15 @@ export function mergeFlashCorpusScores(slug: string, samples: TrainingSample[], 
     fs.renameSync(`${file}.part`, file);
   }
   return merged;
+}
+
+/** Add new scores against the original fingerprint, including when Stop cut the pass short. */
+export function updateFlashCorpusScores(slug: string, samples: TrainingSample[], pending: boolean): number {
+  const source = readSource(slug);
+  if (!source) throw new Error('The prepared Flash corpus has no source record');
+  const added = mergeFlashCorpusScores(slug, samples, source.samples);
+  writeFlashSource(slug, source.samples, source.trigger, pending);
+  return added;
 }
 
 /** The trigger the corpus was prepared with, including legacy corpora without one. */
@@ -184,8 +194,10 @@ export function readFlashCorpus(slug: string): Omit<FlashPreparedCorpus, 'stale'
     } catch { /* a torn line is not a song */ }
   }
   if (!songs) return null;
-  const preparedAt = readSource(slug)?.preparedAt ?? fs.statSync(path.join(dir, 'manifest.jsonl')).mtime.toISOString();
-  return { songs, tokens, hasTopK: topk === songs, hasAbc: scoredSongs > 0, scoredSongs, preparedAt, ...(allLatents && latentEncoderId ? { latentEncoderId } : {}) };
+  const source = readSource(slug);
+  const preparedAt = source?.preparedAt ?? fs.statSync(path.join(dir, 'manifest.jsonl')).mtime.toISOString();
+  return { songs, tokens, hasTopK: topk === songs, hasAbc: scoredSongs > 0, scoredSongs, preparedAt,
+    ...(source?.scoresPending ? { scoresPending: true } : {}), ...(allLatents && latentEncoderId ? { latentEncoderId } : {}) };
 }
 
 /** Match the trainer's id-ordered hold-out before counting whole-score passes. */

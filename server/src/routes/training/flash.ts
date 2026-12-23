@@ -5,25 +5,25 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Request, Response, Router } from 'express';
-import { FLASH_JOINT_TRAIN_MIN_VRAM_MB, flashJointTrainingFits, type FlashDitMode, type FlashReviewRow, type FlashTrainStarted } from '../../contracts/flashTraining.js';
+import { FLASH_DEFAULT_LATENT_ENCODER, FLASH_JOINT_TRAIN_MIN_VRAM_MB, FLASH_PRESET_PASSES, flashJointTrainingFits, flashLatentEncoderFor, flashPreparationNeeded, type FlashPassPreset, type FlashDitMode, type FlashReviewRow, type FlashTrainStarted } from '../../contracts/flashTraining.js';
 import { selectedGpuMemoryMB } from '../../services/gpuDevices.js';
 import * as repo from '../../services/training/datasetsRepo.js';
 import { buildSamples } from '../../services/training/datasetScan.js';
 import * as queue from '../../services/training/labelingQueue.js';
 import { hasActivePipeline } from '../../services/training/pipelineRunner.js';
 import { trainingOp, TrainingOperationFailure } from '../../services/training/operations.js';
-import { flashPrepared, flashScoredTrainingSongs, readFlashCorpusTrigger } from '../../services/training/flashPrepare.js';
+import { flashPrepared, flashScore, flashUsableSamples, readFlashCorpusTrigger } from '../../services/training/flashPrepare.js';
 import { deleteFlashRun, flashLadder, flashPreviewScore, renderFlashLadderTake, setFlashReviewComplete, startFlashFollow } from '../../services/training/flashLadder.js';
 import { flashRunLiveOnWorker, flashRunSummary, flashStateSteps, listFlashRunsByDataset, readFlashRun } from '../../services/training/flashRuns.js';
 import { flashRunOrigin } from '../../services/training/yue2Mirror.js';
 import { yue2ReviewComplete, yue2RunFinished } from '../../services/training/yue2AitkRuns.js';
 import { flashStatus, flashTrainability } from '../../services/training/flashStatus.js';
-import type { FlashPrepareJobOpts } from '../../services/training/flashRunner.js';
-import type { FlashTrainJobOpts } from '../../services/training/flashRunner.js';
+import type { FlashPrepareJobOpts, FlashTrainJobOpts } from '../../services/training/flashRunner.js';
 import {
   FLASH_STOCK_LM, flashPreviewMode, flashRunDir, flashTrainingLms, missingFlashPrepareModels, newFlashRunName, resolveFlashPreview, resolveFlashRecipe, resumePreview, resumeRecipe,
-  flashCorpusDir, flashJointDitResumeProblem, flashLatentEncoders, resolveFlashDitModel, flashDitRunDir,
+  flashCorpusDir, flashJointDitResumeProblem, flashLatentEncoders, resolveFlashDitModel, resolveFlashTrainModels, flashDitRunDir,
 } from '../../services/training/flashTrain.js';
+import { missingYue2SheetModels } from '../../services/training/yue2Sheet.js';
 import type { TrainingDatasetRow } from '../../services/training/types.js';
 
 const bad = (error: string) => new TrainingOperationFailure(400, { error });
@@ -90,7 +90,8 @@ export function mountFlashTrainingRoutes(router: Router): void {
     const gpuUuid = gpuUuidOf(b);
     if (b.ditMode !== undefined && b.ditMode !== 'together' && b.ditMode !== 'independent') throw bad('ditMode must be together or independent');
     const customTag = b.resumeRun === undefined ? ds.customTag : readFlashCorpusTrigger(ds.slug);
-    const prepared = flashPrepared(ds.slug, await buildSamples(ds), customTag);
+    const samples = await buildSamples(ds);
+    const prepared = flashPrepared(ds.slug, samples, customTag);
     admit(ds, 'train');
     if (b.lm !== undefined && (typeof b.lm !== 'string' || !b.lm)) throw bad('lm must be an installed Flash LM filename');
     const lms = flashTrainingLms();
@@ -123,12 +124,34 @@ export function mountFlashTrainingRoutes(router: Router): void {
         run = stored.run;
         opts = { run, runDir: stored.dir, manifest, resume: true, previewMode, gpuUuid };
       } else {
-        if (!prepared) throw bad('Dataset has no prepared Flash tokens: run Prepare first');
-        if (prepared.stale) throw bad('The dataset changed since it was prepared: run Prepare again');
         if (b.trainDit !== undefined && typeof b.trainDit !== 'boolean') throw bad('trainDit must be true or false');
-        if (b.trainDit && !prepared.latentEncoderId) throw bad('Prepare all songs with a latent encoder before training DiT');
         if (b.trainDit && !resolveFlashDitModel()) throw conflict('Install the Flash DiT Training Pack first');
-        const recipe = resolveFlashRecipe(b.recipe, prepared, r => flashScoredTrainingSongs(flashCorpusDir(ds.slug), r));
+        const usable = flashUsableSamples(samples);
+        if (!usable.length) throw bad('The dataset has no usable track. Each track needs audio on disk and a caption.');
+        const batch = b.batchPrepare !== undefined;
+        const prepare = object(b.batchPrepare, 'batchPrepare');
+        const prepareGpuUuid = gpuUuidOf(prepare) ?? gpuUuid;
+        if (prepare.modelWrittenPlans !== undefined && typeof prepare.modelWrittenPlans !== 'boolean') throw bad('modelWrittenPlans must be a boolean');
+        if (prepare.latentEncoderId !== undefined && typeof prepare.latentEncoderId !== 'string') throw bad('latentEncoderId must be an installed Flash latent encoder');
+        const requested = object(b.recipe, 'recipe');
+        const input = batch && requested.planScore === undefined ? { ...requested, planScore: { enabled: true } } : requested;
+        if (b.passPreset !== undefined && (typeof b.passPreset !== 'string' || !Object.hasOwn(FLASH_PRESET_PASSES, b.passPreset))) throw bad('passPreset must be fast, balanced or thorough');
+        const passPreset = b.passPreset as FlashPassPreset | undefined;
+        const wantsPlan = (input.planScore as { enabled?: unknown } | undefined)?.enabled === true;
+        const need = flashPreparationNeeded(prepared, b.trainDit === true, wantsPlan);
+        const recipe = resolveFlashRecipe(input, need === 'full' || !prepared ? null : { ...prepared, hasAbc: prepared.hasAbc || wantsPlan }, undefined, passPreset);
+        if (!batch && wantsPlan && need && !usable.some(sample => !!flashScore(sample)) && missingYue2SheetModels().length) {
+          throw conflict('Plan & score needs ABC scores. Install SheetSage2 from Models to write them.');
+        }
+        const encoders = flashLatentEncoders();
+        const defaultEncoder = flashLatentEncoderFor(encoders);
+        const encoderId = prepare.latentEncoderId as string | undefined
+          ?? (b.trainDit || encoders.some(e => e.id === defaultEncoder && e.installed) ? defaultEncoder : undefined);
+        if (need === 'full') {
+          admit(ds, 'prepare');
+          if (encoderId && !encoders.some(e => e.id === encoderId && e.installed)) throw conflict('Install a Flash latent encoder from Models to prepare the dataset.');
+          if (encoderId === FLASH_DEFAULT_LATENT_ENCODER && !resolveFlashTrainModels().decoder) throw conflict('MS2 needs the Flash decoder. Install flash-decoder-f16 from Models.');
+        }
         const preview = resolveFlashPreview(b.preview);
         const ditMode = b.trainDit ? b.ditMode ?? 'independent' : undefined;
         admitDitMode(ditMode, vramMb, false);
@@ -142,9 +165,10 @@ export function mountFlashTrainingRoutes(router: Router): void {
           : 'The selected Flash training LM is not installed');
         opts = {
           run, runDir: flashRunDir(run), resume: false, previewMode, gpuUuid,
+          fresh: { recipe: input, passPreset, batch, prepare: { gpuUuid: prepareGpuUuid, latentEncoderId: encoderId, modelWrittenPlans: prepare.modelWrittenPlans !== false } },
           manifest: { version: 1, run, datasetId: ds.id, datasetSlug: ds.slug, datasetName: ds.name, createdAt: Date.now(), recipe, preview,
             previewMode, lm: lm.filename,
-            ...(ditMode ? { dit: { encoderId: prepared.latentEncoderId!, mode: ditMode, state: 'pending' as const } } : {}) },
+            ...(ditMode ? { dit: { encoderId: prepared?.latentEncoderId ?? encoderId!, mode: ditMode, state: 'pending' as const } } : {}) },
         };
       }
     } catch (err) {

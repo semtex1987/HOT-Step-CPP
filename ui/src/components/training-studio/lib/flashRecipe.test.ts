@@ -44,7 +44,7 @@ test('Fast, Balanced and Thorough are 5, 10 and 15 passes of the recipe they alw
   assert.equal(flashRecipeOf(status(), pass('fast', { rank: 16, stopOn: 'target' })).stopOn, 'target');
   assert.equal(pass('fast', {}, 1000).steps, 300, 'clamped to 300..3000');
   assert.equal(pass('thorough', {}, 10_000_000).steps, 3000);
-  assert.deepEqual(pass('balanced', {}, 0), {});
+  assert.equal(pass('balanced', {}, 0).passPreset, 'balanced');
 });
 
 test('a scored album budgets score steps and shows the music passes', () => {
@@ -87,14 +87,11 @@ test('a preset saved now names its settings, so it loads as the recipe it was sa
   assert.equal(flashPresetSnapshot(flashDefaults(status()), {}).stopOn, 'target');
 });
 
-test('Plan & score is on by default for scored datasets, HOT-Approved and batches; only a change from that is listed', () => {
-  assert.equal(flashPlanScoreDefault({ batch: false, stored: false, hasAbc: true, hot: false }), true);
-  assert.equal(flashPlanScoreDefault({ batch: false, stored: false, hasAbc: false, hot: false }), false);
-  assert.equal(flashPlanScoreDefault({ batch: false, stored: false, hasAbc: false, hot: true }), true, 'the card then asks for scores');
-  assert.equal(flashPlanScoreDefault({ batch: true, stored: false, hasAbc: false, hot: false }), true, 'the server decides per dataset');
-  assert.equal(flashPlanScoreDefault({ batch: false, stored: true, hasAbc: true, hot: true }), false, 'a run keeps its own recipe');
+test('Plan & score starts on for new runs and only an edit appears as changed', () => {
+  assert.equal(flashPlanScoreDefault(false), true, 'new forms ask for Plan & score');
+  assert.equal(flashPlanScoreDefault(true), false, 'a run keeps its own recipe');
   const on = { ...flashDefaults(status()), planScore: { enabled: true } };
-  assert.deepEqual(flashChanged(flashRecipeOf(status(), {}), on), [], 'the default is not sent, so a batch can decide per dataset');
+  assert.deepEqual(flashChanged(flashRecipeOf(status(), {}), on), [], 'the form default is not counted as an edit');
   assert.deepEqual(flashChanged(flashRecipeOf(status(), { planScore: { enabled: false } }), on), [['planScore', false]]);
   assert.equal(flashRecipeOf(status(), { planScore: { enabled: false } }).planScore?.enabled, false, 'an explicit off is sent');
 });
@@ -170,4 +167,13 @@ test('the stop rule shows as changed only for target, and is sent with a new run
   assert.equal('ditScoreStop' in flashTrainRequest({ recipe, preview: FLASH_PREVIEW_DEFAULTS, resumeRun: 'r' }).recipe, false);
   assert.equal(flashTrainRequest({ recipe: { ...recipe, stopOn: 'target' }, preview: FLASH_PREVIEW_DEFAULTS }).recipe?.stopOn, 'target');
   assert.equal('stopOn' in flashTrainRequest({ recipe: { ...recipe, stopOn: 'target' }, preview: FLASH_PREVIEW_DEFAULTS, resumeRun: 'r' }).recipe!, false);
+});
+
+test('saving a pass preset before Prepare keeps the pass budget deferred', () => {
+  const empty = { ...status(), prepared: null };
+  const edits = pass('fast', {}, 0);
+  const snapshot = flashPresetSnapshot(flashRecipeOf(empty, edits), edits);
+  assert.equal(snapshot.steps, undefined);
+  assert.equal(snapshot.saveEvery, undefined);
+  assert.equal(flashRecipeOf(status(), flashPresetLoad(status(), snapshot)).steps, 497);
 });

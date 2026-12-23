@@ -116,8 +116,7 @@ Choose a **preset**, check the **Training GPU**, and press **Start training**.
 A new form starts on **HOT-Approved**, for one dataset and for a batch. Pressing the
 preset brings a changed form back to it. It also sets:
 
-- **Plan & score** on. It needs prepared ABC scores: without them the card asks you to
-  prepare them or turn it off. A batch decides per dataset.
+- **Plan & score** on. Start writes the ABC scores it needs before training.
 - **Train DiT** on, with **Train both models together**. On a GPU without room for both
   models, and on a training worker, it uses **Train both models independently**. For a
   worker with 20 GB of VRAM or more you can pick together yourself.
@@ -133,7 +132,8 @@ Ten passes over a typical 13-song album take about 1,000 music steps. With ABC
 scores and the default score interval, Training Studio budgets about 1,250 total
 steps for the same music coverage. Derived budgets are capped at 3,000 total
 steps. The Steps field shows the estimated music passes. **Save every** defaults
-to a quarter of the total steps for the pass-based presets.
+to a quarter of the total steps for the pass-based presets. If there is no token
+count yet, the card shows that the budget will be set after Prepare.
 
 ### Adapter type
 
@@ -173,21 +173,33 @@ Prepare gives a track with a score the score's tempo in its plan. A measured tem
 can count the same song at double or half speed (162 where the score counts 81);
 the plan then carries 81, so the plan and the score it trains with agree.
 
+**Start training** prepares a new dataset, a dataset that has changed, or
+one that needs latents for **Train DiT**. It uses model-written plans and the
+default installed latent encoder. The card shows what Start will do first.
+Add at least one usable track with audio and a caption and install the needed
+models in Models before starting.
+
 **Stop and save** finishes the step in flight, saves a resume state and stops. Pick
 the run under **Resume a previous run** to continue it with the same recipe and the
 same songs; only the step budget and save interval can change. A resumed run is
-exact: it trains the same steps to the same losses as an unbroken one. A single
-run trains on this PC only; a batch can run on a training worker, see
+exact: it trains the same steps to the same losses as an unbroken one. Resume
+requires the run's original prepared corpus. A single run trains on this PC
+only. A batch can run on a training worker, see
 [Run on a training worker](#run-on-a-training-worker).
 
 ### Plan & score
 
-**Plan & score** trains a separate adapter before Music. It is on by default
-when the dataset has prepared ABC scores and at least one scored song outside
-the hold-out. HOT-Approved also turns it on for a dataset without scores, and the
-card then asks for them. In a batch, each dataset follows that rule
-unless you turn the toggle off, which turns it off for every dataset. A saved
-preset that turns it off keeps it off. This phase trains the written plan and whole ABC scores, with a fixed budget of
+**Plan & score** trains a separate adapter before Music and starts on in a new
+form. If the prepared corpus has no ABC scores, Start uses SheetSage2 to write
+them, then adds them to the existing music tokens and DiT latents. This phase
+shows its progress on the Train card. **Stop preparation** keeps the scores
+already written, and the next Start picks up with the remaining tracks.
+
+A single run needs at least one usable scored song outside the hold-out. The
+card asks you to install SheetSage2 if it needs to write scores and the model is
+missing. If transcription yields no usable score, the job stops with an error.
+A saved preset that turns Plan & score off keeps it off. This phase trains the
+written plan and whole ABC scores, with a fixed budget of
 about 20 score passes per scored training song. Music then runs with the recipe
 shown on the card, including its score steps and ABC dropout. DiT training, when
 enabled, starts in the Music phase. The Train card plots plan and score losses
@@ -299,10 +311,11 @@ one dataset and press **Start batch**. For each dataset the server:
 
 1. Prepares it, unless its tokens are current. With **Train DiT**
    on, a dataset without DiT latents is prepared again with the default latent
-   encoder. Preparation writes plans for tracks that have none, as **Perform all
-   stages** does.
-2. Starts a new run with the batch's recipe and selected training mode.
-   Each run picks its own preview track.
+   encoder. Preparation uses model-written plans, as **Perform all stages** does.
+2. With **Plan & score** on, writes ABC scores for a dataset that has none. A
+   current corpus keeps its tokens and latents. If SheetSage2 is missing or no
+   usable score is available, the job logs why and trains without Plan & score.
+3. Starts the batch's training recipe and picks a preview track for the dataset.
 
 A dataset that fails, for example because a Training Pack is missing, shows the
 reason in the batch panel, and the batch moves on to the next one. While the

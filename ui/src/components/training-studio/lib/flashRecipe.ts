@@ -4,7 +4,7 @@
 
 import {
   FLASH_HOT_APPROVED, FLASH_LOKR_LIMIT, FLASH_RECIPE_DEFAULTS, FLASH_PRESET_IDS, FLASH_PRESET_PASSES, FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB, flashHoldoutFor, flashPassesForSteps, flashSaveEveryFor, flashStepsForPasses,
-  type FlashPresetId, type FlashPreviewOptions, type FlashRecipe, type FlashStatusResponse, type FlashTrainRequest,
+  type FlashPassPreset, type FlashPresetId, type FlashPreviewOptions, type FlashRecipe, type FlashStatusResponse, type FlashTrainRequest,
 } from '../../../../../server/src/contracts/flashTraining';
 
 export type FlashNumericKey = Exclude<keyof FlashRecipe, 'targets' | 'depth' | 'adapterType' | 'planScore' | 'stopOn' | 'scoreStop' | 'ditScoreStop' | 'ditSteps' | 'ditSaveEvery'>;
@@ -41,9 +41,9 @@ export const FLASH_FIELDS: ReadonlyArray<{ key: FlashNumericKey; label: string; 
     info: "Every this many steps, train a song's ABC score instead of its music, so a score the model writes itself follows the album. The default is 5. Set it to 0 to turn score steps off." },
 ];
 
-export type FlashEdits = Partial<FlashRecipe>;
+export type FlashEdits = Partial<FlashRecipe> & { passPreset?: FlashPassPreset };
 
-type FormStatus = Pick<FlashStatusResponse, 'defaults' | 'prepared'>;
+type FormStatus = Pick<FlashStatusResponse, 'defaults' | 'prepared'> & Partial<Pick<FlashStatusResponse, 'usableTracks'>>;
 const HOT_KEYS = Object.keys(FLASH_HOT_APPROVED) as Array<keyof typeof FLASH_HOT_APPROVED>;
 /** What the pass presets were heard with, and every form started from before HOT-Approved was the starting point. */
 const PASS_BASE = { rank: FLASH_RECIPE_DEFAULTS.rank, alpha: FLASH_RECIPE_DEFAULTS.alpha, stopOn: FLASH_RECIPE_DEFAULTS.stopOn };
@@ -51,12 +51,17 @@ const PASS_BASE = { rank: FLASH_RECIPE_DEFAULTS.rank, alpha: FLASH_RECIPE_DEFAUL
 /** The form with nothing edited: HOT-Approved. LoKr keeps alpha at its dim, a scale of 1, as HOT-Approved's is for LoRA. */
 export function flashDefaults(status: FormStatus, adapterType?: FlashRecipe['adapterType']): FlashRecipe {
   return { ...status.defaults, ...FLASH_HOT_APPROVED, ...(adapterType === 'lokr' ? { alpha: status.defaults.alpha } : {}),
-    holdout: flashHoldoutFor(status.prepared?.songs) };
+    holdout: flashHoldoutFor(status.prepared?.songs ?? status.usableTracks) };
 }
 
 /** Defaults, then the edits. The save interval follows a step count edited below it. */
 export function flashRecipeOf(status: FormStatus, edits: FlashEdits): FlashRecipe {
-  const merged = { ...flashDefaults(status, edits.adapterType), ...edits };
+  const { passPreset, ...fields } = edits;
+  const prepared = status.prepared;
+  const window = fields.window ?? status.defaults.window;
+  const scoreEvery = prepared?.hasAbc ? fields.scoreEvery ?? status.defaults.scoreEvery : 0;
+  const derived = passPreset && prepared?.tokens ? flashPresetEdits(passPreset, {}, prepared.tokens, window, scoreEvery) : {};
+  const merged = { ...flashDefaults(status, edits.adapterType), ...derived, ...fields };
   return edits.saveEvery === undefined && merged.steps < merged.saveEvery ? { ...merged, saveEvery: merged.steps } : merged;
 }
 
@@ -65,18 +70,24 @@ export function flashRecipeOf(status: FormStatus, edits: FlashEdits): FlashRecip
 export function flashPresetEdits(id: FlashPresetId, edits: FlashEdits, tokens: number, window: number, scoreEvery = 0): FlashEdits {
   if (id === 'hot-approved') {
     const next = { ...edits };
-    for (const key of [...HOT_KEYS, 'planScore'] as const) delete next[key];
+    for (const key of [...HOT_KEYS, 'planScore', 'passPreset'] as const) delete next[key];
     return next;
   }
-  if (tokens <= 0) return edits;
+  const { passPreset: _passPreset, steps: _steps, saveEvery: _saveEvery, ...rest } = edits;
+  if (tokens <= 0) return { ...PASS_BASE, ...rest, passPreset: id };
   const steps = flashStepsForPasses(tokens, window, FLASH_PRESET_PASSES[id], scoreEvery);
-  return { ...PASS_BASE, ...edits, steps, saveEvery: flashSaveEveryFor(steps) };
+  return { ...PASS_BASE, ...rest, steps, saveEvery: flashSaveEveryFor(steps) };
 }
 
 /** What a saved preset holds: HOT-Approved's settings as they stand, so it means the same if the starting point moves again,
  *  and the edits. */
 export function flashPresetSnapshot(recipe: FlashRecipe, edits: FlashEdits): FlashEdits {
-  return { ...Object.fromEntries(HOT_KEYS.map(key => [key, recipe[key]])), ...edits };
+  const snapshot: FlashEdits = { ...Object.fromEntries(HOT_KEYS.map(key => [key, recipe[key]])), ...edits };
+  if (edits.passPreset) {
+    delete snapshot.steps;
+    if (edits.saveEvery === undefined) delete snapshot.saveEvery;
+  }
+  return snapshot;
 }
 
 /** A saved preset as form edits. One from before HOT-Approved was the starting point left out whatever matched Balanced,
@@ -85,7 +96,7 @@ export function flashPresetLoad(status: FormStatus, settings: FlashEdits): Flash
   const { window, scoreEvery } = { ...status.defaults, ...settings };
   const steps = settings.steps ?? flashPresetEdits('balanced', {}, status.prepared?.tokens ?? 0, window, status.prepared?.hasAbc ? scoreEvery : 0).steps
     ?? status.defaults.steps;
-  return { ...PASS_BASE, steps, saveEvery: flashSaveEveryFor(steps), ...settings };
+  return settings.passPreset ? { ...PASS_BASE, ...settings } : { ...PASS_BASE, steps, saveEvery: flashSaveEveryFor(steps), ...settings };
 }
 
 /** The edits a browser kept from before HOT-Approved was the starting point. An untouched form, or one on HOT-Approved as it
@@ -142,11 +153,8 @@ function validLokr(dim: number, factor: number): boolean {
     && Number.isInteger(factor) && factor >= -1 && factor !== 0 && factor <= FLASH_LOKR_LIMIT;
 }
 
-/** Plan & score is on by default for a dataset with prepared ABC scores, on HOT-Approved, and in a batch, where
- *  the server decides per dataset. A run's own recipe says what it did, so a stored run defaults to off. */
-export function flashPlanScoreDefault(o: { batch: boolean; stored: boolean; hasAbc: boolean; hot: boolean }): boolean {
-  return !o.stored && (o.batch || o.hasAbc || o.hot);
-}
+/** New forms start with Plan & score on. A stored run defaults to off if its recipe predates the setting. */
+export const flashPlanScoreDefault = (stored: boolean): boolean => !stored;
 
 /** Settings whose value differs from the defaults, in form order. */
 export function flashChanged(recipe: FlashRecipe, defaults: FlashRecipe): Array<[keyof FlashRecipe, unknown]> {

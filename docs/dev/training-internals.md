@@ -858,6 +858,21 @@ longer live and fully copied, `linkMirroredMm3Run` points the dataset's album pr
 its last checkpoint (`pointMm3PresetsAt`, as `refreshLinkedMm3Presets` does locally),
 once. Nothing is deleted on the worker.
 
+## Flash training preparation
+
+A new `flash-train` job checks the prepared corpus before it starts training.
+A missing or stale corpus, or missing latents for DiT training, runs the same
+encoder and model-written plan pass as Prepare. The runner writes the replacement
+corpus beside the existing one and installs it after encoding finishes.
+A current corpus without ABC scores can run just the score pass. It merges
+sidecars into the corpus manifest and refreshes the original source fingerprint.
+A stopped score pass records that it can continue with the remaining tracks.
+
+Flash batches, including worker batches, use the same job and can fall back to
+Music when there is no usable score. Resume requests use the stored recipe and
+corpus. An omitted `recipe.planScore` on the single-run API still enables Plan &
+score only when there is a scored song outside the hold-out.
+
 ## Flash DiT latent targets
 
 `flash-prepare` can write training tokens and DiT latents from one labelled dataset. Select an

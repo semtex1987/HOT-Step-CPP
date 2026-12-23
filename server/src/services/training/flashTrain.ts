@@ -12,7 +12,7 @@ import {
   FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB, type FlashDitMode,
   FLASH_ADAPTER_DIR, FLASH_LOKR_LIMIT, FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB, FLASH_PREVIEW_DEFAULTS, FLASH_RECIPE_DEFAULTS, flashHoldoutFor,
   FLASH_LEGACY_ABC_SETTINGS, FLASH_PRESET_PASSES, flashLmFamily, flashSaveEveryFor, flashStepsForPasses, flashStepsWithCadence,
-  type FlashPlanMeterPoint, type FlashPreviewOptions, type FlashRecipe, type FlashTrainingLm,
+  type FlashPassPreset, type FlashPlanMeterPoint, type FlashPreviewOptions, type FlashRecipe, type FlashTrainingLm,
 } from '../../contracts/flashTraining.js';
 import type { RegistryFileEntry } from '../../contracts/modelManager.js';
 import { datasetDir } from './paths.js';
@@ -123,13 +123,14 @@ function num(input: Record<string, unknown>, key: keyof typeof RANGES, fallback:
  *  Plan & score defaults to on when `scoredTrainingSongs` finds a scored song outside the hold-out;
  *  an explicit `planScore` is kept as sent. */
 export function resolveFlashRecipe(input: unknown, prepared?: { tokens: number; hasTopK: boolean; songs: number; hasAbc?: boolean } | null,
-  scoredTrainingSongs?: (recipe: Pick<FlashRecipe, 'holdout' | 'window'>) => number): FlashRecipe {
+  scoredTrainingSongs?: (recipe: Pick<FlashRecipe, 'holdout' | 'window'>) => number,
+  passPreset: FlashPassPreset = 'balanced'): FlashRecipe {
   const b = (input && typeof input === 'object' && !Array.isArray(input) ? input : {}) as Record<string, unknown>;
   const window = num(b, 'window', FLASH_RECIPE_DEFAULTS.window);
   const scoreEvery = num(b, 'scoreEvery', FLASH_RECIPE_DEFAULTS.scoreEvery);
   if (scoreEvery === 1) throw new Error('scoreEvery must be 0 (off) or at least 2, so music steps remain');
   const defaultSteps = prepared && prepared.tokens > 0
-    ? flashStepsForPasses(prepared.tokens, window, FLASH_PRESET_PASSES.balanced, prepared.hasAbc ? scoreEvery : 0)
+    ? flashStepsForPasses(prepared.tokens, window, FLASH_PRESET_PASSES[passPreset], prepared.hasAbc ? scoreEvery : 0)
     : FLASH_RECIPE_DEFAULTS.steps;
   const steps = num(b, 'steps', defaultSteps);
   const saveEvery = num(b, 'saveEvery', Math.min(steps, flashSaveEveryFor(steps)));

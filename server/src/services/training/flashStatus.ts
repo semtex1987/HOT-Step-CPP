@@ -7,11 +7,12 @@ import {
 import { selectedGpuMemoryMB } from '../gpuDevices.js';
 import { aceTrainExe, engineGpuBackend, engineSupportsFlashTraining } from './aceTrain.js';
 import { buildSamples } from './datasetScan.js';
-import { flashPrepared, readFlashCorpus } from './flashPrepare.js';
+import { flashPrepared, flashScore, flashUsableSamples, readFlashCorpus } from './flashPrepare.js';
 import { flashPreviewSongs } from './flashPreview.js';
 import { flashDatasetOnWorker, flashRunLiveOnWorker, flashRunSummary, listFlashRuns, type FlashRunInfo } from './flashRuns.js';
 import { flashLatentEncoders, flashTrainingLms, missingFlashPrepareModels, resolveFlashDitModel } from './flashTrain.js';
 import { activeJobForDataset } from './labelingQueue.js';
+import { missingYue2SheetModels } from './yue2Sheet.js';
 import type { TrainingDatasetRow } from './types.js';
 
 /** CUDA and Metal builds: the trainer's backward ops exist there (Metal since HOTSTEP-1584). */
@@ -30,6 +31,7 @@ function vramMb(): number | null {
 
 export async function flashStatus(ds: TrainingDatasetRow): Promise<FlashStatusResponse> {
   const samples = await buildSamples(ds);
+  const usable = flashUsableSamples(samples);
   const job = activeJobForDataset(ds.id);
   const live = job?.kind === 'flash-train' ? (job.opts as { run?: string } | undefined)?.run ?? null : null;
   const mb = vramMb();
@@ -48,6 +50,9 @@ export async function flashStatus(ds: TrainingDatasetRow): Promise<FlashStatusRe
     remoteActive: flashDatasetOnWorker(ds.id),
     ditModelInstalled: !!resolveFlashDitModel(),
     previewSongs: flashPreviewSongs(samples),
+    usableTracks: usable.length,
+    tracksWithScores: usable.filter(sample => !!flashScore(sample)).length,
+    missingSheetModels: missingYue2SheetModels(),
   };
 }
 

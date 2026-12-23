@@ -32,7 +32,7 @@ import { countMm3Captions } from './mm3Train.js';
 import { mm3AdapterRoot, readMm3RunManifest } from './mm3Runs.js';
 import { flashAdapterRoot, flashDitRunDir, flashRunDir } from './flashTrain.js';
 import { readFlashManifest } from './flashRuns.js';
-import { flashLatentEncoderFor, type FlashStatusResponse } from '../../contracts/flashTraining.js';
+import { flashLatentEncoderFor, flashPreparationNeeded, type FlashStatusResponse } from '../../contracts/flashTraining.js';
 import type { TrainingDatasetRow } from './types.js';
 import { deleteYue2AitkRun, jointRunForAdapter, listAllYue2AitkRuns, yue2RunFinished, type Yue2AitkRunRecord } from './yue2AitkRuns.js';
 import { listYue2JointPreviews, resolveYue2JointPreview, type Yue2JointPreviewRecord } from './yue2JointPreview.js';
@@ -650,11 +650,10 @@ async function checkFlashOnWorker(w: WorkerInfo, datasetId: string, recipe: Reco
   if (recipe.lm !== undefined && !s.lmModels?.some(model => model.filename === recipe.lm)) {
     throw new Error(`${w.name} does not have the selected Flash training LM ${recipe.lm} installed`);
   }
-  if (s.missingModels?.length) throw new Error(`${w.name} is missing Flash training files: ${s.missingModels.join(', ')}`);
+  const prepares = flashPreparationNeeded(s.prepared, recipe.trainDit === true, false) === 'full';
+  const missing = (s.missingModels ?? []).filter(file => prepares || file === 'flash-lm-bf16');
+  if (missing.length) throw new Error(`${w.name} is missing Flash training files: ${missing.join(', ')}`);
   if (recipe.trainDit && !s.ditModelInstalled) throw new Error(`${w.name} has no Flash DiT training weights (flash-dit-bf16); install the Flash DiT Training Pack there, or turn DiT off`);
-  // The batch's prepare-skip rule (flashBatchBody): a current corpus, with latents when DiT trains.
-  const p = s.prepared;
-  const prepares = !(p && p.songs > 0 && !p.stale && (!recipe.trainDit || p.latentEncoderId));
   const encoder = (recipe.prepare as { latentEncoderId?: string } | undefined)?.latentEncoderId ?? (recipe.trainDit ? flashLatentEncoderFor(s.latentEncoders) : undefined);
   if (prepares && encoder && !s.latentEncoders?.some(e => e.id === encoder && e.installed)) throw new Error(`${w.name} does not have the Flash latent encoder ${encoder} installed`);
 }

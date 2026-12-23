@@ -211,6 +211,7 @@ export const FLASH_LEGACY_ABC_SETTINGS = { abcDropout: 1, scoreEvery: 0 } as con
 export const FLASH_STEP_LIMITS = { min: 300, max: 3000 } as const;
 export const FLASH_PRESET_IDS = ['hot-approved', 'fast', 'balanced', 'thorough'] as const;
 export type FlashPresetId = typeof FLASH_PRESET_IDS[number];
+export type FlashPassPreset = Exclude<FlashPresetId, 'hot-approved'>;
 export const FLASH_PRESET_PASSES = { fast: 5, balanced: 10, thorough: 15 } as const;
 /** The Train form's starting point, and what its preset button goes back to. The form also turns on Plan & score and Train
  *  DiT, in the mode the GPU has room for. Stored runs and API requests still fall back to FLASH_RECIPE_DEFAULTS. */
@@ -275,6 +276,8 @@ export interface FlashPrepareRequest {
 
 export interface FlashTrainRequest {
   recipe: Partial<FlashRecipe>;
+  /** Compute the step budget after Prepare when the form has no token count yet. */
+  passPreset?: FlashPassPreset;
   /** Installed Flash LM filename for a new run. Resume uses the run's recorded file. */
   lm?: string;
   trainDit?: boolean;
@@ -326,6 +329,12 @@ export interface FlashTrainStarted {
 
 // ── Status ───────────────────────────────────────────────────────────────
 
+/** The work a new run needs before it can train. */
+export function flashPreparationNeeded(prepared: FlashPreparedCorpus | null, trainDit: boolean, planScore: boolean): 'full' | 'scores' | undefined {
+  if (!prepared?.songs || prepared.stale || (trainDit && !prepared.latentEncoderId)) return 'full';
+  if (planScore && (!prepared.hasAbc || prepared.scoresPending)) return 'scores';
+}
+
 export interface FlashPreparedCorpus {
   songs: number;
   /** Total music tokens (25 a second), the base of the pass count. */
@@ -336,6 +345,8 @@ export interface FlashPreparedCorpus {
   hasAbc: boolean;
   /** Number of corpus songs with a lead sheet; absent on older servers. */
   scoredSongs?: number;
+  /** A stopped score pass has sidecars to keep and may still have tracks to transcribe. */
+  scoresPending?: boolean;
   /** Encoder registry id when every song has a latent from the same encoder. */
   latentEncoderId?: string;
   preparedAt: string;
@@ -400,6 +411,12 @@ export interface FlashStatusResponse {
   remoteActive: boolean;
   /** The DiT training weights (Flash DiT Training Pack) are installed; `trainDit` needs them. */
   ditModelInstalled: boolean;
+  /** Tracks eligible for Flash Prepare, including instrumentals. */
+  usableTracks: number;
+  /** Eligible tracks with an ABC sidecar. */
+  tracksWithScores: number;
+  /** Model files required to transcribe source audio. */
+  missingSheetModels: string[];
   /** Dataset samples the previews can use (sung, with a caption). */
   previewSongs: Array<{ id: string; title: string }>;
 }

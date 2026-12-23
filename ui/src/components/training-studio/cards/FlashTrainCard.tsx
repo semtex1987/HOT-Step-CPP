@@ -9,7 +9,7 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   FLASH_JOINT_PARALLEL_PREVIEW_MIN_VRAM_MB, FLASH_JOINT_TRAIN_MIN_VRAM_MB, flashJointTrainingFits, type FlashDitMode,
-  FLASH_ADAPTER_TYPES, FLASH_HOT_APPROVED, FLASH_RECIPE_DEFAULTS, FLASH_LEGACY_ABC_SETTINGS, FLASH_PREVIEW_DEFAULTS, FLASH_PRESET_HEARD, FLASH_PRESET_IDS, FLASH_PRESET_PASSES, flashLatentEncoderFor, flashPassesForSteps, type FlashPreviewOptions, type FlashRecipe, type FlashStepStats,
+  FLASH_ADAPTER_TYPES, FLASH_HOT_APPROVED, FLASH_RECIPE_DEFAULTS, FLASH_LEGACY_ABC_SETTINGS, FLASH_PREVIEW_DEFAULTS, FLASH_PRESET_HEARD, FLASH_PRESET_IDS, FLASH_PRESET_PASSES, flashLatentEncoderFor, flashPassesForSteps, flashPreparationNeeded, type FlashPreviewOptions, type FlashRecipe, type FlashStepStats,
 } from '../../../../../server/src/contracts/flashTraining';
 import { ParamLabel } from '@/components/shared/controls/ParamLabel';
 import { StyledSelect } from '@/components/shared/controls/StyledSelect';
@@ -126,7 +126,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
     ? { ...saved.recipe, abcDropout: saved.recipe.abcDropout ?? FLASH_LEGACY_ABC_SETTINGS.abcDropout,
       scoreEvery: saved.recipe.scoreEvery ?? FLASH_LEGACY_ABC_SETTINGS.scoreEvery, ...resumeEdits }
     : flashRecipeOf(status, edits));
-  const planDefault = flashPlanScoreDefault({ batch, stored: !!stored, hasAbc: !!status.prepared?.hasAbc, hot: flashHotRecipe(recipe) });
+  const planDefault = flashPlanScoreDefault(!!stored);
   const defaults: FlashRecipe = { ...flashDefaults(status, recipe.adapterType), planScore: { enabled: planDefault } };
   const preview: FlashPreviewOptions = active?.preview ?? { ...status.previewDefaults, ...previewEdits, ...(resuming ? {
     adapterScale: saved.preview.adapterScale, seed: saved.preview.seed,
@@ -159,9 +159,10 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   // Target mode pauses at every save to read a joint DiT's loss or to test the score, so previews pause with it.
   const meterPause = stopOn === 'target' && (joint || scoreStop);
   const mode = !preview.enabled ? 'off' : !independent && !meterPause && preview.parallel && vramMb !== null && vramMb >= parallelMinMb ? 'parallel' : 'pause';
+  const passAfterPrepare = !stored && !tokens ? edits.passPreset : undefined;
   const problem = flashRecipeError(recipe, preview);
-  // A batch prepares each dataset on the server before it trains, so this one need not be ready yet.
-  const ready = batch || (!!status.prepared && status.prepared.songs > 0 && !status.prepared.stale);
+  const resumeReady = !!status.prepared?.songs && !status.prepared.stale
+    && (!saved?.dit || saved.dit.encoderId === status.prepared.latentEncoderId);
   const resumable = !resuming || (saved.resumable && saved.state !== 'running');
   const lmModels = status.lmModels ?? [];
   const lm = stored ? stored.lm ?? '' : lmPick || lmModels[0]?.filename || '';
@@ -169,16 +170,31 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const lmMissing = !!lm && !lmInstalled;
   const canUseLm = lmInstalled || (!lm && (resuming || remote));
   const planEnabled = recipe.planScore?.enabled ?? planDefault;
-  const planNeedsScores = planEnabled && !batch && !resuming && !status.prepared?.hasAbc;
-  const canStart = !planNeedsScores && canUseLm && (remote ? !dispatching : !busy && !view.trainBlockedReason) && ready && !problem && resumable && !jointUnavailable && (resuming || batch || !trainDit || !!status.prepared?.latentEncoderId);
-  const setEdit = <K extends keyof FlashRecipe>(key: K, value: FlashRecipe[K]) => setEdits(previous => ({ ...previous, [key]: value }));
+  const preparation = !batch && !stored ? flashPreparationNeeded(status.prepared, trainDit, planEnabled) : undefined;
+  const encoderId = flashLatentEncoderFor(status.latentEncoders);
+  const encoderInstalled = status.latentEncoders.some(e => e.id === encoderId && e.installed);
+  const preparationBlock = !batch && !stored && status.usableTracks === 0
+    ? t('trainingStudio.flash.noUsableTracks', 'Add at least one track with audio and a caption.')
+    : preparation && planEnabled && !status.tracksWithScores && status.missingSheetModels?.length
+      ? t('trainingStudio.flash.sheetSageRequired', 'Install SheetSage2 from Models to write the ABC scores for Plan & score.')
+      : preparation === 'full' && trainDit && !encoderInstalled
+        ? t('trainingStudio.flash.latentEncoderRequired', 'Install a Flash latent encoder from Models to prepare DiT latents.')
+        : preparation === 'full' ? view.prepareBlockedReason : undefined;
+  const ditModelBlock = !remote && alongsideSelected && !status.ditModelInstalled;
+  const canStart = canUseLm && (remote ? !dispatching : !busy && !view.trainBlockedReason)
+    && !problem && resumable && !jointUnavailable && !preparationBlock && !ditModelBlock && (!resuming || resumeReady);
+  const setEdit = <K extends keyof FlashRecipe>(key: K, value: FlashRecipe[K]) => setEdits(previous => {
+    const next = { ...previous, [key]: value };
+    if (key === 'steps') delete next.passPreset;
+    return next;
+  });
   const resetEdit = (key: keyof FlashRecipe) => setEdits(previous => { const next = { ...previous }; delete next[key]; return next; });
   const setPreview = (patch: PreviewEdits) => setPreviewEdits(previous => ({ ...previous, ...patch }));
   const resetPreview = (key: keyof FlashPreviewOptions) => () => setPreviewEdits(previous => { const next = { ...previous }; delete next[key]; return next; });
   const previewEdited = (key: keyof FlashPreviewOptions) => !locked && !(resuming && ['adapterScale', 'seed', 'songId', 'lyricsSource', 'baseline'].includes(key)) && previewEdits[key] !== undefined && previewEdits[key] !== status.previewDefaults[key];
   const scoreEvery = status.prepared?.hasAbc ? recipe.scoreEvery ?? 0 : 0;
   // HOT-Approved trains both models together, or independently on a GPU without room for both or a worker's of unknown size.
-  const activePreset = flashActivePreset(recipe, tokens, scoreEvery,
+  const activePreset = passAfterPrepare ?? flashActivePreset(recipe, tokens, scoreEvery,
     flashHotRecipe(recipe) && planEnabled && alongsideSelected && (joint ? !jointUnavailable : !jointFits));
   const pickPreset = (id: typeof FLASH_PRESET_IDS[number]) => {
     setEdits(previous => flashPresetEdits(id, previous, tokens, recipe.window, scoreEvery));
@@ -192,12 +208,20 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const passes = flashPassesForSteps(tokens, recipe.window, recipe.steps, scoreEvery);
   const changed = flashChanged(recipe, defaults);
   const ditOptions = { trainDit, ...(trainDit ? { ditMode } : {}) };
+  const request = flashTrainRequest({ recipe, preview, gpuUuid: gpuUuid || undefined, resumeRun: saved?.run });
+  if (!resuming) {
+    request.recipe = { ...request.recipe, planScore: { enabled: planEnabled } };
+    if (!status.prepared && edits.holdout === undefined) delete request.recipe.holdout;
+    if (passAfterPrepare) {
+      request.passPreset = passAfterPrepare;
+      delete request.recipe.steps;
+      if (edits.saveEvery === undefined) delete request.recipe.saveEvery;
+    }
+  }
   const startBatch = () => {
-    const { resumeRun: _resume, ...request } = flashTrainRequest({ recipe, preview, gpuUuid: gpuUuid || undefined });
     // With DiT on, the machine that prepares picks its own default encoder (flashBatchBody); a worker
     // may have only Roman V2. Without DiT, latents are optional: this PC adds them if it can.
-    const encoderId = flashLatentEncoderFor(status.latentEncoders);
-    const encoder = !trainDit && !remote && status.latentEncoders.some(e => e.id === encoderId && e.installed) ? { latentEncoderId: encoderId } : {};
+    const encoder = !trainDit && !remote && encoderInstalled ? { latentEncoderId: encoderId } : {};
     const body = { ...request, ...(lm ? { lm } : {}), ...ditOptions, prepare: { modelWrittenPlans: true, ...encoder } };
     if (remote) {
       setDispatching(true);
@@ -211,7 +235,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
       .catch(err => useTrainingStore.setState({ error: errorMessage(err) }));
   };
   const start = batch ? startBatch : () => view.onTrain({
-    ...flashTrainRequest({ recipe, preview, gpuUuid: gpuUuid || undefined, resumeRun: saved?.run }),
+    ...request,
     ...(!resuming ? { lm, ...ditOptions } : {}),
   });
 
@@ -219,13 +243,15 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
     const f = FIELD[key];
     const stepLocked = recipeLocked && !(resuming && ((key === 'steps' && !jointResume) || key === 'saveEvery') && !busy);
     const value = recipe[key] ?? FLASH_RECIPE_DEFAULTS[key];
+    const deferred = passAfterPrepare && (key === 'steps' || (key === 'saveEvery' && edits.saveEvery === undefined));
     return <PreviewField key={key} label={t(`trainingStudio.flash.field.${key}`, f.label)} info={key === 'alpha' && adapterType === 'lokr'
       ? t('trainingStudio.flash.lokrAlphaInfo', 'Alpha divided by dim sets the scale on factorized LoKr sites. Sites that use a full second factor train at scale 1.')
       : t(`trainingStudio.flash.field.${key}Info`, f.info)}
       meta={key === 'steps' && passes !== null ? t('trainingStudio.flash.passes', '≈ {{n}} passes', { n: passes.toFixed(1) }) : undefined}
       onReset={!stepLocked && edits[key] !== undefined && edits[key] !== defaults[key] ? () => resetEdit(key) : undefined}>
       <input className={INPUT} type="number" min={f.min} max={f.max} step={f.step} disabled={stepLocked}
-        value={Number.isFinite(value) ? value : ''} onChange={event => setEdit(key, event.target.valueAsNumber as never)} />
+        placeholder={deferred ? t('trainingStudio.flash.afterPrepare', 'Set after Prepare') : undefined}
+        value={!deferred && Number.isFinite(value) ? value : ''} onChange={event => setEdit(key, event.target.valueAsNumber as never)} />
     </PreviewField>;
   };
 
@@ -247,7 +273,13 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
   const phase = job?.phase ?? job?.status;
   let phaseLabel = phase;
   let progress = liveRun ? `${last?.step ?? liveRun.step}/${liveRun.steps}` : '';
-  if (independentLive && job) {
+  const preparingRun = live && !liveRun;
+  if (job && (phase === 'transcribing' || phase === 'encoding' || phase === 'transcribing-encoding')) {
+    phaseLabel = phase === 'transcribing' ? t('trainingStudio.flash.writingScores', 'Writing ABC scores')
+      : phase === 'encoding' ? t('trainingStudio.flash.preparingCorpus', 'Preparing the dataset')
+        : t('trainingStudio.flash.preparingCorpusAndScores', 'Preparing the dataset and writing ABC scores');
+    progress = job.total ? `${job.done}/${job.total}` : '';
+  } else if (independentLive && job) {
     progress = job.total > 0 && phase !== 'preview' ? `${job.done}/${job.total}` : '';
     if (phase === 'preview') phaseLabel = t('lyric.preview', 'Preview');
     if (phase === 'training' && flashCharts.trainer) {
@@ -326,7 +358,7 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
         <ParamLabel label={t('trainingStudio.yue2.method.preset', 'Preset')} className="text-[10px] font-medium text-zinc-500 uppercase tracking-wider"
           info={t('trainingStudio.flash.presetInfo', 'HOT-Approved is where a new form starts: LoRA at rank 64, up to 2,000 steps, Plan & score, Train DiT with both models together if the GPU has room, and the Target stop rule with both stops on. Fast, Balanced and Thorough set a budget in passes over the prepared album.')} />
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mt-2">
-          {FLASH_PRESET_IDS.map(id => <TrainingPresetChoice key={id} disabled={recipeLocked || (id !== 'hot-approved' && tokens <= 0)} selected={activePreset === id}
+          {FLASH_PRESET_IDS.map(id => <TrainingPresetChoice key={id} disabled={recipeLocked} selected={activePreset === id}
             onClick={() => pickPreset(id)}>
             <span className="text-base font-bold">{id === 'hot-approved' ? t('trainingStudio.flash.preset.hot-approved', 'HOT-Approved')
               : t(`trainingStudio.flash.preset.${id}`, id[0].toUpperCase() + id.slice(1))}</span>
@@ -381,15 +413,12 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
       </details>
 
       <div className="mt-4 space-y-1">
-        <Toggle accent="amber" disabled={recipeLocked || dispatching || (!batch && !status.prepared?.hasAbc && !planEnabled)}
+        <Toggle accent="amber" disabled={recipeLocked || dispatching}
           checked={planEnabled} defaultValue={planDefault}
           onChange={enabled => enabled === planDefault ? resetEdit('planScore') : setEdit('planScore', { enabled })}
           label={t('trainingStudio.flash.planScore', 'Plan & score')}
           aria-label={t('trainingStudio.flash.planScore', 'Plan & score')}
-          info={t('trainingStudio.flash.planScoreInfo', 'Train a separate plan and ABC score adapter before music. It needs prepared ABC scores. On by default when the dataset has them and with HOT-Approved; a batch decides per dataset.')}/>
-        {planNeedsScores && <p role="alert" className="text-xs text-amber-600 dark:text-amber-400">
-          {t('trainingStudio.flash.planScoreNeedsScores', 'Prepare ABC scores or turn off Plan & score to start training.')}
-        </p>}
+          info={t('trainingStudio.flash.planScoreInfo', 'Train a separate plan and ABC score adapter before Music. Start writes any scores it needs first.')}/>
         <Toggle accent="amber" disabled={recipeLocked || dispatching} checked={alongsideSelected} defaultValue={true} onChange={setTrainDit}
           label={t('trainingStudio.flash.trainDit', 'Train DiT')} />
         <PreviewField label={t('trainingStudio.flash.stopOn', 'Stop rule')}
@@ -450,7 +479,6 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
           </PreviewField>}
         </div>}
         {alongsideSelected && <p className="text-xs text-zinc-500">{t('trainingStudio.flash.ditTimeEstimate', 'DiT adds about {{minutes}} minutes at 4 seconds per step, plus model loading and previews.', { minutes: Math.ceil((recipe.ditSteps ?? recipe.steps) * 4 / 60) })}</p>}
-        {trainDit && !stored && !batch && !status.prepared?.latentEncoderId && <p className="text-xs text-amber-600">{t('trainingStudio.flash.ditNeedsLatents', 'Prepare DiT latents for every song first.')}</p>}
       </div>
 
       <TrainingPreviewSettings title={t('trainingStudio.yue2.method.previewTitle', 'Checkpoint previews (optional)')}
@@ -507,9 +535,18 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
 
       <p className="text-[11px] text-zinc-500 mt-3">{!active && resuming
         ? t('trainingStudio.flash.resumeSummary', 'Resume {{run}} from step {{step}} with its saved recipe.', { run: saved.run, step: saved.step })
+        : passAfterPrepare ? t('trainingStudio.flash.stepsAfterPrepare', 'The step budget will be set after Prepare.')
         : t('trainingStudio.flash.recipeSummary', 'Flash LM LoRA · rank {{rank}} · alpha {{alpha}} · {{steps}} steps · {{targets}} targets', { ...recipe })}</p>
       <p className="text-[11px] text-zinc-500 mt-1">{t('trainingStudio.flash.adapterFolder', 'Adapters are saved in your global adapters folder under flash-lm-adapters/, one folder per run, and appear in the Flash LM adapter picker.')}</p>
-      {!ready && !view.trainBlockedReason && <p className="mt-2 text-xs text-amber-600 dark:text-amber-400">{t('trainingStudio.flash.prepareRequired', 'Prepare the dataset first, and again after it changes.')}</p>}
+      {!busy && preparation && !preparationBlock && <p role="status" className="mt-2 text-xs text-zinc-600 dark:text-zinc-400">
+        {preparation === 'scores' ? t('trainingStudio.flash.prepareScoresFirst', 'Start writes ABC scores first, then trains.')
+          : planEnabled && (!status.prepared?.hasAbc || status.prepared.stale)
+            ? t('trainingStudio.flash.prepareWithScoresFirst', 'Start prepares the dataset and writes any missing ABC scores before training.')
+            : t('trainingStudio.flash.prepareDatasetFirst', 'Start prepares the dataset first, then trains.')}
+      </p>}
+      {!busy && preparationBlock && <p role="alert" className="mt-2 text-xs text-amber-600 dark:text-amber-400">{preparationBlock}</p>}
+      {!busy && ditModelBlock && <p role="alert" className="mt-2 text-xs text-amber-600 dark:text-amber-400">{t('trainingStudio.flash.ditPackRequired', 'Install the Flash DiT Training Pack from Models.')}</p>}
+      {resuming && !resumeReady && <p role="alert" className="mt-2 text-xs text-amber-600 dark:text-amber-400">{t('trainingStudio.flash.resumeCorpusRequired', 'Restore the original prepared dataset before resuming.')}</p>}
       {view.trainBlockedReason && <p className="mt-2 text-xs text-amber-600 dark:text-amber-400">{view.trainBlockedReason}</p>}
       {problem && <p className="mt-2 text-xs text-red-500">{problem === 'DoRA needs alpha above 0'
         ? t('trainingStudio.flash.doraAlphaError', 'DoRA needs alpha above 0')
@@ -530,7 +567,9 @@ export function FlashTrainCard({ view }: { view: FlashTrainingView }) {
           <button type="button" onClick={() => setBatchDraft(null)}>{t('common.cancel', 'Cancel')}</button>
         </span>}
         {training && <button type="button" className="text-xs text-red-600 dark:text-red-400 hover:underline" onClick={view.onCancel}
-          title={t('trainingStudio.flash.stopInfo', 'Finishes the step in flight, saves a resume state and stops. The run can be resumed.')}>{t('trainingStudio.flash.stop', 'Stop and save')}</button>}
+          title={preparingRun ? t('trainingStudio.flash.stopPrepareInfo', 'Stops preparation and keeps any ABC scores already written.')
+            : t('trainingStudio.flash.stopInfo', 'Finishes the step in flight, saves a resume state and stops. The run can be resumed.')}>
+          {preparingRun ? t('trainingStudio.flash.stopPrepare', 'Stop preparation') : t('trainingStudio.flash.stop', 'Stop and save')}</button>}
         {live && job && <span className="text-[11px] text-zinc-600 dark:text-zinc-400">{phaseLabel}{progress ? ` · ${progress}` : ''}</span>}
       </div>
       {view.error && <p role="alert" className="mt-2 text-xs text-red-500">{view.error}</p>}
