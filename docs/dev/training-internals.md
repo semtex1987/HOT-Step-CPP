@@ -1045,11 +1045,11 @@ steps on the 5,345-token set had none over 1.4 times its song's median, and the 
 a constant because the pieces round differently: read from free VRAM, one album would train to
 different bytes on different cards.
 
-Joint runs (`--dit`) take the LM and DiT steps at once when CUDA reports 8 GB free with both
-models loaded, so on a card of about 19 GB or more. `FLASH_NO_OVERLAP=1` keeps them in turn; the
-adapters and states are the same bytes either way. On Windows CUDA's free figure leaves out what
-other programs hold, so a busy card still counts as free. RTX 5090, rank 64, a score step every
-5, `nvidia-smi` sampled every 100 ms:
+Joint runs (`--dit`) take the LM and DiT steps at once on CUDA when the card has 8 GB free with
+both models loaded, read once at the start. `FLASH_NO_OVERLAP=1` keeps them in turn; the adapters
+and states are the same bytes either way. On Windows the reading is NVML's for the selected GPU
+(`gpu-mem.h`), because CUDA's own counts other programs' memory as free; without one the steps run
+in turn. RTX 5090, rank 64, a score step every 5, `nvidia-smi` sampled every 100 ms:
 
 | Songs | Joint step in turn | At once | Peak above idle in turn | At once |
 |---|---:|---:|---:|---:|

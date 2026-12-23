@@ -108,6 +108,7 @@
 #include "../flash/flash-contract.h"
 #include "../flash/flash-lm-train-stack.h"
 #include "../timer.h"
+#include "gpu-mem.h"
 
 #include <yyjson.h>
 
@@ -136,10 +137,9 @@
 
 static volatile std::sig_atomic_t g_flash_train_stop = 0;
 
-// Free VRAM, in GB with both models loaded, for a joint run to take its LM and DiT steps at once:
-// a card of about 19 GB or more. The longest songs tried peaked at 15.1 GB above idle at once and
-// 14.7 GB in turn. On Windows CUDA's free figure leaves out what other programs hold, so this
-// tells a small card from a large one, not a busy card from an idle one.
+// Free VRAM, in GB with both models loaded, for a joint run to take its LM and DiT steps at once.
+// The steps then took up to 4.7 GB more on the longest songs tried (4.3 GB in turn). The rest is
+// for what other programs take later: this is read once, at the start.
 #define FLASH_OVERLAP_FREE_GB 8.0
 
 struct FlashTrainSong {
@@ -1186,19 +1186,26 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
     // device, so what it has loaded stays. CUDA only: no other backend was tried with two threads.
     ggml_backend_t be_dit = nullptr;
     if (dit.joint && start < dit_stop) {
-        ggml_backend_dev_t dev    = ggml_backend_get_device(be);
-        size_t             free_b = 0, total_b = 0;
-        ggml_backend_dev_memory(dev, &free_b, &total_b);
-        const double free_gb = (double) free_b / (1024.0 * 1024.0 * 1024.0);
-        if (!getenv("FLASH_NO_OVERLAP") && !strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") &&
-            free_gb >= FLASH_OVERLAP_FREE_GB) {
+        ggml_backend_dev_t     dev   = ggml_backend_get_device(be);
+        ggml_backend_dev_props props = {};
+        DitGpuMem              mem;  // free stays 0 without a reading, and the steps in turn
+        ggml_backend_dev_get_props(dev, &props);
+        if (props.device_id && !strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA")) {
+#ifdef _WIN32
+            dit_gpu_mem_nvml(&mem, props.device_id);  // CUDA's own figure counts other programs' memory as free
+#else
+            mem.free = props.memory_free;
+#endif
+        }
+        const double free_gb = (double) mem.free / (1024.0 * 1024.0 * 1024.0);
+        if (!getenv("FLASH_NO_OVERLAP") && free_gb >= FLASH_OVERLAP_FREE_GB) {
             be_dit = ggml_backend_dev_init(dev, nullptr);
         }
         if (be_dit) {
             dit.be = dit.x.backend = be_dit;
         }
-        printf("flash-lm-train: DiT steps run %s the LM's (%s reports %.1f GB free)\n", be_dit ? "beside" : "after",
-               ggml_backend_name(be), free_gb);
+        printf("flash-lm-train: DiT steps run %s the LM's (%.1f GB of CUDA memory known free)\n",
+               be_dit ? "beside" : "after", free_gb);
         fflush(stdout);
     }
 

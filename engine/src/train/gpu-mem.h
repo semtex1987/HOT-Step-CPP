@@ -16,10 +16,12 @@
 // without it, a non-NVIDIA card, or a stripped driver install all degrade to the
 // existing ggml numbers rather than failing to start.
 //
-// DiT-side only: lm-vram.h and lm-common.h's probes are untouched, so the LM
-// trainer's numbers stay bit-for-bit what they were.
+// The ACE LM trainer does not use it: lm-vram.h and lm-common.h's probes are
+// untouched, so that trainer's numbers stay bit-for-bit what they were.
 
-#include "train/lm-common.h"
+#include "ggml-backend.h"
+
+#include <cstddef>
 
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -57,11 +59,13 @@ struct DitNvmlMemory {
 typedef int (*dit_nvml_init_fn)(void);
 typedef int (*dit_nvml_shutdown_fn)(void);
 typedef int (*dit_nvml_handle_fn)(unsigned int, void **);
+typedef int (*dit_nvml_pci_fn)(const char *, void **);
 typedef int (*dit_nvml_meminfo_fn)(void *, DitNvmlMemory *);
 
-// Queries device 0 (the trainer is single-GPU by construction — it takes
+// Queries the device at pci_bus_id (a ggml device's device_id; NVML's index order need not match
+// CUDA's), or device 0 without one (the trainer is single-GPU by construction — it takes
 // ggml_backend_init_best()). Returns false on any failure, leaving *out alone.
-static bool dit_gpu_mem_nvml(DitGpuMem * out) {
+static bool dit_gpu_mem_nvml(DitGpuMem * out, const char * pci_bus_id = nullptr) {
     HMODULE lib = LoadLibraryA("nvml.dll");
     if (!lib) {
         // Not on PATH on some driver installs; the SDK location is stable.
@@ -74,11 +78,13 @@ static bool dit_gpu_mem_nvml(DitGpuMem * out) {
     const dit_nvml_shutdown_fn f_down  = (dit_nvml_shutdown_fn) (void *) GetProcAddress(lib, "nvmlShutdown");
     const dit_nvml_handle_fn   f_hand  = (dit_nvml_handle_fn) (void *) GetProcAddress(lib,
                                                                                       "nvmlDeviceGetHandleByIndex_v2");
+    const dit_nvml_pci_fn      f_pci   = (dit_nvml_pci_fn) (void *) GetProcAddress(lib,
+                                                                                   "nvmlDeviceGetHandleByPciBusId_v2");
     const dit_nvml_meminfo_fn  f_mem   = (dit_nvml_meminfo_fn) (void *) GetProcAddress(lib, "nvmlDeviceGetMemoryInfo");
     bool                       ok      = false;
-    if (f_init && f_hand && f_mem && f_init() == 0) {
+    if (f_init && f_hand && f_mem && (f_pci || !pci_bus_id) && f_init() == 0) {
         void * dev = nullptr;
-        if (f_hand(0, &dev) == 0 && dev) {
+        if ((pci_bus_id ? f_pci(pci_bus_id, &dev) : f_hand(0, &dev)) == 0 && dev) {
             DitNvmlMemory m = { 0, 0, 0 };
             if (f_mem(dev, &m) == 0 && m.total > 0) {
                 out->total = (size_t) m.total;
@@ -98,8 +104,9 @@ static bool dit_gpu_mem_nvml(DitGpuMem * out) {
 
 #else
 
-static bool dit_gpu_mem_nvml(DitGpuMem * out) {
+static bool dit_gpu_mem_nvml(DitGpuMem * out, const char * pci_bus_id = nullptr) {
     (void) out;
+    (void) pci_bus_id;
     return false;  // NVML is loaded dynamically on Windows only (D-WDDM)
 }
 
@@ -113,7 +120,9 @@ static DitGpuMem dit_gpu_mem_query(ggml_backend_t backend) {
         return g;
     }
     size_t f = 0, t = 0;
-    lm_vram_query(backend, &f, &t);
+    if (backend) {
+        ggml_backend_dev_memory(ggml_backend_get_device(backend), &f, &t);
+    }
     g.total = t;
     g.free  = f;
     g.used  = (t > f) ? (t - f) : 0;
