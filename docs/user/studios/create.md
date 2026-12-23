@@ -89,12 +89,15 @@ sidebar, see [Backends](../backends.md).
 
 The form's content, metadata and caption-source choices (MiniMax-Music3 track pick, YuE2
 dataset and track pick) also save to a server draft, together with the active backend. Saving
-and **Load saved draft** follow the same rules as Cover and Repaint: the draft belongs to this
-browser, a conflicting edit elsewhere becomes a new draft, and a failed save keeps your edits
-here. A draft loads only on the backend it was saved with; on any other backend the picker
-says which backend to switch to. The draft controls sit in the **Drafts** fold under the
-Generate button, collapsed by default. On YuE2 they also have a name box and **Save named
-draft**, as in Cover Studio, and a named draft is listed under its name. Every fold in this
+and **Load saved draft** follow the same rules as Cover and Repaint. If another editor changes
+the same autosaved draft, your next autosave creates a new draft. If a save fails, your edits
+stay in this browser. A draft loads only on the backend it was saved with. The picker tells
+you which backend to switch to.
+
+Open **Drafts** under Generate to find the draft controls. On YuE2, enter a draft name and
+choose **Save as** to save the current form and make that snapshot the loaded draft. The
+controls show its name and whether the form has unsaved changes. Edits to a named draft
+autosave to a separate working copy. Use **Save** to update the loaded named draft. Every fold in this
 column (Song Info, Negative Prompt, Dataset Caption Options, Drafts) remembers whether it was
 open.
 

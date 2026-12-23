@@ -34,7 +34,6 @@ import {
 } from '@/components/cover-studio/source/coverStudioUtils';
 import { useStudioDraftMirror } from '../../services/studioDraftMirror';
 import { StudioDraftPicker } from '@/components/shared/overlays/StudioDraftPicker';
-import { Fold } from '@/components/shared/controls/Fold';
 import { exportPrepare, structureHash, type PrepareV2 } from '@/utils/lyrics/yue2Prepare';
 import { normalizeAbc } from '../../../../server/src/contracts/yue2Prepare';
 import { LyricsSectionHighlight } from './lyrics/LyricsSectionHighlight';
@@ -154,7 +153,6 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
   useEffect(() => { persist('sa3Adapter', sa3Adapter); }, [sa3Adapter]);
   const yue2Models = useBackendStore(s => s.models.yue2);
   const [sourceMode, setSourceMode] = useState<'audio' | 'musicxml'>(() => restore('sourceMode', 'audio'));
-  const [draftName, setDraftName] = useState(() => restore('draftName', ''));
   const [sourceWidth, setSourceWidth] = usePersistedState('hs-cover-source-width', 320);
   const [scoreWidth, setScoreWidth] = usePersistedState('hs-cover-score-width', 560);
   const [settingsWidth, setSettingsWidth] = usePersistedState('hs-cover-settings-width', 420);
@@ -481,7 +479,6 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
   useEffect(() => { persist('coverTimbreOverride', timbreOverridePath); }, [timbreOverridePath]);
   useEffect(() => { persist('sepLevel', sepLevel); }, [sepLevel]);
   useEffect(() => { persist('sourceMode', sourceMode); }, [sourceMode]);
-  useEffect(() => { persist('draftName', draftName); }, [draftName]);
   useEffect(() => { persist('selectedYue2ArtistId', selectedYue2ArtistId); }, [selectedYue2ArtistId]);
   useEffect(() => { persist('selectedYue2LyricsSetId', selectedYue2LyricsSetId); }, [selectedYue2LyricsSetId]);
   useEffect(() => { persist('coveringBand', coveringBand); }, [coveringBand]);
@@ -511,7 +508,7 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
   // The editing fields, mirrored into this browser's revisioned server draft.
   // coverDraftId/Revision stay local: they point at the workflow's cover-draft.
   const draft = useStudioDraftMirror('cover', token, { 'cover-studio-mm3Cover': mm3Cover, 'cover-studio-leadSheetSource': leadSheetSource, 'cover-studio-dettatoRepair': dettatoRepair, 'cover-studio-sheetScoreSource': sheetScoreSource, 'cover-studio-chordQuality': chordQuality, 'cover-studio-heartmulaTags': heartmulaTags, 'cover-studio-heartmulaSeed': heartmulaSeed, 'cover-studio-sa3Transform': sa3Transform, 'cover-studio-sa3Seed': sa3Seed, 'cover-studio-sa3Adapter': sa3Adapter, 'cover-studio-sourceFileName': sourceFileName, 'cover-studio-sourceAudioUrl': sourceAudioUrl, 'cover-studio-sourceAssetId': sourceAssetId, 'cover-studio-sourceSongId': sourceSongId, 'cover-studio-metadata': metadata, 'cover-studio-analysis': analysis, 'cover-studio-songArtist': songArtist, 'cover-studio-songTitle': songTitle, 'cover-studio-lyrics': lyrics, 'cover-studio-lyricsSource': lyricsSource, 'cover-studio-datasetAnalysis': datasetAnalysis, 'cover-studio-selectedArtistId': selectedArtistId, 'cover-studio-selectedPreset': selectedPreset, 'cover-studio-artistCaption': artistCaption, 'cover-studio-audioCoverStrength': audioCoverStrength, 'cover-studio-coverNoiseStrength': coverNoiseStrength, 'cover-studio-coverNoiseMethod': coverNoiseMethod, 'cover-studio-tempoScale': tempoScale, 'cover-studio-pitchShift': pitchShift, 'cover-studio-bpmCorrection': bpmCorrection, 'cover-studio-bpmOverride': bpmOverride, 'cover-studio-keyOverride': keyOverride, 'cover-studio-noFsq': noFsq, 'cover-studio-coverInstrumental': instrumental, 'cover-studio-sourceLatentUrl': sourceLatentUrl, 'cover-studio-coverVocalLanguage': vocalLanguage, 'cover-studio-coverTimbreOverride': timbreOverridePath, 'cover-studio-sepLevel': sepLevel,
-    'cover-studio-sourceMode': sourceMode, 'cover-studio-advancedMode': advancedMode, 'cover-studio-pairMode': renderMode, 'cover-studio-yue2Ar': yue2Ar, 'cover-studio-yue2Nar': yue2Nar, 'cover-studio-coverVoices': coverVoices, 'cover-studio-keepChords': keepChords, 'cover-studio-instrumentalMode': instrumentalMode, 'cover-studio-coverTempoMode': coverTempoMode, 'cover-studio-coverBpm': coverBpm, 'cover-studio-coverKeyShift': coverKeyShift, 'cover-studio-flashVocalOctave': vocalOctave, 'cover-studio-coverCfgScale': coverCfgScale, 'cover-studio-coverGuide': coverGuide, 'cover-studio-coverLyricSchedule': coverLyricSchedule, 'cover-studio-captionMode': captionMode, 'cover-studio-sheetAbc': sheetAbc, 'cover-studio-scoreSections': scoreSections, ...prep.draftFields, 'cover-studio-scoreTempoScale': scoreTempoScale, 'cover-studio-sheetAudioUrl': sheetAudioUrl, 'cover-studio-approvedSheet': approvedSheet, 'cover-studio-selectedYue2ArtistId': selectedYue2ArtistId, 'cover-studio-selectedYue2LyricsSetId': selectedYue2LyricsSetId, 'cover-studio-coveringBand': coveringBand, 'cover-studio-buildMode': buildMode, 'cover-studio-buildSessionId': buildSessionId, 'cover-studio-buildLyricsDraft': buildLyricsDraft, ...(draftName ? { 'cover-studio-draftName': draftName } : {}) },
+    'cover-studio-sourceMode': sourceMode, 'cover-studio-advancedMode': advancedMode, 'cover-studio-pairMode': renderMode, 'cover-studio-yue2Ar': yue2Ar, 'cover-studio-yue2Nar': yue2Nar, 'cover-studio-coverVoices': coverVoices, 'cover-studio-keepChords': keepChords, 'cover-studio-instrumentalMode': instrumentalMode, 'cover-studio-coverTempoMode': coverTempoMode, 'cover-studio-coverBpm': coverBpm, 'cover-studio-coverKeyShift': coverKeyShift, 'cover-studio-flashVocalOctave': vocalOctave, 'cover-studio-coverCfgScale': coverCfgScale, 'cover-studio-coverGuide': coverGuide, 'cover-studio-coverLyricSchedule': coverLyricSchedule, 'cover-studio-captionMode': captionMode, 'cover-studio-sheetAbc': sheetAbc, 'cover-studio-scoreSections': scoreSections, ...prep.draftFields, 'cover-studio-scoreTempoScale': scoreTempoScale, 'cover-studio-sheetAudioUrl': sheetAudioUrl, 'cover-studio-approvedSheet': approvedSheet, 'cover-studio-selectedYue2ArtistId': selectedYue2ArtistId, 'cover-studio-selectedYue2LyricsSetId': selectedYue2LyricsSetId, 'cover-studio-coveringBand': coveringBand, 'cover-studio-buildMode': buildMode, 'cover-studio-buildSessionId': buildSessionId, 'cover-studio-buildLyricsDraft': buildLyricsDraft },
     { ...(sourceAssetId ? { sourceAssetId } : {}), ...(sourceSongId ? { sourceSongId } : {}) });
   // Loading a draft sets the same state the controls edit. Its uploaded source
   // gets a fresh cover-draft from the stored analysis (no re-analysis, no job
@@ -527,7 +524,6 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
     setSa3Transform(typeof f['cover-studio-sa3Transform'] === 'number' ? Math.max(0.1, Math.min(0.9, f['cover-studio-sa3Transform'])) : 0.3);
     setSa3Seed(typeof f['cover-studio-sa3Seed'] === 'number' ? f['cover-studio-sa3Seed'] : -1);
     setSa3Adapter(typeof f['cover-studio-sa3Adapter'] === 'string' ? f['cover-studio-sa3Adapter'] : '');
-    setDraftName(typeof f['cover-studio-draftName'] === 'string' ? f['cover-studio-draftName'] : '');
     const nextSourceKey = JSON.stringify([
       f['cover-studio-sourceMode'] ?? 'audio',
       f['cover-studio-sourceAudioUrl'] ?? sourceAudioUrl,
@@ -1797,13 +1793,6 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
 
 
 
-  // Drafts sit under Generate in whichever settings column is showing.
-  const draftsFold = (
-    <Fold title="Drafts" storageKey="cover-studio-fold-drafts">
-      <StudioDraftPicker control={draft} textKey="cover-studio-songTitle" apply={applyDraft} namedSave={leadSheetMode} inline />
-    </Fold>
-  );
-
   const renderAudioTransformPanel = () => (
     <div className="flex-1 min-w-[300px] overflow-y-auto p-4 space-y-4">
       <h2 className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">{t('cover.sa3.title', 'Audio transform')}</h2>
@@ -1846,7 +1835,6 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
         {t('cover.sa3.generate', 'Transform audio')}
       </button>
       {isGenerating && <button type="button" onClick={handleCancel} className="ml-3 text-xs text-zinc-500">{t('cover.sa3.cancel', 'Cancel')}</button>}
-      {draftsFold}
     </div>
   );
 
@@ -1856,12 +1844,17 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
     <div className="flex flex-col w-full h-full bg-zinc-50 dark:bg-suno overflow-hidden">
       {/* Toast */}
 
-      {yue2Mode && <div className="flex items-center gap-1 border-b border-zinc-200 dark:border-white/10 px-4 pt-2">
-        {([[false, 'Prepare'], [true, 'Build']] as const).map(([on, label]) =>
-          <button key={label} type="button" aria-pressed={buildMode === on} onClick={() => setBuildMode(on)}
-            className={`-mb-px border-b-2 px-3 py-1.5 text-xs font-semibold ${buildMode === on
-              ? 'border-pink-500 text-pink-700 dark:text-pink-300' : 'border-transparent text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'}`}>{label}</button>)}
-      </div>}
+      <div className="flex shrink-0 flex-wrap items-end gap-x-4 gap-y-1 border-b border-zinc-200 dark:border-white/10 px-4 pt-2">
+        {yue2Mode && <div className="flex shrink-0 items-center gap-1">
+          {([[false, 'Prepare'], [true, 'Build']] as const).map(([on, label]) =>
+            <button key={label} type="button" aria-pressed={buildMode === on} onClick={() => setBuildMode(on)}
+              className={`-mb-px border-b-2 px-3 py-2 text-xs font-semibold ${buildMode === on
+                ? 'border-pink-500 text-pink-700 dark:text-pink-300' : 'border-transparent text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'}`}>{label}</button>)}
+        </div>}
+        <div className="min-w-0 pb-1">
+          <StudioDraftPicker control={draft} textKey="cover-studio-songTitle" apply={applyDraft} namedSave={leadSheetMode} inline />
+        </div>
+      </div>
       {yue2Mode && buildMode && renderBuildPage()}
 
       {/* Main workspace */}
@@ -2114,11 +2107,11 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
           sourceReady={!sourceChanging && !isAnalyzing} prepareSource={prepareMm3Source}
           duration={metadata?.duration || 0} artists={artists} albums={allSets} presets={allPresets}
           canGenerate={canGenerate} generating={isGenerating} onGenerate={handleGenerate} onCancel={handleCancel}
-          footer={draftsFold} /> : heartmulaMode ? <HeartmulaCoverPanel
+          footer={null} /> : heartmulaMode ? <HeartmulaCoverPanel
           tags={heartmulaTags} onTags={setHeartmulaTags} seed={heartmulaSeed} onSeed={setHeartmulaSeed}
           canGenerate={canGenerate} generating={isGenerating} error={heartmulaError || (sourceMode !== 'audio' || !sourceAssetId
             ? t('cover.heartmula.uploadRequired', 'Upload a source recording before submitting a HeartMuLa cover.') : '')}
-          onGenerate={handleGenerate} onCancel={handleCancel} footer={draftsFold} /> : flashMode ? <div className="min-w-[300px] flex-1 overflow-y-auto p-4 space-y-4">
+          onGenerate={handleGenerate} onCancel={handleCancel} footer={null} /> : flashMode ? <div className="min-w-[300px] flex-1 overflow-y-auto p-4 space-y-4">
           <label className="block space-y-2">
             <ParamLabel label={t('cover.sa3.caption', 'Caption')} info={t('cover.sa3.captionInfo', 'Describe the instruments, genre, mood and production you want the cover to use.')} />
             <textarea value={artistCaption} onChange={e => setArtistCaption(e.target.value)} rows={5}
@@ -2142,7 +2135,6 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
             {isGenerating && <button type="button" onClick={handleCancel} className="text-xs text-zinc-500">{t('cover.sa3.cancel')}</button>}
           </div>
           {!canGenerate && <p className="text-xs text-zinc-500">{flashCoverBlock()}</p>}
-          {draftsFold}
         </div> : yue2Mode ? <div className="min-w-[300px] flex-1 flex flex-col min-h-0" style={{ flexBasis: settingsWidth }}>
           {renderMode === 'base' && (pickerAr || pickerNar) && <p className="px-4 pt-3 text-xs text-amber-600 dark:text-amber-400">
             {t('cover.yue2BaseIgnoresLora')}</p>}
@@ -2173,7 +2165,6 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
           lyricSchedule={coverLyricSchedule} onLyricSchedule={setCoverLyricSchedule}
           guide={coverGuide} onGuide={setCoverGuide} hasSourceAudio={sourceMode === 'audio'}
           canGenerate={canGenerate} isGenerating={isGenerating} onGenerate={handleGenerate}
-          footer={draftsFold}
         />
         </div> : <ArtistSettingsPanel
           artists={artists} isLoadingArtists={isLoadingArtists}
@@ -2194,7 +2185,7 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
           artistCaption={artistCaption} onArtistCaptionChange={setArtistCaption}
           canGenerate={canGenerate}
           isGenerating={isGenerating} genProgress={genProgress} genStage={genStage}
-          onGenerate={handleGenerate} onCancel={handleCancel} footer={draftsFold}
+          onGenerate={handleGenerate} onCancel={handleCancel}
           onQueuePresets={submitCoverWorkflow}
           isGeneratingCaption={isGeneratingCaption}
           onRegenerateCaption={handleRegenerateCaption}

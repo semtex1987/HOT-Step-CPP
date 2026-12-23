@@ -1,5 +1,5 @@
 // studioDraftMirror.test.ts — revisioned draft mirroring with a fake API.
-//   (cd server && node --import tsx --test ../ui/src/services/studioDraftMirror.test.ts)
+//   (cd ui && node --import ../server/node_modules/tsx/dist/loader.mjs --test src/services/studioDraftMirror.test.ts)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { StudioDraftBody } from '../../../server/src/contracts/studioDrafts';
@@ -7,10 +7,10 @@ import { createDraftMirror, type DraftPointer } from './studioDraftMirror';
 
 const conflict = Object.assign(new Error('Document changed elsewhere'), { status: 409 });
 
-function harness(failNext?: (call: string) => Error | null) {
+function harness(failNext?: (call: string) => Error | null, initialPointer: DraftPointer | null = null) {
   const docs = new Map<string, { revision: number; body: StudioDraftBody }>();
   const calls: string[] = [];
-  let pointer: DraftPointer | null = null;
+  let pointer = initialPointer;
   let error = '';
   let next = 0;
   const api = {
@@ -128,6 +128,86 @@ function deferred<T>() {
   return { promise, resolve };
 }
 const doc = (id: string, revision: number, fields: Record<string, unknown>) => ({ document: { id, revision, body: body(fields) } as never, sourceError: null });
+
+test('loading and editing a named draft leaves its saved document alone until Save', async () => {
+  const h = harness();
+  const saved = doc('named', 1, { 'hs-draftName': 'First take', 'hs-caption': 'original' });
+  h.docs.set('named', { revision: 1, body: saved.document.body });
+  let form = body({});
+  assert.equal(await h.mirror.load('named', {
+    get: async () => saved, current: () => form, confirm: () => true, apply: draft => { form = draft; },
+  }), true);
+  await h.mirror.save(form);
+  assert.deepEqual(h.calls, [], 'opening the draft does not autosave it');
+
+  form = body({ ...form.fields, 'hs-caption': 'edited' });
+  await h.mirror.save(form);
+  assert.equal(h.docs.get('named')!.body.fields['hs-caption'], 'original');
+  assert.deepEqual(h.docs.get('d1')!.body.fields, { 'hs-caption': 'edited' });
+  form = body({ 'hs-caption': 'edited again' });
+  await h.mirror.save(form);
+  assert.deepEqual(h.calls, ['create', 'update d1@1']);
+  assert.equal(h.mirror.unsaved(form), false);
+  assert.equal(h.mirror.namedDraft()?.name, 'First take');
+  assert.equal(await h.mirror.saveNamed(form), true);
+  assert.equal(h.mirror.namedDraft()?.saved, JSON.stringify(form));
+  assert.deepEqual(h.docs.get('named'), { revision: 2,
+    body: body({ 'hs-caption': 'edited again', 'hs-draftName': 'First take' }) });
+  assert.equal(await h.mirror.saveNamed(form), false);
+});
+
+test('Save as loads the new snapshot and preserves both named copies on later edits', async () => {
+  const h = harness();
+  const saved = doc('named', 1, { 'hs-draftName': 'First take', 'hs-caption': 'original' });
+  h.docs.set('named', { revision: 1, body: saved.document.body });
+  h.mirror.adopt(saved.document);
+  const copy = body({ 'hs-caption': 'copy' });
+  assert.equal(await h.mirror.saveNamed(copy, ' Second take '), true);
+  assert.equal(h.mirror.namedDraft()?.name, 'Second take');
+  assert.equal(h.mirror.unsaved(copy), false);
+  const reopened = h.another().mirror;
+  assert.equal(reopened.namedDraft()?.name, 'Second take');
+  await reopened.save(body({ 'hs-caption': 'working copy' }));
+  assert.equal(h.docs.get('named')!.body.fields['hs-caption'], 'original');
+  assert.equal(h.docs.get('d1')!.body.fields['hs-caption'], 'copy');
+  assert.deepEqual(h.docs.get('d2')!.body.fields, { 'hs-caption': 'working copy' });
+});
+
+test('a named draft in a legacy browser pointer is protected at startup', async () => {
+  const original = body({ 'hs-draftName': 'First take', 'hs-caption': 'original' });
+  const h = harness(undefined, { id: 'named', revision: 1, saved: JSON.stringify(original) });
+  h.docs.set('named', { revision: 1, body: original });
+  await h.mirror.save(body({ 'hs-caption': 'edited' }));
+  assert.deepEqual(h.calls, ['create']);
+  assert.equal(h.mirror.namedDraft()?.name, 'First take');
+  // Explicit Save also needs the revision the editor opened with.
+  h.docs.get('named')!.revision = 2;
+  assert.equal(await h.mirror.saveNamed(body({ 'hs-caption': 'edited' })), false);
+  assert.equal(h.docs.get('named')!.body.fields['hs-caption'], 'original');
+  assert.match(h.error(), /changed elsewhere/);
+});
+
+test('normalizing the form on load does not create an autosave for an older named draft', async () => {
+  const h = harness();
+  h.mirror.adopt(doc('named', 1, { 'hs-draftName': 'First take', 'hs-caption': 'original' }).document);
+  const restored = body({ 'hs-caption': 'original', 'hs-instrumental': false });
+  h.mirror.captureNamedForm(JSON.stringify(restored));
+  await h.mirror.save(restored);
+  assert.deepEqual(h.calls, []);
+  assert.equal(h.mirror.namedDraft()?.saved, JSON.stringify(restored));
+});
+
+test('Save preserves omitted empty source fields in an older Cover draft', async () => {
+  const h = harness();
+  const fields = { 'cover-studio-draftName': 'Cover sketch', 'cover-studio-artistCaption': 'original' };
+  const saved: StudioDraftBody = { studio: 'cover', fields };
+  h.docs.set('cover', { revision: 1, body: saved });
+  h.mirror.adopt({ id: 'cover', revision: 1, body: saved } as never);
+  const edited: StudioDraftBody = { studio: 'cover',
+    fields: { 'cover-studio-artistCaption': 'edited', 'cover-studio-sourceAssetId': '', 'cover-studio-sourceAudioUrl': null } };
+  assert.equal(await h.mirror.saveNamed(edited), true);
+  assert.deepEqual(h.docs.get('cover')!.body.fields, { ...fields, 'cover-studio-artistCaption': 'edited' });
+});
 
 test('load decides after the fetch: an edit made while the draft loads is protected', async () => {
   const h = harness();
