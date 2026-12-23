@@ -10,7 +10,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Redo2, Undo2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { previewRegroup, type RegroupResult } from '@/utils/abc/abcRebar';
-import { cutSection, mergeScoreSections, parseScore, resectionScore } from '@/utils/abc/abcSectionMove';
+import { cutSection, mergeScoreSections, parseScore, resectionScore, type ArrangementEdit } from '@/utils/abc/abcSectionMove';
 import type { Yue2ScorePlan } from '@/services/yue2CoverApi';
 import { sectionColours } from '@/utils/abc/abcSections';
 import { StyledSelect } from '@/components/shared/controls/StyledSelect';
@@ -19,6 +19,7 @@ import { AbcChart } from './AbcChart';
 import { SectionPlayPopup, useHoverPopup } from './SectionPlayback';
 import { barTimes, clock, createPlaybackOwner, sectionSpans, shortBars, spanBars, spanName, spanSeconds, type Prepare, type ScoreRange } from '@/components/cover-studio/build/prepareView';
 import { useInterval } from '@/hooks/useInterval';
+import { normalizeAbc } from '../../../../../server/src/contracts/yue2Prepare';
 
 
 const clockText = (seconds: number | null) => seconds === null ? '?' : clock(seconds);
@@ -144,6 +145,23 @@ export const PrepareStructure: React.FC<Props> = ({ prep, sourceAudioUrl, scoreP
   };
   const rename = () => { if (single) ok(prep.applyStructuralOp({ kind: 'relabel', index: list.indexOf(single), label })); };
 
+  const [times, setTimes] = useState('4');
+  const [insertOpen, setInsertOpen] = useState(false);
+  const [insertLabel, setInsertLabel] = useState('');
+  const [insertSource, setInsertSource] = useState('');
+  const [insertBars, setInsertBars] = useState('1');
+  const index = single ? list.indexOf(single) : -1;
+  const arrange = (edit: ArrangementEdit) => {
+    if (!ok(prep.applyStructuralOp(edit))) return false;
+    stop();
+    return true;
+  };
+  const insert = (side: 'before' | 'after') => {
+    const fill = insertSource ? { source: list.findIndex(s => s.id === insertSource) } : { bars: Number(insertBars) };
+    if (arrange({ kind: 'insert', index, side, label: insertLabel, fill })) setInsertOpen(false);
+  };
+  const canReset = !!doc.sourceAbc && (normalizeAbc(doc.sourceAbc) !== doc.abc || prep.cuts.length > 0);
+
   // ── Sections from lyrics ──
   // Each sung lyric block opens a section where the recording sings it, named
   // with its own tag; sections with no words stay. One replace, so one undo.
@@ -152,16 +170,17 @@ export const PrepareStructure: React.FC<Props> = ({ prep, sourceAudioUrl, scoreP
   const abcNow = useRef(doc.abc);
   useEffect(() => { abcNow.current = doc.abc; });
   const fromLyrics = async () => {
-    if (!planFromLyrics) return;
+    if (!planFromLyrics || !prep.recordingAlignmentAvailable) return;
     const abc = doc.abc;
+    const guard = prep.captureGuard();
     setPlanning(true); setMessage(''); setPlanNote('');
     try {
       const plan = await planFromLyrics();
-      if (abcNow.current !== abc) { fail(t('cover.prepare.structure.fromLyricsStale')); return; }
+      if (abcNow.current !== abc || !prep.matchesGuard(guard)) { fail(t('cover.prepare.structure.fromLyricsStale')); return; }
       const next = resectionScore(abc, plan.sections.map(s => ({ label: s.tag ?? s.label, bar: s.bar })));
       if ('error' in next) { fail(next.error); return; }
       if (next.abc === abc) { setPlanNote(t('cover.prepare.structure.fromLyricsSame')); return; }
-      if (ok(prep.applyStructuralOp({ kind: 'replace', abc: next.abc })))
+      if (ok(prep.applyStructuralOp({ kind: 'replace', abc: next.abc }, guard)))
         setPlanNote(t('cover.prepare.structure.fromLyricsDone', { count: plan.sections.length, unsure: plan.unsure.length }));
     } catch (e) { fail(String((e as Error)?.message ?? e)); }
     finally { setPlanning(false); }
@@ -217,6 +236,7 @@ export const PrepareStructure: React.FC<Props> = ({ prep, sourceAudioUrl, scoreP
   // the score going quiet gives up its claim.
   useEffect(() => { if (scoreStarts) owner.start('score'); }, [scoreStarts, owner]);
   useEffect(() => { if (!scorePlaying) owner.ended('score'); }, [scorePlaying, owner]);
+  useEffect(() => { if (!prep.recordingSeekAvailable) audio.current?.pause(); }, [prep.recordingSeekAvailable]);
   useEffect(() => () => { audio.current?.pause(); }, []);
   // One bar before the selection, to the end of it; null when the clock does not reach the selected bars.
   const lead = bars ? spanSeconds(clockMap, bars[0], bars[0]) : null;
@@ -247,7 +267,10 @@ export const PrepareStructure: React.FC<Props> = ({ prep, sourceAudioUrl, scoreP
           title={t('cover.prepare.undo')} aria-label={t('cover.prepare.undo')}><Undo2 className="h-3 w-3" /></button>
         <button type="button" className={btn} disabled={!prep.canRedo} onClick={() => prep.redo()}
           title={t('cover.prepare.redo')} aria-label={t('cover.prepare.redo')}><Redo2 className="h-3 w-3" /></button>
-        {editing && planFromLyrics && <button type="button" className={btn} disabled={planning} onClick={() => void fromLyrics()}
+        {editing && canReset && <button type="button" className={btn} title={t('cover.prepare.structure.resetInfo', 'Restores the original score. Undo brings the arrangement back.')}
+          onClick={() => { if (ok(prep.applyStructuralOp({ kind: 'reset' }))) stop(); }}>
+          {t('cover.prepare.structure.reset', 'Reset to transcription')}</button>}
+        {editing && planFromLyrics && prep.recordingAlignmentAvailable && <button type="button" className={btn} disabled={planning} onClick={() => void fromLyrics()}
           title={t('cover.prepare.structure.fromLyricsInfo')}>{planning ? t('cover.prepare.structure.fromLyricsBusy') : t('cover.prepare.structure.fromLyrics')}</button>}
         {editing && writtenTags.length > 0 && <button type="button" className={btn} onClick={fromWritten}
           title={t('cover.prepare.structure.writtenInfo')}>{t('cover.prepare.structure.written')}</button>}
@@ -292,6 +315,48 @@ export const PrepareStructure: React.FC<Props> = ({ prep, sourceAudioUrl, scoreP
         })}
       </div>}
       {list.length > 0 && <p className="text-[11px] text-zinc-500">{t('cover.prepare.structure.selectHint')}</p>}
+      {editing && single && <div className={section}>
+        <div className="flex flex-wrap items-end gap-2">
+          <button type="button" className={btn} onClick={() => arrange({ kind: 'duplicate', index })}>
+            {t('cover.prepare.structure.duplicate', 'Duplicate')}</button>
+          <label className="flex flex-col gap-0.5">
+            <ParamLabel label={t('cover.prepare.structure.occurrences', 'Total occurrences')}
+              info={t('cover.prepare.structure.occurrencesInfo', 'Includes the selected section. Enter 4 to add three copies.')} />
+            <input value={times} onChange={e => setTimes(e.target.value)} inputMode="numeric" className={`${field} w-16`} />
+          </label>
+          <button type="button" className={btn} onClick={() => arrange({ kind: 'repeat', index, times: Number(times) })}>
+            {t('cover.prepare.structure.repeat', 'Repeat')}</button>
+          {list.length > 1 && <StyledSelect accent="cyan" size="sm" value=""
+            placeholder={t('cover.prepare.structure.reorder', 'Move section to…')}
+            options={list.map((s, i) => ({ value: String(i), label: `${i + 1}. ${spanName(s)}`, disabled: i === index }))}
+            onChange={to => { if (to !== '') arrange({ kind: 'reorder', index, to: Number(to) }); }} />}
+          <button type="button" className={btn} aria-expanded={insertOpen} onClick={() => setInsertOpen(open => !open)}>
+            {t('cover.prepare.structure.insert', 'Insert section…')}</button>
+        </div>
+        {insertOpen && <div className="flex flex-wrap items-end gap-2">
+          <label className="flex flex-col gap-0.5">
+            <ParamLabel label={t('cover.prepare.structure.name')}
+              info={t('cover.prepare.structure.insertNameInfo', 'The new section name on the score and in Assign lyrics.')} />
+            <input value={insertLabel} onChange={e => setInsertLabel(e.target.value)} className={`${field} w-32`} />
+          </label>
+          <div className="flex flex-col gap-0.5">
+            <ParamLabel label={t('cover.prepare.structure.insertMusic', 'Music')}
+              info={t('cover.prepare.structure.insertMusicInfo', 'Copy the notes and chords of an existing section or add rests to replace in the ABC editor.')} />
+            <StyledSelect accent="cyan" size="sm" value={insertSource} onChange={setInsertSource}
+              options={[{ value: '', label: t('cover.prepare.structure.emptyBars', 'Empty bars') },
+                ...list.map(s => ({ value: s.id, label: spanName(s) }))]} />
+          </div>
+          {!insertSource && <label className="flex flex-col gap-0.5">
+            <ParamLabel label={t('cover.prepare.structure.emptyBars', 'Empty bars')}
+              info={t('cover.prepare.structure.emptyBarsInfo', 'How many bars of rests to insert in every voice.')} />
+            <input value={insertBars} onChange={e => setInsertBars(e.target.value)} inputMode="numeric" className={`${field} w-16`} />
+          </label>}
+          <button type="button" className={btn} disabled={!insertLabel.trim()} onClick={() => insert('before')}>
+            {t('cover.prepare.structure.insertBefore', 'Insert before')}</button>
+          <button type="button" className={btn} disabled={!insertLabel.trim()} onClick={() => insert('after')}>
+            {t('cover.prepare.structure.insertAfter', 'Insert after')}</button>
+        </div>}
+      </div>}
 
       {short.length > 0 && <p role="status" className="text-amber-700 dark:text-amber-300">
         {t('cover.prepare.structure.short', { count: short.length })}{' '}

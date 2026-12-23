@@ -49,6 +49,52 @@ test('step navigation keeps structure locked; one undo history restores the conf
   assert.equal(c.canRedo, false, 'a new operation drops the old redo branch');
 });
 
+test('repeating one verse makes three independent slots, with atomic undo, redo and reset', () => {
+  const sourceAbc = abc.split('\n% chorus')[0].replace(/\n/g, '\r\n');
+  const c = createYue2Prepare({ sourceKey: 'repeat', abc: sourceAbc, lyrics: '[verse]\none' });
+  assert.ok(c.confirmStructure());
+  const { sectionIds: [first], blocks: [words] } = c.getSnapshot().doc;
+  assert.ok(c.applyLyricOp({ kind: 'assign', blockId: words.id, sectionId: first }));
+  assert.ok(c.beginStructureEdit());
+  const before = c.getSnapshot().doc;
+  assert.ok(c.applyStructuralOp({ kind: 'repeat', index: 0, times: 4 }));
+  const repeated = c.getSnapshot();
+  assert.equal(repeated.doc.sourceAbc, sourceAbc);
+  assert.equal(new Set(repeated.doc.sectionIds).size, 4);
+  assert.deepEqual(repeated.doc.assignments, before.assignments);
+  assert.equal(repeated.cuts[0].removedMusic, true);
+  assert.ok(c.undo());
+  assert.deepEqual(c.getSnapshot().doc, before);
+  assert.equal(c.getSnapshot().cuts.length, 0);
+  assert.ok(c.redo());
+  assert.deepEqual(c.getSnapshot(), repeated);
+  assert.ok(c.applyStructuralOp({ kind: 'reset' }));
+  assert.equal(c.getSnapshot().doc.abc, before.abc);
+  assert.deepEqual(c.getSnapshot().doc.sectionIds, [first]);
+  assert.equal(c.getSnapshot().cuts.length, 0);
+  assert.ok(c.undo());
+  assert.deepEqual(c.getSnapshot(), repeated);
+
+  assert.ok(c.confirmStructure());
+  assert.equal(c.applySuggestions(c.captureGuard(), {}, true), false);
+  assert.ok(c.applyLyricOp({ kind: 'paste', paste: '[verse]\none\n[verse]\ntwo\n[verse]\nthree\n[verse]\nfour' }));
+  const { sectionIds, blocks } = c.getSnapshot().doc;
+  sectionIds.slice(1).forEach((id, i) => assert.ok(c.applyLyricOp({ kind: 'assign', sectionId: id, blockId: blocks[i + 1].id })));
+  assert.ok(c.confirmLyrics());
+  assert.equal(c.getSnapshot().step, 'ready');
+});
+
+test('identical sections can swap ids even when the score text stays identical', () => {
+  const same = abc.replaceAll('G8|A8|', 'E8|F8|');
+  const c = createYue2Prepare({ sourceKey: 'same', abc: same });
+  const before = c.getSnapshot().doc;
+  assert.ok(c.applyStructuralOp({ kind: 'reorder', index: 2, to: 1 }));
+  const { doc, cuts } = c.getSnapshot();
+  assert.equal(doc.abc, before.abc);
+  assert.deepEqual(doc.sectionIds, [before.sectionIds[0], before.sectionIds[2], before.sectionIds[1]]);
+  assert.equal(cuts.length, 1);
+});
+
 test('re-paste retains unique exact text, leaves duplicates unassigned and undoes as one operation', () => {
   const c = assigned();
   const before = c.getSnapshot().doc;

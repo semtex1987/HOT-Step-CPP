@@ -34,6 +34,8 @@ function seed(initial: PrepareInitial): Snapshot {
   const doc = savedMatches
     ? structuredClone(saved as PrepareV2)
     : migrateLegacyPrepare(initial.sourceKey, initial.abc, initial.lyrics ?? '');
+  // A pre-Prepare draft with cuts only has its edited score available.
+  if (!savedMatches && initial.cuts?.some(cut => cut.removedMusic !== false)) delete doc.sourceAbc;
   const confirmed = structureConfirmed(doc);
   // Persisted cuts accompany the persisted score. A different source must
   // never inherit their disabled recording controls.
@@ -88,8 +90,10 @@ export function createYue2Prepare(initial: PrepareInitial) {
       if (!state.editingStructure || state.step !== 'structure') return fail('Choose Edit structure first.');
       const result = editStructure(state.doc, op.kind === 'cut' ? { kind: 'replace', abc: op.abc } : op);
       if ('error' in result) return fail(result.error);
-      if (structureHash(result.abc) === structureHash(state.doc.abc)) return true;
-      const cuts = op.kind === 'cut' ? [...state.cuts, { abc: state.doc.abc, lyrics: state.doc.paste,
+      const changesMusic = op.kind === 'duplicate' || op.kind === 'repeat' || op.kind === 'reorder' || op.kind === 'insert';
+      if (op.kind === 'reset') return accept(result, 'structure', true, []);
+      if (result === state.doc || (!changesMusic && structureHash(result.abc) === structureHash(state.doc.abc))) return true;
+      const cuts = changesMusic || op.kind === 'cut' ? [...state.cuts, { abc: state.doc.abc, lyrics: state.doc.paste,
         after: result.abc, afterLyrics: result.paste, removedMusic: true }] : state.cuts;
       return accept(result, 'structure', true, cuts);
     },
@@ -107,7 +111,7 @@ export function createYue2Prepare(initial: PrepareInitial) {
     applySuggestions(captured: PrepareGuard, proposals: PrepareSuggestions, fromRecording = false) {
       if (!matches(captured)) return fail('The source, score or lyrics changed; request new suggestions.');
       if (fromRecording && state.cuts.some(cut => cut.removedMusic !== false))
-        return fail('Recording alignment is unavailable after a cut.');
+        return fail('Recording alignment is unavailable after an arrangement edit or cut.');
       if (state.editingStructure || !structureConfirmed(state.doc)) return fail('Confirm the score structure first.');
       let doc = state.doc;
       const apply = (op: LyricEdit) => {

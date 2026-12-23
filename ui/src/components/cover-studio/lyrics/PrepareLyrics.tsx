@@ -13,7 +13,8 @@ import { Play, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { assignmentProblem } from '../../../../../server/src/contracts/yue2Prepare';
 import { sectionColours } from '@/utils/abc/abcSections';
-import { exportPrepare, structureConfirmed } from '@/utils/lyrics/yue2Prepare';
+import { countLyricTags, exportPrepare, structureConfirmed } from '@/utils/lyrics/yue2Prepare';
+import { lrcToPlainLyrics, parseAllLrcLines } from '@/utils/lyrics/lrcUtils';
 import type { Yue2AssignmentSuggestions } from '@/services/yue2CoverApi';
 import type { PrepareSuggestions } from '@/components/cover-studio/build/useYue2Prepare';
 import { StyledSelect } from '@/components/shared/controls/StyledSelect';
@@ -93,6 +94,8 @@ export const PrepareLyrics: React.FC<Props> = ({ prep, lyrics, onLyricsText, sug
 
   // ── Paste ──
   const pasteStale = lyrics !== doc.paste;
+  const lyricSections = countLyricTags(lyrics);
+  const scoreSections = doc.sectionIds.length;
   // The first time a score with no words yet meets pasted text, make its blocks.
   const seeded = useRef('');
   useEffect(() => {
@@ -118,7 +121,7 @@ export const PrepareLyrics: React.FC<Props> = ({ prep, lyrics, onLyricsText, sug
   };
   const stale = !!proposal && !prep.matchesGuard(proposal.guard);
   // On arrival, with blocks to place and a section still empty, ask once for this score.
-  const arrivalKey = `${doc.sourceKey}|${prep.captureGuard().structureHash}`;
+  const arrivalKey = `${doc.sourceKey}|${prep.captureGuard().structureHash}|${doc.sectionIds.join(',')}`;
   const anyEmpty = doc.sectionIds.some(id => !doc.assignments[id]);
   useEffect(() => {
     if (locked || ready || asking || proposal || !doc.blocks.length || !anyEmpty || suggestedOnArrival.has(arrivalKey)) return;
@@ -196,7 +199,10 @@ export const PrepareLyrics: React.FC<Props> = ({ prep, lyrics, onLyricsText, sug
               <input type="file" accept=".txt,.lrc,text/plain" disabled={locked} className="sr-only" onChange={e => {
                 const file = e.target.files?.[0];
                 e.target.value = '';
-                if (file) void file.text().then(onLyricsText).catch(() => setMessage(t('cover.prepare.lyrics.fileError', 'Could not read the lyrics file.')));
+                if (file) void file.text().then(text => {
+                  const timed = /\.lrc$/i.test(file.name) ? parseAllLrcLines(text) : [];
+                  onLyricsText(timed.length ? lrcToPlainLyrics(timed) : text);
+                }).catch(() => setMessage(t('cover.prepare.lyrics.fileError', 'Could not read the lyrics file.')));
               }} />
             </label>
             <textarea aria-label={t('cover.prepare.lyrics.pasteLabel')} value={lyrics} onChange={e => onLyricsText(e.target.value)}
@@ -205,6 +211,12 @@ export const PrepareLyrics: React.FC<Props> = ({ prep, lyrics, onLyricsText, sug
             <button type="button" className={btn} disabled={locked || !pasteStale}
               onClick={() => run(prep.applyLyricOp({ kind: 'paste', paste: lyrics }))}>{t('cover.prepare.lyrics.updateBlocks')}</button>
             <span className="ml-2 text-[11px] text-zinc-500">{t('cover.prepare.lyrics.updateHint')}</span>
+            {lyricSections > 0 && lyricSections !== scoreSections && <div className="text-amber-700 dark:text-amber-300">
+              <p role="status">{t('cover.prepare.lyrics.sectionCountMismatch',
+                'The lyrics have {{lyrics}} tagged sections and the score has {{score}} sections. Adjust the score in Fix structure or continue assigning lyrics.',
+                { lyrics: lyricSections, score: scoreSections })}</p>
+              <button type="button" className={btn} onClick={() => prep.showStep('structure')}>{t('cover.prepare.step.structure')}</button>
+            </div>}
           </div>
           {doc.blocks.length === 0 && <p className="text-zinc-500">{t('cover.prepare.lyrics.noBlocks')}</p>}
           {doc.blocks.length > 0 && <details className="space-y-2">

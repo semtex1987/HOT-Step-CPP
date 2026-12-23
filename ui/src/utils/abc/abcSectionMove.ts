@@ -331,6 +331,171 @@ const badLabel = (label: string) => !label.trim() || /[[\]\r\n]/.test(label) || 
 /** A marker line with its label replaced, keeping its `%` and spacing. */
 const relabelMarker = (line: string, label: string) => line.match(/^\s*%\s*/)![0] + label.trim();
 
+const MAX_ARRANGEMENT_COUNT = 100;
+export type ArrangementEdit =
+  | { kind: 'duplicate'; index: number }
+  | { kind: 'repeat'; index: number; times: number }
+  | { kind: 'reorder'; index: number; to: number }
+  | { kind: 'insert'; index: number; side: 'before' | 'after'; label: string;
+      fill: { source: number } | { bars: number } };
+
+type ArrangementSection = { items: Item[]; index: number | null; copied?: boolean };
+const bodyField = /^([KMLQ]):(.*)$/;
+
+/** Tracks the fields governing each voice at the start of a music line. */
+function arrangementContext(defaults: ReadonlyMap<string, string>) {
+  let header: string | null = null;
+  const byVoice = new Map<string, Map<string, string>>();
+  const setup = (line: string) => {
+    const trimmed = line.trim();
+    if (/^V:/.test(trimmed)) header = line;
+    const field = bodyField.exec(trimmed);
+    if (!field) return;
+    const voice = header ? voiceOf(header) : '';
+    const fields = byVoice.get(voice) ?? new Map();
+    fields.set(field[1], trimmed);
+    byVoice.set(voice, fields);
+  };
+  const inline = (line: string) => {
+    const music = line.replace(/"[^"]*"/g, '').split('%', 1)[0];
+    for (const [, field] of music.matchAll(/\[([KMLQ]:[^\]]*)\]/g)) setup(field);
+  };
+  return {
+    setup, inline,
+    header: () => header,
+    fields: (voice: string) => new Map([...defaults, ...(byVoice.get(voice) ?? [])]),
+  };
+}
+
+function withoutEndTie(line: string): string {
+  return line.replace(/(\[[^\]\r\n]+\])(\d*(?:\/\d*)?-?)(\s*\|?\s*(?:%.*)?)$/,
+    (_, chord: string, duration: string, end: string) => chord.replace(/-/g, '') + duration.replace(/-$/, '') + end)
+    .replace(/-(\s*\|?\s*(?:%.*)?)$/, '$1');
+}
+
+/** Reorder whole sections or splice in new ones. The returned indices
+ * identify surviving sections for the lyric map; copies have no old index. */
+export function arrangeScoreSections(abc: string, edit: ArrangementEdit): { abc: string; order: Array<number | null> } | { error: string } {
+  const parsed = parseScore(abc);
+  if (typeof parsed === 'string') return { error: parsed };
+  if (/^[ \t]*%%/m.test(abc))
+    return { error: 'The score has a %% directive line, which the section check counts as a section; remove it in the ABC text first.' };
+  const sections: ArrangementSection[] = [];
+  const prefix: ArrangementSection = { items: [], index: -1 };
+  let current = prefix;
+  for (const item of parsed.items) {
+    if (item.kind === 'marker') {
+      current = { items: [], index: sections.length };
+      sections.push(current);
+    }
+    current.items.push(item);
+  }
+  if (sections.length !== abcSectionMarks(abc).length)
+    return { error: 'A section marker is outside the score body; edit it in the ABC text.' };
+  const original = sections[edit.index];
+  if (!original) return { error: 'That section is not in the score.' };
+  const groupsOf = (section: ArrangementSection) => section.items.flatMap(item => item.kind === 'group' ? [item.group] : []);
+  const voices = new Set(parsed.groups.flatMap(group => group.parts.map(part => part.voice)));
+  if (sections.some(section => !groupsOf(section).length) || parsed.groups.some(group =>
+    !group.bars || group.parts.length !== voices.size || group.parts.some(part =>
+      part.bars.reduce((sum, bar) => sum + bar.count, 0) !== group.bars)))
+    return { error: 'Every section needs music, with the same number of bars in every voice.' };
+
+  const headerEnd = parsed.items.findIndex(item => item.kind === 'line' && /^K:/.test(item.text.trim())) + 1;
+  const header = parsed.items.slice(0, headerEnd).map(item => item.kind === 'line' ? item.text : '');
+  const fieldLines = header.map(line => line.trim()).filter(line => bodyField.test(line));
+  const defaults = new Map([['M', 'M:none'], ['Q', 'Q:1/4=120']]);
+  for (const line of fieldLines) defaults.set(line[0], line);
+  const meter = /^M:(\d+)\/(\d+)$/.exec(defaults.get('M') ?? '');
+  if (!defaults.has('L')) defaults.set('L', meter && Number(meter[1]) / Number(meter[2]) < 0.75 ? 'L:1/16' : 'L:1/8');
+
+  const source = arrangementContext(defaults);
+  const fieldsAt = new Map<Part, ReadonlyMap<string, string>>();
+  for (const item of parsed.items.slice(headerEnd)) {
+    if (item.kind === 'line') source.setup(item.text);
+    if (item.kind !== 'group') continue;
+    for (const part of item.group.parts) {
+      part.pre.forEach(source.setup);
+      fieldsAt.set(part, source.fields(part.voice));
+      source.inline(part.line);
+    }
+  }
+
+  const arrangement = [...sections];
+  const copy = (section: ArrangementSection, label?: string): ArrangementSection => ({
+    index: null, copied: true,
+    items: label === undefined ? section.items : [{ kind: 'marker', text: `% ${label.trim()}` }, ...section.items.slice(1)],
+  });
+  switch (edit.kind) {
+    case 'duplicate':
+      arrangement.splice(edit.index + 1, 0, copy(original));
+      break;
+    case 'repeat':
+      if (!Number.isInteger(edit.times) || edit.times < 2 || edit.times > MAX_ARRANGEMENT_COUNT)
+        return { error: `Choose a total from 2 to ${MAX_ARRANGEMENT_COUNT} repeats.` };
+      arrangement.splice(edit.index + 1, 0, ...Array.from({ length: edit.times - 1 }, () => copy(original)));
+      break;
+    case 'reorder':
+      if (!sections[edit.to]) return { error: 'That destination is not in the score.' };
+      if (edit.index === edit.to) return { abc, order: sections.map(section => section.index) };
+      arrangement.splice(edit.index, 1);
+      arrangement.splice(edit.to, 0, original);
+      break;
+    case 'insert': {
+      const invalid = badLabel(edit.label);
+      if (invalid) return { error: invalid };
+      const at = edit.index + Number(edit.side === 'after');
+      if ('source' in edit.fill) {
+        const donor = sections[edit.fill.source];
+        if (!donor) return { error: 'That section is not in the score.' };
+        arrangement.splice(at, 0, copy(donor, edit.label));
+        break;
+      }
+      const { bars } = edit.fill;
+      if (!Number.isInteger(bars) || bars < 1 || bars > MAX_ARRANGEMENT_COUNT)
+        return { error: `Choose from 1 to ${MAX_ARRANGEMENT_COUNT} empty bars.` };
+      const groups = groupsOf(original);
+      const nearby = edit.side === 'before' ? groups[0] : groups[groups.length - 1];
+      const parts = nearby.parts.map(part => {
+        const line = barLine([rest('', bars)]);
+        const empty = { ...part, pre: [], line, bars: barsOf(line, 0) };
+        fieldsAt.set(empty, fieldsAt.get(part)!);
+        return empty;
+      });
+      arrangement.splice(at, 0, { index: null, items: [{ kind: 'marker', text: `% ${edit.label.trim()}` },
+        { kind: 'group', group: { parts, bars, firstBar: 0 } }] });
+      break;
+    }
+  }
+
+  const out = [...header];
+  const destination = arrangementContext(defaults);
+  const write = (line: string) => { out.push(line); destination.setup(line); };
+  const ordered = [{ ...prefix, items: prefix.items.slice(headerEnd) }, ...arrangement];
+  ordered.forEach((section, i) => {
+    const next = ordered[i + 1];
+    const originalJoin = section.index !== null && next?.index === section.index + 1;
+    const cutTie = !originalJoin && (!!next || section.index !== sections.length - 1);
+    const lastGroup = groupsOf(section).at(-1);
+    const keep = (line: string) => !section.copied || !/^[wW]:|^\+:/.test(line.trim());
+    for (const item of section.items) {
+      if (item.kind !== 'group') { if (keep(item.text)) write(item.text); continue; }
+      for (const part of item.group.parts) {
+        if (part.header && !part.pre.some(line => /^V:/.test(line.trim())) && destination.header() !== part.header)
+          write(part.header);
+        part.pre.filter(keep).forEach(write);
+        const active = destination.fields(part.voice);
+        for (const [tag, line] of fieldsAt.get(part)!)
+          if (active.get(tag) !== line) write(line);
+        const music = cutTie && item.group === lastGroup ? withoutEndTie(part.line) : part.line;
+        out.push(music);
+        destination.inline(music);
+      }
+    }
+  });
+  return { abc: out.join('\n'), order: arrangement.map(section => section.index) };
+}
+
 /** Sections `index` and `index + 1` as one, named after the first or the second. */
 export function mergeScoreSections(abc: string, index: number, keep: 'first' | 'second'): ScoreEdit {
   const at = scoreEditable(abc, index, 2);

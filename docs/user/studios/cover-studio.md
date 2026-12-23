@@ -473,7 +473,18 @@ to select it; Shift-click, or Shift with the arrow keys, adds its neighbours. Th
 selected bars are highlighted in the chart and the notation. Clicking a section
 also opens a small popup with the playback buttons (below); hovering the section
 you last clicked brings it back, and clicking another section moves it there.
-**Stop** is in the popup too. Lyrics are not needed in this step.
+**Stop** is in the popup too.
+
+Select one section to arrange its music. **Duplicate** adds a copy just after
+it. To turn one verse into four, set **Total occurrences** to 4 and choose
+**Repeat**. **Move section to…** puts the whole section at a new position.
+Choose **Insert section…** to name a new section and place it before or after
+the selection. You can copy the music of any section or insert bars of rests
+to fill in the ABC editor. Each new section gets its own empty lyric slot.
+Lyrics already assigned to a section follow it when you move it.
+
+**Reset to transcription** restores the original score when it was saved with
+the preparation. **Undo** brings your arrangement back.
 
 When the transcription lumps several lyric sections together (one long "verse"
 holding Verse 1, Verse 2 and a Pre-Chorus), and the pasted lyrics are tagged
@@ -531,10 +542,10 @@ recording (approximate)** plays the source recording from one bar before the
 selection to its end. Its position is worked out from the score's own tempo, so it
 can drift from the real recording; that is why it is labelled approximate. **Loop**
 repeats the selected bars. The recording and the score never play together.
-Recording playback is unavailable for MusicXML sources, which have no recording,
-and after any cut (**Delete section and its music**, or a cut in a draft from an
-earlier version), because the score no longer follows the recording. Score
-playback still works. Undoing every cut brings the recording back.
+Section playback from the recording and recording-based lyric alignment require
+a source recording and a score that follows it. Both turn off when you
+duplicate, repeat, insert, reorder or delete music. You can still play the
+score. Reset to transcription or undo those edits to use the recording again.
 
 **Confirm structure & continue** stays pinned to the bottom of the column, so it is
 always in view. It checks that the score has at least one section
@@ -551,6 +562,9 @@ The left side holds the full lyrics text: paste it, or use **Load lyrics file
 so. In the collapsed **Lyric Blocks** panel, your lyrics show as blocks, one per
 `[Tag]` line. The tag
 is only a hint about where the words were meant to go; it never renames a section.
+If the file's tags describe a different number of sections, compare the two counts
+in the warning. Go back to **Fix structure** to change the arrangement or keep
+assigning words to the current sections.
 The right side has one row for each section of the confirmed score, in order. Each
 row shows its words, **Instrumental**, or **Needs words**, and a **Hear** button.
 The score itself is read-only here.

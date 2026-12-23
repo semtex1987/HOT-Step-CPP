@@ -13,7 +13,8 @@ import {
   PREPARE_V2_VERSION, assignmentProblem, normalizeAbc, preparedPair, prepareSectionLabels, structureHash, structureProblem,
   type PrepareAssignment, type PrepareLyricBlock, type PrepareV2, type PreparedPair,
 } from '../../../../server/src/contracts/yue2Prepare';
-import { mergeScoreSections, moveSectionStart, parseScore, relabelScoreSection, splitScoreSection } from '@/utils/abc/abcSectionMove';
+import { arrangeScoreSections, mergeScoreSections, moveSectionStart, parseScore, relabelScoreSection, splitScoreSection,
+  type ArrangementEdit } from '@/utils/abc/abcSectionMove';
 
 export type { PrepareAssignment, PrepareLyricBlock, PrepareV2, PreparedPair };
 export { structureHash };
@@ -23,6 +24,9 @@ type Result = PrepareV2 | { error: string };
 // ── Lyric blocks from pasted text ──
 
 const TAG_ONLY = /^\s*\[([^\]\n]+)\]\s*$/;
+
+/** Only explicit lyric tags describe a section count, including empty tags. */
+export const countLyricTags = (text: string) => text.replace(/\r\n?/g, '\n').split('\n').filter(line => TAG_ONLY.test(line)).length;
 
 /** The paste as blocks: each `[Tag]` line opens one, words above the first
  *  tag form an untagged one. A tag with no words makes no block. */
@@ -53,7 +57,7 @@ export function createPrepare(sourceKey: string, abc: string, paste = ''): Prepa
   const sectionIds = Array.from({ length: count }, (_, i) => `s${i + 1}`);
   const pasted = pasteBlocks(paste, count + 1);
   return {
-    version: PREPARE_V2_VERSION, sourceKey, abc: normalizeAbc(abc), sectionIds, paste,
+    version: PREPARE_V2_VERSION, sourceKey, ...(abc.trim() ? { sourceAbc: abc } : {}), abc: normalizeAbc(abc), sectionIds, paste,
     blocks: pasted.blocks.map(strip), assignments: {}, excluded: [], lyricRevision: 0, flagged: [],
     nextId: pasted.nextId, confirmed: { structure: null, lyrics: null },
   };
@@ -83,6 +87,8 @@ export function migrateLegacyPrepare(sourceKey: string, sheetAbc: string, lyrics
 // ── Structure edits ──
 
 export type StructureEdit =
+  | ArrangementEdit
+  | { kind: 'reset' }
   | { kind: 'merge'; index: number; keep: 'first' | 'second' }
   | { kind: 'relabel'; index: number; label: string }
   | { kind: 'split'; index: number; bar: number; label: string }
@@ -101,7 +107,8 @@ function sectionTexts(abc: string): string[] {
  *  whose text changed, or that is new, loses its words and is flagged if it
  *  had any; sections gone take their assignments with them. */
 function withStructure(p: PrepareV2, abc: string, ids: string[], nextId = p.nextId): PrepareV2 {
-  const before = new Map(p.sectionIds.map((id, i) => [id, sectionTexts(p.abc)[i]]));
+  const previous = sectionTexts(p.abc);
+  const before = new Map(p.sectionIds.map((id, i) => [id, previous[i]]));
   const after = sectionTexts(abc);
   const assignments: Record<string, PrepareAssignment> = {};
   const flagged = new Set(p.flagged.filter(id => ids.includes(id)));
@@ -121,6 +128,27 @@ function withStructure(p: PrepareV2, abc: string, ids: string[], nextId = p.next
 export function editStructure(p: PrepareV2, edit: StructureEdit): Result {
   const ids = p.sectionIds;
   switch (edit.kind) {
+    case 'duplicate':
+    case 'repeat':
+    case 'reorder':
+    case 'insert': {
+      const out = arrangeScoreSections(p.abc, edit);
+      if ('error' in out) return out;
+      if (edit.kind === 'reorder' && edit.index === edit.to) return p;
+      let nextId = p.nextId;
+      const sectionIds = out.order.map(index => index === null ? `s${nextId++}` : ids[index]);
+      // Restoring inherited fields or dropping a tie at a new join does not
+      // move the words of an existing section to a different slot.
+      return { ...p, abc: normalizeAbc(out.abc), sectionIds, nextId, lyricRevision: p.lyricRevision + 1,
+        confirmed: { structure: null, lyrics: null } };
+    }
+    case 'reset': {
+      if (!p.sourceAbc) return { error: 'This preparation has no saved transcription to reset to.' };
+      const abc = normalizeAbc(p.sourceAbc);
+      const originalIds = prepareSectionLabels(abc).map((_, i) => `s${i + 1}`);
+      if (abc === p.abc && ids.length === originalIds.length && ids.every((id, i) => id === originalIds[i])) return p;
+      return { ...withStructure(p, abc, originalIds), confirmed: { structure: null, lyrics: null } };
+    }
     case 'merge': {
       const out = mergeScoreSections(p.abc, edit.index, edit.keep);
       return 'error' in out ? out : withStructure(p, out.abc, ids.filter((_, i) => i !== edit.index + 1));

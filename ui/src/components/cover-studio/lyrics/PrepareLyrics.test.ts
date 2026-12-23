@@ -30,19 +30,19 @@ test('the structure step shows every section with its bars, and the confirm butt
   const c = createYue2Prepare({ sourceKey: 'k', abc: ABC, lyrics: PASTE });
   const out = html(c, 'structure');
   for (const label of ['intro', 'verse', 'chorus']) assert.match(out, new RegExp(label));
-  assert.match(out, /cover\.prepare\.structure\.confirm/);
-  assert.doesNotMatch(out, /cover\.prepare\.structure\.locked/);
+  assert.match(out, /Confirm structure &amp; continue/);
+  assert.doesNotMatch(out, /Structure confirmed and locked/);
 });
 
-test('a confirmed structure is shown locked: edit panels collapsed, confirm disabled', () => {
+test('a confirmed structure is shown locked with edit panels collapsed', () => {
   const c = createYue2Prepare({ sourceKey: 'k', abc: ABC, lyrics: PASTE });
   assert.ok(c.confirmStructure());
   c.showStep('structure');
   const out = html(c, 'structure');
-  assert.match(out, /cover\.prepare\.structure\.locked/);
+  assert.match(out, /Structure confirmed and locked/);
   assert.doesNotMatch(out, /<fieldset/);
-  assert.match(out, /aria-expanded="false"[^>]*>cover.prepare.structure.edits/);
-  assert.match(out, /disabled=""[^>]*>cover.prepare.structure.confirm</);
+  assert.match(out, /aria-expanded="false"[^>]*>Edit the selection/);
+  assert.doesNotMatch(out, /Confirm structure &amp; continue/);
 });
 
 test('the lyrics step lists every pasted block and every section, and the Ready step the ordered pair', () => {
@@ -53,7 +53,8 @@ test('the lyrics step lists every pasted block and every section, and the Ready 
   assert.match(out, /seven eight/);
   assert.match(out, /chorus \(1\/2\)/);
   assert.match(out, /chorus \(2\/2\)/);
-  assert.match(out, /cover\.prepare\.lyrics\.needsWords/);
+  assert.match(out, /Needs words/);
+  assert.match(out, /The lyrics have 2 tagged sections and the score has 4 sections/);
 
   const [verse, chorus] = c.getSnapshot().doc.blocks;
   const ids = c.getSnapshot().doc.sectionIds;
@@ -62,11 +63,11 @@ test('the lyrics step lists every pasted block and every section, and the Ready 
   assert.ok(c.applyLyricOp({ kind: 'assign', blockId: chorus.id, sectionId: ids[2] }));
   assert.ok(c.applyLyricOp({ kind: 'reuse', blockId: chorus.id, sectionIds: [ids[3]] }));
   out = html(c, 'lyrics');
-  assert.match(out, /cover\.prepare\.lyrics\.copy/);
+  assert.match(out, />copy<\/span>/);
   assert.ok(c.confirmLyrics());
   assert.equal(c.getSnapshot().step, 'ready');
   out = html(c, 'lyrics');
-  assert.match(out, /cover\.prepare\.ready\.title/);
+  assert.match(out, /Ready\. Generate and Build will use this score and these lyrics/);
   assert.match(out, /one two three/);
   assert.equal((out.match(/seven eight/g) ?? []).length, 2, 'both choruses are in the ready preview');
 });
@@ -76,7 +77,7 @@ test('an editing structure locks the lyrics view', () => {
   assert.ok(c.confirmStructure());
   assert.ok(c.beginStructureEdit());
   const out = html(c, 'lyrics');
-  assert.match(out, /cover\.prepare\.lyrics\.needStructure/);
+  assert.match(out, /Confirm the structure first \(step 1\)/);
 });
 
 test('a score that replaces the preparation can be undone: the previous document comes back whole', () => {

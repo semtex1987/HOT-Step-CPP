@@ -31,6 +31,16 @@ test('section labels count as the server counts them', () => {
     assert.deepEqual(prepareSectionLabels(abc), scoreSections(abc).map(s => s.label));
 });
 
+test('the original score is optional and does not participate in the render check', () => {
+  const sourceAbc = ABC.replace('% verse', '% original verse');
+  const p = confirmedPrepare({ sourceAbc });
+  assert.equal(prepareV2Problem(p), null);
+  assert.match(String(prepareV2Problem({ ...p, sourceAbc: 123 })), /source score/);
+  const pair = preparedPair(p);
+  if ('error' in pair) assert.fail(pair.error);
+  assert.equal(pair.abc, ABC);
+});
+
 test('a complete, confirmed document exports tagged lyrics in score order', () => {
   const pair = preparedPair(confirmedPrepare(), `${ABC}\n`);
   assert.ok(!('error' in pair));

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { barRanges, mergeScoreSections, mergeSections, relabelScoreSection, relabelSection, splitScoreSection, splitSection, type ScoreEdit, type SectionEdit } from './abcSectionMove';
+import { arrangeScoreSections, barRanges, mergeScoreSections, mergeSections, parseScore, relabelScoreSection, relabelSection,
+  splitScoreSection, splitSection, type ArrangementEdit, type ScoreEdit, type SectionEdit } from './abcSectionMove';
 import { abcSectionMarks, lyricBlockLines, withBarNumbers } from './abcSections';
 // The server's own readers: its section lint, and the planner's block split.
 import { lintScoreSections, scoreSections } from '../../../../server/src/services/backends/yue2/scoreSections';
@@ -15,6 +16,52 @@ const ABC = [
 ].join('\n');
 
 const LYRICS = '[Intro]\n\n[Verse]\none two three\nfour five six\n\n[Chorus]\nseven eight\nnine ten\n';
+
+const ARRANGEMENT = [
+  'X:1', 'M:4/4', 'L:1/8', 'K:C',
+  '% intro', 'V:Vocal', 'C8-|', 'V:Ins', 'K:G', 'M:3/4', 'L:1/16', '"G"[G-B-d-]12|',
+  '% verse', '"G"[GBd]12|', 'V:Vocal', 'C8|', 'w: old words',
+  '% chorus', 'V:Ins', 'K:C', 'M:4/4', 'L:1/8', '"C"E8|', 'V:Vocal', 'A8|',
+].join('\n');
+
+test('whole-section edits preserve both voices and break ties where the neighbours change', () => {
+  const cases: Array<[ArrangementEdit, string[], Array<number | null>, number]> = [
+    [{ kind: 'duplicate', index: 0 }, ['intro@1', 'intro@2', 'verse@3', 'chorus@4'], [0, null, 1, 2], 4],
+    [{ kind: 'repeat', index: 1, times: 4 }, ['intro@1', 'verse@2', 'verse@3', 'verse@4', 'verse@5', 'chorus@6'],
+      [0, 1, null, null, null, 2], 6],
+    [{ kind: 'reorder', index: 1, to: 0 }, ['verse@1', 'intro@2', 'chorus@3'], [1, 0, 2], 3],
+    [{ kind: 'insert', index: 0, side: 'before', label: 'solo', fill: { source: 1 } },
+      ['solo@1', 'intro@2', 'verse@3', 'chorus@4'], [null, 0, 1, 2], 4],
+    [{ kind: 'insert', index: 0, side: 'after', label: 'break', fill: { bars: 2 } },
+      ['intro@1', 'break@2', 'verse@4', 'chorus@5'], [0, null, 1, 2], 5],
+  ];
+  for (const [edit, expected, order, total] of cases) {
+    const out = arrangeScoreSections(ARRANGEMENT, edit);
+    if ('error' in out) assert.fail(out.error);
+    assert.deepEqual(out.order, order);
+    assert.deepEqual(sections(out.abc), expected);
+    const parsed = parseScore(out.abc);
+    if (typeof parsed === 'string') assert.fail(parsed);
+    for (const voice of ['Vocal', 'Ins']) {
+      const parts = parsed.groups.flatMap(group => group.parts).filter(part => part.voice === voice);
+      assert.equal(parts.flatMap(part => part.bars).reduce((sum, bar) => sum + bar.count, 0), total, voice);
+    }
+    assert.equal(out.abc.match(/w: old words/g)?.length, 1);
+    if (edit.kind === 'reorder' || edit.kind === 'duplicate' || (edit.kind === 'insert' && edit.side === 'after')) {
+      assert.doesNotMatch(out.abc, /C8-|G-B-d-/);
+    } else {
+      assert.match(out.abc, /C8-\|/);
+      assert.match(out.abc, /G-B-d-/);
+    }
+    if (edit.kind === 'reorder' || (edit.kind === 'insert' && edit.side === 'before')) {
+      const opening = parsed.groups[0].parts.find(part => part.voice === 'Ins');
+      assert.equal(opening?.line, '"G"[GBd]12|');
+      assert.deepEqual(new Set(opening?.pre), new Set(['V:Ins', 'K:G', 'M:3/4', 'L:1/16']));
+    }
+    if (edit.kind === 'insert' && 'bars' in edit.fill)
+      assert.match(out.abc, /% break[^%]+Z2\|[^%]+Z2\|/);
+  }
+});
 
 const ok = (edit: SectionEdit) => {
   if ('error' in edit) assert.fail(edit.error);
