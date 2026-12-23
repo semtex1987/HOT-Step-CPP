@@ -5,6 +5,7 @@
 #include "dit-generate.h"
 #include "flash-stream.h"
 #include "lm.h"
+#include "../lm-cfg-extras.h"
 #include "sampler.h"
 
 #include "audio-io.h"
@@ -38,6 +39,8 @@ struct Request {
     bool compose_only = false;  // stop after the music tokens: no DiT, no decoder, no WAV
     bool score_only = false;  // stop after the plan and score: no music tokens, no DiT, no WAV
     bool loop_guard = true;  // guarded_music's phrase-loop rule and its ten-second hold
+    float score_guidance = 1.0f;  // how hard the music is pushed towards its score; 1 is off, above 1 loads a second LM
+    float score_guidance_min_p = 0.0f;  // lm-cfg-extras.h's plausibility mask for it; 0 is off
     std::string lm, dit, decoder;  // model file names; empty takes the installed default (flash-server.h)
     StageSampling plan_sampling{1.0, 0.9, 1.0, 30, 0};
     StageSampling abc_sampling{0.7, 0.9, 1.005, 30, 100};
@@ -213,6 +216,17 @@ public:
     }
 
 private:
+    using LmPtr = std::unique_ptr<FlashLM, void (*)(FlashLM *)>;
+
+    // Score guidance: a second LM reads the music prompt without the score, and each token is sampled
+    // from u + scale * (c - u), where c is the LM with the score and u the one without.
+    struct Guide {
+        FlashLM * lm;
+        std::string prefix;
+        float scale;
+        LmCfgExtras extras;
+    };
+
     const FlashTokenizer & tokenizer;
     const std::atomic<bool> & cancel;
     Progress progress;
@@ -248,34 +262,45 @@ private:
 
     // `tokens` resumes a stage: those ids follow the prefix and count towards its penalty window, and
     // `limit` counts only new tokens. `on_token` returning false stops the stage after that token.
+    // With a `guide`, its LM reads the same tokens after its own prefix.
     std::vector<int> sample(FlashLM & lm, const std::string & prefix, const FlashRecipe & recipe,
                             Stage stage, std::string * text, const char * end, int limit, uint64_t seed,
-                            const std::function<bool(int)> & on_token = nullptr, std::vector<int> tokens = {}) {
-        check_cancel();
-        flash_lm_reset(&lm);
-        auto ids = flash_tokenizer_encode(&tokenizer, prefix);
-        ids.insert(ids.end(), tokens.begin(), tokens.end());
+                            const std::function<bool(int)> & on_token = nullptr, std::vector<int> tokens = {},
+                            const Guide * guide = nullptr) {
         const int resumed = (int) tokens.size();
         int first, count;
         flash_output_range(recipe, lm.n_vocab, &first, &count);
-        std::vector<float> logits(count);
-        const auto started = std::chrono::steady_clock::now();
-        // Bound work between cancellation checks during a large score prefill.
-        for (size_t i = 0; i < ids.size();) {
+        std::vector<float> logits(count), plain(guide ? count : 0);
+        const auto prefill = [&](FlashLM & model, const std::string & before, std::vector<float> & out) {
             check_cancel();
-            const int n = (int) std::min<size_t>(512, ids.size() - i);
-            const bool last = i + n == ids.size();
-            if (!flash_lm_decode(&lm, ids.data() + i, n, last ? first : 0, last ? count : 1, logits.data())) {
-                throw std::runtime_error("Flash LM prefill failed");
+            flash_lm_reset(&model);
+            auto ids = flash_tokenizer_encode(&tokenizer, before);
+            ids.insert(ids.end(), tokens.begin(), tokens.end());
+            // Bound work between cancellation checks during a large score prefill.
+            for (size_t i = 0; i < ids.size();) {
+                check_cancel();
+                const int n = (int) std::min<size_t>(512, ids.size() - i);
+                const bool last = i + n == ids.size();
+                if (!flash_lm_decode(&model, ids.data() + i, n, last ? first : 0, last ? count : 1, out.data())) {
+                    throw std::runtime_error("Flash LM prefill failed");
+                }
+                i += n;
             }
-            i += n;
-        }
+            return ids.size();
+        };
+        const auto blend = [&] {
+            if (guide) lm_cfg_blend_extras(logits.data(), plain.data(), count, guide->scale, guide->extras, logits.data());
+        };
+        const auto started = std::chrono::steady_clock::now();
+        size_t used = prefill(lm, prefix, logits);
+        if (guide) used = std::max(used, prefill(*guide->lm, guide->prefix, plain));
+        blend();
         if (stage == Stage::Music) {
-            fprintf(stderr, "[Flash] Music prefill: %zu tokens, %d of them music, in %.2f s\n", ids.size(), resumed,
+            fprintf(stderr, "[Flash] Music prefill: %zu tokens, %d of them music, in %.2f s\n", used, resumed,
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
         }
         // A long song stops where the context ends.
-        limit = std::min(limit, lm.max_ctx - (int) ids.size());
+        limit = std::min(limit, lm.max_ctx - (int) used);
         last_stop = -1, last_limit = limit;
         std::mt19937_64 random(seed);
         FlashDistribution distribution;
@@ -301,11 +326,25 @@ private:
             tokens.push_back(id);
             if (i % 16 == 0) progress(stage, resumed + i + 1, resumed + limit);
             if (on_token && !on_token(id)) break;
-            if (i + 1 < limit && !flash_lm_decode(&lm, &id, 1, first, count, logits.data())) {
-                throw std::runtime_error("Flash LM decode failed");
+            if (i + 1 < limit) {
+                if (!flash_lm_decode(&lm, &id, 1, first, count, logits.data()) ||
+                    (guide && !flash_lm_decode(guide->lm, &id, 1, first, count, plain.data()))) {
+                    throw std::runtime_error("Flash LM decode failed");
+                }
+                blend();
             }
         }
         return tokens;
+    }
+
+    // Null when the file does not load or the GPU has no room for it.
+    static LmPtr load_lm(const char * path, int capacity, int depth) {
+        LmPtr lm(new FlashLM{}, [](FlashLM * model) {
+            flash_lm_free(model);
+            delete model;
+        });
+        if (!flash_lm_load(lm.get(), path, capacity, depth)) lm.reset();
+        return lm;
     }
 
     // Streaming: `before_music` runs once the plan and score are written, and `on_music` gets
@@ -327,11 +366,8 @@ private:
         // Reserve the requested music tokens plus the prompt, plan and score.
         // Upstream's C++ backend runs this LM at its trained 24,576-token context (backend/cpp/lm.py).
         const int capacity = std::min((int) GGML_PAD(limit + plan_limit + score_limit + 4608, 256), 24576);
-        auto lm = std::unique_ptr<FlashLM, void (*)(FlashLM *)>(new FlashLM{}, [](FlashLM * model) {
-            flash_lm_free(model);
-            delete model;
-        });
-        if (!flash_lm_load(lm.get(), path, capacity, req.depth)) throw std::runtime_error("Could not load Flash LM");
+        auto lm = load_lm(path, capacity, req.depth);
+        if (!lm) throw std::runtime_error("Could not load Flash LM");
         const bool plan_adapter = !req.plan_lora.empty();
         if (plan_adapter) {
             // The plan adapter's own strength, every group and third dial at 1. Swapped out before the music.
@@ -405,8 +441,10 @@ private:
             result.score = text_has_invalid_utf8(score) ? "" : end == std::string::npos ? recover_score(score) : score.substr(0, end);
         }
         if (req.score_only) return {};
+        // The prompt the trainer's steps without a score read (flash_train_music_prefix).
+        const std::string plain_prefix = chat_prompt(later_caption, req.lyrics, false, req.plan_caption_prompt) + plan + "\n\n";
         const std::string music_prefix = result.score.empty()
-            ? chat_prompt(later_caption, req.lyrics, false, req.plan_caption_prompt) + plan + "\n\n"
+            ? plain_prefix
             : later_chat + plan + "\n<abc>\n" + (end == std::string::npos ? result.score + "\n</abc>" : score) + "\n\n";
 
         if (plan_adapter) {
@@ -418,6 +456,23 @@ private:
             }
         }
         flash_lm_set_lora_scales(lm.get(), req.lm_scales());
+        // ponytail: a second copy of the weights and the adapter; two caches over one copy would save about 4 GB.
+        LmPtr plain_lm(nullptr, nullptr);
+        std::unique_ptr<Guide> guide;
+        if (req.score_guidance > 1 && result.score.empty()) {
+            fprintf(stderr, "[Flash] Score guidance %g not used: the music has no score\n", req.score_guidance);
+        } else if (req.score_guidance > 1) {
+            check_cancel();
+            plain_lm = load_lm(path, capacity, req.depth);
+            if (!plain_lm || (!req.lora.empty() && !flash_lm_load_lora(plain_lm.get(), req.lora.c_str(), req.lora_scale))) {
+                throw std::runtime_error("Score guidance could not load its second Flash LM. It needs as much GPU memory again as the first");
+            }
+            flash_lm_set_lora_scales(plain_lm.get(), req.lm_scales());
+            LmCfgExtras extras;
+            extras.min_p = req.score_guidance_min_p;
+            guide.reset(new Guide{plain_lm.get(), plain_prefix, req.score_guidance, extras});
+            fprintf(stderr, "[Flash] Score guidance %g, min_p %g\n", guide->scale, extras.min_p);
+        }
         if (before_music) before_music();
         progress(Stage::Music, 0, limit);
         // Only released ids reach the DiT (on_music) and the song: a dropped run or loop never renders.
@@ -427,7 +482,8 @@ private:
             [&](uint64_t seed, int window, std::vector<int> resume, const std::function<bool(int)> & push) {
                 wanted = limit - (int) resume.size();
                 musician.window = window;
-                sample(*lm, music_prefix, musician, Stage::Music, nullptr, nullptr, wanted, seed, push, std::move(resume));
+                sample(*lm, music_prefix, musician, Stage::Music, nullptr, nullptr, wanted, seed, push, std::move(resume),
+                       guide.get());
                 // A cancel during the last token's decode: neither flush the held tokens nor count a trip.
                 check_cancel();
             },

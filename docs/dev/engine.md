@@ -121,6 +121,15 @@ and decoder file names that rendered it under `models`) and the ABC score
 when the planner produced playable bars. In the classic UI, select ACE Music
 Flash and open the finished song's details to see its plan and score.
 The whole-song path renders the DiT after the LM finishes.
+
+`score_guidance` on `/flash/synth` (engine API only, default 1) pushes the music towards its
+score, for an LM adapter that plays from memory instead. Above 1, `compose()` loads the LM and
+its adapter a second time, and the copy reads the prompt without the score. `sample()` then
+picks each music token from `u + w * (c - u)`, `c` being the logits with the score and `u`
+those without; a guard recovery reads the prompt again in both. On an RTX 5090 with the BF16
+LM and no adapter, a 172 s song at 2 took 32 s in the music stage instead of 16 s, and peak
+GPU memory rose by 3.4 GB.
+
 ### Flash sources and probes
 
 Everything lives in `engine/src/flash/`. The model code is ported from upstream

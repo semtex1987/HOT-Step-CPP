@@ -296,6 +296,9 @@ static Request parse_request(const std::string & body, MM3PluginSel * plugins = 
         if (!yyjson_is_bool(loop_guard)) throw std::runtime_error("Flash loop_guard must be true or false");
         request.loop_guard = yyjson_get_bool(loop_guard);
     }
+    double guidance;
+    if (request_number(root, "score_guidance", 1, 20, false, guidance)) request.score_guidance = (float) guidance;
+    if (request_number(root, "score_guidance_min_p", 0, 1, false, guidance)) request.score_guidance_min_p = (float) guidance;
     request.lm = request_text(root, "lm", 512);
     request.dit = request_text(root, "dit", 512);
     request.decoder = request_text(root, "decoder", 512);
