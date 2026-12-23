@@ -384,6 +384,8 @@ interface TrainingState {
   startFlashPrepare(opts?: FlashPrepareRequest): Promise<void>;
   /** Flash LM: a new adapter run, or `resumeRun` to continue a stopped one. */
   startFlashTrain(opts: FlashTrainRequest): Promise<void>;
+  /** Flash: which of a run's saved steps still follow the written score. */
+  startFlashFollow(run: string): Promise<void>;
   /** HeartMuLa: audio -> HeartCodec codes + prompt ids. */
   startHeartmulaPrepare(opts?: HeartmulaPrepareRequest): Promise<void>;
   /** HeartMuLa: a new backbone-LoRA run, or `resumeRun` to continue one. */
@@ -891,6 +893,10 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     await startJob(set, get, (id, target) => trainingApi.startFlashTraining(id, opts, target), () => ({
       ...blankTrainSeries(), trainMaxEpochs: 0, trainTargetLoss: 0,
     }));
+  },
+
+  startFlashFollow: async (run) => {
+    await startJob(set, get, id => trainingApi.startFlashFollow(id, run));
   },
 
   startHeartmulaPrepare: async (opts) => {

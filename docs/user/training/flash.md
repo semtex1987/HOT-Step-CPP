@@ -332,6 +332,25 @@ drawn as a curve, but no rung is picked or badged by it. Each take says whether
 **the preview ended on its own** (the model wrote its stop token) or **hit the
 length limit** (a run-on, which is worth listening for).
 
+### Score check
+
+A Flash render plays a score the model wrote first. Train the LM too long and the
+music stops playing that score: the singer drops the tune, then the instruments
+drift. The score check marks each saved step **Follows the score**, **Partly
+follows the score** or **Loses the tune**, so you can pick by ear among the ones
+that still follow. It says nothing about likeness and never picks a step.
+
+Every step plays the same two songs: the preview prompt with two scores, each with
+singing by 40 seconds where the model can write one. SheetSage2 writes down the
+notes it hears, and the check compares them with the score. Hover a mark for the
+numbers. The base model plays both songs too. If it loses one, that song does not
+count, and if it loses both, the check says it cannot judge the run.
+
+The check starts by itself after a run trained with previews on. For an older run,
+press **Check which steps follow the score** on its ladder. It takes a few minutes
+per step, you can stop it at any time, and finished steps keep their marks. It
+needs SheetSage2 from **Models**. The marks stay hidden while **Blind rungs** is on.
+
 **Use this rung** applies the chosen Music adapter, the run's kept Plan & score
 adapter and the DiT heard on that rung. If DiT training stopped earlier, the pick
 uses its last save at or before the rung. Missing partners clear those slots.

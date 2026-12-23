@@ -13,6 +13,7 @@
 //   POST   /datasets/:id/flash-train                 <- FlashTrainRequest,   -> FlashTrainStarted & { job }  (202)
 //   GET    /datasets/:id/flash-previews?run=         -> FlashLadderResponse
 //   POST   /datasets/:id/flash-previews/render       <- { run, step }, -> { previews: FlashLadderPreview[] }  (step 0 = base)
+//   POST   /datasets/:id/flash-follow                <- { run }, -> { jobId, job }  (202; the score check)
 //   GET    /flash/preview?run=&file=                 -> audio bytes
 //   DELETE /datasets/:id/flash-runs/:run             -> { run, unlinked }
 //   POST   /datasets/:id/flash-review-complete       <- { run, complete }, -> { reviewComplete }
@@ -50,7 +51,7 @@ export function flashLatentEncoderFor(encoders: ReadonlyArray<{ id: string; inst
 }
 
 /** Job kinds the Flash pipeline submits. Members of TrainingJobKind. */
-export const FLASH_JOB_KINDS = ['flash-prepare', 'flash-train'] as const;
+export const FLASH_JOB_KINDS = ['flash-prepare', 'flash-train', 'flash-follow'] as const;
 
 /** Optional diagnostics emitted by Flash trainers; absent when not sampled. */
 export interface FlashStepStats {
@@ -432,6 +433,35 @@ export interface FlashLadderPreview {
   pruned?: boolean;
 }
 
+/** How close one render came to its written score, as shares of the notes heard (server flashFollow.ts).
+ *  Null: the score has no such voice, or too little was sung to say. */
+export interface FlashFollowReading {
+  seed: number;
+  vocal: number | null;
+  instruments: number | null;
+  /** The vocal again, allowing it to be up to 30 s late or early. */
+  late: number | null;
+  /** The render could not be transcribed; the numbers are then null. */
+  error?: string;
+}
+export interface FlashFollowSong extends FlashFollowReading {
+  follows: boolean;
+  vocalFollows: boolean;
+  /** false: the base LM loses this song too, so it says nothing about a step. */
+  judges: boolean;
+}
+export type FlashFollowMark = 'follows' | 'partly' | 'loses' | 'unknown';
+/** The score check: which saved LM steps still play the score written for them. Never picks a step. */
+export interface FlashFollowResult {
+  base: FlashFollowSong[];
+  /** Tested steps only. */
+  steps: Array<{ step: number; mark: FlashFollowMark; songs: FlashFollowSong[] }>;
+  /** The last tested step that follows the score. */
+  lastFollowing?: number;
+}
+/** Why the score check cannot run: the SheetSage2 transcriber is not installed, or the run's LM writes no scores. */
+export type FlashFollowProblem = 'transcriber' | 'no-score';
+
 export interface FlashRungScore {
   run: string; step: number; checkpointDir: string; loss: number | null;
   likeness: number | null; corruption: number | null; notes: string;
@@ -489,4 +519,8 @@ export interface FlashLadderResponse {
   holdout: FlashLossPoint[];
   recipe: FlashRecipe;
   target?: FlashTargetResult;
+  follow?: FlashFollowResult;
+  followProblem?: FlashFollowProblem;
+  /** The dataset's running job is the score check of this run. */
+  following?: boolean;
 }

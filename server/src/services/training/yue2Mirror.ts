@@ -22,7 +22,7 @@ import * as repo from './datasetsRepo.js';
 import { isInside, trainingBaseDir } from './paths.js';
 import { getWorker, listWorkers, workerFetch, workerJson, type FlashMirrorRun, type MirrorFile, type MirrorRun, type Mm3MirrorRun, type WorkerInfo } from './trainingWorkers.js';
 import { flashDitRunDir, flashRunDir } from './flashTrain.js';
-import { flashMirrorLive, readFlashManifest } from './flashRuns.js';
+import { flashMirrorLive, patchFlashManifest, readFlashManifest } from './flashRuns.js';
 import { mm3AdapterRoot, readMm3Run, readMm3RunManifest } from './mm3Runs.js';
 import { checkpointRecords, deleteYue2AitkRun, findYue2AitkRun, freeYue2RunDirectory, listAllYue2AitkRuns, moveYue2AitkRun, recordYue2AitkRun, withYue2RunLock, yue2RunFinished,
   type Yue2AitkRunRecord } from './yue2AitkRuns.js';
@@ -622,12 +622,15 @@ async function mirrorFlashRun(w: WorkerInfo, st: WorkerState, errors: string[], 
       // Resolved, not just joined: the folder the file lands in must really be inside its run folder.
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       if (!isInside(fs.realpathSync(base), fs.realpathSync(path.dirname(dest)))) throw new Error('resolves outside its run folder; refused');
-      const labels = f.rel === 'hotstep-run.json' ? readFlashManifest(dir)?.blindLabels : undefined;
+      const stored = f.rel === 'hotstep-run.json' ? readFlashManifest(dir) : null;
       // The manifest must be the revision listed with these rungs: a newer one may say finished
       // before this pass has its last rung or take.
       ledger[f.rel] = await fetchVerified(w, `/api/training/worker/flash-mirror-file?run=${encodeURIComponent(run.run)}&rel=${encodeURIComponent(f.rel)}`, dest,
         f.rel === 'hotstep-run.json' ? f : undefined);
-      if (labels) keepLocalBlindLabels(dest, labels);
+      if (stored?.blindLabels) keepLocalBlindLabels(dest, stored.blindLabels);
+      // A score check may have run on either PC: keep the one that got further.
+      const checked = (m: typeof stored) => Object.keys(m?.follow?.readings ?? {}).length;
+      if (stored && checked(stored) > checked(readFlashManifest(dir))) patchFlashManifest(dir, { follow: stored.follow });
       writeLedger(dir, ledger);
       st.status.pendingFiles--; st.status.pendingBytes -= f.size;
     } catch (err) {

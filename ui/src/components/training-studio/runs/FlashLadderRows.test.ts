@@ -8,13 +8,14 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
-import type { FlashLadderPreview, FlashLadderResponse } from '../../../../../server/src/contracts/flashTraining';
+import type { FlashFollowResult, FlashFollowSong, FlashLadderPreview, FlashLadderResponse } from '../../../../../server/src/contracts/flashTraining';
 import { FLASH_RECIPE_DEFAULTS } from '../../../../../server/src/contracts/flashTraining';
 import type { ScoredPreview, ScoredReviewState } from './ScoredLadderRows';
 
 registerCssStubLoader();
 Object.assign(globalThis, { localStorage: new MemoryStorage(), React: await import('react') });
 const { ScoredLadderRows } = await import('./ScoredLadderRows');
+const { FlashFollowBadge, FlashFollowSummary } = await import('./FlashFollow');
 
 await i18n.use(initReactI18next).init({ lng: 'en', fallbackLng: 'en', resources: {}, interpolation: { escapeValue: false } });
 
@@ -52,4 +53,19 @@ test('no loss sits beside a rung, and the button reads Use this rung', () => {
 test('the rung whose adapter is in the picker says In use', () => {
   const ref = 'C:/adapters/flash-lm-adapters/r/adapter-step000250.safetensors';
   assert.equal(html(ladder({ inUse: ref.replace(/\//g, '\\') })).match(/In use/g)?.length, 1);
+});
+
+test('a checked step carries its mark, and blind review hides it', () => {
+  const song = (o: Partial<FlashFollowSong> = {}): FlashFollowSong => ({ seed: 1, vocal: 0.95, instruments: 0.9, late: 0.9, follows: true, vocalFollows: true, judges: true, ...o });
+  const follow: FlashFollowResult = { base: [song(), song()], steps: [{ step: 250, mark: 'loses', songs: [song({ vocal: 0.4 }), song({ vocal: 0.5 })] }] };
+  const rungMark = (step: number) => createElement(FlashFollowBadge, { follow, step });
+  assert.match(html(ladder(), { rungMark }), /Loses the tune/);
+  assert.doesNotMatch(html(ladder(), { rungMark, review: { ...review, blind: true } }), /Loses the tune/);
+  assert.equal(renderToStaticMarkup(rungMark(500)), '', 'a step that was not checked says nothing');
+
+  const summary = (f: FlashFollowResult) => renderToStaticMarkup(createElement(FlashFollowSummary, { follow: f }));
+  assert.match(summary(follow), /No checked step follows/);
+  assert.match(summary({ ...follow, lastFollowing: 250 }), /Step 250 is the last checked step/);
+  assert.match(summary({ ...follow, base: [song(), song({ judges: false })] }), /only the other song counts/);
+  assert.match(summary({ ...follow, base: [song({ judges: false }), song({ judges: false })] }), /cannot judge this run/);
 });

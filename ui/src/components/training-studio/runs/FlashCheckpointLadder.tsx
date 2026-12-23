@@ -12,6 +12,7 @@ import { scopedKey, setBackendParamsFor, useGlobalParamsStore } from '@/stores/g
 import { changed } from '@/queries/cover-lyrics/reads';
 import { useBackendStore } from '@/stores/backendStore';
 import { readJson } from '@/utils/storage/storageJson';
+import { FlashFollowBadge, FlashFollowPanel } from './FlashFollow';
 import { FlashTargetSummary } from './FlashTargetSummary';
 import { ScoredCheckpointLadder, type ScoredLadderFamily } from './ScoredCheckpointLadder';
 
@@ -73,6 +74,8 @@ const FLASH_FAMILY: ScoredLadderFamily<FlashLadderResponse> = {
     return ended === true ? t('trainingStudio.flash.endedOnItsOwn', 'This preview ended on its own')
       : ended === false ? t('trainingStudio.flash.hitLimit', 'This preview hit the length limit') : undefined;
   },
+  intro: (ladder, blind) => <FlashFollowPanel ladder={ladder} blind={blind} />,
+  rungMark: (ladder, step) => <FlashFollowBadge follow={ladder.follow} step={step} />,
   footer: ladder => <>
     <FlashTargetSummary target={ladder.target} running={ladder.running} />
     {ladder.loss.length > 1 && <div className="mt-3">

@@ -135,7 +135,7 @@ export type TrainingJobKind =
   // HeartMuLa backbone LoRA; both GPU-lane and engine-stopping.
   | 'heartmula-prepare' | 'heartmula-train'
   // Flash LM LoRA (contracts/flashTraining.ts); GPU-lane.
-  | 'flash-prepare' | 'flash-train'
+  | 'flash-prepare' | 'flash-train' | 'flash-follow'
   | 'lm-calibrate' | 'dit-calibrate'
   // MiniMax-Music3. Both GPU-lane and engine-stopping — an MM3 training step
   // peaks at 31.7 GB of a 32 GB card.
@@ -1518,6 +1518,11 @@ export function getFlashLadder(id: string, run: string, reqOpts?: ReadOptions): 
 export function renderFlashLadderTake(id: string, run: string, step: number): Promise<{ previews: FlashLadderPreview[] }> {
   return localRequest(`/datasets/${encodeURIComponent(id)}/flash-previews/render`,
     { method: 'POST', ...jsonBody({ run, step }), timeout: 0, silent: true });
+}
+
+/** Check the run's untested steps against their written scores. */
+export function startFlashFollow(id: string, run: string): Promise<{ jobId: string }> {
+  return localRequest(`/datasets/${encodeURIComponent(id)}/flash-follow`, { method: 'POST', ...jsonBody({ run }) });
 }
 
 export function deleteFlashRun(id: string, run: string): Promise<{ run: string; unlinked: boolean; removedDirs: string[] }> {

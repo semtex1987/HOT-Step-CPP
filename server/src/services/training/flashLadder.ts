@@ -17,19 +17,20 @@ import { isEngineSuspended } from '../aceEngineProcess.js';
 import { runOnGpuLane } from '../generation/gpuLane.js';
 import { evictOtherFamilies } from '../generation/residency.js';
 import { getDataset } from './datasetsRepo.js';
-import { buildSamples } from './datasetScan.js';
-import { activeJobForDataset, gpuPreviewReserved, reserveGpuForPreview, runReservedPreview } from './labelingQueue.js';
+import { activeJobForDataset, gpuPreviewReserved, reserveGpuForPreview, runReservedPreview, startFlashFollowJob, type TrainingJob } from './labelingQueue.js';
 import { hasActivePipeline } from './pipelineRunner.js';
 import { withReviewMutation } from './review/operations.js';
 import { acceptTrainingSnapshot, registerTrainingOperations, trainingOp, TrainingOperationFailure } from './operations.js';
 import { setYue2ReviewComplete, setYue2RunFinished, withYue2RunLock, yue2ReviewComplete, yue2RunFinished } from './yue2AitkRuns.js';
 import type { Yue2CleanupItem } from './yue2Cleanup.js';
+import { flashFollowResult } from './flashFollow.js';
+import { flashFollowProblem, untestedFlashSteps } from './flashFollowCheck.js';
 import { flashAdapterFile, flashAdapterRoot, flashDitRunDir } from './flashTrain.js';
 import {
   flashBlindLabels, flashDitAdapterAt, flashMusicAdapterStep, flashPlanAdapter, flashRungAdapters, flashRunLiveOnWorker, flashRunState, flashTargetResult, lossAt, listFlashRuns, patchFlashManifest, readFlashLog, readFlashRun, thin, type FlashRunInfo,
 } from './flashRuns.js';
 import {
-  extraSeed, flashPreviewDir, flashTakeDone, listFlashPreviews, renderFlashTake, resolveFlashPreviewPrompt, saveFlashTake,
+  extraSeed, flashPreviewDir, flashRunPrompt, flashTakeDone, listFlashPreviews, renderFlashTake, saveFlashTake,
 } from './flashPreview.js';
 import {
   flashPresetRefs, flashRunBytes, getFlashAlbumScore, listFlashRungScores, planFlashCleanup, runFlashCleanup, scoreFlashAlbum, scoreFlashRung,
@@ -67,6 +68,12 @@ export function liveFlashRun(datasetId: string): string | null {
   return job?.kind === 'flash-train' ? (job.opts as { run?: string } | undefined)?.run ?? null : null;
 }
 
+/** The score check is queued or running on this run. */
+function flashFollowing(datasetId: string, run: string): boolean {
+  const job = activeJobForDataset(datasetId);
+  return job?.kind === 'flash-follow' && (job.opts as { run?: string } | undefined)?.run === run;
+}
+
 function runOf(datasetId: string, runName: string) {
   const ds = getDataset(datasetId);
   if (!ds) throw fail(404, 'Dataset not found');
@@ -90,16 +97,19 @@ export function flashLadder(datasetId: string, runName: string): FlashLadderResp
   const log = readFlashLog(run.musicDir);
   const linked = flashLinkedRef(ds.id);
   const planAdapter = flashPlanAdapter(run.dir, run.manifest);
+  const follow = flashFollowResult(run.manifest.follow, run.steps);
+  const followProblem = flashFollowProblem(run.manifest.lm);
   return {
+    ...(follow ? { follow } : {}), ...(followProblem ? { followProblem } : {}), ...(flashFollowing(ds.id, run.run) ? { following: true } : {}),
     ...(planAdapter ? { planAdapter } : {}),
     dataset: { id: ds.id, revision: ds.updatedAt }, datasetName: ds.name, run: run.run, running, createdAt: run.manifest.createdAt,
     reviewComplete: yue2ReviewComplete(run.dir),
     inUse: linked && run.steps.some(s => sameRef(linked, flashAdapterFile(run.musicDir, s))) ? linked : null,
     checkpoints: run.steps.map(step => ({ step, ref: flashAdapterFile(run.musicDir, step), loss: lossAt(log.loss, step) })),
     previews: [
-      ...listFlashPreviews(run.dir).map(p => ({ ...p, audioUrl: p.pruned ? '' : flashPreviewUrl(run.run, p.file) })),
+      ...listFlashPreviews(run.dir).map(({ abc: _abc, ...p }) => ({ ...p, audioUrl: p.pruned ? '' : flashPreviewUrl(run.run, p.file) })),
       ...(ditTakesDir(run) ? listFlashPreviews(ditTakesDir(run)!).filter(p => !p.base)
-        .map(p => ({ ...p, audioUrl: p.pruned ? '' : flashPreviewUrl(run.run, p.file, 'dit') })) : []),
+        .map(({ abc: _abc, ...p }) => ({ ...p, audioUrl: p.pruned ? '' : flashPreviewUrl(run.run, p.file, 'dit') })) : []),
     ].sort((a, b) => a.step - b.step || Number(a.extra) - Number(b.extra) || a.ts - b.ts),
     blindLabels: flashBlindLabels(run.dir, run.run, run.steps),
     scores: listFlashRungScores(ds.id, run.run),
@@ -123,12 +133,7 @@ async function renderLocked(datasetId: string, runName: string, step: number): P
   if (step !== 0 && !run.steps.includes(step)) throw fail(400, 'That run has no saved checkpoint at that step');
   if (isEngineSuspended() || !engineReady) throw fail(503, 'The engine is not running; previews need it up');
   const { preview, recipe } = run.manifest;
-  let prompt = run.manifest.previewPrompt;
-  if (!prompt) {
-    try { prompt = resolveFlashPreviewPrompt(ds, await buildSamples(ds), preview); }
-    catch (err: any) { throw fail(400, err?.message || 'No preview prompt could be built for this run'); }
-    patchFlashManifest(run.dir, { previewPrompt: prompt });
-  }
+  const prompt = await flashRunPrompt(ds, run).catch(err => { throw fail(400, err?.message || 'No preview prompt could be built for this run'); });
   const base = step === 0;
   // A rung of a run that trained DiT alongside is heard as its rungs were, LM and DiT together.
   const ditDir = ditTakesDir(run);
@@ -142,13 +147,25 @@ async function renderLocked(datasetId: string, runName: string, step: number): P
     const seed = extra ? extraSeed(preview.seed) : preview.seed;
     const take = await renderFlashTake({
       lm: run.manifest.lm,
-      prompt: prompt!, adapter: base ? undefined : flashAdapterFile(run.musicDir, step),
+      prompt, adapter: base ? undefined : flashAdapterFile(run.musicDir, step),
       planAdapter: base ? undefined : flashPlanAdapter(run.dir, run.manifest), ditAdapter, step, seed, scale: preview.adapterScale,
       depth: recipe.depth, extra, loss: base ? undefined : lossAt(readFlashLog(run.musicDir).loss, step),
     });
-    const saved = saveFlashTake(takeDir, take);
+    const { abc: _abc, ...saved } = saveFlashTake(takeDir, take);
     return [{ ...saved, audioUrl: flashPreviewUrl(run.run, saved.file, ditAdapter ? 'dit' : 'lm') }];
   }, { label: 'flash checkpoint preview', family: 'flash' }));
+}
+
+/** POST /datasets/:id/flash-follow — check the run's untested steps against their scores. */
+export function startFlashFollow(datasetId: string, runName: string): TrainingJob {
+  const { ds, run, running } = runOf(datasetId, runName);
+  if (running || activeJobForDataset(ds.id)) throw fail(409, 'A job is running for this dataset; check the steps when it ends.');
+  if (gpuPreviewReserved()) throw fail(409, PREVIEW_BUSY);
+  if (!run.steps.length) throw fail(400, 'That run has no saved steps');
+  const problem = flashFollowProblem(run.manifest.lm);
+  if (problem) throw fail(409, problem === 'transcriber' ? 'Install SheetSage2 from Models to check the steps.' : 'This run\'s LM writes no scores, so there is nothing to check.');
+  if (!untestedFlashSteps(run).length) throw fail(409, 'Every saved step is already checked.');
+  return startFlashFollowJob(ds.id, { run: run.run });
 }
 
 // ── schemas ──────────────────────────────────────────────────────────────
@@ -214,6 +231,7 @@ async function removeRunFolder(run: string, guard: () => void): Promise<void> {
 function assertRemovable(dsId: string, runName: string): void {
   if (gpuPreviewReserved()) throw fail(409, PREVIEW_BUSY);
   if (liveFlashRun(dsId) === runName) throw fail(409, 'That run is still training; stop it first');
+  if (flashFollowing(dsId, runName)) throw fail(409, 'The score check is reading that run; cancel it first');
 }
 
 /** DELETE /datasets/:id/flash-runs/:run — the run folder (its rung and album scores stay, as the UI says) and, if it held the dataset's rung, that choice. */
@@ -265,7 +283,9 @@ registerTrainingOperations('flash', (router, deps) => {
     if (snapshot.dataset?.id !== pick.datasetId) throw fail(409, 'Dataset selection changed');
     return withReviewMutation(pick.datasetId, () => withYue2RunLock(lockOf(pick.runName), async () => {
       const { ds, run, running } = runOf(pick.datasetId, pick.runName);
-      if (running || activeJobForDataset(ds.id)) throw fail(409, 'A job is running for this dataset; pick a checkpoint when it ends.');
+      // The score check only reads the run, so it does not hold up a pick.
+      const active = activeJobForDataset(ds.id);
+      if (running || (active && active.kind !== 'flash-follow')) throw fail(409, 'A job is running for this dataset; pick a checkpoint when it ends.');
       const ref = chosenRef(run, pick.step);
       const adapters = flashRungAdapters(run.run, run.dir, run.manifest, pick.step);
       return getDb().transaction(() => {

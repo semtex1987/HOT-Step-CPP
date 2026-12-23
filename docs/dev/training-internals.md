@@ -1125,6 +1125,17 @@ current corpus and checkpoint files on disk.
     back, the rung renders, the engine stops and the next segment resumes exactly; the last
     rung renders after the trainer is done.
   A failed render is logged and never fails the run. Nothing picks or badges a rung by loss.
+- **Score check** (`flashFollowCheck.ts`, `flashFollow.ts`; HOTSTEP-1789). Job kind `flash-follow`, GPU lane, engine up,
+  started by `POST /datasets/:id/flash-follow` and after a finished `flash-train` with previews on. Two songs per run: the
+  preview prompt on the preview seed and the next one, each score written by the run's Plan adapter (else the base LM)
+  through `guardFlashScore` with up to ten tries, then passed as `score` to every step with the same Plan adapter and seed,
+  so the plan matches it. Without a Plan adapter the renders send `lora_plan_scale: 0`. Step 0 is the base LM with the Plan
+  adapter on. A preview whose record holds the same seed and `abc` is reused. Each voice is compared with SheetSage2's
+  transcription as pitch classes at 4 frames a second: banded alignment (6 s of drift, 0.15 per slip) over the first 170 s,
+  divided by the share of frames with notes. `late` is the vocal again at the best lag of up to 30 s per 40 s window.
+  Pass lines: vocal 0.85 or `late` 0.75, instruments 0.70, with a miss of 0.01 a pass. The manifest keeps the songs and
+  raw readings under `follow`; marks are worked out on read (`flashFollowResult`), so moving a line needs no new render.
+  The transcriber is pinned to standard SheetSage2 at full precision, which set the lines (HOTSTEP-1774, HOTSTEP-1777).
 - **Ladder and scores** (`flashLadder.ts`, `flashReview.ts`). Blind letters are hashed per run and
   kept in the manifest, rung and album scores live in `flash_rung_scores` and
   `flash_album_scores`. "Use this rung" (`/ops/flash/select`) records the dataset's rung and

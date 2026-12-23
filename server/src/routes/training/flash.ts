@@ -13,7 +13,7 @@ import * as queue from '../../services/training/labelingQueue.js';
 import { hasActivePipeline } from '../../services/training/pipelineRunner.js';
 import { trainingOp, TrainingOperationFailure } from '../../services/training/operations.js';
 import { flashPrepared, flashScoredTrainingSongs, readFlashCorpusTrigger } from '../../services/training/flashPrepare.js';
-import { deleteFlashRun, flashLadder, renderFlashLadderTake, setFlashReviewComplete } from '../../services/training/flashLadder.js';
+import { deleteFlashRun, flashLadder, renderFlashLadderTake, setFlashReviewComplete, startFlashFollow } from '../../services/training/flashLadder.js';
 import { flashRunLiveOnWorker, flashRunSummary, flashStateSteps, listFlashRunsByDataset, readFlashRun } from '../../services/training/flashRuns.js';
 import { flashRunOrigin } from '../../services/training/yue2Mirror.js';
 import { yue2ReviewComplete, yue2RunFinished } from '../../services/training/yue2AitkRuns.js';
@@ -184,6 +184,12 @@ export function mountFlashTrainingRoutes(router: Router): void {
     const step = Number(b.step);
     if (!Number.isSafeInteger(step) || step < 0) throw bad('step must be a whole number');
     return { previews: await renderFlashLadderTake(String(req.params.id), String(b.run || ''), step) };
+  }));
+
+  /** POST /datasets/:id/flash-follow — body { run }: check which saved steps still follow the written score. */
+  router.post('/datasets/:id/flash-follow', trainingOp(async (req, res) => {
+    const job = startFlashFollow(String(req.params.id), String(object(req.body, 'Options').run || ''));
+    res.status(202).json({ jobId: job.id, job: queue.toSummary(job) });
   }));
 
   /** DELETE /datasets/:id/flash-runs/:run */

@@ -12,6 +12,7 @@ import type {
   FlashDitMode, FlashDitTarget, FlashLossPoint, FlashTargetResult, FlashPlanMeterPoint, FlashPreviewOptions, FlashRecipe, FlashRungAdapters, FlashRunState, FlashRunSummary,
 } from '../../contracts/flashTraining.js';
 import { flashAdapterRoot, flashRunDir, flashDitRunDir, flashAdapterFile } from './flashTrain.js';
+import type { FlashFollowRecord } from './flashFollow.js';
 import { withBlindLabels } from './yue2AitkRuns.js';
 
 /** The prompt every take of a run sings, resolved once so Render more stays comparable. */
@@ -51,6 +52,8 @@ export interface FlashRunManifest {
   /** The LM file the run trained on. */
   lm: string;
   blindLabels?: Record<string, string>;
+  /** The score check's songs and readings (flashFollowCheck.ts). */
+  follow?: FlashFollowRecord;
   /** How the last job on this run ended; absent while one is live or after a crash. */
   outcome?: FlashOutcome;
   error?: string;

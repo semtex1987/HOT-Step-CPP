@@ -16,13 +16,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { setTimeout as wait } from 'node:timers/promises';
 // @ts-expect-error The eval tool is untyped ESM. The release bundle includes these pure functions.
 import * as abcEval from '../../../../tools/flash-abc-eval/features.mjs';
 import { config } from '../../config.js';
 import { buildGpuEnv, selectedGpuFreeMB } from '../gpuDevices.js';
 import { FLASH_DEFAULT_LATENT_ENCODER, type FlashDitTarget, type FlashPlanMeterPoint, type FlashPrepareRequest, type FlashPreviewOptions, type FlashRecipe } from '../../contracts/flashTraining.js';
-import { aceClient, type AceJobStatus } from '../aceClient.js';
 import { MELODY, longestShared, type MelodyVoice } from '../backends/flash/abcCopy.js';
 import { flashBackend } from '../backends/flash/index.js';
 import { runOnGpuLane } from '../generation/gpuLane.js';
@@ -39,7 +37,7 @@ import { flashDitTargetAt, parseFlashDitLog } from './flashDitPlateau.js';
 import { flashScoredTrainingSongs, mergeFlashCorpusScores, saveFlashTrainingScores, readFlashCorpusTrigger, writeFlashDatasetJson, writeFlashSource, writeFlashSheetManifest, saveFlashSheetSidecars } from './flashPrepare.js';
 import { buildYue2SheetArgs, missingYue2SheetModels, readYue2AbcStatus, seedAbcManifestFromSidecars } from './yue2Sheet.js';
 import {
-  flashTakeDone, renderFlashTake, resolveFlashPreviewPrompt, saveFlashTake, type FlashTake,
+  flashTakeDone, renderFlashTake, resolveFlashPreviewPrompt, saveFlashTake, writeFlashScore, type FlashTake,
 } from './flashPreview.js';
 import {
   flashAdapterSteps, flashDitAdapterAt, flashMusicDir, flashPlanAdapter, flashStateSteps, lossAt, quarantineFlashFutureSteps, patchFlashManifest, readFlashLog, readFlashManifest, writeFlashManifest,
@@ -331,41 +329,6 @@ function flashPlanMeter(corpus: string, planDir: string, ds: TrainingDatasetRow,
   return { signature, prompts, cases, contrast, training, bpm };
 }
 
-interface FlashPlanResult extends AceJobStatus {
-  abc?: string;
-  flash_plan?: { bpm?: number | string; keyscale?: string; timesignature?: string };
-}
-
-async function renderFlashPlan(lm: string, depth: number, prompt: FlashPlanMeterPrompt, seed: number,
-  adapter: string | undefined, signal: AbortSignal): Promise<FlashPlanResult | undefined> {
-  signal.throwIfAborted();
-  const response = await fetch(config.aceServer.url + '/flash/synth', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(10_000),
-    body: JSON.stringify({ lm, depth, caption: prompt.caption, lyrics: prompt.lyrics, seed, abc: true, score_only: true,
-      stream: false, ...(adapter ? { plan_lora: adapter, plan_lora_scale: 1 } : {}) }),
-  });
-  if (!response.ok) throw new Error('Flash plan evaluation engine returned HTTP ' + response.status);
-  const { job_id: id } = await response.json() as { job_id?: string };
-  if (!id) throw new Error('Flash plan evaluation returned no engine job ID');
-  const deadline = Date.now() + 180_000;
-  let settled = false;
-  try {
-    while (Date.now() < deadline) {
-      signal.throwIfAborted();
-      const status = await aceClient.pollJob(id) as FlashPlanResult;
-      if (status.status === 'done' || status.status === 'failed') {
-        settled = true;
-        return status.status === 'done' ? status : undefined;
-      }
-      if (status.status === 'cancelled') { settled = true; throw new Error('Flash plan evaluation was cancelled'); }
-      await wait(400, undefined, { signal });
-    }
-    throw new Error('Flash plan evaluation timed out');
-  } finally {
-    if (!settled) await aceClient.cancelJob(id).catch(() => undefined);
-  }
-}
-
 async function measureFlashPlan(job: TrainingJob, meter: ReturnType<typeof flashPlanMeter>, lm: string, depth: number, adapter?: string) {
   const signal = job.controller.signal;
   return runOnGpuLane(async () => {
@@ -376,7 +339,7 @@ async function measureFlashPlan(job: TrainingJob, meter: ReturnType<typeof flash
     for (const [index, { prompt, own, seed }] of meter.cases.entries()) {
       job.phase = `plan-measuring:${Math.floor(index / FLASH_PLAN_METER_SEEDS.length) + 1}:${meter.prompts.length}`;
       emitProgress(job);
-      const result = await renderFlashPlan(lm, depth, prompt, seed, adapter, signal);
+      const result = await writeFlashScore(lm, depth, prompt, seed, adapter, signal);
       const f = planSongFeatures(result?.abc);
       scores.push(f && (f.voc || f.ins) ? llr(f, own, meter.contrast) : NaN);
       if (adapter && f) for (const song of meter.training) for (const v of MELODY) {

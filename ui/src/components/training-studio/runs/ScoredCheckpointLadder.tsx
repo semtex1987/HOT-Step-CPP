@@ -59,6 +59,10 @@ export interface ScoredLadderFamily<L extends ScoredLadder = ScoredLadder> {
   /** Show each rung's training loss. Default on. */
   showRungLoss?: boolean;
   takeNote?: (t: TFunction) => (p: ScoredPreview) => string | undefined;
+  /** Drawn above the rungs. `blind`: the steps are hidden behind letters, so it must not name one. */
+  intro?: (ladder: L, blind: boolean) => ReactNode;
+  /** A mark beside a saved rung's title. Not drawn while blind. */
+  rungMark?: (ladder: L, step: number) => ReactNode;
   /** Drawn under the rungs, e.g. the run's loss chart. */
   footer?: (ladder: L) => ReactNode;
 }
@@ -241,9 +245,10 @@ export const ScoredCheckpointLadder: React.FC<{
     </LadderCleanupModal>}
     {note && <div className="mt-2 text-[12px] text-emerald-700 dark:text-emerald-300">{note}</div>}
     {error && <div className="mt-2 text-[12px] text-rose-500">{error}</div>}
+    {family.intro?.(ladder, blindRungs)}
     {labelsPending ? <div className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-800 dark:text-amber-200">
       {t('trainingStudio.refine.labelsPending', 'Blind labels for this run are not in yet — scoring opens once they are.')}
-    </div> : <ScoredLadderRows ladder={ladder} useLabel={family.useLabel(t)} captionLabel={family.captionLabel?.(t)} takeNote={family.takeNote?.(t)} showLoss={family.showRungLoss !== false} rendering={rendering} renderError={renderError}
+    </div> : <ScoredLadderRows ladder={ladder} useLabel={family.useLabel(t)} captionLabel={family.captionLabel?.(t)} takeNote={family.takeNote?.(t)} rungMark={family.rungMark && (step => family.rungMark!(ladder, step))} showLoss={family.showRungLoss !== false} rendering={rendering} renderError={renderError}
       picking={selectMut.isPending} pickError={pickError} onRender={step => {
         if (!client.isMutating({ mutationKey: renderKey, exact: true })) renderMut.mutate(step);
       }} onUse={step => selectMut.mutate(step)}

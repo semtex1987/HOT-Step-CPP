@@ -36,7 +36,7 @@ export type TrainingJobKind =
   // HeartMuLa backbone LoRA (contracts/heartmulaTraining.ts); GPU-lane.
   | 'heartmula-prepare' | 'heartmula-train'
   // Flash LM LoRA (contracts/flashTraining.ts); GPU-lane.
-  | 'flash-prepare' | 'flash-train'
+  | 'flash-prepare' | 'flash-train' | 'flash-follow'
   | 'lm-calibrate' | 'dit-calibrate'
   // MiniMax-Music3 (docs/plans/2026-08-20-mm3-training-server-design.md §2.1).
   // Both are GPU-lane and both stop the engine: an MM3 training step peaks at

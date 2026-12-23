@@ -98,6 +98,8 @@ export const ScoredLadderRows: React.FC<{
   showLoss?: boolean;
   /** A short line after a take's label, e.g. how its music ended. */
   takeNote?: (p: ScoredPreview) => string | undefined;
+  /** A mark beside a saved rung's title. Never drawn while blind: it could give the step away. */
+  rungMark?: (step: number) => ReactNode;
   header?: ReactNode;
   /** Step being rendered, or null. */
   rendering: number | null;
@@ -107,7 +109,7 @@ export const ScoredLadderRows: React.FC<{
   pickError?: { step: number; message: string } | null;
   onRender: (step: number) => void;
   onUse: (step: number) => void;
-}> = ({ ladder, review, header, rendering, renderError, picking, pickError, onRender, onUse, useLabel, captionLabel, takeNote, showLoss = true }) => {
+}> = ({ ladder, review, header, rendering, renderError, picking, pickError, onRender, onUse, useLabel, captionLabel, takeNote, rungMark, showLoss = true }) => {
   const { t } = useTranslation();
   const { blind } = review;
   const label = (step: number) => ladder.blindLabels[step] ?? '';
@@ -150,6 +152,7 @@ export const ScoredLadderRows: React.FC<{
         badges: <>
           {showLoss && !blind && r.loss !== undefined && <span className="text-[11px] text-zinc-500 tabular-nums">
             {t('trainingStudio.mm3.previewLoss', 'Avg loss {{loss}}', { loss: r.loss.toFixed(3) })}</span>}
+          {!blind && r.ref && rungMark?.(r.step)}
           {r.ref && r.step === best && <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 text-[10px] font-semibold">{t('trainingStudio.refine.bestBadge', 'best by score')}</span>}
           {o !== null && <span className="font-mono text-sky-700 dark:text-sky-300" title={t('trainingStudio.mm3.overallInfo', 'overall = (likeness + (6 − corruption)) / 2')}>{t('trainingStudio.refine.overall', 'overall {{n}}', { n: o.toFixed(2) })}</span>}
         </>,

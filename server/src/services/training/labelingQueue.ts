@@ -549,6 +549,7 @@ function laneFor(job: TrainingJob): 'gpu' | 'net' {
     case 'heartmula-train':  // backbone LoRA through a frozen 3B base
     case 'flash-prepare':    // MERT and the token head over every song, whole-card
     case 'flash-train':      // Flash LM LoRA, 7.9 GB alone, 13.1 GB with a render beside it
+    case 'flash-follow':     // score check: renders through the engine, then SheetSage2
       return 'gpu';
     case 'yue2-prepare-aitk': // native cache import; CPU-only, never stops ace-server
       return 'net';
@@ -2187,6 +2188,18 @@ export function startFlashTrainJob(datasetId: string, opts: unknown): TrainingJo
   enqueue(job, async (j) => {
     const { runFlashTrainJob } = await import('./flashRunner.js');
     await runFlashTrainJob(j);
+    const run = (j.opts as { run?: string } | undefined)?.run;
+    if (j.status === 'done' && run) (await import('./flashFollowCheck.js')).startFlashFollowAfterTraining(datasetId, run);
+  });
+  return job;
+}
+
+/** Which of a Flash run's saved steps still follow the written score (flashFollowCheck.ts). */
+export function startFlashFollowJob(datasetId: string, opts: { run: string }): TrainingJob {
+  const job = createJob('flash-follow', datasetId, [], opts);
+  enqueue(job, async (j) => {
+    const { runFlashFollowJob } = await import('./flashFollowCheck.js');
+    await runFlashFollowJob(j);
   });
   return job;
 }
