@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { LockKeyhole } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { downloadAbcMidi } from '@/utils/abc/abcMidi';
 import { AbcChart } from '@/components/cover-studio/lyrics/AbcChart';
@@ -31,6 +32,7 @@ interface Props {
   /** The score is locked (Prepare's lyrics step, or a confirmed structure):
    *  no ABC, chart or import edits and no dragging a section marker. */
   readOnly: boolean;
+  onEditStructure: () => void;
   /** A section marker dropped on a bar. */
   onMoveSection: (index: number, bar: number) => void;
   /** The bars (1-based, inclusive) selected in Prepare's strip, drawn highlighted. */
@@ -89,9 +91,19 @@ export const Yue2CoverScore: React.FC<Props> = p => {
     ? <AbcChart abc={p.abc} disabled={busy || p.readOnly} height={boxHeight ?? 320} playingBar={playingBar}
       onAbcChange={p.onAbcChange} onPlayBar={playBar} />
     : <div className="space-y-1">
-      <textarea aria-label="Editable ABC score" value={draft} disabled={busy} readOnly={p.readOnly} onChange={e => setTyped({ for: p.abc, text: e.target.value })}
+      {p.readOnly && <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-zinc-600 dark:text-zinc-300">
+        <span className="inline-flex items-center gap-1">
+          <LockKeyhole size={13} aria-hidden="true" />
+          {t('cover.prepare.score.locked')}
+        </span>
+        <button type="button" onClick={p.onEditStructure} disabled={busy}
+          className="font-semibold text-cyan-700 dark:text-cyan-300 hover:underline disabled:opacity-40">{t('cover.prepare.score.editAbc')}</button>
+      </div>}
+      <textarea aria-label={t('cover.prepare.score.abc')} value={p.readOnly ? p.abc : draft} disabled={busy} readOnly={p.readOnly} onChange={e => setTyped({ for: p.abc, text: e.target.value })}
         placeholder="Paste an ABC score here to skip transcription" style={{ height: p.wide && boxHeight ? boxHeight - 24 : boxHeight }}
-        className={`w-full ${p.wide ? 'resize-none' : 'h-28 resize-y'} rounded-lg border border-zinc-300 dark:border-white/10 bg-white dark:bg-black/20 p-2 text-xs font-mono text-zinc-900 dark:text-white`} />
+        className={`w-full ${p.wide ? 'resize-none' : 'h-28 resize-y'} rounded-lg border p-2 text-xs font-mono ${p.readOnly
+          ? 'border-dashed border-zinc-400 dark:border-zinc-600 bg-zinc-100 dark:bg-white/5 text-zinc-600 dark:text-zinc-300'
+          : 'border-zinc-300 dark:border-white/10 bg-white dark:bg-black/20 text-zinc-900 dark:text-white'}`} />
       {!p.readOnly && <button type="button" onClick={() => p.onAbcChange(draft)} disabled={busy || draft === p.abc}
         className="text-xs text-cyan-700 dark:text-cyan-300 disabled:opacity-40">{t('cover.prepare.score.applyAbc')}</button>}
     </div>;
@@ -132,7 +144,7 @@ export const Yue2CoverScore: React.FC<Props> = p => {
       {p.chordQuality && <p className="text-xs text-zinc-500">{t('cover.chordQuality', 'Chords')}: {p.chordQuality === 'estimated'
         ? t('cover.chordEstimated', 'estimated, review before approving') : p.chordQuality === 'provided'
         ? t('cover.chordProvided', 'provided') : t('cover.chordTranscribed', 'transcribed')}</p>}
-      {p.scoreSource === 'dataset' && <p className="text-xs text-cyan-600 dark:text-cyan-300">Score from dataset · editable</p>}
+      {p.scoreSource === 'dataset' && <p className="text-xs text-cyan-600 dark:text-cyan-300">{t('cover.prepare.score.dataset')}</p>}
       {p.abc.trim() && !previewValid && <p className="text-xs text-amber-500">The ABC could not be previewed. Check its notation before confirming.</p>}
       {p.sourceMode === 'audio' && !p.readOnly
         ? <MusicXmlImport key={p.sourceKey} abc={p.abc} disabled={busy} onAbcChange={p.onAbcChange} action={transcribe}

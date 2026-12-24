@@ -559,7 +559,9 @@ and that its section names are usable as lyric tags (no square brackets), then
 locks the structure. It does not need lyrics and does not start a transcription.
 The confirmation is tied to the exact score: any later change to the ABC
 withdraws it. Once the structure is locked, the same button reads **Continue to
-lyrics**.
+lyrics**. You can still copy the locked ABC. Choose **Edit ABC** beside the
+box from any step to return to step 1. This clears both confirmations. Apply
+your changes, then confirm the structure and lyrics again.
 
 #### Step 2: Assign lyrics
 

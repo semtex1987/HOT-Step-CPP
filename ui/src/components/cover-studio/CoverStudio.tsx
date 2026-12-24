@@ -2138,6 +2138,7 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
             abc={prep.doc.abc} sourceKey={sourceKey} approved={!!approvedSheet && approvedSheet.key === sourceKey}
             onAbcChange={value => { prep.applyStructuralOp({ kind: 'replace', abc: value }); }}
             readOnly={!(prep.editingStructure && prep.step === 'structure')}
+            onEditStructure={prep.beginStructureEdit}
             onMoveSection={(index, bar) => { prep.applyStructuralOp({ kind: 'move', index, bar }); }}
             highlightBars={prep.step === 'structure' ? scoreHighlight : null}
             play={scorePlay} onPlaying={onScorePlaying}
