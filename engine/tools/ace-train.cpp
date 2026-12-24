@@ -2044,7 +2044,8 @@ static int cmd_preprocess(int argc, char ** argv) {
 //
 // `outprod` deliberately does NOT clear the variable. The self-test battery is
 // A/B'd by exporting GGML_BACKWARD_MM in the environment, and clearing it here
-// would make the default `--bwd outprod` silently defeat that.
+// would make the default `--bwd outprod` silently defeat that. The exception is
+// a Metal GPU where mm is not verified for the trainer: bwd_apply turns it off.
 static bool bwd_valid(const std::string & v) {
     return v == "outprod" || v == "mm";
 }
@@ -2070,21 +2071,27 @@ static bool metal_mm_f32_is_float(ggml_backend_dev_t gpu) {
 // weights off CUDA, so outprod runs there. v is rewritten so the run logs the formulation it
 // really used. Same device pick as the trainers' ggml_backend_init_best: the first GPU.
 static void bwd_apply(std::string & v, bool metal_mm) {
-    if (v != "mm") {
+    const char * env    = getenv("GGML_BACKWARD_MM");  // ggml.c reads it the same way
+    const bool   env_mm = env && env[0] && strcmp(env, "0") != 0;
+    if (v != "mm" && !env_mm) {
         return;
     }
     ggml_backend_dev_t gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
     if (gpu && !strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(gpu)), "MTL") &&
         !(metal_mm && metal_mm_f32_is_float(gpu))) {
-        // An inherited GGML_BACKWARD_MM=1 would still latch mm; "0" is off.
+        // An inherited GGML_BACKWARD_MM=1 would latch mm whatever --bwd says; "0" is off.
 #ifdef _WIN32
         _putenv("GGML_BACKWARD_MM=0");
 #else
         setenv("GGML_BACKWARD_MM", "0", 1);
 #endif
+        fprintf(stderr, "[ace-train] %s: using outprod on %s (%s), mm gradients are not verified there for "
+                        "this trainer\n", v == "mm" ? "--bwd mm" : "GGML_BACKWARD_MM", ggml_backend_dev_name(gpu),
+                ggml_backend_dev_description(gpu));
         v = "outprod";
-        fprintf(stderr, "[ace-train] --bwd mm: using outprod on %s (%s), mm gradients are not verified "
-                        "there for this trainer\n", ggml_backend_dev_name(gpu), ggml_backend_dev_description(gpu));
+        return;
+    }
+    if (v != "mm") {
         return;
     }
 #ifdef _WIN32
