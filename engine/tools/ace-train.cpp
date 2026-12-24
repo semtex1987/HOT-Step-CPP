@@ -2049,19 +2049,33 @@ static bool bwd_valid(const std::string & v) {
     return v == "outprod" || v == "mm";
 }
 
-// Metal is excluded. Its F32 mul_mat (kernel_mul_mm_f32_f32, and the tensor-API
-// path on M5) stages both operands through half tiles. The forward does not mind,
-// but the small backward gradients do: train-dit --bwd mm on an M2 Max was -43% to
-// +6% off CUDA in gradient norm, while outprod (true F32 on Metal) stayed within
-// 0.3% (GH #396). train-dit and train-lm hold F32 weights off CUDA, so outprod
-// runs there. v is rewritten so the run logs the formulation it really used.
-// Same device pick as the trainers' ggml_backend_init_best: the first GPU.
-static void bwd_apply(std::string & v) {
+// True when this Metal GPU runs a training graph's F32 mul_mat in float tiles. ggml-metal does
+// that on GPUs without the tensor API, which it turns on from M5. ggml has no public query for
+// it, so this lists the chips we know; a new or unknown one gets outprod. The two switches put
+// the half-tile paths back.
+static bool metal_mm_f32_is_float(ggml_backend_dev_t gpu) {
+    if (getenv("GGML_METAL_TENSOR_ENABLE") || getenv("GGML_METAL_MM_F32_HALF")) {
+        return false;
+    }
+    const char * d = ggml_backend_dev_description(gpu);  // "Apple M2 Max"
+    return !strncmp(d, "Apple M", 7) && d[7] >= '1' && d[7] <= '4' && (d[8] == ' ' || d[8] == '\0');
+}
+
+// On Metal, mm needs those float tiles. Half tiles do not hurt the forward, but they lose the
+// small backward gradients: train-dit --bwd mm on an M2 Max was -43% to +6% off CUDA in gradient
+// norm, while outprod (true F32 on Metal) stayed within 0.3% (GH #396). So M5 and later, whose
+// tensor-API mul_mat narrows the weight to half and which we have not measured, stay on outprod.
+// So does every trainer that has not been checked against CUDA with mm on Metal (metal_mm false):
+// train-lm, whose self-test cannot run its low-VRAM ladder under mm. Both trainers hold F32
+// weights off CUDA, so outprod runs there. v is rewritten so the run logs the formulation it
+// really used. Same device pick as the trainers' ggml_backend_init_best: the first GPU.
+static void bwd_apply(std::string & v, bool metal_mm) {
     if (v != "mm") {
         return;
     }
     ggml_backend_dev_t gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
-    if (gpu && !strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(gpu)), "MTL")) {
+    if (gpu && !strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(gpu)), "MTL") &&
+        !(metal_mm && metal_mm_f32_is_float(gpu))) {
         // An inherited GGML_BACKWARD_MM=1 would still latch mm; "0" is off.
 #ifdef _WIN32
         _putenv("GGML_BACKWARD_MM=0");
@@ -2069,8 +2083,8 @@ static void bwd_apply(std::string & v) {
         setenv("GGML_BACKWARD_MM", "0", 1);
 #endif
         v = "outprod";
-        fprintf(stderr, "[ace-train] --bwd mm: using outprod on %s, Metal's F32 mul_mat rounds "
-                        "gradients through half\n", ggml_backend_dev_name(gpu));
+        fprintf(stderr, "[ace-train] --bwd mm: using outprod on %s (%s), mm gradients are not verified "
+                        "there for this trainer\n", ggml_backend_dev_name(gpu), ggml_backend_dev_description(gpu));
         return;
     }
 #ifdef _WIN32
@@ -6095,7 +6109,7 @@ static int cmd_train_lm(int argc, char ** argv) {
 
     // MUST precede every model load and graph build — the ggml patch latches
     // GGML_BACKWARD_MM on the first backward it emits.
-    bwd_apply(a.bwd);
+    bwd_apply(a.bwd, /*metal_mm=*/false);
 
     // MANDATORY: ggml_time_ms() divides by an uninitialised frequency otherwise.
     ggml_time_init();
@@ -6437,7 +6451,7 @@ static int cmd_train_dit(int argc, char ** argv) {
 
     // MUST precede every model load and graph build — the ggml patch latches
     // GGML_BACKWARD_MM on the first backward it emits.
-    bwd_apply(a.bwd);
+    bwd_apply(a.bwd, /*metal_mm=*/true);
 
     // MANDATORY: ggml_time_ms() divides by an uninitialised frequency otherwise.
     ggml_time_init();
