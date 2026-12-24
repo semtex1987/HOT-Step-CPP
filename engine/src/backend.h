@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -148,6 +149,9 @@ static void acestep_ggml_log(enum ggml_log_level level, const char * text, void 
         return;
     }
 
+    // Backends log from every thread that computes on one.
+    static std::mutex                 lock;
+    const std::lock_guard<std::mutex> guard(lock);
     static char last_norm[256] = { 0 };
     static int  count          = 0;
 

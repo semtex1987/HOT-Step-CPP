@@ -1186,20 +1186,9 @@ static int cmd_flash_lm_train(int argc, char ** argv) {
     // device, so what it has loaded stays. CUDA only: no other backend was tried with two threads.
     ggml_backend_t be_dit = nullptr;
     if (dit.joint && start < dit_stop) {
-        ggml_backend_dev_t     dev   = ggml_backend_get_device(be);
-        ggml_backend_dev_props props = {};
-        DitGpuMem              mem;  // free stays 0 without a reading, and the steps in turn
-        ggml_backend_dev_get_props(dev, &props);
-        if (props.device_id && !strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA")) {
-#ifdef _WIN32
-            dit_gpu_mem_nvml(&mem, props.device_id);  // CUDA's own figure counts other programs' memory as free
-#else
-            mem.free = props.memory_free;
-#endif
-        }
-        const double free_gb = (double) mem.free / (1024.0 * 1024.0 * 1024.0);
+        const double free_gb = (double) dit_gpu_known_free(be) / (1024.0 * 1024.0 * 1024.0);  // 0: in turn
         if (!getenv("FLASH_NO_OVERLAP") && free_gb >= FLASH_OVERLAP_FREE_GB) {
-            be_dit = ggml_backend_dev_init(dev, nullptr);
+            be_dit = ggml_backend_dev_init(ggml_backend_get_device(be), nullptr);
         }
         if (be_dit) {
             dit.be = dit.x.backend = be_dit;

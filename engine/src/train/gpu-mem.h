@@ -22,6 +22,7 @@
 #include "ggml-backend.h"
 
 #include <cstddef>
+#include <cstring>
 
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -111,6 +112,27 @@ static bool dit_gpu_mem_nvml(DitGpuMem * out, const char * pci_bus_id = nullptr)
 }
 
 #endif  // _WIN32
+
+// Bytes known to be free on a CUDA backend's card, for work that must not outgrow it: 0 on any other
+// backend and without a reading. On Windows only NVML's figure counts, see above.
+static size_t dit_gpu_known_free(ggml_backend_t backend) {
+    ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+    if (!dev || strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
+        return 0;
+    }
+    ggml_backend_dev_props props = {};
+    ggml_backend_dev_get_props(dev, &props);
+    if (!props.device_id) {
+        return 0;
+    }
+#ifdef _WIN32
+    DitGpuMem mem;
+    dit_gpu_mem_nvml(&mem, props.device_id);
+    return mem.free;
+#else
+    return props.memory_free;
+#endif
+}
 
 // NVML when it answers, ggml_backend_dev_memory() otherwise. `source()` tells
 // the caller which it got, so the JSONL can be honest about it.

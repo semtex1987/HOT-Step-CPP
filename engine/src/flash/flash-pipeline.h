@@ -7,6 +7,7 @@
 #include "lm.h"
 #include "sampler.h"
 
+#include "../train/gpu-mem.h"
 #include "audio-io.h"
 #include "prompt.h"
 
@@ -387,7 +388,8 @@ private:
 
     // The plan and score of every case, on up to four threads. The threads read one copy of the weights and
     // adapter, and each has its own caches and CUDA stream, so a case gets the tokens it would get alone.
-    // One that fails says why in its result and leaves the others running. Off CUDA they go one by one.
+    // One that fails says why in its result and leaves the others running. Off CUDA, or on a card without
+    // room for a second thread, they go one by one.
     std::vector<Result> write_cases(const Request & req, const char * path) {
         const auto started = std::chrono::steady_clock::now();
         const auto & cases = req.cases;
@@ -395,8 +397,16 @@ private:
         progress(Stage::Plan, 0, 0);
         check_cancel();
         const LmPtr first = load_writer(req, path);
+        // CUDA's scratch allocator ends the process when the card is full, so a thread starts only if its caches
+        // fit and every thread, the first too, can still allocate its graphs and scratch. Those measured 333 MiB at
+        // most, over a full cache with LoRA and DoRA at depths 2, 3 and 8.
+        constexpr size_t workspace = 512ull << 20;
+        const size_t caches = ggml_backend_buffer_get_size(first->state_buf) +
+                              (first->extra_buf ? ggml_backend_buffer_get_size(first->extra_buf) : 0);
+        const size_t room = dit_gpu_known_free(first->backend);
+        const size_t fits = room > workspace ? (room - workspace) / (caches + workspace) : 0;
         std::vector<LmPtr> shared;  // freed before `first`, whose weights they read
-        while (shared.size() + 1 < std::min<size_t>(4, cases.size())) {
+        while (shared.size() < std::min<size_t>({3, cases.size() - 1, fits})) {
             LmPtr lm(new FlashLM{}, first.get_deleter());
             if (!flash_lm_share(lm.get(), first.get())) break;
             shared.push_back(std::move(lm));
@@ -419,8 +429,9 @@ private:
         }
         work(first.get(), progress);
         for (auto & thread : threads) thread.get();
-        fprintf(stderr, "[Flash] %zu plans and scores on %zu threads in %.1f s\n", cases.size(), shared.size() + 1,
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+        fprintf(stderr, "[Flash] %zu plans and scores on %zu threads in %.1f s (%.1f GB of GPU memory was free)\n",
+                cases.size(), shared.size() + 1,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(), room / 1073741824.0);
         return results;
     }
 
