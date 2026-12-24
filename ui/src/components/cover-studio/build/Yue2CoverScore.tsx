@@ -1,11 +1,15 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { LockKeyhole } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { alignLyrics, lyricAttachments, moveLyric, type LyricMove } from '@/components/create/scoreTransforms';
+import { withChoirVocal } from '@/utils/abc/abcChoirVocal';
+import { withoutAlignment, type PrepareV2 } from '@/utils/lyrics/yue2Prepare';
+import { exportPreparedLyrics } from '../../../../../server/src/contracts/yue2Prepare';
 import { downloadAbcMidi } from '@/utils/abc/abcMidi';
 import { AbcChart } from '@/components/cover-studio/lyrics/AbcChart';
 import { MusicXmlImport } from '@/components/cover-studio/lyrics/MusicXmlImport';
 import { Toggle } from '@/components/shared/controls/Toggle';
-import type { ScoreRange } from './prepareView';
+import type { Prepare, ScoreRange } from './prepareView';
 import { useYue2LeadSheet } from './useYue2LeadSheet';
 import type { Yue2CoverJob, Yue2CoverReadiness } from '@/services/yue2CoverApi';
 
@@ -33,6 +37,8 @@ interface Props {
    *  no ABC, chart or import edits and no dragging a section marker. */
   readOnly: boolean;
   onEditStructure: () => void;
+  lyricDoc?: PrepareV2;
+  onLyricEdit: Prepare['applyLyricOp'];
   /** A section marker dropped on a bar. */
   onMoveSection: (index: number, bar: number) => void;
   /** The bars (1-based, inclusive) selected in Prepare's strip, drawn highlighted. */
@@ -59,15 +65,65 @@ export const Yue2CoverScore: React.FC<Props> = p => {
   const [click, setClick] = useState(() => localStorage.getItem('cover-studio-barClick') !== 'off');
   useEffect(() => { localStorage.setItem('cover-studio-barClick', click ? 'on' : 'off'); }, [click]);
   const busy = p.preparing || p.job?.status === 'queued' || p.job?.status === 'running';
+  const { lyricDoc, onLyricEdit } = p;
+  const [showLines, setShowLines] = useState(true);
+  const [feedback, setFeedback] = useState<{ abc: string; message: string; forDoc?: PrepareV2; focus?: { char: number; verse: number } }>();
+  const focus = feedback?.abc === p.abc ? feedback.focus : undefined;
+  const applyAlignment = useMemo(() => {
+    if (!lyricDoc || busy || !lyricDoc.confirmed.structure) return;
+    const guard = { sourceKey: lyricDoc.sourceKey, lyricRevision: lyricDoc.lyricRevision,
+      structureHash: lyricDoc.confirmed.structure.structureHash };
+    return (abc: string) => onLyricEdit({ kind: 'alignment', abc }, guard);
+  }, [lyricDoc, busy, onLyricEdit]);
+  const hasAlignment = /^\s*w:/m.test(p.abc);
+  const lyricEdit = useMemo(() => {
+    if (!applyAlignment || !hasAlignment) return;
+    // The cover preview inserts program lines before the notes. Use its offsets
+    // for attachments and moves. A confirmed score cannot contain %% directives,
+    // so the program lines we strip on write are all preview-only.
+    const preview = withChoirVocal(p.abc);
+    return {
+      attachments: lyricAttachments(preview), showLines, focus,
+      instruction: t('createPanel.scoreLyricInstruction'),
+      onMove(char: number, verse: number, delta: number, mode: LyricMove) {
+        const result = moveLyric(preview, char, verse, delta, mode);
+        if (result.abc === preview) {
+          setFeedback({ abc: p.abc, message: result.message ?? '', focus: { char, verse } });
+          return;
+        }
+        const abc = result.abc.replace(/^%%MIDI program \d+\n/gm, '');
+        if (applyAlignment(abc)) setFeedback({ abc, message: '',
+          focus: result.focusChar === undefined ? undefined : { char: result.focusChar, verse } });
+      },
+    };
+  }, [applyAlignment, hasAlignment, p.abc, showLines, focus, t]);
+  const align = () => {
+    if (!lyricDoc || !applyAlignment) return;
+    try {
+      const result = alignLyrics(p.abc, exportPreparedLyrics(lyricDoc));
+      const changed = result.abc !== p.abc;
+      const messages = [changed ? t('createPanel.scoreAligned')
+        : result.remaining ? t('createPanel.scoreNoVocalNotes')
+        : result.unmatched.length ? t('createPanel.scoreNoMatchingTags') : t('cover.prepare.score.needWords')];
+      if (result.remaining) messages.push(t('createPanel.scoreRemaining', { count: result.remaining }));
+      if (result.skipped.length) messages.push(t('createPanel.scoreSkippedSections', { sections: result.skipped.join(', ') }));
+      if (result.unmatched.length) messages.push(t('createPanel.scoreUnmatchedTags', { tags: result.unmatched.join(', ') }));
+      if (!changed || applyAlignment(result.abc)) setFeedback({ abc: result.abc,
+        forDoc: changed ? undefined : lyricDoc, message: messages.join(' ') });
+    } catch (error) {
+      setFeedback({ abc: p.abc, forDoc: lyricDoc, message: error instanceof Error ? error.message : String(error) });
+    }
+  };
   // Side by side, the ABC and the score share the panel's height, less its
   // heading, the import row and the approve button.
-  const boxHeight = p.wide ? Math.max(128, p.height - 158) : undefined;
+  const boxHeight = p.wide ? Math.max(128, p.height - (lyricDoc ? 226 : 158)) : undefined;
   const { notation, audio, previewValid, playingBar, playBar } = useYue2LeadSheet({
     abc: p.abc,
     height: boxHeight,
     maxHeight: p.wide ? undefined : '12rem',
     resetKey: JSON.stringify([p.sourceMode, p.sourceKey, p.readOnly]),
     cover: true,
+    lyricEdit,
     click,
     onMoveSection: p.readOnly ? undefined : p.onMoveSection,
     highlightBars: p.highlightBars,
@@ -146,6 +202,21 @@ export const Yue2CoverScore: React.FC<Props> = p => {
         ? t('cover.chordProvided', 'provided') : t('cover.chordTranscribed', 'transcribed')}</p>}
       {p.scoreSource === 'dataset' && <p className="text-xs text-cyan-600 dark:text-cyan-300">{t('cover.prepare.score.dataset')}</p>}
       {p.abc.trim() && !previewValid && <p className="text-xs text-amber-500">The ABC could not be previewed. Check its notation before confirming.</p>}
+      {lyricDoc && <div className="space-y-1 text-xs">
+        <div className="flex flex-wrap items-center gap-3">
+          {hasAlignment
+            ? <button type="button" disabled={!applyAlignment} onClick={() => {
+              if (applyAlignment?.(withoutAlignment(p.abc))) setFeedback(undefined);
+            }} className="text-cyan-700 dark:text-cyan-300 hover:underline disabled:opacity-40">{t('cover.prepare.score.clearAlignment')}</button>
+            : <button type="button" disabled={!applyAlignment} onClick={align}
+              className="rounded-md bg-cyan-500/20 px-2 py-1 text-cyan-700 dark:text-cyan-300 disabled:opacity-40">{t('createPanel.scoreAlign')}</button>}
+          <Toggle size="sm" accent="cyan" checked={showLines} onChange={setShowLines}
+            aria-label={t('createPanel.scoreLyricLines')} label={t('createPanel.scoreLyricLines')} info={t('createPanel.scoreLyricLinesInfo')} />
+        </div>
+        <p className="text-zinc-500">{t('cover.prepare.score.alignmentHint')}</p>
+        {feedback?.abc === p.abc && (!feedback.forDoc || feedback.forDoc === lyricDoc) && feedback.message &&
+          <p role="status" className="text-amber-700 dark:text-amber-300">{feedback.message}</p>}
+      </div>}
       {p.sourceMode === 'audio' && !p.readOnly
         ? <MusicXmlImport key={p.sourceKey} abc={p.abc} disabled={busy} onAbcChange={p.onAbcChange} action={transcribe}
           wide={p.wide} toggle={p.abc.trim() ? viewToggle : undefined}>{sheet}</MusicXmlImport>

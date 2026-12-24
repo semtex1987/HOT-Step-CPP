@@ -1,6 +1,6 @@
 // The Prepare document's editing model (contract: server/src/contracts/
 // yue2Prepare.ts). Structure edits change the score alone and carry section
-// ids across; lyric edits change words and the assignment map alone. Both
+// ids across. Lyric edits change words, assignments and ABC w: lines. Both
 // are pure: each returns a new document or an error, so the caller owns undo.
 //
 // One rule joins the two steps: a structure edit that changes a section
@@ -10,7 +10,7 @@
 // older lyric confirmation stale.
 
 import {
-  PREPARE_V2_VERSION, assignmentProblem, normalizeAbc, preparedPair, prepareSectionLabels, structureHash, structureProblem,
+  PREPARE_V2_VERSION, assignmentProblem, exportPreparedLyrics, normalizeAbc, preparedPair, prepareSectionLabels, structureHash, structureProblem,
   type PrepareAssignment, type PrepareLyricBlock, type PrepareV2, type PreparedPair,
 } from '../../../../server/src/contracts/yue2Prepare';
 import { arrangeScoreSections, mergeScoreSections, moveSectionStart, parseScore, relabelScoreSection, splitScoreSection,
@@ -96,9 +96,13 @@ export type StructureEdit =
   /** Any other rewrite of the ABC: the raw editor, bar regrouping. */
   | { kind: 'replace'; abc: string };
 
+/** Only lowercase w: attaches syllables. W: is a separate field. */
+export const withoutAlignment = (abc: string) =>
+  normalizeAbc(abc).split('\n').filter(line => !/^\s*w:/.test(line)).join('\n').trim();
+
 /** Each section's text, marker line to the line before the next marker. */
 function sectionTexts(abc: string): string[] {
-  const lines = normalizeAbc(abc).split('\n');
+  const lines = withoutAlignment(abc).split('\n');
   const starts = lines.flatMap((line, i) => line.trim().startsWith('%') && line.trim().slice(1).trim() ? [i] : []);
   return starts.map((start, k) => lines.slice(start, starts[k + 1] ?? lines.length).join('\n'));
 }
@@ -124,8 +128,21 @@ function withStructure(p: PrepareV2, abc: string, ids: string[], nextId = p.next
     lyricRevision: p.lyricRevision + (changed ? 1 : 0) };
 }
 
-/** `edit` applied to the score. Lyric text is never read or changed. */
+/** Section operations move or split music lines. Remove old alignment first
+ * so its removal doesn't count as changing every section's assignment. */
 export function editStructure(p: PrepareV2, edit: StructureEdit): Result {
+  const abc = withoutAlignment(p.abc);
+  if (edit.kind === 'replace' && withoutAlignment(edit.abc) === abc)
+    return editLyrics(p, { kind: 'alignment', abc: edit.abc });
+  if (abc === p.abc && edit.kind !== 'reset') return changeStructure(p, edit);
+  const clean = { ...p, abc };
+  const result = changeStructure(clean, edit);
+  if ('error' in result) return result;
+  if (edit.kind !== 'reset' && (result === clean || (result.abc === abc && result.sectionIds === p.sectionIds))) return p;
+  return { ...result, abc: withoutAlignment(result.abc) };
+}
+
+function changeStructure(p: PrepareV2, edit: StructureEdit): Result {
   const ids = p.sectionIds;
   switch (edit.kind) {
     case 'duplicate':
@@ -193,6 +210,7 @@ export function confirmStructure(p: PrepareV2): Result {
 // ── Lyric edits ──
 
 export type LyricEdit =
+  | { kind: 'alignment'; abc: string }
   /** Puts a block in a section, taking it from wherever it was. A section
    *  that already has words needs `mode`: append after them, or swap them
    *  into the block's old place. */
@@ -233,8 +251,28 @@ function takeOut(assignments: Record<string, PrepareAssignment>, blockId: string
 
 const tagLike = (text: string) => text.split(/\r?\n/).some(line => /^\s*\[[^\]\n]*\]/.test(line));
 
-/** `edit` applied to the words and their map. The score is never changed. */
+// Keep the exact-score hash used by saved V2 drafts and server approval.
+// Only transfer a current confirmation across a verified w:-only edit.
+function withAlignment(p: PrepareV2, abc: string): PrepareV2 {
+  return { ...p, abc, confirmed: { lyrics: null,
+    structure: structureConfirmed(p) ? { structureHash: structureHash(abc) } : null } };
+}
+
 export function editLyrics(p: PrepareV2, edit: LyricEdit): Result {
+  if (edit.kind === 'alignment') {
+    const abc = normalizeAbc(edit.abc);
+    if (abc === p.abc) return p;
+    if (withoutAlignment(abc) !== withoutAlignment(p.abc)) return { error: 'A lyric edit cannot change the score.' };
+    return { ...withAlignment(p, abc), lyricRevision: p.lyricRevision + 1 };
+  }
+  const result = editWords(p, edit);
+  if ('error' in result || result === p) return result;
+  const clean = withoutAlignment(p.abc);
+  return clean !== p.abc && exportPreparedLyrics(result) !== exportPreparedLyrics(p)
+    ? withAlignment(result, clean) : result;
+}
+
+function editWords(p: PrepareV2, edit: Exclude<LyricEdit, { kind: 'alignment' }>): Result {
   const block = 'blockId' in edit ? p.blocks.find(b => b.id === edit.blockId) : undefined;
   if ('blockId' in edit && !block) return { error: 'That lyric block is gone.' };
   const sections = 'sectionId' in edit ? [edit.sectionId] : edit.kind === 'reuse' ? edit.sectionIds : [];

@@ -557,9 +557,9 @@ score. Reset to transcription or undo those edits to use the recording again.
 always in view. It checks that the score has at least one section
 and that its section names are usable as lyric tags (no square brackets), then
 locks the structure. It does not need lyrics and does not start a transcription.
-The confirmation is tied to the exact score: any later change to the ABC
-withdraws it. Once the structure is locked, the same button reads **Continue to
-lyrics**. You can still copy the locked ABC. Choose **Edit ABC** beside the
+Changing the music or sections withdraws the confirmation. Moving syllables
+in step 2 keeps it. Once the structure is locked, the same button reads
+**Continue to lyrics**. You can still copy the locked ABC. Choose **Edit ABC** beside the
 box from any step to return to step 1. This clears both confirmations. Apply
 your changes, then confirm the structure and lyrics again.
 
@@ -575,7 +575,7 @@ in the warning. Go back to **Fix structure** to change the arrangement or keep
 assigning words to the current sections.
 The right side has one row for each section of the confirmed score, in order. Each
 row shows its words, **Instrumental**, or **Needs words**, and a **Hear** button.
-The score itself is read-only here.
+The notes and section boundaries stay locked while you assign words.
 
 - Assign a block to a section from the block's **Assign to…** menu, drag it onto
   the row, or select a block and use **Put selected block here** on the row. Putting a block on a
@@ -612,6 +612,20 @@ The score itself is read-only here.
   Blocks whose text is unchanged keep their assignment. Anything changed or
   ambiguous, such as identical blocks that cannot be told apart, comes in
   unassigned for review. The structure stays confirmed.
+
+In YuE2, choose **Align lyrics (estimate)** above the lead sheet after assigning
+the words. It adds `w:` lines to the Vocal part using the assignments in score
+order. Check the message for syllables that did not fit, skipped sections and
+unmatched tags. **Syllable attachment lines** shows which note each syllable
+starts on.
+
+Drag a syllable or focus it and press Left or Right. Following syllables in the section move
+with it. Hold Alt (Option on Mac) to move just one to a free note. Hold
+Alt+Shift to stretch it to a free note or stack it with another syllable.
+Each move is one **Undo** step. Changing assigned words or sections clears
+the alignment across the score. Align again, or undo the change to restore it.
+To start over without changing the words, choose **Clear syllable alignment**.
+Confirm the lyrics again after a move to send the updated ABC to Generate or Build.
 
 The collapsed **What will be sent, in score order** panel shows exactly the lyrics a
 render receives. **Confirm lyrics & finish** is pinned to the bottom of the column

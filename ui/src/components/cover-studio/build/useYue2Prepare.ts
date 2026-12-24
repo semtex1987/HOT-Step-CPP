@@ -101,7 +101,9 @@ export function createYue2Prepare(initial: PrepareInitial) {
         after: result.abc, afterLyrics: result.paste, removedMusic: true }] : state.cuts;
       return accept(result, 'structure', true, cuts);
     },
-    applyLyricOp(op: LyricEdit) {
+    applyLyricOp(op: LyricEdit, captured?: PrepareGuard) {
+      if (op.kind === 'alignment' && (state.step !== 'lyrics' || (captured && !matches(captured))))
+        return fail('The score or lyrics changed. Try the syllable edit again.');
       if (state.editingStructure || !structureConfirmed(state.doc)) return fail('Confirm the score structure first.');
       return accept(editLyrics(state.doc, op), 'lyrics', false);
     },

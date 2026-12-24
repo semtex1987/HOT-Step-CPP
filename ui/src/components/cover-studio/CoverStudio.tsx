@@ -34,7 +34,7 @@ import {
 } from '@/components/cover-studio/source/coverStudioUtils';
 import { useStudioDraftMirror } from '../../services/studioDraftMirror';
 import { SavedCovers } from './SavedCovers';
-import { exportPrepare, structureHash, type PrepareV2 } from '@/utils/lyrics/yue2Prepare';
+import { exportPrepare, structureHash, withoutAlignment, type PrepareV2 } from '@/utils/lyrics/yue2Prepare';
 import { normalizeAbc } from '../../../../server/src/contracts/yue2Prepare';
 import { LyricsSectionHighlight } from './lyrics/LyricsSectionHighlight';
 import type { LatentMetadata } from '@/components/shared/songs/LatentImport';
@@ -368,8 +368,10 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
   const [replaced, setReplaced] = useState<{ doc: PrepareV2; cuts: PrepareCut[]; sourceKey: string } | null>(null);
   const lastDocAbc = useRef(docAbc);
   useEffect(() => {
-    // A score from outside the document replaces it; sheetAbc and the document already agree otherwise.
-    if (normalizeAbc(sheetAbc) === docAbc) return;
+    // A second syllable move can reach Prepare before the previous sheet
+    // update commits. Never load that echo as a replacement transcription.
+    const incoming = normalizeAbc(sheetAbc);
+    if (incoming === docAbc || incoming === lastDocAbc.current) return;
     if (sheetAbc.trim() && docAbc) setReplaced({ doc: prep.doc, cuts: prep.cuts, sourceKey });
     prep.restoreDraft({}, { sourceKey, abc: sheetAbc, lyrics });
   }, [sheetAbc]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -1276,7 +1278,11 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
   // The score change, as the Prepare document's edits make it: the rest of the
   // studio follows (the score needs approving again, its sections are re-read).
   const changeSheetAbc = (value: string) => {
-    sheetRequestRef.current += 1; setSheetPreparing(false); setSheetAbc(value);
+    setSheetAbc(value);
+    // Keep approval across syllable moves, undo and redo. The workflow draft
+    // gets the final w: lines once, at submission.
+    if (withoutAlignment(sheetAbc) === withoutAlignment(value)) return;
+    sheetRequestRef.current += 1; setSheetPreparing(false);
     setScoreSections([]); setSheetScoreSource(null); setApprovedSheet(null);
   };
 
@@ -1416,6 +1422,21 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
    *  draft made now (the score is its whole source, and it comes approved). */
   const scoreDraftRef = useRef<{ abc: string; documentId: string; revision: number } | null>(null);
   const scoreOnly = yue2Mode && sourceMode === 'musicxml';
+  const approvedStructure = approvedSheet?.key === sourceKey && confirmedPair
+    && withoutAlignment(approvedSheet.abc) === withoutAlignment(confirmedPair.abc);
+  const renderAbc = approvedStructure ? confirmedPair.abc : approvedSheet?.abc ?? '';
+
+  // Audio workflows read approvedAbc from the server draft. Bind that draft
+  // to the captured score before either Generate or Build uses its revision.
+  const approveRenderScore = async (documentId: string, revision: number) => {
+    const lookup = sourceLookupRef.current;
+    const key = sourceKeyRef.current;
+    const result = await coverWorkflowApi.approveScore(documentId, revision, renderAbc);
+    if (lookup !== sourceLookupRef.current || key !== sourceKeyRef.current) throw new Error('Source changed');
+    setCoverDraftRevision(result.document.revision);
+    setApprovedSheet(current => current && current === approvedSheet ? { ...current, abc: result.abc || renderAbc } : current);
+    return { documentId, revision: result.document.revision };
+  };
   /** A library send, or a restored source whose draft is gone, has no asset or draft: upload it and open one
    *  now. For YuE2 the approved score is approved on the new draft too. */
   const registerSourceDraft = async (): Promise<{ documentId: string; revision: number }> => {
@@ -1433,15 +1454,16 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
     const opened = await openUploadedAsset(assetId, lookup);
     if (!opened) throw new Error('Source changed');
     if (!leadSheetMode || !approvedSheet) return { documentId: opened.documentId, revision: opened.revision };
-    const approved = await coverWorkflowApi.approveScore(opened.documentId, opened.revision, approvedSheet.abc);
-    setCoverDraftRevision(approved.document.revision);
-    return { documentId: opened.documentId, revision: approved.document.revision };
+    return approveRenderScore(opened.documentId, opened.revision);
   };
   const coverDraftFor = async (): Promise<{ documentId: string; revision: number }> => {
     if (!scoreOnly) {
-      return coverDraftId && coverDraftRevision ? { documentId: coverDraftId, revision: coverDraftRevision } : registerSourceDraft();
+      if (!coverDraftId || !coverDraftRevision) return registerSourceDraft();
+      if (approvedSheet && approvedStructure && normalizeAbc(approvedSheet.abc) !== renderAbc)
+        return approveRenderScore(coverDraftId, coverDraftRevision);
+      return { documentId: coverDraftId, revision: coverDraftRevision };
     }
-    const abc = approvedSheet?.abc ?? '';
+    const abc = renderAbc;
     const held = scoreDraftRef.current;
     if (held?.abc === abc) return held;
     const { job } = await coverWorkflowApi.openScore(abc);
@@ -1577,7 +1599,7 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
   };
 
   // The approved score is part of the source: a MusicXML import has no other identity.
-  const buildLyricsSource = JSON.stringify([sourceMode, sourceAudioUrl, sourceSongId, sourceAssetId, approvedSheet?.abc ?? '']);
+  const buildLyricsSource = JSON.stringify([sourceMode, sourceAudioUrl, sourceSongId, sourceAssetId, renderAbc]);
   // A build starts from the confirmed pair, so a lyrics draft written before its first session has nowhere to go
   // (the server refuses lyrics that differ from the confirmed ones); the session's own lyrics are edited after it starts.
   const buildLyrics = renderInstrumental || yue2Mode ? null : draftText(buildLyricsDraft, buildLyricsSource);
@@ -1649,7 +1671,7 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
   const renderBuildPage = () => {
     const draftBlock = buildSession ? '' : yue2CoverBlock();
     const params = buildSession?.params ?? null;
-    const abc = String(params?.yue2Abc ?? (approvedSheet?.abc || sheetAbc));
+    const abc = String(params?.yue2Abc ?? (renderAbc || sheetAbc));
     const sections = buildSession?.sections ?? scoreSections.map(x => ({ label: x.label, startBar: x.startBar }));
     return <Yue2BuildPage session={buildSession} sections={sections}
       totalBars={barRanges(abc).reduce((n, r) => Math.max(n, r.bar), 0)}
@@ -1675,7 +1697,7 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
   /** Why a YuE2 cover of the approved score cannot start yet, or '' when it can. */
   const yue2CoverBlock = (): string => {
     if (!confirmedPair) return prepareBlock || 'Confirm the score structure and lyrics first';
-    if (!approvedSheet || approvedSheet.key !== sourceKey || structureHash(approvedSheet.abc) !== confirmedPair.structureHash)
+    if (!approvedStructure)
       return 'Approve the confirmed score first';
     return yue2CoverContentMissing({ caption: resolvedCaption, lyrics: renderLyrics, instrumental: renderInstrumental }) || '';
   };
@@ -1683,8 +1705,7 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
   const flashCoverBlock = () => {
     if (!token || sourceMode !== 'audio' || !sourceAssetId || !coverDraftId || !coverDraftRevision)
       return t('cover.flash.uploadRequired', 'Upload a source recording.');
-    if (!confirmedPair || !approvedSheet || approvedSheet.key !== sourceKey
-      || structureHash(approvedSheet.abc) !== confirmedPair.structureHash)
+    if (!approvedStructure)
       return t('cover.flash.approveRequired', 'Confirm the score and lyrics, then approve the score in Prepare.');
     if (!artistCaption.trim()) return t('cover.flash.captionRequired', 'Enter a caption for the cover.');
     return '';
@@ -2139,6 +2160,8 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
             onAbcChange={value => { prep.applyStructuralOp({ kind: 'replace', abc: value }); }}
             readOnly={!(prep.editingStructure && prep.step === 'structure')}
             onEditStructure={prep.beginStructureEdit}
+            lyricDoc={yue2Mode && prep.step === 'lyrics' && !prep.editingStructure ? prep.doc : undefined}
+            onLyricEdit={prep.applyLyricOp}
             onMoveSection={(index, bar) => { prep.applyStructuralOp({ kind: 'move', index, bar }); }}
             highlightBars={prep.step === 'structure' ? scoreHighlight : null}
             play={scorePlay} onPlaying={onScorePlaying}

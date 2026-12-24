@@ -4,7 +4,8 @@ import { parseHTML } from 'linkedom';
 import { act, createElement, StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { structureHash } from '@/utils/lyrics/yue2Prepare';
-import { prepareV2Problem } from '../../../../../server/src/contracts/yue2Prepare';
+import { alignLyrics, lyricAttachments, moveLyric } from '@/components/create/scoreTransforms';
+import { preparedPair, prepareV2Problem } from '../../../../../server/src/contracts/yue2Prepare';
 import { createYue2Prepare, PREPARE_DRAFT_KEY, PREPARE_STEP_KEY, useYue2Prepare, type PrepareInitial } from './useYue2Prepare';
 
 const abc = ['X:1', 'M:4/4', 'L:1/8', 'K:C',
@@ -22,6 +23,101 @@ function assigned() {
     [p.sectionIds[1]]: [p.blocks[1].id], [p.sectionIds[2]]: [p.blocks[1].id] }));
   return c;
 }
+
+// The same two bars as the scoreTransforms move tests.
+const verse = 'X:1\nM:4/4\nL:1/4\nQ:1/4=120\nK:C\n% Verse\nV:Vocal\nC D E F|G A B c|';
+const words = '[Verse]\none two';
+const aligned = verse + '\nw:one two * * * * * *';
+
+test('a saved V2 score with w: lines still opens confirmed and ready', () => {
+  const structureHash = 'v1:3a46da748ac48cfc';
+  const saved = { version: 2, abc: aligned, sourceKey: 'test', paste: words, sectionIds: ['s1'],
+    blocks: [{ id: 'b2', text: 'one two', tag: 'Verse' }], assignments: { s1: { kind: 'words', blockIds: ['b2'] } },
+    excluded: [], flagged: [], nextId: 3, lyricRevision: 0,
+    confirmed: { structure: { structureHash }, lyrics: { structureHash, lyricRevision: 0 } } };
+  const c = createYue2Prepare({ sourceKey: 'test', abc: aligned, prepareV2: saved });
+  assert.equal(c.getSnapshot().step, 'ready');
+  assert.deepEqual(c.getSnapshot().doc, saved);
+  assert.ok(!('error' in preparedPair(saved, aligned)));
+});
+
+test('align and move are separate undo steps, keep assignments and submit only the updated score', () => {
+  const c = createYue2Prepare({ sourceKey: 'test', abc: verse, lyrics: words });
+  assert.ok(c.confirmStructure());
+  const before = c.getSnapshot().doc;
+  const update = (abc: string) => c.applyLyricOp({ kind: 'alignment', abc });
+  assert.equal(update(verse.replace('% Verse', '% Changed')), false);
+  assert.equal(update(verse.replace('C D', 'D C')), false);
+  assert.equal(c.getSnapshot().doc, before);
+  const guard = c.captureGuard();
+  assert.ok(update(alignLyrics(verse, words).abc));
+  const first = c.getSnapshot().doc;
+  assert.equal(first.abc, aligned);
+  assert.equal(c.applyLyricOp({ kind: 'alignment', abc: verse }, guard), false);
+  assert.equal(c.getSnapshot().doc, first);
+  assert.ok(c.undo());
+  assert.deepEqual(c.getSnapshot().doc, before);
+  assert.ok(c.redo());
+  const [hit] = lyricAttachments(aligned);
+  const moved = moveLyric(aligned, hit.char, hit.verse, 1, 'ripple').abc;
+  assert.notEqual(moved, aligned);
+  assert.ok(update(moved));
+  const doc = c.getSnapshot().doc;
+  assert.equal(doc.lyricRevision, before.lyricRevision + 2);
+  assert.equal(doc.confirmed.structure?.structureHash, structureHash(moved));
+  assert.deepEqual(doc.assignments, before.assignments);
+  assert.deepEqual(doc.flagged, []);
+  assert.ok(c.undo());
+  assert.deepEqual(c.getSnapshot().doc, first);
+  assert.ok(c.redo());
+  assert.ok(c.confirmLyrics());
+  const ready = c.getSnapshot().doc;
+  assert.equal(update(aligned), false, 'moves are only available in Assign lyrics');
+  assert.ok('error' in preparedPair(ready, verse));
+  const pair = preparedPair(ready, moved);
+  if ('error' in pair) assert.fail(pair.error);
+  assert.equal(pair.abc, moved);
+  assert.equal(pair.lyrics, words);
+  assert.ok(c.showStep('lyrics'));
+  assert.ok(update(aligned));
+  assert.ok('error' in preparedPair(c.getSnapshot().doc));
+  assert.ok(c.undo());
+  assert.deepEqual(c.getSnapshot().doc, ready);
+});
+
+test('word and section changes discard stale alignment without flagging unchanged sections', () => {
+  const c = createYue2Prepare({ sourceKey: 'test', abc: aligned, lyrics: words });
+  assert.ok(c.confirmStructure());
+  assert.ok(c.applyLyricOp({ kind: 'text', blockId: 'b2', text: 'changed' }));
+  assert.equal(c.getSnapshot().doc.abc, verse);
+  assert.ok(c.confirmLyrics());
+  assert.ok(c.undo()); assert.ok(c.undo());
+  assert.ok(c.applyLyricOp({ kind: 'clear', sectionId: 's1' }));
+  assert.equal(c.getSnapshot().doc.abc, verse);
+  assert.ok(c.undo());
+  assert.ok(c.beginStructureEdit());
+  assert.ok(c.applyStructuralOp({ kind: 'duplicate', index: 0 }));
+  assert.doesNotMatch(c.getSnapshot().doc.abc, /^w:/m);
+  assert.deepEqual(c.getSnapshot().doc.flagged, []);
+  assert.ok(c.undo());
+  assert.ok(c.applyStructuralOp({ kind: 'relabel', index: 0, label: 'Chorus' }));
+  assert.doesNotMatch(c.getSnapshot().doc.abc, /^w:/m);
+  assert.deepEqual(c.getSnapshot().doc.flagged, ['s1']);
+});
+
+test('a changed section clears all alignment but keeps words assigned in other sections', () => {
+  const c = assigned();
+  const before = c.getSnapshot().doc;
+  const score = alignLyrics(before.abc, '[verse]\none\n[chorus]\ntwo\n[chorus]\nthree').abc;
+  assert.match(score, /^w:/m);
+  assert.ok(c.applyLyricOp({ kind: 'alignment', abc: score }));
+  assert.ok(c.beginStructureEdit());
+  assert.ok(c.applyStructuralOp({ kind: 'replace', abc: score.replace('% verse', '% intro') }));
+  const changed = c.getSnapshot().doc;
+  assert.doesNotMatch(changed.abc, /^w:/m);
+  assert.deepEqual(changed.flagged, [before.sectionIds[0]]);
+  for (const id of before.sectionIds.slice(1)) assert.deepEqual(changed.assignments[id], before.assignments[id]);
+});
 
 test('step navigation keeps structure locked; one undo history restores the confirmed pair', () => {
   const c = assigned();
