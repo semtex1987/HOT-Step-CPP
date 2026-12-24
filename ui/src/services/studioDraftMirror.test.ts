@@ -335,3 +335,19 @@ test('leaving an editor aborts its draft read and a late response cannot adopt o
   assert.equal(applied, 0);
   assert.equal(h.pointer(), null);
 });
+
+test('an empty answer to a save shows a readable error and the next edit recovers', async () => {
+  const { studioDraftsApi } = await import('./studioDraftsApi');
+  const realFetch = globalThis.fetch;
+  let error = '', attempts = 0;
+  globalThis.fetch = (async () => ++attempts === 1 ? new Response('', { status: 200 })
+    : new Response(JSON.stringify({ document: { id: 'd1', revision: 1 } }), { status: 200 })) as typeof fetch;
+  try {
+    const mirror = createDraftMirror({ api: studioDraftsApi, pointer: { read: () => null, write: () => {} }, onError: m => { error = m; } });
+    await mirror.save(body({ caption: 'first' }));
+    assert.equal(error, 'Draft not saved: The server sent an empty response. Your edits stay in this browser.');
+    await mirror.save(body({ caption: 'next' }));
+    assert.equal(error, '');
+    assert.equal(mirror.unsaved(body({ caption: 'next' })), false);
+  } finally { globalThis.fetch = realFetch; }
+});

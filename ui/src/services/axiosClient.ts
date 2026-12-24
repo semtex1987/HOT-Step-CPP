@@ -244,7 +244,7 @@ async function fetchAdapter(config: InternalAxiosRequestConfig): Promise<AxiosRe
         try { empty = (await copy.text()).length === 0; } catch { /* body could not be read */ }
       }
       if (!empty) {
-        const response: AxiosResponse = { data: { error: 'The server response could not be read. Please try again.' },
+        const response: AxiosResponse = { data: { error: 'The server response could not be read' },
           status: res.status, statusText: res.statusText, headers: responseHeaders, config };
         throw new AxiosError('Could not read server response', 'ERR_BAD_RESPONSE', config, {}, response);
       }

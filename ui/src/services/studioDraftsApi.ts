@@ -18,6 +18,8 @@ async function request<T>(url: string, method = 'GET', body?: unknown, options: 
     : method === 'PUT' ? await apiClient.put<T>(path, body, write)
     : await apiClient.post<T>(path, body, write);
   await changed('drafts', target);
+  // Every write route answers with a body, so an empty one was lost on the way.
+  if (result === null) throw new Error('The server sent an empty response');
   return result;
 }
 
