@@ -33,7 +33,17 @@ function syllables(text: string): string[] {
     const safe = word.replace(/[~*_\\|]/g, '');
     if (!safe) return [];
     const explicit = safe.split('-').filter(Boolean);
-    const parts = explicit.length > 1 ? explicit : (safe.match(/[^aeiouyAEIOUY]*[aeiouyAEIOUY]+(?:[^aeiouyAEIOUY]*(?=[^aeiouyAEIOUY]*[aeiouyAEIOUY])|[^aeiouyAEIOUY]*$)/g) ?? [safe]);
+    // Classify Latin accents without decomposing Cyrillic й into a vowel.
+    // Latin vowel runs stay together; each Cyrillic vowel starts a syllable.
+    const shadow = Array.from(safe, char => {
+      if (/[аеиоуыэюяіїє]/i.test(char)) return '1';
+      if (/\p{Script=Latin}/u.test(char) && /^[aeiouy]/i.test(char.normalize('NFD'))) return 'a';
+      return 'x'.repeat(char.length);
+    }).join('');
+    let offset = 0;
+    const estimated = (shadow.match(/[^a1]*(?:a+|1)(?:[^a1]*(?=[^a1]*[a1])|[^a1]*$)/g) ?? [shadow])
+      .map(part => { const original = safe.slice(offset, offset + part.length); offset += part.length; return original; });
+    const parts = explicit.length > 1 ? explicit : estimated;
     if (explicit.length === 1 && parts.length > 1 && /^e[.!?,;:]*$/i.test(parts[parts.length - 1])) parts[parts.length - 2] += parts.pop();
     return parts.map((part, i) => part + (i < parts.length - 1 ? '-' : ''));
   });

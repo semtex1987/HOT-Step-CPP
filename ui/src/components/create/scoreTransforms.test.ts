@@ -140,3 +140,14 @@ test('keeps a melisma over a tie, and refuses one across a rest', () => {
   assert.equal(edit(tied, 'da', 1, 'single').abc, verse('la _ * da *', 'C- C D E F|'));
   assert.match(edit(verse('la _ da', 'C z D E|'), 'da', 1, 'ripple').message!, /across a rest/);
 });
+
+
+test('estimates Cyrillic and accented Latin syllables while retaining English splits', () => {
+  const abc = 'X:1\nV:Vocal\nK:C\n% Verse\nV:Vocal\nC D E F G A B c|\n';
+  for (const [word, count] of [['Добрий', 2], ['господарю', 4], ['моєї', 3], ['МОЄЇ', 3], ['größer', 2], ['être', 1], ['walking', 2]] as const) {
+    const result = alignLyrics(abc, `[Verse]\n${word}`);
+    const tokens = /^w:(.*)$/m.exec(result.abc)![1].split(' ').filter(x => x !== '*');
+    assert.equal(tokens.length, count, word);
+    assert.equal(tokens.join('').replaceAll('-', ''), word);
+  }
+});
