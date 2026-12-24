@@ -231,11 +231,26 @@ async function fetchAdapter(config: InternalAxiosRequestConfig): Promise<AxiosRe
     throw new AxiosError(`Request failed with status code ${res.status}`, String(res.status), config, {}, response);
   }
 
-  // Binary routes (e.g. supersep recombine returns a WAV) opt in with
-  // responseType 'blob'; everything else is JSON or null on a non-JSON body.
+  // Binary routes opt in to blob; JSON routes also accept an empty body.
   let data: unknown;
   if (config.responseType === 'blob') data = await res.blob();
-  else { try { data = await res.json(); } catch { data = null; } }
+  else {
+    const copy = typeof res.clone === 'function' ? res.clone() : null;
+    try { data = await res.json(); }
+    catch (err) {
+      if (signal?.aborted) throw toAxiosError(signal.reason ?? err, config);
+      let empty = res.status === 204 || res.status === 205;
+      if (copy && !empty) {
+        try { empty = (await copy.text()).length === 0; } catch { /* body could not be read */ }
+      }
+      if (!empty) {
+        const response: AxiosResponse = { data: { error: 'The server response could not be read. Please try again.' },
+          status: res.status, statusText: res.statusText, headers: responseHeaders, config };
+        throw new AxiosError('Could not read server response', 'ERR_BAD_RESPONSE', config, {}, response);
+      }
+      data = null;
+    }
+  }
   return { data, status: res.status, statusText: res.statusText, headers: responseHeaders, config, request: {} };
 }
 

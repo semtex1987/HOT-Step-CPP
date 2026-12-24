@@ -273,3 +273,46 @@ test('streamEvents rejects with ApiError on a non-OK response instead of reading
   await assert.rejects(client.streamEvents('/workflows/jobs/1/events', () => {}),
     (err: unknown) => { assert.ok(err instanceof ApiError); assert.equal(err.status, 401); return true; });
 });
+
+
+test('unreadable successful JSON is an ApiError and an empty success remains null', async () => {
+  const client = new ApiClient();
+  (globalThis as any).fetch = async () => new Response('not json', { status: 200 });
+  await assert.rejects(() => client.get('/x'), (err: unknown) => {
+    assert.ok(err instanceof ApiError);
+    assert.match(err.message, /response.*read/i);
+    return true;
+  });
+  (globalThis as any).fetch = async () => new Response(null, { status: 204 });
+  assert.equal(await client.get('/x'), null);
+  (globalThis as any).fetch = async () => new Response('', { status: 200 });
+  assert.equal(await client.get('/x'), null);
+  (globalThis as any).fetch = async () => new Response(new ReadableStream({ start(controller) { controller.error(new Error('lost')); } }), { status: 200 });
+  await assert.rejects(() => client.get('/x'), (err: unknown) => err instanceof ApiError && /response.*read/i.test(err.message));
+});
+
+
+test('a draft save recovers on the next edit after an unreadable response', async () => {
+  const { createDraftMirror } = await import('./studioDraftMirror');
+  const client = new ApiClient();
+  let error = '', attempts = 0;
+  (globalThis as any).fetch = async (_url: string, init: RequestInit) => {
+    attempts++;
+    if (attempts === 1) return new Response('bad response', { status: 200 });
+    const body = JSON.parse(init.body as string);
+    return new Response(JSON.stringify({ document: { id: 'd1', revision: 1, body } }), { status: 200 });
+  };
+  const mirror = createDraftMirror({
+    api: { create: body => client.post('/drafts', body, { silent: true }) } as never,
+    pointer: { read: () => null, write: () => {} }, onError: value => { error = value; },
+  });
+  const first = { studio: 'create' as const, fields: { caption: 'first' } };
+  const next = { studio: 'create' as const, fields: { caption: 'next' } };
+  await mirror.save(first);
+  assert.match(error, /Draft not saved:.*response.*read/i);
+  assert.equal(mirror.unsaved(first), true);
+  await mirror.save(next);
+  assert.equal(error, '');
+  assert.equal(mirror.unsaved(next), false);
+  assert.equal(attempts, 2);
+});
