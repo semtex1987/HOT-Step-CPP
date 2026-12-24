@@ -922,7 +922,10 @@ likeness measurement; its target summary reads the persisted run as it updates.
 
 **Plan & score** (HOTSTEP-1755, `flashRunner.ts`, `chooseFlashPlanRung`). At each plan save the runner scores the rung
 with `tools/flash-abc-eval` features: LLR of the ABC the adapter writes against this album's own profile and the contrast
-set, on up to three held-out prompts and one Lyric Studio prompt over two seeds, paired against the base plan. The curve
+set, on up to three held-out prompts and one Lyric Studio prompt over two seeds, paired against the base plan. One
+`score_only` request carries every prompt and seed (`cases`), and the engine writes four
+at a time. On a 5090, five checks of four songs took 65 to 102 s one by one and 43 to 71 s this way, with the same plans
+and scores, and the engine peaked at about 7 GB instead of 5. The curve
 (`phases.plan.target`) holds step, gain, standard error, copy guard length and whether plans were valid. Rule: earliest
 rung within one standard error of the best that has gained under `FLASH_PLAN_TARGET_GAIN_MARGIN` (0.015) since, confirmed
 by two more saves; a missing or non-finite standard error resets the run; a guard above `FLASH_COPY_LIMIT` caps it at the

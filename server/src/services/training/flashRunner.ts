@@ -42,7 +42,7 @@ import { checkFlashStep, flashFollowProblem } from './flashFollowCheck.js';
 import { flashPrepared, flashUsableSamples, updateFlashCorpusScores, flashScoredTrainingSongs, mergeFlashCorpusScores, saveFlashTrainingScores, readFlashCorpusTrigger, writeFlashDatasetJson, writeFlashSource, writeFlashSheetManifest, saveFlashSheetSidecars } from './flashPrepare.js';
 import { buildYue2SheetArgs, missingYue2SheetModels, readYue2AbcStatus, seedAbcManifestFromSidecars } from './yue2Sheet.js';
 import {
-  flashTakeDone, renderFlashTake, resolveFlashPreviewPrompt, saveFlashTake, writeFlashScore, type FlashTake,
+  flashTakeDone, renderFlashTake, resolveFlashPreviewPrompt, saveFlashTake, writeFlashScores, type FlashTake,
 } from './flashPreview.js';
 import {
   flashAdapterSteps, flashDitAdapterAt, flashMusicDir, flashPlanAdapter, flashStateSteps, lossAt, quarantineFlashFutureSteps, patchFlashManifest, readFlashLog, readFlashManifest, writeFlashManifest,
@@ -457,16 +457,14 @@ async function measureFlashPlan(job: TrainingJob, meter: ReturnType<typeof flash
     await evictOtherFamilies('flash');
     const scores: number[] = [];
     let guard = 0, eligible = true;
-    for (const [index, { prompt, own, seed }] of meter.cases.entries()) {
-      job.phase = `plan-measuring:${Math.floor(index / FLASH_PLAN_METER_SEEDS.length) + 1}:${meter.prompts.length}`;
-      emitProgress(job);
-      const result = await writeFlashScore(lm, depth, prompt, seed, adapter, signal);
-      const f = planSongFeatures(result?.abc);
+    const written = await writeFlashScores(lm, depth, meter.cases, adapter, signal);
+    for (const [index, { own }] of meter.cases.entries()) {
+      const plan = written[index];
+      const f = planSongFeatures(plan?.abc);
       scores.push(f && (f.voc || f.ins) ? llr(f, own, meter.contrast) : NaN);
       if (adapter && f) for (const song of meter.training) for (const v of MELODY) {
         guard = Math.max(guard, longestShared(f.tokens[v], song[v]));
       }
-      const plan = result?.flash_plan;
       const bpm = Number(plan?.bpm);
       const octaves = Math.log2(bpm / meter.bpm);
       // Treat half/double time alike. Within a quarter octave of the album's median tempo.

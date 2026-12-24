@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdio>
 #include <functional>
+#include <future>
 #include <memory>
 #include <stdexcept>
 #include <unordered_set>
@@ -71,6 +72,8 @@ struct Request {
         return s;
     }
     FlowHooks plugins;  // sampler plugins (flash-plugins.h); empty runs `sampler` on the native grid
+    // With score_only: the songs to write, each a copy of this request with its own caption, lyrics and seed.
+    std::vector<Request> cases;
 };
 
 // DiT forwards for the progress bar: a solver plugin's declared count per step, else the native one.
@@ -86,6 +89,8 @@ struct Result {
     std::string music_end;
     std::vector<std::string> warnings;  // one line per guarded_music recovery, and one if it stops judging loops
     std::vector<int32_t> music;  // the music tokens that rendered it, 0..32767 at 25 per second
+    std::vector<Result> cases;  // one per Request::cases, in their order
+    std::string error;  // in a case: why it has no plan or score
 };
 
 enum class Stage { Plan, Score, Music, Dit, Decode };
@@ -116,6 +121,10 @@ public:
     Result render(const Request & req, const char * lm_path, const char * dit_path, const char * decoder_path,
                   const Chunk & chunk = nullptr) {
         Result result;
+        if (!req.cases.empty()) {
+            result.cases = write_cases(req, lm_path);
+            return result;
+        }
         if (req.compose_only || req.score_only) {
             result.music = compose(req, lm_path, result);
             return result;
@@ -346,11 +355,81 @@ private:
         return lm;
     }
 
+    // The most music tokens a request may write.
+    static int music_limit(const Request & req) {
+        return req.duration ? (int) std::floor(req.duration * token_rate) : max_music_tokens;
+    }
+
+    // Reserve the requested music tokens plus the prompt, plan and score.
+    // Upstream's C++ backend runs this LM at its trained 24,576-token context (backend/cpp/lm.py).
+    static int lm_capacity(const Request & req) {
+        return std::min((int) GGML_PAD(music_limit(req) + plan_limit + score_limit + 4608, 256), 24576);
+    }
+
+    // The LM with the adapter that writes the plan and score, at its strength for them.
+    static LmPtr load_writer(const Request & req, const char * path) {
+        auto lm = load_lm(path, lm_capacity(req), req.depth);
+        if (!lm) throw std::runtime_error("Could not load Flash LM");
+        if (!req.plan_lora.empty()) {
+            // The plan adapter's own strength, every group and third dial at 1. Swapped out before the music.
+            if (!flash_lm_load_lora(lm.get(), req.plan_lora.c_str(), req.plan_lora_scale)) {
+                throw std::runtime_error("Could not load the Flash LM plan adapter");
+            }
+        } else {
+            if (!req.lora.empty() && !flash_lm_load_lora(lm.get(), req.lora.c_str(), req.lora_scale)) {
+                throw std::runtime_error("Could not load the Flash LM adapter");
+            }
+            // The plan and score are written at the plan strength; the music sets the full one. No reload.
+            flash_lm_set_lora_scales(lm.get(), req.lm_scales(req.lora_plan_scale));
+        }
+        return lm;
+    }
+
+    // The plan and score of every case, on up to four threads. The threads read one copy of the weights and
+    // adapter, and each has its own caches and CUDA stream, so a case gets the tokens it would get alone.
+    // One that fails says why in its result and leaves the others running. Off CUDA they go one by one.
+    std::vector<Result> write_cases(const Request & req, const char * path) {
+        const auto started = std::chrono::steady_clock::now();
+        const auto & cases = req.cases;
+        std::vector<Result> results(cases.size());
+        progress(Stage::Plan, 0, 0);
+        check_cancel();
+        const LmPtr first = load_writer(req, path);
+        std::vector<LmPtr> shared;  // freed before `first`, whose weights they read
+        while (shared.size() + 1 < std::min<size_t>(4, cases.size())) {
+            LmPtr lm(new FlashLM{}, first.get_deleter());
+            if (!flash_lm_share(lm.get(), first.get())) break;
+            shared.push_back(std::move(lm));
+        }
+        std::atomic<size_t> next{0};
+        const auto work = [&](FlashLM * lm, const Progress & report) {
+            SongPipeline writer(tokenizer, cancel, report);  // a sample() leaves its ending in the pipeline
+            for (size_t i; (i = next++) < cases.size();) {
+                try {
+                    writer.compose(cases[i], path, results[i], nullptr, nullptr, lm);
+                } catch (const std::exception & error) {
+                    results[i].error = error.what();
+                    fprintf(stderr, "[Flash] Score case %zu failed: %s\n", i + 1, error.what());
+                }
+            }
+        };
+        std::vector<std::future<void>> threads;  // joined first on every way out
+        for (const auto & lm : shared) {
+            threads.push_back(std::async(std::launch::async, work, lm.get(), [](Stage, int, int) {}));
+        }
+        work(first.get(), progress);
+        for (auto & thread : threads) thread.get();
+        fprintf(stderr, "[Flash] %zu plans and scores on %zu threads in %.1f s\n", cases.size(), shared.size() + 1,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+        return results;
+    }
+
     // Streaming: `before_music` runs once the plan and score are written, and `on_music` gets
     // each music token (0-based in the music vocabulary) as it is sampled.
+    // `writer`: an LM from load_writer to use instead of loading one, for a score_only request.
     std::vector<int32_t> compose(const Request & req, const char * path, Result & result,
                                  const std::function<void()> & before_music = nullptr,
-                                 const std::function<void(int32_t)> & on_music = nullptr) {
+                                 const std::function<void(int32_t)> & on_music = nullptr, FlashLM * writer = nullptr) {
         progress(Stage::Plan, 0, 0);
         check_cancel();
         const bool use_abc = req.abc || !req.score.empty();
@@ -361,25 +440,9 @@ private:
         }
         const auto & later_caption = req.plan_caption_prompt ? req.plan_caption : req.caption;
         const std::string later_chat = chat_prompt(later_caption, req.lyrics, use_abc, req.plan_caption_prompt);
-        const int limit = req.duration ? (int) std::floor(req.duration * token_rate) : max_music_tokens;
-        // Reserve the requested music tokens plus the prompt, plan and score.
-        // Upstream's C++ backend runs this LM at its trained 24,576-token context (backend/cpp/lm.py).
-        const int capacity = std::min((int) GGML_PAD(limit + plan_limit + score_limit + 4608, 256), 24576);
-        auto lm = load_lm(path, capacity, req.depth);
-        if (!lm) throw std::runtime_error("Could not load Flash LM");
+        const int limit = music_limit(req);
+        const LmPtr lm = writer ? LmPtr(writer, [](FlashLM *) {}) : load_writer(req, path);
         const bool plan_adapter = !req.plan_lora.empty();
-        if (plan_adapter) {
-            // The plan adapter's own strength, every group and third dial at 1. Swapped out before the music.
-            if (!flash_lm_load_lora(lm.get(), req.plan_lora.c_str(), req.plan_lora_scale)) {
-                throw std::runtime_error("Could not load the Flash LM plan adapter");
-            }
-        } else {
-            if (!req.lora.empty() && !flash_lm_load_lora(lm.get(), req.lora.c_str(), req.lora_scale)) {
-                throw std::runtime_error("Could not load the Flash LM adapter");
-            }
-            // The plan and score are written at the plan strength; the music below sets the full one. No reload.
-            flash_lm_set_lora_scales(lm.get(), req.lm_scales(req.lora_plan_scale));
-        }
         const int first = token_id("<|00000|>"), last = token_id("<|32767|>");
         const int eos = token_id("<|endoftext|>"), im_end = token_id("<|im_end|>");
         const auto recipe = [](const StageSampling & s, int allow_first, int allow_last, int block_first,
@@ -455,14 +518,14 @@ private:
             }
         }
         flash_lm_set_lora_scales(lm.get(), req.lm_scales());
-        // ponytail: a second copy of the weights and the adapter; two caches over one copy would save about 4 GB.
+        // ponytail: a second copy of the weights and the adapter; flash_lm_share would save about 4 GB on CUDA.
         LmPtr plain_lm(nullptr, nullptr);
         std::unique_ptr<Guide> guide;
         if (req.score_guidance > 1 && result.score.empty()) {
             fprintf(stderr, "[Flash] Score guidance %g not used: the music has no score\n", req.score_guidance);
         } else if (req.score_guidance > 1) {
             check_cancel();
-            plain_lm = load_lm(path, capacity, req.depth);
+            plain_lm = load_lm(path, lm_capacity(req), req.depth);
             if (!plain_lm || (!req.lora.empty() && !flash_lm_load_lora(plain_lm.get(), req.lora.c_str(), req.lora_scale))) {
                 throw std::runtime_error("Score guidance could not load its second Flash LM. It needs as much GPU memory again as the first");
             }

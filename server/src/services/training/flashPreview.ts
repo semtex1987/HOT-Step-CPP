@@ -63,9 +63,13 @@ export const isEndedOnItsOwn = (musicEnd: string | undefined): boolean | null =>
 
 interface FlashSynthStatus extends AceJobStatus {
   abc?: string;
-  flash_plan?: { music_end?: string; duration?: number; bpm?: number | string; keyscale?: string; timesignature?: string };
+  flash_plan?: FlashPlanFields & { music_end?: string; cases?: Array<FlashWrittenScore & { error?: string }> };
   error?: string;
 }
+
+interface FlashPlanFields { duration?: number; bpm?: number | string; keyscale?: string; timesignature?: string }
+type FlashWrittenScore = FlashPlanFields & { abc?: string };
+type FlashScorePrompt = Pick<FlashPreviewPrompt, 'caption' | 'lyrics'>;
 
 /** `abc` is the score the take was asked to play. It stays on this server: the ladder sends takes without it. */
 export type FlashTakeRecord = Omit<FlashLadderPreview, 'audioUrl' | 'hasScore'> & { abc?: string };
@@ -154,18 +158,31 @@ export async function renderFlashTake(input: FlashRenderInput): Promise<FlashTak
 }
 
 /** Write a plan and score only: no music. Undefined when the engine could not write one. */
-export async function writeFlashScore(lm: string, depth: number, prompt: Pick<FlashPreviewPrompt, 'caption' | 'lyrics'>, seed: number,
+export function writeFlashScore(lm: string, depth: number, prompt: FlashScorePrompt, seed: number,
   adapter: string | undefined, signal: AbortSignal, scale = 1): Promise<FlashSynthStatus | undefined> {
+  return runScoreJob({ caption: prompt.caption, lyrics: prompt.lyrics, seed }, 1, lm, depth, adapter, signal, scale);
+}
+
+/** The same for several songs, in one engine job that writes them at once. Each reads as it would alone. */
+export async function writeFlashScores(lm: string, depth: number, songs: Array<{ prompt: FlashScorePrompt; seed: number }>,
+  adapter: string | undefined, signal: AbortSignal): Promise<Array<FlashWrittenScore | undefined>> {
+  const cases = songs.map(({ prompt, seed }) => ({ caption: prompt.caption, lyrics: prompt.lyrics, seed }));
+  const written = (await runScoreJob({ cases }, cases.length, lm, depth, adapter, signal, 1))?.flash_plan?.cases;
+  return songs.map((_, i) => written?.[i]?.error ? undefined : written?.[i]);
+}
+
+async function runScoreJob(what: Record<string, unknown>, songs: number, lm: string, depth: number,
+  adapter: string | undefined, signal: AbortSignal, scale: number): Promise<FlashSynthStatus | undefined> {
   signal.throwIfAborted();
   const response = await fetch(config.aceServer.url + '/flash/synth', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(10_000),
-    body: JSON.stringify({ lm, depth, caption: prompt.caption, lyrics: prompt.lyrics, seed, abc: true, score_only: true,
+    body: JSON.stringify({ lm, depth, ...what, abc: true, score_only: true,
       stream: false, ...(adapter ? { plan_lora: adapter, plan_lora_scale: scale } : {}) }),
   });
   if (!response.ok) throw new Error('Flash plan evaluation engine returned HTTP ' + response.status);
   const { job_id: id } = await response.json() as { job_id?: string };
   if (!id) throw new Error('Flash plan evaluation returned no engine job ID');
-  const deadline = Date.now() + 180_000;
+  const deadline = Date.now() + 180_000 * songs;
   let settled = false;
   try {
     while (Date.now() < deadline) {

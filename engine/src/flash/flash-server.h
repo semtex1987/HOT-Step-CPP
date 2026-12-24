@@ -193,15 +193,27 @@ static MM3PluginSel parse_plugins(yyjson_val * root) {
     return sel;
 }
 
+// What tells one song of a request's `cases` from another.
+static void parse_song(yyjson_val * root, Request & request) {
+    request.caption = trim(request_text(root, "caption", 4096));
+    request.lyrics = request_text(root, "lyrics", 16384);
+    if (request.caption.empty()) throw std::runtime_error("Flash requires a caption");
+    if (auto * seed = yyjson_obj_get(root, "seed")) {
+        if (!yyjson_is_uint(seed)) throw std::runtime_error("Flash seed must be an unsigned integer");
+        request.seed = yyjson_get_uint(seed);
+    } else {
+        request.seed = std::mt19937_64(std::random_device{}())();
+    }
+}
+
 static Request parse_request(const std::string & body, MM3PluginSel * plugins = nullptr) {
     auto doc = std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)>(
         yyjson_read(body.data(), body.size(), 0), yyjson_doc_free);
     auto * root = yyjson_doc_get_root(doc.get());
     if (!yyjson_is_obj(root)) throw std::runtime_error("Expected a Flash request object");
     Request request;
-    request.caption = trim(request_text(root, "caption", 4096));
-    request.lyrics = request_text(root, "lyrics", 16384);
-    if (request.caption.empty()) throw std::runtime_error("Flash requires a caption");
+    yyjson_val * cases = yyjson_obj_get(root, "cases");
+    if (!cases) parse_song(root, request);
     request_number(root, "bpm", 0.08, 300, false, request.bpm);
     const auto single_line = [&](const char * name) {
         const auto value = request_text(root, name, 512);
@@ -339,14 +351,28 @@ static Request parse_request(const std::string & body, MM3PluginSel * plugins = 
         if (number != 12 && number != 16 && number != 32) throw std::runtime_error("Flash redo must be 12, 16 or 32");
         request.redo = (int) number;
     }
-    if (auto * seed = yyjson_obj_get(root, "seed")) {
-        if (!yyjson_is_uint(seed)) throw std::runtime_error("Flash seed must be an unsigned integer");
-        request.seed = yyjson_get_uint(seed);
-    } else {
-        request.seed = std::mt19937_64(std::random_device{}())();
-    }
     if (plugins) *plugins = parse_plugins(root);
+    if (cases) {
+        if (!request.score_only) throw std::runtime_error("Flash cases need score_only");
+        if (!yyjson_is_arr(cases) || !yyjson_arr_size(cases) || yyjson_arr_size(cases) > 32) {
+            throw std::runtime_error("Flash cases must be a list of 1 to 32 songs");
+        }
+        std::vector<Request> songs(yyjson_arr_size(cases), request);
+        size_t index, count;
+        yyjson_val * item;
+        yyjson_arr_foreach(cases, index, count, item) parse_song(item, songs[index]);
+        request.cases = std::move(songs);
+    }
     return request;
+}
+
+static void add_plan(yyjson_mut_doc * doc, yyjson_mut_val * object, const Plan & plan) {
+    yyjson_mut_obj_add_strcpy(doc, object, "bpm", plan.bpm.c_str());
+    yyjson_mut_obj_add_strcpy(doc, object, "keyscale", plan.key.c_str());
+    yyjson_mut_obj_add_strcpy(doc, object, "timesignature", plan.metre.c_str());
+    yyjson_mut_obj_add_real(doc, object, "duration", plan.duration);
+    yyjson_mut_obj_add_strcpy(doc, object, "language", plan.language.c_str());
+    yyjson_mut_obj_add_strcpy(doc, object, "caption", plan.caption.c_str());
 }
 
 static void run_job(const std::shared_ptr<Job> & job, const ModelPaths & paths, const Request & request) {
@@ -397,12 +423,19 @@ static void run_job(const std::shared_ptr<Job> & job, const ModelPaths & paths, 
         auto doc = std::unique_ptr<yyjson_mut_doc, decltype(&yyjson_mut_doc_free)>(yyjson_mut_doc_new(nullptr), yyjson_mut_doc_free);
         auto * plan = yyjson_mut_obj(doc.get());
         yyjson_mut_doc_set_root(doc.get(), plan);
-        yyjson_mut_obj_add_strcpy(doc.get(), plan, "bpm", result.plan.bpm.c_str());
-        yyjson_mut_obj_add_strcpy(doc.get(), plan, "keyscale", result.plan.key.c_str());
-        yyjson_mut_obj_add_strcpy(doc.get(), plan, "timesignature", result.plan.metre.c_str());
-        yyjson_mut_obj_add_real(doc.get(), plan, "duration", result.plan.duration);
-        yyjson_mut_obj_add_strcpy(doc.get(), plan, "language", result.plan.language.c_str());
-        yyjson_mut_obj_add_strcpy(doc.get(), plan, "caption", result.plan.caption.c_str());
+        add_plan(doc.get(), plan, result.plan);
+        if (!result.cases.empty()) {
+            auto * cases = yyjson_mut_obj_add_arr(doc.get(), plan, "cases");
+            for (const auto & one : result.cases) {
+                auto * item = yyjson_mut_arr_add_obj(doc.get(), cases);
+                if (!one.error.empty()) {
+                    yyjson_mut_obj_add_strcpy(doc.get(), item, "error", one.error.c_str());
+                    continue;
+                }
+                add_plan(doc.get(), item, one.plan);
+                yyjson_mut_obj_add_strncpy(doc.get(), item, "abc", one.score.data(), one.score.size());
+            }
+        }
         // How the music ended: the stop token, or "length" / "context" when a limit cut it off.
         yyjson_mut_obj_add_strcpy(doc.get(), plan, "music_end", result.music_end.c_str());
         // One line per repeat-guard recovery; present only when the music stage needed one.

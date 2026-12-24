@@ -91,24 +91,33 @@ struct FlashLMDecode {
     StaticGraph   graph;
 };
 
-struct FlashLM {
+// What sequences on one copy of the weights have in common (flash_lm_share).
+struct FlashLMModel {
     int   n_embd, n_ff, n_head, n_head_kv, head_dim, n_rot, n_layer, n_vocab, n_ctx_train;
     int   rope_sections[4];
     float rope_base, eps;
     int   d_conv, d_state, n_group, dt_rank, d_inner;
     int   loop_start, loop_length, loop_depth;
     float ortho_eps;
-    int   visits;  // core visits used now, 1..FLASH_LM_MAX_VISITS
+    int   max_ctx;
 
     FlashLMLayer  layers[FLASH_LM_MAX_LAYERS];  // later core visits alias the first visit's weights
     ggml_tensor * tok_embd, *output_norm, *loop_proj, *loop_scale, *loop_decay, *loop_initial;
+
+    float              lora_base;   // the adapter file's alpha / rank
+    FlashAdapterScales lora_dials;  // master, group and third dials the pairs' scales were filled from
+};
+
+struct FlashLM : FlashLMModel {
+    bool shared;  // the weights and adapter are another FlashLM's (flash_lm_share), the backends its own
 
     WeightCtx            wctx;
     GGUFModel            gf;
     ggml_backend_t       backend, cpu_backend;
     ggml_backend_sched_t sched;
 
-    int                   max_ctx, n_past;
+    int                   visits;  // core visits used now, 1..FLASH_LM_MAX_VISITS
+    int                   n_past;
     ggml_context *        state_ctx;
     ggml_backend_buffer_t state_buf;
     ggml_tensor *         k_cache[FLASH_LM_MAX_LAYERS], *v_cache[FLASH_LM_MAX_LAYERS];
@@ -120,8 +129,6 @@ struct FlashLM {
     GraphArena    arena_prefill, arena_decode;
     FlashLMDecode dec;
 
-    float                 lora_base;   // the adapter file's alpha / rank
-    FlashAdapterScales    lora_dials;  // master, group and third dials the pairs' scales were filled from
     ggml_context *        lora_ctx;
     ggml_backend_buffer_t lora_buf;
 };
@@ -259,7 +266,10 @@ static void flash_lm_free(FlashLM * m) {
     }
     wctx_free(&m->wctx);
     gf_close(&m->gf);
-    if (m->backend) {
+    if (m->shared) {
+        ggml_backend_free(m->backend);
+        ggml_backend_free(m->cpu_backend);
+    } else if (m->backend) {
         backend_release(m->backend, m->cpu_backend);
     }
     *m = {};
@@ -274,6 +284,33 @@ static void flash_lm_reset(FlashLM * m) {
             ggml_backend_tensor_memset(m->ssm_state[il], 0, 0, ggml_nbytes(m->ssm_state[il]));
         }
     }
+}
+
+// The caches, graph arenas and visit count of a model whose weights are in place.
+static bool flash_lm_alloc_state(FlashLM * m, int visits) {
+    // One cache slot per stored layer number, every visit included.
+    ggml_init_params sp = { (size_t) 4 * FLASH_LM_MAX_LAYERS * ggml_tensor_overhead() + 1024, nullptr, true };
+    m->state_ctx        = ggml_init(sp);
+    const int conv_ch   = flash_lm_conv_channels(m);
+    for (int il = 0; il < m->n_layer; il++) {
+        if (m->layers[il].recurrent) {
+            m->conv_state[il] = ggml_new_tensor_2d(m->state_ctx, GGML_TYPE_F32, m->d_conv - 1, conv_ch);
+            m->ssm_state[il]  = ggml_new_tensor_1d(m->state_ctx, GGML_TYPE_F32,
+                                                   (int64_t) m->d_state * m->d_state * m->dt_rank);
+        } else {
+            m->k_cache[il] = ggml_new_tensor_3d(m->state_ctx, GGML_TYPE_F16, m->head_dim, m->max_ctx, m->n_head_kv);
+            m->v_cache[il] = ggml_new_tensor_3d(m->state_ctx, GGML_TYPE_F16, m->head_dim, m->max_ctx, m->n_head_kv);
+        }
+    }
+    m->state_buf = ggml_backend_alloc_ctx_tensors(m->state_ctx, m->backend);
+    if (!m->state_buf) {
+        fprintf(stderr, "[Flash-LM] cannot allocate the %d-token cache\n", m->max_ctx);
+        return false;
+    }
+    // Masked KV columns must still hold finite values.
+    ggml_backend_buffer_clear(m->state_buf, 0);
+    return graph_arena_init(&m->arena_prefill, FLASH_LM_NODES) && graph_arena_init(&m->arena_decode, FLASH_LM_NODES) &&
+           flash_lm_set_visits(m, visits);
 }
 
 static bool flash_lm_load(FlashLM * m, const char * path, int max_ctx, int visits) {
@@ -396,34 +433,40 @@ static bool flash_lm_load(FlashLM * m, const char * path, int max_ctx, int visit
     }
     gf_close(&m->gf);
 
-    // One cache slot per stored layer number, every visit included.
-    ggml_init_params sp = { (size_t) 4 * FLASH_LM_MAX_LAYERS * ggml_tensor_overhead() + 1024, nullptr, true };
-    m->state_ctx        = ggml_init(sp);
-    const int conv_ch   = flash_lm_conv_channels(m);
-    for (int il = 0; il < m->n_layer; il++) {
-        if (m->layers[il].recurrent) {
-            m->conv_state[il] = ggml_new_tensor_2d(m->state_ctx, GGML_TYPE_F32, m->d_conv - 1, conv_ch);
-            m->ssm_state[il]  = ggml_new_tensor_1d(m->state_ctx, GGML_TYPE_F32,
-                                                   (int64_t) m->d_state * m->d_state * m->dt_rank);
-        } else {
-            m->k_cache[il] = ggml_new_tensor_3d(m->state_ctx, GGML_TYPE_F16, m->head_dim, max_ctx, m->n_head_kv);
-            m->v_cache[il] = ggml_new_tensor_3d(m->state_ctx, GGML_TYPE_F16, m->head_dim, max_ctx, m->n_head_kv);
-        }
-    }
-    m->state_buf = ggml_backend_alloc_ctx_tensors(m->state_ctx, m->backend);
-    if (!m->state_buf) {
-        fprintf(stderr, "[Flash-LM] cannot allocate the %d-token cache\n", max_ctx);
+    if (!flash_lm_alloc_state(m, visits)) {
         flash_lm_free(m);
         return false;
     }
-    // Masked KV columns must still hold finite values.
-    ggml_backend_buffer_clear(m->state_buf, 0);
     fprintf(stderr, "[Flash-LM] %d layers, core %d..%d x%d stored, cache %.1f MB for %d tokens\n", m->n_layer,
             m->loop_start, m->loop_start + m->loop_length - 1, m->loop_depth,
             ggml_backend_buffer_get_size(m->state_buf) / 1048576.0, max_ctx);
+    return true;
+}
 
-    if (!graph_arena_init(&m->arena_prefill, FLASH_LM_NODES) || !graph_arena_init(&m->arena_decode, FLASH_LM_NODES) ||
-        !flash_lm_set_visits(m, visits)) {
+// A second sequence on base's weights and adapter, with its own caches, graphs and backend instance, so
+// another thread can decode beside base's. Free it before base, and leave both adapters alone until then.
+// False off CUDA (no other backend was tried with two threads) or without room for the caches.
+static bool flash_lm_share(FlashLM * m, const FlashLM * base) {
+    *m = {};
+    ggml_backend_dev_t dev = ggml_backend_get_device(base->backend);
+    if (!dev || strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
+        return false;
+    }
+    // Naming a graph's unnamed leaves writes to them, and these tensors are now several threads' leaves.
+    for (ggml_tensor * t = base->lora_ctx ? ggml_get_first_tensor(base->lora_ctx) : nullptr; t;
+         t = ggml_get_next_tensor(base->lora_ctx, t)) {
+        ggml_set_name(t, "lora");
+    }
+    static_cast<FlashLMModel &>(*m) = *base;
+    m->shared      = true;
+    m->backend     = backend_init_extra("Flash-LM");
+    m->cpu_backend = cpu_backend_new(4);
+    if (!m->backend || !m->cpu_backend) {
+        flash_lm_free(m);
+        return false;
+    }
+    m->sched = backend_sched_new({ m->backend, m->cpu_backend, true }, FLASH_LM_NODES);
+    if (!flash_lm_alloc_state(m, base->visits)) {
         flash_lm_free(m);
         return false;
     }

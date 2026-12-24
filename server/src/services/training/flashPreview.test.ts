@@ -6,7 +6,7 @@ import path from 'node:path';
 const root = fs.mkdtempSync(path.join(process.cwd(), '.test-flash-preview-'));
 process.env.TRAINING_DIR = path.join(root, 'training');
 process.env.DATA_DIR = path.join(root, 'library');
-const { resolveFlashPreviewPrompt } = await import('./flashPreview.js');
+const { resolveFlashPreviewPrompt, writeFlashScores } = await import('./flashPreview.js');
 const { PUSHED_PREVIEW_LYRICS } = await import('./yue2JointTrainRunner.js');
 after(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -30,4 +30,20 @@ test('no track picked: the first sung track\'s caption with Lyric Studio lyrics,
     { songId: 's', title: 'Song', caption: 'loud rock', lyrics: '[verse]\nla' }, 'no generation falls back to the track');
   assert.deepEqual(resolveFlashPreviewPrompt({ sourceDir: withGen }, samples, { songId: 'i' }),
     { songId: 'i', title: 'intro.wav', caption: 'ambient intro', lyrics: '[Instrumental]' }, 'a picked track gives both');
+});
+
+test('a Plan check sends its songs as one job and keeps a failed one apart', async t => {
+  const sent: Array<Record<string, unknown>> = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    if (new URL(url).pathname === '/flash/synth') {
+      sent.push(JSON.parse(String(init?.body)));
+      return Response.json({ job_id: 'j1' });
+    }
+    return Response.json({ status: 'done', flash_plan: { cases: [{ abc: 'K:C', bpm: '120' }, { error: 'no plan' }, { abc: '', bpm: '90' }] } });
+  });
+  const songs = [1000, 1001, 1002].map(seed => ({ prompt: { songId: 'x', caption: 'rock', lyrics: 'la' }, own: {}, seed }));
+  const written = await writeFlashScores('lm.gguf', 2, songs, 'plan.safetensors', new AbortController().signal);
+  assert.deepEqual(written, [{ abc: 'K:C', bpm: '120' }, undefined, { abc: '', bpm: '90' }]);
+  assert.deepEqual(sent, [{ lm: 'lm.gguf', depth: 2, cases: [1000, 1001, 1002].map(seed => ({ caption: 'rock', lyrics: 'la', seed })),
+    abc: true, score_only: true, stream: false, plan_lora: 'plan.safetensors', plan_lora_scale: 1 }]);
 });
