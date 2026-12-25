@@ -22,6 +22,7 @@
 // per call instead, so a hot-reloaded host/port is picked up.
 
 import { config } from '../../../config.js';
+import { isEngineSuspended, enginePausedError } from '../../aceEngineProcess.js';
 
 const base = () => config.aceServer.url;
 
@@ -253,6 +254,9 @@ export interface Mm3SynthRequest {
    *  a flow-stage A/B comparison valid. */
   forced_semantic?: number[];  // [I], entry 0 is the un-emitted iteration
   forced_acoustic?: number[];  // [I * 7], flat, iteration-major
+  /** Continue mode: after the last pinned code the LM samples freely with EOS
+   *  allowed, up to `duration`, instead of stopping at the end of the codes. */
+  forced_continue?: boolean;
   /** Audio to audio: the source's DAV latents steer the flow (engine
    *  mm3-pipeline.h MM3A2aWindow). Absolute WAV/MP3 path; strength 0..1 is
    *  where the flow starts (1 = the source back), hold 0..1 the fraction of the
@@ -309,8 +313,10 @@ export interface Mm3SynthRequest {
    *  rename), so an interrupted save leaves any previous file intact. */
   frame_hiddens_save_path?: string;
 
+  /** Absolute path to a runtime LM adapter. */
+  lm_adapter?: string;
   /** Merge-mode LM adapter writeback. Defaults to GPU with CPU fallback;
-   * false selects CPU-assisted reference quantization. */
+   *  false selects CPU-assisted reference quantization. */
   lm_adapter_merge_gpu?: boolean;
 
   // ── Sampler plugins (engine: minimax/mm3-plugins.h) ───────────────────────
@@ -349,6 +355,9 @@ export interface Mm3SynthResponse {
    *  ensemble's takes report one seed and become individually
    *  unreproducible. Prefer this everywhere a seed is stored or displayed. */
   seed_str?: string;
+  /** The planner (AR) seed the engine resolved, as a decimal string: equal
+   *  to seed_str unless ar_seed was split off. Absent on older engines. */
+  ar_seed_str?: string;
   /** Ensemble takes the engine ACCEPTED — clamped to the checkpoint's row
    *  budget, so it is how many songs and how many streams will exist, not
    *  what was asked for. 1 for an ordinary render. */
@@ -540,7 +549,7 @@ async function mm3Post<T>(endpoint: string, body: unknown, timeoutMs: number): P
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body ?? {}),
     signal: AbortSignal.timeout(timeoutMs),
-  });
+  }).catch(err => { if (isEngineSuspended()) throw enginePausedError(); throw err; });
   if (!res.ok) throw new Error(await mm3ErrorMessage(res, `POST ${endpoint}`));
   return await res.json() as T;
 }
@@ -586,6 +595,14 @@ export function mm3PropsCached(): Mm3Props | null {
  *  a resolved promise here means the job will actually run. */
 export async function mm3Synth(req: Mm3SynthRequest): Promise<Mm3SynthResponse> {
   return mm3Post<Mm3SynthResponse>('/mm3/synth', req, TIMEOUT_QUICK);
+}
+
+/** POST /mm3/preflight: the stage-1 VRAM fit as a dry run for a /mm3/synth body.
+ *  Never loads or queues; tokenizes, so it may read the tokenizer cold. */
+export async function mm3Preflight(req: Mm3SynthRequest): Promise<{
+  verdict: string; need_bytes: number; free_bytes: number; budget_bytes: number; detail: string;
+}> {
+  return mm3Post('/mm3/preflight', req, TIMEOUT_TOKENIZE);
 }
 
 /** The engine URL of a job's live audio stream — a chunked body of

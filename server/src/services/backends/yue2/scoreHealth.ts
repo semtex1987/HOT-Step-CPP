@@ -16,7 +16,9 @@
 // comment lines, `V: Vocal` / `V: Ins` voice switches, bars split on `|`,
 // chord symbols in double quotes, `Z<n>` for n whole-bar rests. Only the
 // Vocal voice is measured — the instrumental line mirrors its bar count and
-// says nothing about whether anyone sings.
+// says nothing about whether anyone sings. An instrumental (lyrics given and
+// empty) has nobody to sing: there the silence checks judge whether any voice
+// plays, so an empty Vocal staff over a playing Ins line is not a runaway.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -26,11 +28,16 @@ import path from 'node:path';
  *  (SheetSage transcribes melody, and rap has little), so a faithful adapter
  *  plans long vocal-silent stretches (2026-09-29: all 10 training sheets of a
  *  rap-metal album scored runaway, and its step-200 render raps throughout). */
-export type Yue2Check = 'silence' | 'thin-vocal' | 'section-loop' | 'ins-loop' | 'vocal-loop' | 'few-pitches' | 'few-chords' | 'sections';
+export type Yue2Check = 'silence' | 'thin-vocal' | 'section-loop' | 'ins-loop' | 'vocal-loop' | 'few-pitches' | 'few-chords' | 'sections' | 'unsung-sections';
 
 /** The checks a dataset's own sheets fail, so an adapter trained on it is not
  *  judged for them. Built once per run from the cache's lead sheets. */
 export interface Yue2StyleNorms { exempt: Yue2Check[]; sheets: number }
+
+/** A supplied score was not written by the planner, so its repeated section names are not a planner loop. */
+export function suppliedScoreNorms(norms: Yue2StyleNorms | null): Yue2StyleNorms {
+  return { sheets: norms?.sheets ?? 0, exempt: [...new Set<Yue2Check>([...(norms?.exempt ?? []), 'section-loop'])] };
+}
 
 export interface Yue2ScoreHealth {
   verdict: 'healthy' | 'long' | 'runaway' | 'unknown';
@@ -39,7 +46,8 @@ export interface Yue2ScoreHealth {
   /** Bars where the Vocal voice carries at least one note. */
   vocalBars: number;
   vocalShare: number;
-  /** Longest run of consecutive vocal-silent bars. */
+  /** Longest run of consecutive vocal-silent bars (for an instrumental, bars
+   *  where no voice plays; `bars` then counts the longer voice). */
   longestSilentRun: number;
   /** `% section` markers in order, duplicates kept. */
   sections: string[];
@@ -123,8 +131,20 @@ export function lyricSectionTags(lyrics: string): string[] {
   return [...lyrics.matchAll(LYRIC_SECTION_TAG)].map(match => match[1].trim());
 }
 
+/** Each tagged lyric block's tag, and whether it has words (on the tag line or below). */
+function lyricTagBlocks(lyrics: string): Array<{ label: string; words: boolean }> {
+  const blocks: Array<{ label: string; words: boolean }> = [];
+  for (const line of lyrics.split(/\r?\n/)) {
+    const tag = /^\s*\[([^\]\n]+)\]/.exec(line);
+    if (tag) blocks.push({ label: tag[1].trim(), words: false });
+    const rest = tag ? line.slice(tag[0].length) : line;
+    if (blocks.length && /[\p{L}\p{N}]/u.test(rest)) blocks[blocks.length - 1].words = true;
+  }
+  return blocks;
+}
+
 export function withoutLyricSectionTags(lyrics: string): string {
-  return lyrics.replace(LYRIC_SECTION_TAG, '');
+  return lyrics.replace(/^(?:[^\S\r\n]*\[[^\]\r\n]+\])+/gm, '');
 }
 
 export function scoreLegibility(voices: { vocal: string[]; ins: string[] }, chords: Set<string>, sections: number, lyrics?: string, exempt: ReadonlySet<Yue2Check> = new Set()): Yue2ScoreLegibility {
@@ -209,7 +229,8 @@ export function isScoreVocalVoice(line: string, vocalIds: ReadonlySet<string>): 
 }
 
 export function scoreBarSegments(line: string): string[] {
-  return line.split('|').filter(segment => segment.trim());
+  return line.replace(/\[[A-Za-z]:[^\]]*\]/g, '').split('|')
+    .filter(segment => segment.trim() && !/^[\s:\[\]]+$/.test(segment));
 }
 
 /** A cover needs at least one audible melody bar. Unvoiced ABC is a single
@@ -313,15 +334,24 @@ function scoreSyntaxProblem(abc: string): string | undefined {
   return undefined;
 }
 
-export function classifyYue2Score(abc: string, endReason?: string, lyrics?: string, norms?: Yue2StyleNorms | null): Yue2ScoreHealth {
+/** `maxSeconds`: what the render can hold. An instrumental plan longer than
+ *  that gets a legibility flag, so flag re-planning redraws it (#430): the
+ *  planner never sees Max Song Length, and with no lyric to end it an
+ *  instrumental plan can run to 200+ bars. */
+export function classifyYue2Score(abc: string, endReason?: string, lyrics?: string, norms?: Yue2StyleNorms | null, opts: { maxSeconds?: number } = {}): Yue2ScoreHealth {
   const syntaxProblem = scoreSyntaxProblem(abc);
+  const instrumental = lyrics !== undefined && !withoutLyricSectionTags(lyrics).trim();
   const vocalIds = vocalVoiceIds(abc);
   const exempt = new Set<Yue2Check>(norms?.exempt ?? []);
   const sections: string[] = [];
+  // Sounding Vocal bars per section, for the lyric pairing check below.
+  const sectionSung: number[] = [];
   let tempo: number | undefined;
   let meter: string | undefined;
   let inVocal = false;
-  let bars = 0, vocalBars = 0, longestSilentRun = 0, silentRun = 0;
+  // One entry per bar (a Z4 rest is four): does this voice play in it?
+  const vocalGrid: boolean[] = [];
+  const insGrid: boolean[] = [];
   const voices = { vocal: [] as string[], ins: [] as string[] };
   const chords = new Set<string>();
 
@@ -330,7 +360,7 @@ export function classifyYue2Score(abc: string, endReason?: string, lyrics?: stri
     if (!line) continue;
     if (line.startsWith('%')) {
       const name = line.slice(1).trim();
-      if (name) sections.push(name.toLowerCase());
+      if (name) { sections.push(name.toLowerCase()); sectionSung.push(0); }
       continue;
     }
     if (/^Q:/.test(line)) {
@@ -345,59 +375,72 @@ export function classifyYue2Score(abc: string, endReason?: string, lyrics?: stri
     }
     if (/^[A-Za-z]:/.test(line)) continue;  // any other header field (X:, T:, L:, K:...)
     for (const m of line.matchAll(/"([^"]*)"/g)) if (m[1].trim()) chords.add(m[1].trim());
-    if (!inVocal) {
-      for (const segment of scoreBarSegments(line)) voices.ins.push(segment);
-      continue;
-    }
-
     for (const segment of scoreBarSegments(line)) {
-      voices.vocal.push(segment);
-      const n = barsIn(segment);
-      const sings = hasNote(segment);
-      bars += n;
-      if (sings) {
-        vocalBars += 1;  // a multi-bar rest never sings, so n is 1 here
-        silentRun = 0;
-      } else {
-        silentRun += n;
-        if (silentRun > longestSilentRun) longestSilentRun = silentRun;
-      }
+      (inVocal ? voices.vocal : voices.ins).push(segment);
+      const grid = inVocal ? vocalGrid : insGrid;
+      if (hasNote(segment) && inVocal && sectionSung.length) sectionSung[sectionSung.length - 1]++;
+      if (hasNote(segment)) grid.push(true);  // a multi-bar rest never plays, so it is one bar
+      else for (let n = barsIn(segment); n > 0; n--) grid.push(false);
     }
   }
 
+  const sounding = instrumental
+    ? Array.from({ length: Math.max(vocalGrid.length, insGrid.length) }, (_, i) => !!(vocalGrid[i] || insGrid[i]))
+    : vocalGrid;
+  const bars = sounding.length;
+  const vocalBars = vocalGrid.filter(Boolean).length;
+  let longestSilentRun = 0;
+  for (let i = 0, run = 0; i < bars; i++) longestSilentRun = Math.max(longestSilentRun, run = sounding[i] ? 0 : run + 1);
   const vocalShare = bars ? vocalBars / bars : 0;
+  const soundShare = bars ? sounding.filter(Boolean).length / bars : 0;
+  const heard = instrumental ? 'notes' : 'vocal';
   let estSeconds: number | undefined;
   if (bars && tempo && tempo > 0) {
     const beats = Number((meter ?? '4/4').split('/')[0]) || 4;
     estSeconds = Math.round(bars * beats * 60 / tempo);
   }
   const legibility = scoreLegibility(voices, chords, sections.length, lyrics, exempt);
+  const blocks = lyrics === undefined || instrumental ? [] : lyricTagBlocks(lyrics);
+  const paired = blocks.length > 0 && blocks.length === sections.length && blocks.every((b, i) => b.label.toLowerCase() === sections[i]);
   // The intro>verse loop the card describes: many section markers, almost no
   // distinct names.
   const distinct = new Set(sections).size;
   const failed: Yue2Check[] = [];
-  if (sections.length >= 8 && distinct <= 2) failed.push('section-loop');
+  if (sections.length >= 8 && distinct <= 2 && !paired) failed.push('section-loop');
   if (longestSilentRun >= SILENT_RUN_RUNAWAY) failed.push('silence');
-  if (bars >= LONG_SCORE_BARS && vocalShare < THIN_VOCAL_SHARE) failed.push('thin-vocal');
+  if (bars >= LONG_SCORE_BARS && soundShare < THIN_VOCAL_SHARE) failed.push('thin-vocal');
+  if (instrumental && opts.maxSeconds && estSeconds && estSeconds > opts.maxSeconds) {
+    legibility.flags.push(`instrumental plan wants ~${estSeconds}s, longer than the ${Math.round(opts.maxSeconds)}s the render can hold`);
+  }
+  // A score whose sections pair one to one with the lyric tags (Follow lyric
+  // tags plans them so): a block with words whose section never sings puts
+  // those words over an instrumental stretch.
+  if (paired) {
+    const unsung = blocks.filter((b, i) => b.words && !/\b(instrumental|solo|break|interlude)\b/i.test(b.label) && !sectionSung[i]).map(b => b.label);
+    if (unsung.length) {
+      legibility.failed.push('unsung-sections');
+      if (!exempt.has('unsung-sections')) legibility.flags.push(`lyric section(s) with no sung bar: ${unsung.join(', ')}`);
+    }
+  }
   const base = { bars, vocalBars, vocalShare: Math.round(vocalShare * 1000) / 1000, longestSilentRun, sections, tempo, meter, estSeconds, legibility, failed };
   const fails = (check: Yue2Check) => failed.includes(check) && !exempt.has(check);
 
   // Syntax failures cannot be waived by style norms or instrumental mode.
   if (syntaxProblem) return { ...base, verdict: 'runaway', reason: syntaxProblem };
-  if (!bars) return { ...base, verdict: 'unknown', reason: 'no Vocal voice bars found in the score' };
+  if (!bars) return { ...base, verdict: 'unknown', reason: instrumental ? 'no bars found in the score' : 'no Vocal voice bars found in the score' };
   if (fails('section-loop')) {
     return { ...base, verdict: 'runaway', reason: `${sections.length} section markers but only ${distinct} distinct name(s) — the planner is looping` };
   }
   if (fails('silence')) {
-    return { ...base, verdict: 'runaway', reason: `${longestSilentRun} consecutive bars with no vocal` };
+    return { ...base, verdict: 'runaway', reason: `${longestSilentRun} consecutive bars with ${instrumental ? 'nothing playing' : 'no vocal'}` };
   }
   if (fails('thin-vocal')) {
-    return { ...base, verdict: 'runaway', reason: `${bars} bars with only ${(vocalShare * 100).toFixed(0)}% carrying vocal` };
+    return { ...base, verdict: 'runaway', reason: `${bars} bars with only ${(soundShare * 100).toFixed(0)}% carrying ${heard}` };
   }
   if (endReason === 'limit_hit') {
     return { ...base, verdict: 'long', reason: `healthy score, but ${bars} bars${estSeconds ? ` (~${estSeconds}s)` : ''} is longer than the render cap — shorten the lyric or raise the cap` };
   }
-  return { ...base, verdict: 'healthy', reason: `${bars} bars, ${(vocalShare * 100).toFixed(0)}% vocal, ${distinct} distinct section(s)` };
+  return { ...base, verdict: 'healthy', reason: `${bars} bars, ${(soundShare * 100).toFixed(0)}% ${heard}, ${distinct} distinct section(s)` };
 }
 
 /** Whether the auto re-plan keeps a plan (generation and training previews

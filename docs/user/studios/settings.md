@@ -7,6 +7,11 @@ Central configuration hub for the engine, the server, LLM providers, downloads, 
 
 ## Where to find it
 
+For server diagnostics, `HOT_LOG_LEVEL` can be set in `.env` to `debug`,
+`info`, `warn` or `error` before restarting. It filters selected server console
+messages; engine log files and other server sources are unchanged. See
+[Configuration](../../dev/config.md#logging-level).
+
 The "Settings" entry in the sidebar, below Training. The page title shows the app version (`dev` in a source checkout).
 
 A few related controls live outside the Settings page itself, directly in the sidebar or in the right-hand activity column:
@@ -39,11 +44,14 @@ The Storage & Data tab can export a versioned JSON backup of application setting
 
 ### General tab
 
+Under **MIDI Studio**, choose an installed or custom bank from **Preview SoundFont**. **Add SoundFont…** saves an `.sf2` or `.sf3` to the server library and selects it. The list below the picker lets you rename or remove custom banks. MIDI Studio shares this browser's selection. Settings backups and workspace archives both exclude the SoundFont library. See [MIDI Studio](midi-studio.md#preview-soundfont).
+
 | Control | What it does |
 |---|---|
 | Display Language | Sets the application interface language: English, Russian, Chinese, Japanese or Korean. Applies immediately. |
 | Generic artwork | Which set of stand-in cover images a track shows until it has one of its own, Cyberpunk (the default) or Scenic; each track keeps the same image within a set. |
 | "Disco Mode": Extract drum stems for visualisations | After generation, extracts kick, snare, and hi-hat stems to drive the beat-reactive visual effects (rainbow borders, snare flash, hi-hat particles). Adds roughly 60 to 90 seconds per song. |
+| Measure BPM and key | Sets the default detectors for the Library dialog. Beat This! measures BPM and SheetSage2 measures key by default. Choose Essentia to measure either field on the CPU. |
 | Default format / MP3 bitrate / Opus bitrate | Preferred audio format for downloads (WAV, FLAC, Opus, or MP3; FLAC by default), and the bitrate used for the two lossy formats: 128 to 320 kbps for MP3 and 96 to 256 kbps for Opus, 192 kbps by default for both. |
 | Download version | Whether downloads pull the mastered version when one exists (the default), the original only, or both. |
 | Include latent file | Also downloads the `.hslat` latent file alongside each track, which can be reused for covers and remixing. |
@@ -102,7 +110,7 @@ With an Anthropic API key set, Claude model choices come from Anthropic's curren
 | Parallel Cover Art | Starts cover art generation during post-processing instead of waiting for it to finish. Uses the GPU (Flux), so it may need VRAM headroom. Saves roughly 5 seconds. |
 | Keep DiT & VAE loaded | Keeps both the DiT diffusion model and VAE decoder in VRAM at once instead of swapping them between stages. Eliminates roughly 13 seconds of load/unload per generation; uses about 8.2 GB more VRAM for an XL model. Applies per generation request, no restart. This is a different control from "Keep Models in VRAM" on the Environment tab, see [Tips and limits](#tips-and-limits). |
 | Cache LM audio codes | When a generation repeats the same seed and parameters, reuses the previously computed audio codes instead of re-running the LM. Saves roughly 12 seconds on repeat generations. On by default; every other toggle on this tab starts off. |
-| Generation Timeout | Longest the app waits for a single generation before marking it timed out, from 10 minutes up to 6 hours, 30 minutes by default. This budget is per track, not per batch: a 9-track batch spends it nine times over, once per track as the engine picks each one up. Increase it for high step counts or slower hardware. |
+| Generation Timeout | Time the engine can spend on a render, from 10 minutes up to 6 hours, 30 minutes by default. This applies to Create, Cover Studio, Song Builder and queued renders. Wait time in the queue does not count. When the engine renders tracks separately, each render gets its own budget. Tracks rendered together share one budget. Increase it for high step counts or slower hardware. |
 
 ### Report an issue tab
 
@@ -156,7 +164,21 @@ export: running or queued work, a destination inside a folder being exported, or
 little space. **Start export** stays disabled while any of these remain. While the export
 runs, every other change in the app is paused and the panel shows progress and a
 **Cancel export** button; playback and viewing keep working. A cancelled or failed export
-leaves no zip behind. Import is not in the panel yet.
+leaves no zip behind.
+
+The same panel imports an archive on the machine you want to move to. Enter the zip's full
+path and a new, empty data folder (outside the app folder and your current data folder),
+then click **Preview import**. The preview shows when and by which version the archive was
+made, size per category, free space in the new folder, and any paths the archive points at
+outside itself. Those are left as they are, and ones missing on this machine are marked.
+**Import and switch** unpacks into the new folder, checks every file, updates the stored
+paths, then restarts HOT-Step into it. Your old data folder is not touched, so it stays as
+your backup; go back with **Use existing folder** in the Data folder panel. The import
+refuses to start while work is running, and an export cannot run during an import. If the
+unpacking finishes while work is still running, the panel lists it and the switch waits;
+cancelling then removes the new folder. After the restart the import report is saved as
+`import-report.json` in the new folder. Archives only import onto the same kind of system
+they came from.
 
 | Control | What it does |
 |---|---|
@@ -169,7 +191,7 @@ leaves no zip behind. Import is not in the panel yet.
 
 The theme toggle in the sidebar switches the whole app between dark and light mode immediately; the choice persists across restarts.
 
-Restart and Quit each open a confirmation dialog before doing anything. Restart stops and relaunches the server and engine, and the UI reconnects on its own once they are back. Quit stops the engine and both servers and shows a screen titled "HOT-Step CPP has shut down" with the message "You may now close this browser tab." Nothing reconnects automatically after Quit.
+Restart and Quit each open a confirmation dialog before doing anything. Restart stops and relaunches the server and engine, and the UI reconnects on its own once they are back. Quit cancels every running and queued generation (the confirmation dialog is the only prompt), stops the engine and both servers, and shows a screen titled "HOT-Step CPP has shut down" with the message "You may now close this browser tab." Nothing reconnects automatically after Quit.
 
 ## Terminal
 

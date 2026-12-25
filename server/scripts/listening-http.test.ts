@@ -2,11 +2,8 @@
 // serving, traversal at the Express layer, and the CSRF/body guards on the
 // POST that writes scores.json.
 //
-// HOT_STEP_ROOT is set before the first import of anything under src/ —
-// config.ts computes PROJECT_ROOT once at import time, and a static import
-// of routes/listening.ts would be hoisted above any top-level assignment in
-// this file, locking PROJECT_ROOT to the real repo instead of this test's
-// tmp dir. Dynamic import() after setting the env var avoids that.
+// Initialize an isolated app and data root before importing the route, which
+// loads config.ts and runs data-root bootstrap.
 import assert from 'node:assert/strict';
 import { test, after } from 'node:test';
 import fs from 'node:fs';
@@ -16,6 +13,11 @@ import http from 'node:http';
 
 const httpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'listening-http-root-'));
 process.env.HOT_STEP_ROOT = httpRoot;
+process.env.HOT_STEP_INSTALL_ROOT = httpRoot;
+process.env.HOT_STEP_DATA_ROOT = path.join(httpRoot, 'data');
+process.env.HOT_STEP_PROFILE_DIR = path.join(httpRoot, 'profile');
+process.env.SERVER_PORT = '3001'; // Origin validation uses config, not the fixture's ephemeral port.
+fs.mkdirSync(process.env.HOT_STEP_DATA_ROOT);
 const studyDir = path.join(httpRoot, '_experiments', '_LISTENING', 'study-a');
 fs.mkdirSync(studyDir, { recursive: true });
 fs.writeFileSync(path.join(studyDir, 'index.html'), '<html>ok</html>');
@@ -28,11 +30,15 @@ const app = express();
 app.use(express.json());
 app.use('/listening', listeningRouter);
 const server = http.createServer(app);
-await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+await new Promise<void>((resolve, reject) => {
+  server.once('error', reject).listen(0, '127.0.0.1', resolve);
+});
 const port = (server.address() as any).port;
 const base = `http://127.0.0.1:${port}`;
-after(() => {
-  server.close();
+after(async () => {
+  await new Promise<void>((resolve, reject) => {
+    server.close(err => err ? reject(err) : resolve());
+  });
   fs.rmSync(httpRoot, { recursive: true, force: true });
 });
 

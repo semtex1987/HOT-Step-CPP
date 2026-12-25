@@ -52,10 +52,10 @@ export function createYue2CoverRouter(service: CoverService = yue2CoverService, 
     res.status(500).json({ error: 'YuE2 cover request failed' });
   }
 
-  // Optional source: sheetsage2 | sheetsage2-refined | muscriptor | yourmt3-chordnet.
+  // Optional source: sheetsage2 | sheetsage2-refined | muscriptor | dettato | yourmt3-chordnet.
   // Omission uses the stored sheet-transcriber preference. Supplied ABC needs no model.
   router.get('/readiness', (req: Request, res: Response) => {
-    try { res.json(service.readiness(req.query.source)); }
+    try { res.json(service.readiness(req.query.source, req.query.repair !== '0')); }
     catch (err) { fail(res, err); }
   });
 
@@ -261,7 +261,7 @@ export function createYue2CoverRouter(service: CoverService = yue2CoverService, 
     const userId = authenticate(req)!;
     return takes(res, () => generateBuildTakes(String(req.params.id), userId, req.body?.to, req.body?.count, req.body?.revision,
       req.body?.caption, params => buildRequest(params, userId).style, req.body?.newChords,
-      params => yue2AdapterWire(yue2PlanStackFrom(yue2ResolvePick(params).adapters))));
+      params => yue2AdapterWire(yue2PlanStackFrom(yue2ResolvePick(params).adapters)), req.body?.generationTimeoutMinutes));
   });
   router.post('/build/:id/cancel', (req: Request, res: Response) =>
     takes(res, () => cancelBuildTakes(String(req.params.id), authenticate(req)!)));
@@ -275,7 +275,7 @@ export function createYue2CoverRouter(service: CoverService = yue2CoverService, 
     takes(res, () => cropBuildTake(String(req.params.id), authenticate(req)!, String(req.body?.take ?? ''), req.body?.revision, req.body?.frame, req.body?.mode)));
   // Renders everything kept so far once, for Play build (takes hold only their own part).
   router.post('/build/:id/preview', (req: Request, res: Response) =>
-    takes(res, () => renderBuildPreview(String(req.params.id), authenticate(req)!)));
+    takes(res, () => renderBuildPreview(String(req.params.id), authenticate(req)!, req.body?.generationTimeoutMinutes)));
   // Where Save song starts the song: seconds into a first-section take, or null for the top.
   router.post('/build/:id/trim', (req: Request, res: Response) =>
     takes(res, () => setBuildTrim(String(req.params.id), authenticate(req)!, String(req.body?.take ?? ''), req.body?.revision, req.body?.seconds ?? null)));

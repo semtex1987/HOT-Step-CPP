@@ -7,18 +7,24 @@ import path from 'node:path';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { fileURLToPath } from 'node:url';
+import { isActiveJob } from '../src/services/generation/jobTypes.js';
+import { loadLane, loadService, queueContext, quietConsole } from './seam-fixtures.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const routeFile = 'server/src/routes/generate.ts';
-const base = { structuredClone, Reflect, Object, WeakSet, Number, Error, console: { log() {}, error() {}, warn() {} } };
+const base = { structuredClone, Reflect, Object, WeakSet, Number, Error, console: quietConsole };
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 const opts = { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS };
 const transpile = (source, file) => ts.transpileModule(source, { fileName: file, compilerOptions: opts }).outputText;
 
-function loadCommonJs(file, requireMock = () => { throw new Error(`unexpected require in ${file}`); }) {
-  const module = { exports: {} };
-  vm.runInNewContext(transpile(read(file), file), { ...base, module, exports: module.exports, require: requireMock }, { filename: file });
-  return module.exports;
+function loadResidency(lane) {
+  const releases = loadService('generation/backendRelease', {
+    '../engineWorkers.js': lane.workers,
+    './gpuLane.js': lane,
+  });
+  const residency = loadService('generation/residency', { './backendRelease.js': releases });
+  residency._setEvictionBackends(() => []);
+  return residency;
 }
 
 function extractFunction(file, name, context = {}) {
@@ -63,17 +69,13 @@ function generationFixture(lane, residency, jobs, backend, setTimeoutImpl = call
   const emptyOutcome = extractFunction(routeFile, 'emptyOutcome');
   const runGeneration = extractFunction(routeFile, 'runGeneration', {
     getBackend, emptyOutcome, pollUntilDone: () => 'poller',
-    // The guard and lane helpers runGeneration references are supplied too:
-    // without them the VM throws a ReferenceError and the fixtures never reach
-    // the mocked backend.
-    awaitBackendRelease: loadCommonJs('server/src/services/generation/backendRelease.ts').awaitBackendRelease,
+    evictOtherFamilies: residency.evictOtherFamilies,
     jobs, releaseGpuLane: lane.releaseGpuLane,
     gpuLaneNextFamily: lane.gpuLaneNextFamily, runOnGpuLane: lane.runOnGpuLane,
   });
-  const { isActiveJob } = loadCommonJs('server/src/services/generation/jobTypes.ts');
   const context = {
-    runGeneration, finalizeAttempt, runOnGpuLane: lane.runOnGpuLane,
-    gpuLaneBusy: lane.gpuLaneBusy, gpuLaneDepth: lane.gpuLaneDepth,
+    ...queueContext(lane),
+    runGeneration, finalizeAttempt,
     noteEnqueued: residency.noteEnqueued, noteFinished: residency.noteFinished,
     logGeneration() {}, failGenerationLog() {}, AbortController,
     setTimeout: setTimeoutImpl,
@@ -85,14 +87,14 @@ function generationFixture(lane, residency, jobs, backend, setTimeoutImpl = call
   return {
     enqueue: extractFunction(routeFile, 'enqueueGeneration', context),
     reset: extractResetHandler({ jobs, isActiveJob,
-      aceClient: { cancelJob: () => Promise.resolve() }, resetGpuLane: lane.resetGpuLane, console: base.console,
+      aceClient: { cancelJob: () => Promise.resolve() }, resetGpuLane: lane.resetGpuLane, leveledConsole: quietConsole,
       withLedger() {} }),
   };
 }
 
 test('generation reset drains pending work and releases family demand after active work settles', async () => {
-  const lane = loadCommonJs('server/src/services/generation/gpuLane.ts');
-  const residency = loadCommonJs('server/src/services/generation/residency.ts');
+  const lane = loadLane();
+  const residency = loadResidency(lane);
   lane.resetGpuLane();
   const jobs = new Map(), calls = [];
   let release;
@@ -125,8 +127,8 @@ test('generation reset drains pending work and releases family demand after acti
 });
 
 test('reset during retry delay invalidates the lease before a second backend entry', async () => {
-  const lane = loadCommonJs('server/src/services/generation/gpuLane.ts');
-  const residency = loadCommonJs('server/src/services/generation/residency.ts');
+  const lane = loadLane();
+  const residency = loadResidency(lane);
   lane.resetGpuLane();
   const jobs = new Map();
   let backendCalls = 0;
@@ -168,6 +170,10 @@ function loadRePostProcess(lane) {
       'startGenerationLog', 'logGeneration', 'logGenerationParams', 'finishGenerationLog', 'failGenerationLog',
     ].map(name => [name, () => {}]));
     if (spec.endsWith('/gpuLane.js')) return lane;
+    if (spec.endsWith('/dataroot/pointer.js')) return {
+      registerJobsBusyCheck() {},
+      trackBusy: (_label, run) => run,
+    };
     if (spec.endsWith('/postProcessing.js')) return {
       normalizePpParams: params => ({ ...params }),
       runPostProcessingChain: async () => { ppCalls.push(true); return { masteredUrls: ['mastered.wav'], qualityScores: [{}] }; },
@@ -181,7 +187,7 @@ function loadRePostProcess(lane) {
 }
 
 test('reset of pending re-post-processing clears inFlight after lane rejection', async () => {
-  const lane = loadCommonJs('server/src/services/generation/gpuLane.ts');
+  const lane = loadLane();
   lane.resetGpuLane();
   const repro = loadRePostProcess(lane);
   const song = { id: 'song-1', audio_url: 'raw.wav', generation_params: JSON.stringify({ caption: 'song', seed: 7 }), style: 'style' };
@@ -193,11 +199,11 @@ test('reset of pending re-post-processing clears inFlight after lane rejection',
   assert.equal(lane.gpuLaneBusy(), true);
   assert.equal(lane.resetGpuLane(), 1);
   assert.equal(lane.gpuLaneBusy(), true, 'the active lane callback still owns the GPU');
-  await waitFor(() => first.status === 'failed');
+  await waitFor(() => repro.getRePostProcessJob(first.id)?.status === 'failed');
   const second = repro.startRePostProcess(song, { stableStepOn: true });
   assert.equal(second.status, 'pending');
   release();
-  await waitFor(() => second.status === 'succeeded');
+  await waitFor(() => repro.getRePostProcessJob(second.id)?.status === 'succeeded');
   assert.equal(repro.ppCalls.length, 1);
   assert.equal(lane.gpuLaneBusy(), false);
 });

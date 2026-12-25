@@ -1,25 +1,27 @@
 import { useQuery } from '@tanstack/react-query';
-import { monitorOptions } from '../../queries/global-models/options';
+import { monitorOptions } from '@/queries/global-models/options';
 // MonitorBar.tsx – Persistent VST monitor status strip
 //
 // Always polls /api/vst/monitor/status (slow when idle, fast when active)
 // so it self-activates after page reload even if monitor was already running.
 
-import React from 'react';
-import { Square, Pause, Play } from 'lucide-react';
-import { useVstChainStore } from '../../stores/vstChainStore';
-import { usePlaybackSelector } from '../../stores/playbackStore';
+import React, { useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { AudioWaveform, Square, Pause, Play } from 'lucide-react';
+import { HintButton } from '@/components/shared/controls/HintButton';
+import { useVstChainStore } from '@/stores/vstChainStore';
+import { usePlaybackSelector } from '@/stores/playbackStore';
+import { formatClock } from '@/utils/format/format';
+import { VstAuditionPanel } from './VstAuditionPanel';
 
-function formatTime(s: number): string {
-  const m = Math.floor(s / 60);
-  const sec = Math.floor(s % 60);
-  return `${m}:${sec.toString().padStart(2, '0')}`;
-}
+const formatTime = (s: number) => formatClock(s);
 
 export const MonitorBar: React.FC = () => {
+  const { t } = useTranslation();
+  const [auditionOpen, setAuditionOpen] = useState(false);
   const {
     monitoring, monitorPaused,
-    monitorPosition, monitorDuration,
+    monitorPosition, monitorDuration, monitorStatus,
     stopMonitor, pauseMonitor, resumeMonitor,
     seekMonitor,
   } = useVstChainStore();
@@ -28,7 +30,7 @@ export const MonitorBar: React.FC = () => {
 
   useQuery(monitorOptions());
 
-  if (!monitoring) return null;
+  if (!monitoring || !monitorStatus?.supported) return null;
 
   const progress = monitorDuration > 0
     ? Math.min(100, (monitorPosition / monitorDuration) * 100)
@@ -50,6 +52,18 @@ export const MonitorBar: React.FC = () => {
       <span className="text-[10px] text-violet-300 font-mono truncate max-w-[72px]">
         {currentTrack?.title || 'monitor'}
       </span>
+
+      <HintButton
+        onClick={() => setAuditionOpen(open => !open)}
+        label={t('monitor.audition', 'VST audition')}
+        info={t('monitor.auditionInfo', 'Loop a range and compare the live VST chain with the raw track.')}
+        ariaLabel={t('monitor.audition', 'VST audition')}
+        ariaPressed={auditionOpen}
+        rootClassName="flex-shrink-0"
+        className="p-1 rounded hover:bg-violet-500/20 text-violet-400 hover:text-violet-200"
+      >
+        <AudioWaveform size={13} />
+      </HintButton>
 
       {/* Seek slider */}
       {monitorDuration > 0 && (
@@ -74,22 +88,33 @@ export const MonitorBar: React.FC = () => {
       </span>
 
       {/* Pause / Resume */}
-      <button
+      <HintButton
         onClick={monitorPaused ? resumeMonitor : pauseMonitor}
-        title={monitorPaused ? 'Resume' : 'Pause'}
+        label={monitorPaused ? t('monitor.resume', 'Resume') : t('monitor.pause', 'Pause')}
+        info={monitorPaused
+          ? t('monitor.resumeInfo', 'Resumes playback in the monitor without restarting the plugin chain.')
+          : t('monitor.pauseInfo', 'Pauses monitor playback. The plugin chain and position are kept.')}
+        ariaLabel={monitorPaused ? t('monitor.resume', 'Resume') : t('monitor.pause', 'Pause')}
+        rootClassName="flex-shrink-0"
         className="p-1 rounded hover:bg-violet-500/20 text-violet-400 hover:text-violet-200 transition-colors flex-shrink-0"
       >
         {monitorPaused ? <Play size={11} /> : <Pause size={11} />}
-      </button>
+      </HintButton>
 
       {/* Stop */}
-      <button
+      <HintButton
         onClick={stopMonitor}
-        title="Stop monitor"
+        label={t('monitor.stop', 'Stop monitor')}
+        info={t('monitor.stopInfo', 'Stops playback, saves plugin states and unloads the monitor chain.')}
+        ariaLabel={t('monitor.stop', 'Stop monitor')}
+        rootClassName="flex-shrink-0"
         className="p-1 rounded hover:bg-red-500/10 text-violet-400 hover:text-red-400 transition-colors flex-shrink-0"
       >
         <Square size={11} />
-      </button>
+      </HintButton>
+      {auditionOpen && monitorStatus.running && (
+        <VstAuditionPanel key={monitorStatus.pid} status={monitorStatus} onClose={() => setAuditionOpen(false)} />
+      )}
     </div>
   );
 };

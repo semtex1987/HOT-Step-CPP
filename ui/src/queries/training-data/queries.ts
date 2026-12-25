@@ -11,14 +11,16 @@
 // Query; nothing else fetches these snapshots.
 
 import { queryOptions, type QueryClient, type QueryKey } from '@tanstack/react-query';
-import { scopeOf, serverKey, sharedKeys, type Resource, type Worker } from '../keys';
-import * as api from '../../services/trainingApi';
-import * as preparation from '../../services/trainingPreparationApi';
-import { adapterApi } from '../../services/api';
-import { apiClient } from '../../services/httpClient';
-import { browseOptions } from '../shell-queue/settings';
-import type { LmSize } from '../../services/trainingApi';
-import { pollWhile } from '../contract';
+import { scopeOf, serverKey, sharedKeys, type Resource, type Worker } from '@/queries/keys';
+import * as api from '@/services/trainingApi';
+import * as preparation from '@/services/trainingPreparationApi';
+import { adapterApi } from '@/services/api';
+import { apiClient } from '@/services/httpClient';
+import { browseOptions } from '@/queries/shell-queue/settings';
+import type { LmSize } from '@/services/trainingApi';
+import { pollWhile } from '@/queries/contract';
+import type { FlashReviewRow, FlashStatusResponse } from '../../../../server/src/contracts/flashTraining';
+import type { AbcScoresStatus } from '../../../../server/src/contracts/abcScores';
 import type { HeartmulaPreviewListResponse, HeartmulaStatusResponse } from '../../../../server/src/contracts/heartmulaTraining';
 
 /** One captioned track in a YuE2 source dataset. The caption a render
@@ -52,8 +54,6 @@ export const TD = {
   preprocessStatus: 'training-data/preprocess-status',
   trainLmStatus: 'training-data/train-lm-status',
   trainDitStatus: 'training-data/train-dit-status',
-  auditions: 'training-data/auditions',
-  lsGenerations: 'training-data/ls-generations',
   preparedData: 'training-data/prepared-data',
   pipelines: 'training-data/pipelines',
   yue2Batches: 'training-data/yue2-batches',
@@ -63,10 +63,14 @@ export const TD = {
   scanPreview: 'training-data/scan-preview',
   sampleMm3: 'training-data/sample-mm3',
   sampleYue2: 'training-data/sample-yue2',
+  sampleAbc: 'training-data/sample-abc',
+  abcScores: 'training-data/abc-scores',
   lyricStudioPreview: 'training-data/lyric-studio-preview',
   yue2CaptionSource: 'training-data/yue2-caption-source',
   heartmulaStatus: 'training-data/heartmula-status',
   heartmulaPreviews: 'training-data/heartmula-previews',
+  flashStatus: 'training-data/flash-status',
+  flashReview: 'training-data/flash-review',
 } as const satisfies Record<string, Resource>;
 
 /** The worker captured in a key; reads never consult the live selection. */
@@ -103,14 +107,6 @@ export const trainingQueries = {
   trainDitStatus: (worker: Worker, id: string, q: { variantKey?: string; adapterName?: string } = {}) => queryOptions({
     queryKey: serverKey(TD.trainDitStatus, { worker, id, filters: q }),
     queryFn: ({ queryKey, signal }) => api.getTrainDitStatus(id, q, { worker: workerOf(queryKey), signal }),
-  }),
-  auditions: (worker: Worker, id: string) => queryOptions({
-    queryKey: serverKey(TD.auditions, { worker, id }),
-    queryFn: ({ queryKey, signal }) => api.getAuditions(id, 20, { worker: workerOf(queryKey), signal }),
-  }),
-  lsGenerations: (worker: Worker, id: string) => queryOptions({
-    queryKey: serverKey(TD.lsGenerations, { worker, id }),
-    queryFn: ({ queryKey, signal }) => api.getLsGenerations(id, { worker: workerOf(queryKey), signal }),
   }),
   preparedData: (worker: Worker, id: string, target?: 'heartmula') => queryOptions({
     queryKey: serverKey(TD.preparedData, { worker, id, filters: { target } }),
@@ -173,6 +169,18 @@ export const trainingQueries = {
     queryFn: ({ queryKey, signal }) => api.getSampleYue2(id, sampleId, { worker: workerOf(queryKey), signal }),
     staleTime: 0,
   }),
+  sampleAbc: (worker: Worker, id: string, sampleId: string) => queryOptions({
+    queryKey: serverKey(TD.sampleAbc, { worker, id, filters: { sampleId } }),
+    queryFn: ({ queryKey, signal }) => api.getSampleAbc(id, sampleId, { worker: workerOf(queryKey), signal }),
+    staleTime: 0,
+  }),
+  /** The dataset's ABC scores step; polls while its job runs. */
+  abcScores: (worker: Worker, id: string, busy: boolean) => queryOptions({
+    queryKey: serverKey(TD.abcScores, { worker, id }),
+    queryFn: ({ queryKey, signal }) => api.getAbcScores(id, { worker: workerOf(queryKey), signal }),
+    staleTime: 0,
+    refetchInterval: pollWhile<AbcScoresStatus>(() => busy),
+  }),
   /** This PC only (worker null), whatever "Train on" says. */
   lyricStudioPreview: (id: string) => queryOptions({
     queryKey: serverKey(TD.lyricStudioPreview, { worker: null, id }),
@@ -200,6 +208,22 @@ export const trainingQueries = {
     queryFn: ({ queryKey, signal }) => api.getHeartmulaStatus(id, { worker: workerOf(queryKey), signal }),
     staleTime: 0,
     refetchInterval: pollWhile<HeartmulaStatusResponse>(() => busy),
+  }),
+  /** Flash LM: the dataset's prepare, recipe defaults, runs and preview mode. Live while a job runs. */
+  flashStatus: (worker: Worker, id: string, busy: boolean) => queryOptions({
+    queryKey: serverKey(TD.flashStatus, { worker, id }),
+    queryFn: ({ signal }) => api.getFlashStatus(id, { signal }),
+    staleTime: 0,
+    // A cancelled trainer is still saving after the job reads cancelled: poll until the server clears activeRun.
+    // A training worker's runs land here by the mirror with no job here: poll while one may arrive.
+    refetchInterval: pollWhile<FlashStatusResponse>(data => busy || !!data?.activeRun || !!data?.remoteActive),
+  }),
+  /** Flash Review: every dataset's runs (this PC's, mirrored ones included). Polls while one trains. */
+  flashReview: () => queryOptions({
+    queryKey: serverKey(TD.flashReview, { worker: null }),
+    queryFn: ({ signal }) => api.getFlashReview({ signal }),
+    staleTime: 0,
+    refetchInterval: pollWhile<{ rows: FlashReviewRow[] }>(data => !!data?.rows.some(r => r.state === 'running')),
   }),
   /** Takes of one HeartMuLa run; polls while the job runs or a take moves. */
   heartmulaPreviews: (worker: Worker, id: string, run: string, busy: boolean) => queryOptions({

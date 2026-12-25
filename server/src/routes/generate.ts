@@ -1,3 +1,4 @@
+import { leveledConsole } from '../utils/log.js';
 // generate.ts — Generation orchestration route
 //
 // Orchestrates the two-step generation flow:
@@ -16,7 +17,7 @@ import { config } from '../config.js';
 import { getUserId } from './auth.js';
 import { logGeneration, failGenerationLog } from '../services/logger.js';
 import { engineReady, engineBootStatus } from '../engineState.js';
-import { isEngineSuspended, engineCrashSeq } from '../services/aceEngineProcess.js';
+import { isEngineSuspended, engineCrashSeq, enginePausedError } from '../services/aceEngineProcess.js';
 import { pushLog } from './logs.js';
 import { getBackend, getActiveBackendId } from '../services/backends/registry.js';
 import { mm3StreamUrl } from '../services/backends/minimax/client.js';
@@ -26,6 +27,7 @@ import {
 } from '../services/generation/gpuLane.js';
 import { inWorkerScope, workerForJob } from '../services/engineWorkers.js';
 import { isActiveJob, type GenerationJob } from '../services/generation/jobTypes.js';
+import { generationTimeoutMinutes } from '../services/generation/timeout.js';
 import { pollUntilDone } from '../services/generation/pollUntilDone.js';
 import { dropYue2BatchMember } from '../services/backends/yue2/generate.js';
 import { yue2Synth, splitMultipartMixed } from '../services/backends/yue2/client.js';
@@ -36,7 +38,7 @@ import type { DriftRuntime, DriftPressure } from '../services/storm/drift.js';
 import { translateParams } from '../services/generation/translateParams.js';
 import { timbreReferenceMissing } from '../services/generation/sourceAudio.js';
 import { buildEnvelope, GenerationEnvelopeError } from '../services/generation/envelope.js';
-import { isGenerationIntent, readBackendOverride } from '../contracts/generation.js';
+import { isGenerationIntent, readBackendOverride, type GenerationPreflight } from '../contracts/generation.js';
 import { preparedParams } from '../contracts/yue2Prepare.js';
 import { GenerationIntentError, resolveGenerationIntent } from '../services/generation/intent.js';
 import { evictOtherFamilies, noteEnqueued, noteFinished } from '../services/generation/residency.js';
@@ -51,6 +53,9 @@ import type {
 } from '../services/backends/types.js';
 import { openStreamSession, type StreamSession } from '../services/streamSessions/index.js';
 import { getDb } from '../db/database.js';
+import { resolveSongAudioPath } from '../services/downloadSave.js';
+import { analyzeWithEssentia, essentiaKeyString, reconcileEssentiaBpm } from '../services/training/essentiaClient.js';
+import { readBpmTag } from '../services/training/audioMeta.js';
 import { GenerationJobLedger, ledgerStatusBody, type LedgerEntry } from '../services/generation/jobLedger.js';
 import { registerBusyCheck, registerJobsBusyCheck, trackBusy } from '../dataroot/pointer.js';
 
@@ -67,7 +72,7 @@ registerJobsBusyCheck('generation', jobs);
 let ledgerInstance: GenerationJobLedger | null = null;
 function withLedger(what: string, fn: (ledger: GenerationJobLedger) => void): void {
   try { fn(ledgerInstance ??= new GenerationJobLedger(getDb())); } catch (err) {
-    console.warn(`[Generate] job ledger ${what} failed: ${(err as Error).message}`);
+    leveledConsole.warn(`[Generate] job ledger ${what} failed: ${(err as Error).message}`);
   }
 }
 
@@ -95,7 +100,7 @@ setInterval(() => {
       pruned++;
     }
   }
-  if (pruned > 0) console.log(`[Generate] Pruned ${pruned} terminal job(s) from memory`);
+  if (pruned > 0) leveledConsole.log(`[Generate] Pruned ${pruned} terminal job(s) from memory`);
 }, 10 * 60 * 1000).unref();
 
 // translateParams is now imported from ../services/generation/translateParams.ts
@@ -202,11 +207,59 @@ async function runGeneration(
 /** Each queued job's whole lane run, so a batch follower can wait for its lead. */
 const laneRuns = new Map<string, Promise<void>>();
 
+const missingBpm = 'COALESCE(bpm, 0) <= 0';
+const missingKey = "TRIM(COALESCE(key_scale, '')) = ''";
+
+/** Fill only empty fields on the same render, including when metadata was edited during analysis. */
+export async function fillGeneratedSongMetadata(
+  db: ReturnType<typeof getDb>, audioDir: string, userId: string, songId: string,
+  analyze = analyzeWithEssentia,
+): Promise<boolean> {
+  const song = db.prepare(`
+    SELECT audio_url, ${missingBpm} AS needsBpm, ${missingKey} AS needsKey
+    FROM songs WHERE id = ? AND user_id = ? AND (${missingBpm} OR ${missingKey})
+  `).get(songId, userId) as { audio_url: string | null; needsBpm: number; needsKey: number } | undefined;
+  if (!song) return false;
+  const audioPath = song.audio_url && resolveSongAudioPath(audioDir, song.audio_url);
+  if (!audioPath) throw new Error('Original audio is unavailable');
+  const result = await analyze(audioPath);
+  if (!result) throw new Error('Essentia could not measure the audio');
+
+  const bpm = song.needsBpm && result.bpm !== null
+    ? reconcileEssentiaBpm(result.bpm, await readBpmTag(audioPath)) : null;
+  const key = song.needsKey && /^[A-G][#b]?$/.test(result.key) && /^(major|minor)$/i.test(result.scale)
+    ? essentiaKeyString(result.key, result.scale) : null;
+  const tempo = bpm !== null && Number.isFinite(bpm) && bpm > 0 ? bpm : null;
+  if (tempo === null && key === null) throw new Error('Essentia returned no usable estimate for the missing fields');
+
+  return db.prepare(`
+    UPDATE songs
+    SET bpm = CASE WHEN ${missingBpm} AND @bpm IS NOT NULL THEN @bpm ELSE bpm END,
+        key_scale = CASE WHEN ${missingKey} AND @key IS NOT NULL THEN @key ELSE key_scale END
+    WHERE id = @songId AND user_id = @userId AND audio_url = @audioUrl
+      AND ((${missingBpm} AND @bpm IS NOT NULL) OR (${missingKey} AND @key IS NOT NULL))
+  `).run({ bpm: tempo, key, songId, userId, audioUrl: song.audio_url }).changes > 0;
+}
+
+// Essentia runs in its own CPU process. This serial queue is independent of the GPU lane.
+let metadataTail = Promise.resolve();
+function queueGeneratedSongMetadata(job: GenerationJob): void {
+  for (const songId of job.result?.songIds ?? []) {
+    metadataTail = metadataTail.then(async () => {
+      const changed = await trackBusy('automatic metadata measurement',
+        fillGeneratedSongMetadata(getDb(), config.data.audioDir, job.userId, songId));
+      if (changed) pushLog('[Generate] Measured missing BPM or key');
+    }).catch((err: unknown) => {
+      leveledConsole.warn(`[Generate] Automatic metadata measurement failed for song ${songId}:`, err);
+    });
+  }
+}
+
 function enqueueGeneration(job: GenerationJob): void {
   const family = job.envelope.backendId;
   noteEnqueued(family);
   if (gpuLaneBusy()) {
-    console.log(`[Generate] Job ${job.id} queued (${gpuLaneDepth() + 1} waiting)`);
+    leveledConsole.log(`[Generate] Job ${job.id} queued (${gpuLaneDepth() + 1} waiting)`);
   }
 
   const run = runOnWorkerLane(async (lease) => {
@@ -244,7 +297,7 @@ function enqueueGeneration(job: GenerationJob): void {
         finalizeAttempt(attempt, job, undefined, msg);
 
         if (isRetryable && attemptNumber < retryPolicy.maxAttempts) {
-          console.log(`[Generate] Job ${job.id} failed (attempt ${attemptNumber}), retrying: ${msg}`);
+          leveledConsole.log(`[Generate] Job ${job.id} failed (attempt ${attemptNumber}), retrying: ${msg}`);
           logGeneration(job.id, 'WARNING', `[Retry] Attempt ${attemptNumber} failed: ${msg} — retrying with new seed...`);
 
           // Reset job state for retry
@@ -270,7 +323,7 @@ function enqueueGeneration(job: GenerationJob): void {
           job.status = 'failed';
           job.error = msg;
           job.stage = 'Failed';
-          console.error(`[Generate] Job ${job.id} failed permanently${attemptNumber > 1 ? ` after ${attemptNumber} attempt(s)` : ''}: ${msg}`);
+          leveledConsole.error(`[Generate] Job ${job.id} failed permanently${attemptNumber > 1 ? ` after ${attemptNumber} attempt(s)` : ''}: ${msg}`);
           failGenerationLog(job.id, msg, 'unknown');
           break;
         }
@@ -284,7 +337,7 @@ function enqueueGeneration(job: GenerationJob): void {
     // means the lane never ran the job (no engine worker can take it) or broke.
     // End the job with the error unless a cancel or reset already ended it.
     const msg = err?.message || String(err);
-    console.error(`[Generate] Job ${job.id} lane error:`, msg);
+    leveledConsole.error(`[Generate] Job ${job.id} lane error:`, msg);
     if (isActiveJob(job)) {
       job.status = 'failed';
       job.error = msg;
@@ -301,6 +354,7 @@ function enqueueGeneration(job: GenerationJob): void {
     const lead = job.coalescedInto ? laneRuns.get(job.coalescedInto) : undefined;
     if (lead) await lead;
     withLedger('finish', ledger => ledger.finished(job));
+    if (job.status === 'succeeded') queueGeneratedSongMetadata(job);
     if (job.status === 'pending' && !job.coalescedInto) enqueueGeneration(job);
   }).finally(() => { if (laneRuns.get(job.id) === run) laneRuns.delete(job.id); });
   laneRuns.set(job.id, run);
@@ -315,7 +369,7 @@ function enqueueGeneration(job: GenerationJob): void {
 // `yue2Abc` on an ordinary POST / with the seed pinned.
 router.post('/yue2/plan', async (req, res) => {
   if (isEngineSuspended()) {
-    res.status(503).json({ error: 'Engine is paused for training preprocessing — try again when the job finishes' });
+    res.status(503).json({ error: enginePausedError().message });
     return;
   }
   if (!engineReady) {
@@ -373,14 +427,67 @@ export function withoutPrepareDocument(submission: any): { submission: any } | {
   return { submission: rest };
 }
 
+type PreparedGeneration =
+  | { ok: true; submission: any; envelope: ReturnType<typeof buildEnvelope>; userId: string; jobId: string; enqueuedAt: number }
+  | { ok: false; status: number; body: Record<string, unknown> };
+
 /** Validate and queue one generation, exactly as POST /api/generate does.
  *  Exported so the durable audio intent queue (services/audioQueue) submits
  *  through the same checks, job map and GPU lane instead of a second path. */
 export async function submitGeneration(raw: any, userId: string | null): Promise<SubmitGenerationResult> {
+  const prepared = await prepareGeneration(raw, userId);
+  if (!prepared.ok) return prepared;
+  const { submission, envelope, jobId, enqueuedAt } = prepared;
+  const job: GenerationJob = {
+    id: jobId,
+    userId: prepared.userId,
+    envelope,
+    status: 'pending',
+    stage: 'Queued',
+    progress: 0,
+    params: structuredClone(submission),
+    attempts: [],
+    createdAt: enqueuedAt,
+  };
+
+  if (envelope.submittedBackendMismatch !== undefined) {
+    leveledConsole.log(`[Generate] Job ${job.id} submitted for '${envelope.submittedBackendMismatch}' but runs on '${envelope.backendId}'`);
+  }
+
+  jobs.set(job.id, job);
+  withLedger('open', ledger => ledger.opened(job));
+
+  // Enqueue — runs immediately if nothing else is generating,
+  // otherwise waits until the current job finishes.
+  enqueueGeneration(job);
+
+  return { ok: true, jobId: job.id, status: job.status };
+}
+
+/** Would this body fit in VRAM now? The same checks and envelope as a submit, then
+ *  the backend's admission dry run; nothing is queued, loaded or rendered. A body
+ *  generate would refuse gets the same status here. Engine trouble is `unknown`. */
+export async function preflightGeneration(raw: any, userId: string | null): Promise<
+  { ok: true; preflight: GenerationPreflight } | { ok: false; status: number; body: Record<string, unknown> }
+> {
+  const prepared = await prepareGeneration(raw, userId);
+  if (!prepared.ok) return prepared;
+  const backend = getBackend(prepared.envelope.backendId);
+  if (!backend?.preflight) {
+    return { ok: true, preflight: { verdict: 'unknown', detail: `${backend?.displayName ?? prepared.envelope.backendId} has no VRAM admission model` } };
+  }
+  try {
+    return { ok: true, preflight: await backend.preflight(prepared.envelope) };
+  } catch (err) {
+    return { ok: true, preflight: { verdict: 'unknown', detail: err instanceof Error ? err.message : String(err) } };
+  }
+}
+
+async function prepareGeneration(raw: any, userId: string | null): Promise<PreparedGeneration> {
   // The engine is deliberately stopped while a training preprocess job owns the
   // GPU — say so instead of the generic "not ready" boot message.
   if (isEngineSuspended()) {
-    return { ok: false, status: 503, body: { error: 'Engine is paused for training preprocessing — try again when the job finishes' } };
+    return { ok: false, status: 503, body: { error: enginePausedError().message } };
   }
 
   // Reject requests while engine is still bootstrapping (downloading DLLs, etc.)
@@ -472,30 +579,7 @@ export async function submitGeneration(raw: any, userId: string | null): Promise
     const clientError = err instanceof GenerationEnvelopeError && err.code !== 'unknown_backend';
     return { ok: false, status: clientError ? 400 : 500, body: { error: err instanceof Error ? err.message : 'Cannot resolve generation request' } };
   }
-  const job: GenerationJob = {
-    id: jobId,
-    userId,
-    envelope,
-    status: 'pending',
-    stage: 'Queued',
-    progress: 0,
-    params: structuredClone(submission),
-    attempts: [],
-    createdAt: enqueuedAt,
-  };
-
-  if (envelope.submittedBackendMismatch !== undefined) {
-    console.log(`[Generate] Job ${job.id} submitted for '${envelope.submittedBackendMismatch}' but runs on '${envelope.backendId}'`);
-  }
-
-  jobs.set(job.id, job);
-  withLedger('open', ledger => ledger.opened(job));
-
-  // Enqueue — runs immediately if nothing else is generating,
-  // otherwise waits until the current job finishes.
-  enqueueGeneration(job);
-
-  return { ok: true, jobId: job.id, status: job.status };
+  return { ok: true, submission, envelope, userId, jobId, enqueuedAt };
 }
 
 /** True while a queued or running job will render build session `id` (Save song reads its files when it runs). */
@@ -512,6 +596,13 @@ router.post('/', generateCapture, async (req, res) => {
   const result = await submitGeneration(req.body, getUserId(req));
   if (!result.ok) { res.status(result.status).json(result.body); return; }
   res.json({ jobId: result.jobId, status: result.status });
+});
+
+// POST /api/generate/preflight — will this body fit in VRAM now? (contracts/generation.ts)
+router.post('/preflight', async (req, res) => {
+  const result = await preflightGeneration(req.body, getUserId(req));
+  if (!result.ok) { res.status(result.status).json(result.body); return; }
+  res.json(result.preflight);
 });
 
 // GET /api/generate/status/:id — poll job status
@@ -609,7 +700,10 @@ router.get('/mm3/stream/:id', async (req, res) => {
 
   try {
     // This request runs outside the job's lease: address the job's own worker.
-    const streamUrl = inWorkerScope(workerForJob(job), () => mm3StreamUrl(job.aceJobId!));
+    // ACE Music Flash streams through the same player; only the engine route differs.
+    const streamUrl = inWorkerScope(workerForJob(job), () => job.envelope.backendId === 'flash'
+      ? `${config.aceServer.url}/flash/stream?id=${encodeURIComponent(job.aceJobId!)}`
+      : mm3StreamUrl(job.aceJobId!));
     const engUrl = take > 0
       ? `${streamUrl}${streamUrl.includes('?') ? '&' : '?'}take=${take}`
       : streamUrl;
@@ -642,7 +736,7 @@ router.get('/mm3/stream/:id', async (req, res) => {
     res.end();
   } catch (err: any) {
     if (err?.name === 'AbortError') { try { res.end(); } catch {} return; }
-    console.warn(`[MM3 Stream] job ${job.id}: ${err?.message ?? err}`);
+    leveledConsole.warn(`[MM3 Stream] job ${job.id}: ${err?.message ?? err}`);
     if (!res.headersSent) res.status(502).json({ error: String(err?.message ?? err) });
     else { try { res.end(); } catch {} }
   } finally {
@@ -675,23 +769,30 @@ router.post('/cancel/:id', (req, res) => {
   res.json({ success: true, jobId: req.params.id });
 });
 
-// POST /api/generate/cancel-all — cancel all running jobs
-router.post('/cancel-all', (req, res) => {
-  let cancelled = 0;
+/** Cancel every running and queued job. Returns the engine cancel requests, so
+ *  shutdown can let them land before it signals the engine (#485). */
+export function cancelAllGenerationJobs(): Promise<unknown>[] {
+  const sent: Promise<unknown>[] = [];
   for (const [, job] of jobs) {
     if (isActiveJob(job)) {
       markGenerationJobCancelled(job);
       if (job.aceJobId) {
         const aceJobId = job.aceJobId;
-        inWorkerScope(workerForJob(job), () => aceClient.cancelJob(aceJobId)).catch(() => {});
+        sent.push(inWorkerScope(workerForJob(job), () => aceClient.cancelJob(aceJobId)).catch(() => {}));
+      } else {
+        sent.push(Promise.resolve());
       }
       if ((job as any)._abort) {
         (job as any)._abort.abort();
       }
-      cancelled++;
     }
   }
-  res.json({ success: true, cancelled });
+  return sent;
+}
+
+// POST /api/generate/cancel-all — cancel all running jobs
+router.post('/cancel-all', (req, res) => {
+  res.json({ success: true, cancelled: cancelAllGenerationJobs().length });
 });
 
 // GET /api/generate/queue — queue health / status inspection
@@ -743,7 +844,7 @@ router.post('/reset-queue', (_req, res) => {
   // Drain the pending execution queue
   const drained = resetGpuLane();
 
-  console.log(`[Generate] Queue reset: ${cancelled} job(s) cancelled, ${drained} pending drained`);
+  leveledConsole.log(`[Generate] Queue reset: ${cancelled} job(s) cancelled, ${drained} pending drained`);
 
   res.json({
     success: true,
@@ -828,8 +929,6 @@ function stopStream(streamId: string): void {
 }
 
 /** Per-slot render watchdog — a slot stuck past this is cancelled. */
-const STREAM_SLOT_TIMEOUT_MS = 30 * 60 * 1000;
-
 // POST /api/generate/storm/stream — start a continuous stream
 router.post('/storm/stream', async (req, res) => {
   if (!engineReady) {
@@ -845,6 +944,7 @@ router.post('/storm/stream', async (req, res) => {
   }
 
   const baseParams = req.body as Record<string, unknown>;
+  const slotTimeoutMs = generationTimeoutMinutes(baseParams.generationTimeoutMinutes, 30) * 60_000;
   const streamId = typeof baseParams.streamId === 'string' ? baseParams.streamId : 'default';
 
   streamRunning.set(streamId, true);
@@ -868,7 +968,7 @@ router.post('/storm/stream', async (req, res) => {
   // every stream instantly. res emits 'close' when the connection terminates.
   res.on('close', () => {
     if (streamRunning.get(streamId) && !res.writableFinished) {
-      console.log(`[STORM ${streamId}] client disconnected — stopping stream`);
+      leveledConsole.log(`[STORM ${streamId}] client disconnected — stopping stream`);
       stopStream(streamId);
     }
   });
@@ -892,7 +992,7 @@ router.post('/storm/stream', async (req, res) => {
   ctrl.drift = resolveStartDrift(ctrl.drift, ctrl.driftPending === true, baseParams.drift, baseSeed);
   ctrl.driftPending = false;
 
-  console.log(`[STORM ${streamId}] stream started (baseSeed=${baseSeed}, backend=${streamBackend})`);
+  leveledConsole.log(`[STORM ${streamId}] stream started (baseSeed=${baseSeed}, backend=${streamBackend})`);
   pushLog(`[STORM ${streamId}] stream started`);
 
   try {
@@ -907,10 +1007,10 @@ router.post('/storm/stream', async (req, res) => {
       // Log one-shot fields before buildSlotRequest reads them (they are
       // cleared below after the helper returns).
       if (ctrl.nextPrompt !== null) {
-        console.log(`[STORM ${streamId}] slot ${slotIdx}: applying queued prompt`);
+        leveledConsole.log(`[STORM ${streamId}] slot ${slotIdx}: applying queued prompt`);
       }
       if (ctrl.nextLyrics !== null) {
-        console.log(`[STORM ${streamId}] slot ${slotIdx}: lyrics applied (one-shot), instrumental off`);
+        leveledConsole.log(`[STORM ${streamId}] slot ${slotIdx}: lyrics applied (one-shot), instrumental off`);
       }
 
       // Build the per-backend wire request via the shared slot helper.
@@ -969,21 +1069,21 @@ router.post('/storm/stream', async (req, res) => {
             isRunning: () => streamRunning.get(streamId) === true,
             onTimeout: () => streamRunning.set(streamId, false),
             engineCrashSeq,
-            timeoutMs: STREAM_SLOT_TIMEOUT_MS,
-            log: msg => console.warn(`[STORM ${streamId}] slot ${slotIdx}: ${msg}`),
+            timeoutMs: slotTimeoutMs,
+            log: msg => leveledConsole.warn(`[STORM ${streamId}] slot ${slotIdx}: ${msg}`),
           });
         } finally {
           streamAceJob.delete(streamId);
         }
         if (end !== 'done') {
-          console.warn(`[STORM ${streamId}] slot ${slotIdx}: ${end}`);
+          leveledConsole.warn(`[STORM ${streamId}] slot ${slotIdx}: ${end}`);
           return null;
         }
         if (!streamRunning.get(streamId)) return null;
 
         const audioRes = await aceClient.getJobResult(synthJobId);
         if (!audioRes.ok) {
-          console.warn(`[STORM ${streamId}] slot ${slotIdx}: result fetch failed (${audioRes.status})`);
+          leveledConsole.warn(`[STORM ${streamId}] slot ${slotIdx}: result fetch failed (${audioRes.status})`);
           return null;
         }
         const audioBody = Buffer.from(await audioRes.arrayBuffer());
@@ -1008,7 +1108,7 @@ router.post('/storm/stream', async (req, res) => {
       slotIdx++;
     }
   } catch (err) {
-    console.error(`[STORM stream ${streamId}] error:`, err);
+    leveledConsole.error(`[STORM stream ${streamId}] error:`, err);
   } finally {
     stopStream(streamId);
     // Keep a drift that a POST /storm/control set as pending after the stream
@@ -1022,7 +1122,7 @@ router.post('/storm/stream', async (req, res) => {
       fresh.drift = pendingDrift;
       fresh.driftPending = true;
     }
-    console.log(`[STORM ${streamId}] stream ended after ${slotIdx} slot(s)`);
+    leveledConsole.log(`[STORM ${streamId}] stream ended after ${slotIdx} slot(s)`);
     pushLog(`[STORM ${streamId}] stream ended after ${slotIdx} slot(s)`);
     res.end();
   }

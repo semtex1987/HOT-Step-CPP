@@ -118,7 +118,9 @@ if [ -n "$ENGINE_BIN" ] && xattr -l "$ENGINE_BIN" 2>/dev/null | grep -q "com.app
 fi
 
 # ── Open browser after delay ─────────────────────────────────────────
-(sleep 4 && open "http://localhost:3001" 2>/dev/null) &
+if [ -z "${HOTSTEP_NO_BROWSER:-}" ]; then
+    (sleep 4 && open "http://localhost:3001" 2>/dev/null) &
+fi
 
 # ── Start the server (with restart loop) ─────────────────────────────
 MARKER="${ROOT_DIR}/.restart-requested"

@@ -15,6 +15,12 @@ can place individual children elsewhere.
 
 *The complete map of HOT-Step's native training system (Training Studio). Written as the handoff/continuation doc: everything an agent or contributor needs to keep working on this subsystem in a fresh session. Built 2026-07-27/28; measurements are from an RTX 5090 (32 GB, sm_120) unless a passage names another machine.*
 
+## Trainer and MM3 preview inactivity
+
+The ACE-Step preprocess, LM and DiT runners, MM3 codes, laundering and LM runners, and SA3 trainer share the YuE2 child watchdog. A non-blank line on stdout or stderr resets the 60-minute idle timer. A timeout is logged before the child is stopped.
+
+The MM3 preview poll resets its 15-minute idle timer when the engine changes stage, window, step or status. On timeout, it logs against the preview job ID, requests engine cancellation and returns the error to the caller.
+
 ## Stable Audio 3 Medium training
 
 `trainSa3Runner.ts` owns preparation, `ace-train sa3-train`, engine restoration
@@ -56,6 +62,33 @@ requires the paired files to differ. This is a mechanical round-trip check,
 not a listening verdict or a 1,000-step quality pilot. Run its `--self-test`
 without models. GPU memory, operation placement and steady timings need
 separate receipts, on the same HEAD and recipe for each machine.
+
+### ACE-Step DiT checkpoint previews
+
+`runTrainDitJob` (`trainDitRunner.ts`) renders previews when the request carries
+`preview` (the Training Studio form sends it on by default; the batch pipeline
+and older callers do not). The rules are YuE2's:
+
+- **Pause or parallel.** Parallel renders need 48 GB of VRAM
+  (`ACE_PARALLEL_PREVIEW_MIN_VRAM_MB`): the engine stays up and `ace-train
+  train-dit --checkpoint-every N` writes `checkpoints/step-N` while training
+  goes on. On a smaller or unknown card each segment runs with `--pause-at`,
+  exits 3, the engine comes back, the checkpoint renders, the engine stops and
+  the next segment runs with `--resume-state` (exact, `dit-pause.h`).
+- **Points.** The base model once before training (`baseline`), every N
+  optimizer steps, and the adapter the run ships after the engine is back (its
+  best-MA5 epoch, not its last step). Take 1 of each point uses the run's seed;
+  extra takes are random.
+- **Prompt.** `aceDitPreview.ts` resolves it once per run into
+  `<run>/previews/prompt.json`: a chosen track's caption and lyrics, else the
+  first sung track's caption with the override, the newest Lyric Studio
+  generation or that track's lyrics. The trigger is added as preprocess placed
+  it. The LM plans codes once per prompt and seed on the base LM
+  (`previews/lm-<hash>.json`), so a seed's takes differ only by DiT weights.
+- **Live edit.** `PATCH /datasets/:id/train-dit/:jobId/params { previewEvery }`
+  writes `<run>/.params.json`; the trainer reads it between windows.
+- `pause-state.bin` is deleted when the run ends; `checkpoints/step-N` stay for
+  "Render more" (`POST /datasets/:id/dit-previews/render`).
 
 ### SA3 checkpoint previews and the segmented trainer
 
@@ -126,6 +159,11 @@ shell owns layout and selection; each plug-in owns its parameters and
 serialization, and server validation stays authoritative. This is not a generic
 form engine.
 
+MM3 status and train requests that omit the base use the recipe's Q8_0 LM
+when installed, then fall back to the first installed base in the picker.
+When Q8_0 is missing, the start and resume routes omit automatic previews
+from the queued job and record a warning if previews were requested.
+
 The preview view is shared. `TrainingPreviewPanel.tsx` holds the settings
 block, field, checkpoint card and take rows (presentation only, no server
 state). YuE2's ladder, MM3's ladder and the SA3 card all draw it and keep their
@@ -148,7 +186,7 @@ independently so cleanup never removes a checkpoint they use. Older datasets
 fall back to their existing preset reference until their next pick. `previewSource`
 records where each target's previews come from: `yue2-ladder`, `mm3-ladder`,
 `sa3-previews` or `none`. ACE is
-`none`: it has no checkpoint exports or renderer, so it keeps Audition. SA3
+`none`: it has no checkpoint exports or renderer. SA3
 previews are read through `ui/src/queries/sa3-previews/`.
 
 The SA3 asset block (`Sa3DatasetAssets`, `datasetAssets.ts`) is read fresh like
@@ -462,12 +500,14 @@ cursor. The timing weight is configurable and recorded with the run.
 Checkpoint previews select the AR adapter at `preview.arScale`, default 0.6, and the NAR adapter at 1.0. The joint form and batch ladder defaults carry the same AR scale. Manual renders accept `arScale`, falling back to the run's saved preview scale and then 0.6. Baseline previews select no adapters. Previews decode with the VAE picked in YuE2 mode, and every render request names it in `vae_variant`: the engine decodes a `/yue2/synth` request without that field on Standard, whatever select-model or warm made resident.
 
 Checkpoint previews are optional. The route leaves them off when a request omits
-the `preview` block; the joint card sends the parallel ladder block above (one
-300 s take per checkpoint, 12 decoder steps). Without a picked `previewSongId` they
-use the prepared dataset's first sung track, with a fixed default seed of 424242.
-Preview duration is bounded to 8 to 360 seconds (default 90), and
-`previewMaxFrames` (default 2250, at most 9000) caps the semantic frames. Reaching
-that cap is a preview limit, not a natural ending. Preview audio is stored with the run
+the `preview` block. The joint card requests one full-song draft take per
+checkpoint in parallel, with 12 decoder steps and a fixed seed of 424242.
+Without a picked `previewSongId`, the first sung track provides the caption.
+Artist and baseline-only renders supply a lead sheet and use the composer's
+normal limit so a length cap cannot hide runaway takes. Optional baseline and
+control takes render without a supplied sheet and use `previewMaxFrames`
+(default 2250, at most 9000), derived from Comparison preview seconds on the card.
+Preview audio is stored with the run
 and remains playable after reopening it. Native AR and NAR exports from the
 same checkpoint should be selected together; their generation strengths remain
 independent and default to 1/1.
@@ -619,9 +659,16 @@ It is opt-in: the route only acts when a fresh base-matched request sets
 
 With it on, `POST /datasets/:id/yue2-joint-train` calls `ensureDatasetProfile`
 (reuses the saved profile when it covers the same audio files) and
-`calibrateYue2Length(minutes, steps, saveEvery)`: both are scaled by
-`minutes / 45`, clamped to 0.6-2, so the rung count stays the same. This runs
-before `applyBaseMatchedRecipe`, so warmup follows the new step count. The result
+`calibrateYue2Length` scales the update budget by `minutes / 45`, clamped to
+0.6-2. When the request marks `saveEveryIsDefault: true` or omits the interval,
+the same factor scales the checkpoint interval and the budget rounds to a
+checkpoint boundary. An explicitly supplied interval stays as entered.
+Preview pauses that track the checkpoint cadence follow the resulting interval.
+The card estimates the count from the matching dataset profile or audio metadata.
+The server uses the dataset profile for the run. Songs per update is outside this duration rule, so
+the rule can yield different effective epoch counts at different batch sizes.
+
+Calibration runs before `applyBaseMatchedRecipe`, so warmup follows the new step count. The result
 is stored as `calibration` in the run options, is logged at job start, and goes
 into each rung score's settings snapshot (which now also records `method` and
 `gradAccum`). The handler is async for this.
@@ -777,6 +824,20 @@ worker. A dispatch or a worker batch of the other family is never joined. The pu
 manifest keeps this machine's absolute `audio_path`s; `pm_resolve_audio` in
 `preprocess-io.h` falls back to the file beside the manifest.
 
+Before a new MM3 LM job is queued, the worker checks the longest training window
+against the GPU selected for the trainer. It can shorten the window and eval
+crop together, keeping the original track exclusion threshold. The run's
+`hotstep-run.json` records the effective options and the reason, which also
+appears in the training log. Resume replays the recorded window.
+
+An MM3 batch records each album's training run name in its snapshot. On resume,
+it checks that run's progress, skips training at the step cap, and calls
+`mm3-resume-lm` at the saved optimizer step when state is available. Older
+snapshots can recover the run name from the interrupted job's trainer log.
+The resume route resolves the current dataset's cache using the code variant
+recorded by the run. For older runs with no variant on record, the request may
+set `launder: true`. A laundered run requires the laundered cache.
+
 MM3 runs need no index: a run is its folder, attributed by `hotstep-run.json`. The worker
 offers `GET /api/training/worker/mm3-mirror` (`workerMm3MirrorManifest`: runs of datasets
 whose `sourceDir` is under `worker-datasets/`, with `live` while a job for the dataset or
@@ -796,6 +857,370 @@ already exists here without a record is refused. Once a run seen `live` by a pas
 longer live and fully copied, `linkMirroredMm3Run` points the dataset's album presets at
 its last checkpoint (`pointMm3PresetsAt`, as `refreshLinkedMm3Presets` does locally),
 once. Nothing is deleted on the worker.
+
+## Flash training preparation
+
+A new `flash-train` job checks the prepared corpus before it starts training.
+A missing or stale corpus, or missing latents for DiT training, runs the same
+encoder and model-written plan pass as Prepare. The runner writes the replacement
+corpus beside the existing one and installs it after encoding finishes.
+A current corpus without ABC scores can run just the score pass. It merges
+sidecars into the corpus manifest and refreshes the original source fingerprint.
+A stopped score pass records that it can continue with the remaining tracks.
+
+Flash batches, including worker batches, use the same job and can fall back to
+Music when there is no usable score. Resume requests use the stored recipe and
+corpus. An omitted `recipe.planScore` on the single-run API still enables Plan &
+score only when there is a scored song outside the hold-out.
+
+## Flash DiT latent targets
+
+`flash-prepare` can write training tokens and DiT latents from one labelled dataset. Select an
+installed encoder by registry ID with `--latent-encoder` and pass the catalogue and model root
+with `--model-registry` and `--models`. Each row of the float32 latent array matches the token
+at the same 25 Hz frame. Pass the prepared folder as `flash-dit-train --corpus`.
+
+The default encoder is the [MS2 latent encoder](https://huggingface.co/mcnameface/ACE-Music-v1-Flash-MS2-Latent-Encoder)
+by mcnameface (`flash-latent-encoder-ms2-f16`). Its bass patch renders through the Flash decoder,
+so the server passes the installed `flash-decoder-f16.gguf` as `--decoder` and fails the prepare
+with "MS2 needs the Flash decoder, install flash-decoder-f16" when it is missing; the engine never
+falls back to Roman V2 on its own. When no encoder is chosen, the app picks MS2 if it is installed,
+else Roman V2 if that is installed, else MS2 (`flashLatentEncoderFor` in
+`contracts/flashTraining.ts`). Corpora already prepared with Roman V2 keep their latents and stay
+current until they are prepared again. Convert MS2 with `engine/tools/convert-flash-ms2.py`, and
+gate it against the PyTorch reference with `engine/tools/flash-encoder/ms2-parity.py`, which
+needs one `flash-prepare` output with the bass patch and one with `--no-bass-patch`.
+
+To convert the AceSpecEncoder V2 checkpoint, run `tools/flash-head/convert_latent_encoder.py`.
+The converter folds weight normalization and exports the forward encoder weights. Run
+`engine/tools/flash-encoder/spec-encoder-ggml-parity.py` on a prepared PCM16 dataset to compare
+latent cosine and decoded mel SNR with the upstream one-pass PyTorch encoder.
+
+## Flash DiT step count
+
+`FlashRecipe.ditSteps` (1 to `steps`, absent = `steps`) and `ditSaveEvery` (independent mode only, absent =
+`saveEvery`) are optional and left out of the recipe when they equal the default, so old runs, presets and the
+trainer's argv stay byte-identical (`flashTrain.test.ts` pins both). Together mode passes
+`flash-lm-train --dit-steps N` only when N is below `steps`: the DiT steps through N, the engine forces a paired
+save there, and LM saves after it name the DiT's last adapter and state (`dit_adapter` / `dit_state`). Independent
+mode runs `flash-dit-train` with `--steps` N and `--save-every` `ditSaveEvery`, and each LM rung's DiT target is
+`min(step, N)`. A resume may change both values (`resumeRecipe`). The DiT state sits at the LM's step, or behind it
+once the DiT had stopped, so `flashJointDitResumeProblem` refuses a joint resume that would restart a stopped DiT
+(the route answers 409, the runner throws the same text). A value below the DiT's current step stops it where it
+is. Joint resume takes the newest DiT state at or below the LM step (`ditStateAt` in `flashRunner.ts`), and the
+paired adapter for previews comes from the same lookup.
+The DiT stop can change at a save boundary, which is what a target-mode stop at the loss plateau needs.
+
+## Flash target mode
+
+`recipe.stopOn` is `'budget'` (absent reads as budget) or `'target'`; the budget stays the ceiling for every part, and
+a recipe without the field builds the same trainer argv (`flashTrain.test.ts` pins it). The decision is the server's, at
+the save pauses (`--pause-at`); the trainers do not change.
+Plan and score step metrics use separate stream modes from Music, and the Train card
+plots them separately. The job phase identifies training, engine stop/restart and
+likeness measurement; its target summary reads the persisted run as it updates.
+
+**Plan & score** (HOTSTEP-1755, `flashRunner.ts`, `chooseFlashPlanRung`). At each plan save the runner scores the rung
+with `tools/flash-abc-eval` features: LLR of the ABC the adapter writes against this album's own profile and the contrast
+set, on up to three held-out prompts and one Lyric Studio prompt over two seeds, paired against the base plan. One
+`score_only` request carries every prompt and seed (`cases`), and the engine writes four
+at a time, or fewer when the card has less than 1 GB spare for each extra one.
+On a 5090, five checks of four songs took 65 to 102 s one by one and 43 to 71 s this way, with the same plans
+and scores, and the engine peaked at about 7 GB instead of 5. The curve
+(`phases.plan.target`) holds step, gain, standard error, copy guard length and whether plans were valid. Rule: earliest
+rung within one standard error of the best that has gained under `FLASH_PLAN_TARGET_GAIN_MARGIN` (0.015) since, confirmed
+by two more saves; a missing or non-finite standard error resets the run; a guard above `FLASH_COPY_LIMIT` caps it at the
+rung before (step 0 if none qualified yet); reaching the budget without a confirmed target keeps the budget rung. Step 0 means the base plan.
+
+**Music** (HOTSTEP-1789, `scoreStops` in `flashRunner.ts`, `flashFollowStops`). `recipe.scoreStop` is on for new target-mode
+runs and absent (off) on older ones. Every scheduled save runs `checkFlashStep`, the score check's own test, on the run's two
+songs, with the base LM first. Two marks in a row other than `follows` stop the LM. `unknown` or a missing reading breaks the
+row. A reason the test cannot answer is kept as `scoreStopBlocked`, and the LM trains to its budget. The stop writes
+`lmStop: <step>`.
+
+What the DiT does then is `recipe.ditScoreStop` (HOTSTEP-1793): on for new runs with `scoreStop`, absent (off) on older ones.
+On, `stopLm` records `dit.withLm: <step>` with `dit.state: 'finished'`, and the run ends there. It does so only when the DiT has
+training left; one that had levelled off or reached `ditSteps` keeps its own stop and gets no `withLm`. Both modes have brought
+the DiT to the LM's step by the time the score is tested, so there is nothing to catch up. An LM that reaches its budget never
+gets here. Off, `finishDit` runs `flash-dit-train` alone from the joint state (neither trainer's resume identity names
+the joint mode, so both states resume alone) to the DiT's plateau or budget, records `dit.alone: <step>`, and renders every
+saved LM step again with that DiT as `stepN-ditM.wav` beside the take from training. `flashPairedDit` pairs every LM step
+with it from then on.
+
+A run with `lmStop` is `finished` and still `resumable`. What the resume does (`goesOn` and `apart` in `flashRunner.ts`,
+`flashRunnerStop.test.ts` runs every case against a stand-in trainer):
+
+- `dit.withLm` set, `ditScoreStop` on: clears `lmStop` and `withLm`, turns `scoreStop` off and trains both on in the run's mode.
+- `dit.withLm` set, `ditScoreStop` off (`resumeRecipe` lets a resume change it): `finishDit`. `withLm` stays until the DiT has
+  saved past it, so a resume cut short before then can still train both on.
+- No `withLm`, DiT not finished: `finishDit`, whatever the option says. The DiT is ahead of the LM, so the two cannot pair again.
+- No `withLm`, DiT finished: clears `lmStop`, turns `scoreStop` off and trains the LM alone to its budget, so the DiT's later
+  files are never set aside as orphans.
+
+**DiT** (HOTSTEP-1759, `flashDitPlateau.ts`). The loss is `log(loss) ~ block + song + flow-time tenth` (least squares,
+100-step blocks, HOTSTEP-1729); the block effects are the cleaned curve. At a DiT save with at least ten whole blocks,
+`flashDitMeterPoint` reports `recent` (the mean effect of the 5 blocks before the last 5, less the last 5) and `total`
+(the first block less the last 5). `flashDitLevel` calls the DiT level when `total >= 0.05` and `recent < 0.15 * total`,
+and `flashDitTargetAt` records the reading and the stop. The stop is `dit.target = { curve, stop? }` in the manifest. A
+joint run pauses at every save until the stop (the route makes the preview mode `pause`; `deciding` in the runner makes
+sure of it), reads the DiT's `train_log.jsonl`, and passes `--dit-steps <stop>` to later segments, which the engine
+accepts at a save boundary (HOTSTEP-1750). An independent run's DiT stage pauses at each of the DiT's own saves
+(`onSave` in `flashDitRunner.ts`, every `ditSaveEvery`) and reads there; after a stop, later stages train no further and
+render their LM rung with the DiT it kept (`lmStep` keys the take). A resume reapplies the stop without writing it into the
+recipe: the runner takes `min(ditSteps, dit.target.stop)` and the route checks `flashJointDitResumeProblem` against the same
+cap, so a `ditSaveEvery` above the stop still resumes. `FlashRunSummary.target` and `FlashLadderResponse.target`
+(`flashTargetResult`, with `done` from the run state) feed the Review ladder's `FlashTargetSummary`.
+
+Why not the HOTSTEP-1729 plateau. That is the step where an exponential fitted to the whole 2,000-step loss has made 95% of
+its gain: 930 to 2,260 on 11 finished runs (`_experiments/hotstep-1753/dit-plateau.json`). Fitted on the steps so far, as a
+stop rule has to, it reads about 500 to 600 at every save up to 800 on all 11, because the loss keeps falling more slowly
+than any exponential and each longer prefix pushes the fitted asymptote out. That would stop at half the plateau the ear
+test heard, which scored 0.56 lower on quality. The windowed rule replaces it and was replayed on the same 11 logs
+(`_experiments/hotstep-1759/replay.ts`, saves every 200): it stops at 1200 to 1800 on eight, at the 2000 budget on two and
+never on one, never before the three plateaus the ear test heard (1000, 1600 and 1200). The window and share are tuned on
+those 11 logs, three of them heard; treat them as a rule of thumb.
+
+Ear evidence. DiT: HOTSTEP-1754 (36 clips, three albums, quality 2.44 base, 3.00 half plateau, 3.56 plateau and 2,000;
+likeness flat). Music: HOTSTEP-1756 (the stop rule chose 200 steps on a false plateau; 2,000 scored 0.33 above on
+likeness and 0.5 on quality). Plan & score: HOTSTEP-1753 (the knee at the first rung on four albums) and the live run and
+blind sheet of HOTSTEP-1758.
+
+## Flash LM run control
+
+`ace-train flash-lm-train` (CLI flags in
+[ARCHITECTURE.md](../../engine/docs/ARCHITECTURE.md#ace-train-reference)) has what a
+segmented Studio run needs, with the YuE2 joint trainer's event names on stdout:
+
+- **Exact resume.** Every save writes `state-stepNNNNNN.bin` beside the adapter: the LoRA
+  pairs, both AdamW moments, the step, the loss average and the generator that draws songs
+  and offsets. `--resume <state>` continues in the state's folder (or a new `--out`). The
+  file names a digest of the LM file's bytes (about 2 s for the 4.1 GB BF16 LM), the recipe
+  with its floats written exactly (`%a`), and a hash of the songs it trained on (ids,
+  tokens, labels, split); a resume with any other is refused with both lines printed,
+  before anything in the folder is written. Each process holds `<out>/run.lock` (an
+  exclusive open on Windows, `flock` elsewhere; the OS releases it when the process ends),
+  so two segments never write one folder. `--steps`, `--save-every`
+  and `--pause-at` may change between segments.
+- **Pause.** `--pause-at N` saves at step N, prints `paused` with the state to resume, and
+  exits 0.
+- **Stop on request.** A `STOP` file in `--out`, or Ctrl+C, finishes the step in flight,
+  saves, prints `cancelled` with the state, and exits 130. The request is read before each
+  step's draws, so one that arrives during a save or held-out pass stops on that save. On
+  Windows the trainer turns Ctrl+C handling back on at start, since a process started in a
+  new process group inherits it switched off. A `STOP` left from an earlier
+  segment is deleted at start, so write it only after the `load` event. The Windows server
+  cannot send Ctrl+C to a child, so it uses the file.
+- **Device.** `--device` takes any ggml device name; the default is the best one.
+
+Checked on an RTX 4090 with the BF16 LM, rank 32, 40 steps saved every 20: a run paused at
+step 20 and resumed, and runs stopped by `STOP` at step 13 and by Ctrl+C at step 8 and resumed, logged the same
+losses as an unbroken run for each of the next 20 steps, the same held-out readings, and
+a byte-identical step-40 adapter. A state file is about 375 MB at rank 32.
+
+**VRAM** (RTX 4090, BF16 LM for training, the app's BF16 DiT and F16 decoder for the
+render, a 239-second song at seed 42 with the step-40 adapter, `nvidia-smi` sampled every
+200 ms, 549 MiB in use before):
+
+| Load | Peak on the card | Above idle |
+|---|---:|---:|
+| Training alone (window 512, depth 2) | 7.9 GB | 7.3 GB |
+| One Flash render alone | 6.0 GB | 5.4 GB |
+| Training plus the render at once | 13.1 GB | 12.5 GB |
+
+Score steps (`--score-every`) add 2.1 GB to training, for the whole-vocabulary head at a
+256-token window: 10.4 GB peak above idle against 8.3 GB with music steps only (RTX 5090, BF16
+LM, window 512, depth 2, nothing else on the card). In a joint run a score step takes a median
+0.32 s and a music step 0.55 s. Training with score steps plus one render stays under the 20 GB
+parallel-preview threshold.
+
+Plan & score runs (`--score-only --score-window 8192`) train whole scores. A score step takes a
+mean 0.97 s on scores of up to 2,883 tokens and 1.8 s on scores of 3,442 to 5,514 (RTX 5090,
+rank 32). Its label table is written on the card; building it on the host and uploading it had
+taken a quarter of the step (1.29 s and 2.5 s before).
+
+The whole-vocabulary head needs 3.2 MB for each row it scores, and the graph allocator keeps its
+largest buffer for the rest of the run, so one long score used to set the peak for every later step.
+A window of more than 3,072 rows now takes its head 256 rows at a time (`FLASH_HEAD_WHOLE` and
+`FLASH_HEAD_PIECE` in `flash-lm-train-stack.h`). Peak above idle at rank 32 on an RTX 5090: 16.4 GB
+with scores of up to 2,883 tokens (head whole), 15.0 GB with scores of up to 5,345 in pieces; with
+the head whole, scores of up to 5,514 took 25.7 GB. On a card cut to 24 GB by a memory ballast, 50
+steps on the 5,345-token set had none over 1.4 times its song's median, and the longest song took
+2.7 s a step; with the head whole that song spilled into system memory and took 19 s. The limit is
+a constant because the pieces round differently: read from free VRAM, one album would train to
+different bytes on different cards.
+
+Joint runs (`--dit`) take the LM and DiT steps at once on CUDA when the card has 8 GB free with
+both models loaded, read once at the start. `FLASH_NO_OVERLAP=1` keeps them in turn; the adapters
+and states are the same bytes either way. On Windows the reading is NVML's for the selected GPU
+(`gpu-mem.h`), because CUDA's own counts other programs' memory as free; without one the steps run
+in turn. RTX 5090, rank 64, a score step every 5, `nvidia-smi` sampled every 100 ms:
+
+| Songs | Joint step in turn | At once | Peak above idle in turn | At once |
+|---|---:|---:|---:|---:|
+| Scores up to 2,883 tokens | 1,023 ms | 804 ms | 14.2 GB | 14.4 GB |
+| Scores of 3,442 to 5,514 tokens | 1,388 ms | 1,115 ms | 14.7 GB | 15.1 GB |
+| Scores up to 2,883 tokens, DoRA | 1,159 ms | 893 ms | 13.9 GB | 14.6 GB |
+
+Side by side, both slow down: the render took 260 s against 99 s alone, and the median
+training step went from 1.7 s to 4.1 s. The Flash pipeline frees each stage's weights
+before the next, so the render's peak is one stage's, not the three together. A Q8_0
+render should be smaller and a song near the 600-second cap larger; neither was measured.
+Studio parallel previews need a threshold above 13.1 GB with room for both; YuE2's is 28 GB.
+
+### Two-phase Flash runs
+
+An optional `recipe.planScore.enabled` starts Plan & score before music.
+The runner counts scored training songs after the id-ordered hold-out and uses
+the same cadence adjustment as the music pass calculation, without the music
+preset step clamp. The plan recipe uses rank 32, learning rate 8e-5,
+`--score-only --score-window 8192 --plan-every 4`, and saves every 50 steps
+and at the final step. It uses the Music recipe's window to admit the same
+songs and its depth and hold-out settings. The final checkpoint is the paired
+Plan adapter.
+
+The top-level `hotstep-run.json` records both phases, the fixed plan recipe
+and its final checkpoint step. The trainer claims `plan/` and `music/`
+independently under `flash-lm-adapters/<run>/`. A resume finishes any remaining
+plan steps before continuing Music. The rung ladder and reviews read music
+checkpoints, while preview renders also load the paired Plan adapter. Legacy
+manifests omit `phases` and keep their files directly in the run folder.
+
+Without an explicit `planScore`, the train route turns it on when the prepared
+corpus has a scored song outside the hold-out (`flashScoredTrainingSongs`), and
+the manifest records `planScore: { enabled: true }`; an explicit `false` is
+kept. The card and batch send `planScore` only when the user changed it, so a
+batch decides per dataset. When the plan phase finishes, the runner writes
+`plan/training-scores.json`: the corpus ABC of the songs in the trainer's own
+`plan/songs.json` train list, never overwritten, so a later Prepare cannot
+change what the render-side copy guard compares against. Workers mirror it with
+the run. The guard (`server/src/services/backends/flash/copyGuard.ts`) and
+`tools/flash-abc-eval` share the copy measure in `abcCopy.ts`; the tool imports
+the TypeScript file directly, which needs Node's built-in type stripping (Node
+22.18 or later).
+
+## Flash ABC evaluation
+
+`tools/flash-abc-eval/eval.mjs` asks whether a Flash LM run moves the plans and ABC scores the
+model writes towards the album. For the base model and the run's checkpoints it samples plans
+and scores with the render request's `score_only` flag (no music), from the dataset songs'
+captions and lyrics, and compares the scores with the album's transcriptions and with the
+contrast set. `contrast.mjs` builds that set from every dataset with at least eight ABC
+sidecars (written to the training folder as `flash-abc-contrast.json`; copy it to evaluate on
+another PC), and an album is never contrasted with its own artist's other albums. The
+transcriptions all come from the same transcriber, so the measures are relative: a score has
+to sit nearer this album than the others.
+
+Per score `features.mjs` reads scale degrees (key-normalised), melodic intervals, note lengths
+and onset position in the beat for the Vocal and Ins voices, and the chord symbols' roots
+(from the tonic), qualities and root movements. The report gives:
+
+- `llr`: the log-likelihood ratio per note of this album against the other artists pooled,
+  and the same split into melody and chords. A featureless average of every album scores
+  below the album's own songs, so a blander score does not gain.
+- `closeness`: the mean distance to the other albums minus the distance to this one, and the
+  album's rank among all of them.
+- Each against the base, pairing each song and seed, with 95% bootstrap intervals.
+- `copy`: the longest run of note steps shared with a training transcription, against the
+  same figure for the real songs among themselves.
+- The plan: planned tempo against the prompt song's (in octaves, and with octaves folded),
+  and how often the key mode and metre match.
+- Reference rows: the real transcriptions measured the same way, and the generic average.
+
+`--given-plan` hands the engine each prompt song's real tempo, key, metre and duration, so the
+score is measured apart from the plan. The prompt song's own transcription is left out of the
+album profile, and with a hold-out run `--songs holdout` (the default then) prompts only with
+songs the adapter never trained on. Across 91 albums with sidecars, leaving each song out, the
+median album separates from 87 other artists at an AUC of 0.80, and separability differs
+widely by album, so read the intervals, not the point values. Samples are cached in
+`<run>/abc-eval/`.
+
+## Flash LM Studio runs
+
+Training Studio's `flash` target (CUDA engines only) runs two jobs over `ace-train`; the
+contract is `server/src/contracts/flashTraining.ts`, the routes are `routes/trainingFlash.ts`.
+
+The dataset grid scans the shared Flash run directory once per request and groups
+runs by the dataset ID in each manifest. The per-dataset chips still reflect the
+current corpus and checkpoint files on disk.
+
+- **Prepare** (`flash-prepare`, GPU lane, engine stopped). `flashPrepare.ts` writes
+  `<dataset folder>/flash-input/dataset.json` from the dataset's samples (not excluded, audio on
+  disk, a caption; `caption` falls back to the genre tags; an instrumental trains on
+  `[Instrumental]`; key and metre go through `metadataVocab.ts`, as a built dataset's do; the
+  duration is read from the audio, since the plan's duration field trains from it; `abc` is the
+  song's ABC sidecar with its `Q:` tempo set to the plan's bpm at the score's own beat level and a
+  blank line at the end, as the base model closes its scores, and is absent without one). The
+  corpus is `<dataset folder>/flash-corpus`. The tool claims its `--out` with one directory
+  create, so the runner removes the old corpus first and passes no log sinks to
+  `runYue2AceTrain` (its `logSinks` flag): a folder made by the server would stop the tool.
+  `source.json` beside the manifest fingerprints the samples (audio size and mtime, caption,
+  lyrics, a hash of the score); `stale` is any difference from it. Tokens come from the manifest's `n_tokens`.
+  Models: `flash-token-head-f16.gguf` (registry pack `flash-lm-training`, under `<models>/flash`
+  or `<models>`) and the YuE2 tokenizer (`resolveYue2TokenizerModel`). Model-written plans use
+  the generation LM selected at prepare time.
+- **Train** (`flash-train`). One run is one folder, `<adapters>/flash-lm-adapters/<run>/`, named
+  `<dataset slug>-<yyyymmdd>-<hhmmss>`. The generation picker lists that folder, so every saved
+  rung is selectable there. The trainer creates the folder (a fresh `--out` is claimed with one
+  directory create), so the runner never does: `hotstep-run.json`, `train-console.log` and the
+  base take are written once the trainer has printed `load`. The manifest holds the recipe,
+  preview options and the preview prompt (a dataset track's caption and lyrics, resolved once so
+  every take and every Render more sings the same words), the blind letters, the LM file name
+  and the last outcome (`finished`, `stopped`, `failed`). A run is `running` while its job is
+  live, `finished` when the last step has an adapter, `failed` on a recorded failure, else
+  `stopped`; it is resumable while a `state-stepN.bin` exists. Train lists installed Flash LMs from
+  the registry, including quantized variants. The stock family comes first, with `flash-lm-bf16.gguf`
+  first when installed. The selected filename
+  is validated at admission and resolved again at execution. The manifest pins it for both trainers
+  and resume. Worker dispatch checks the same filename on the worker before queueing its batch.
+- **Steps.** The UI computes steps from passes (steps = passes * tokens / window, clamped 300 to
+  3,000; Fast, Balanced and Thorough are 5, 10 and 15 passes). The server defaults a missing
+  `steps` to ten passes and validates every field (`resolveFlashRecipe`).
+- **Two sets of defaults (HOTSTEP-1793).** The Train form starts from `FLASH_HOT_APPROVED`
+  (`flashDefaults` in the UI's `flashRecipe.ts`), and its edits are changes from that.
+  `FLASH_RECIPE_DEFAULTS` stays what a stored run or an API request falls back to: rank 32 and a
+  fixed budget. Edits and user presets saved before the switch were changes from Balanced;
+  `flashPresetLoad` and `flashOldEdits` fill in what those left out. A preset saved now names every
+  HOT-Approved field itself (`flashPresetSnapshot`), so moving the starting point again is safe.
+- **Stop and resume.** The job's cancel writes `STOP` into the run folder once the trainer has
+  loaded (the Windows server cannot send Ctrl+C to a child), waits for exit 130 and marks the run
+  `stopped`; before `load` it kills the child. `resumeRun` continues from the newest state with
+  the stored recipe; only `steps` and `saveEvery` may change. A resume renders the takes a stop
+  cut short (a render in flight, the rung the stop itself saved) before or beside training.
+  The preview seed, strength, track and base take stay the run's own (`resumePreview`); only whether
+  previews run, and whether beside training, can change. A run started without previews gets its
+  prompt resolved on resume. Deleting a run keeps its rung and album scores.
+- **Previews at every saved rung.** One full-song take per rung from the run's preview prompt, at a
+  fixed seed (default 424242) with the rung's adapter at the preview strength, rendered on the
+  run's recorded Flash LM and the selected DiT and decoder through `POST /flash/synth`, plus
+  an optional base take (no adapter) once before training. Records live in `<run>/previews/`
+  (`stepNNNNNN.wav` and `.wav.json`; Render more adds `-s<seed>` takes). The record keeps the
+  engine's `music_end` as `endedOnItsOwn`. The mode is decided at start from the selected card's
+  memory (`FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB`, 20 GB; the 13.1 GB peak of training plus a render
+  is above):
+  - *Parallel*: the engine stays up, each `checkpoint` event queues a render on the GPU lane
+    while training goes on.
+  - *Pause*: each segment runs with `--pause-at` to the next save (exit 0), the engine comes
+    back, the rung renders, the engine stops and the next segment resumes exactly; the last
+    rung renders after the trainer is done.
+  A failed render is logged and never fails the run. Nothing picks or badges a rung by loss.
+- **Score check** (`flashFollowCheck.ts`, `flashFollow.ts`; HOTSTEP-1789). Job kind `flash-follow`, GPU lane, engine up,
+  started by `POST /datasets/:id/flash-follow` and after a finished `flash-train` with previews on. Two songs per run: the
+  preview prompt on the preview seed and the next one, each score written by the run's Plan adapter (else the base LM)
+  through `guardFlashScore` with up to ten tries, then passed as `score` to every step with the same Plan adapter and seed,
+  so the plan matches it. Without a Plan adapter the renders send `lora_plan_scale: 0`. Step 0 is the base LM with the Plan
+  adapter on. A preview whose record holds the same seed and `abc` is reused. Each voice is compared with SheetSage2's
+  transcription as pitch classes at 4 frames a second: banded alignment (6 s of drift, 0.15 per slip) over the first 170 s,
+  divided by the share of frames with notes. `late` is the vocal again at the best lag of up to 30 s per 40 s window.
+  Pass lines: vocal 0.85 or `late` 0.75, instruments 0.70, with a miss of 0.01 a pass. The manifest keeps the songs and
+  raw readings under `follow`; marks are worked out on read (`flashFollowResult`), so moving a line needs no new render.
+  The transcriber is pinned to standard SheetSage2 at full precision, which set the lines (HOTSTEP-1774, HOTSTEP-1777).
+- **Ladder and scores** (`flashLadder.ts`, `flashReview.ts`). Blind letters are hashed per run and
+  kept in the manifest, rung and album scores live in `flash_rung_scores` and
+  `flash_album_scores`. "Use this rung" (`/ops/flash/select`) records the dataset's rung and
+  returns its absolute adapter path, which the UI puts in `flashLmAdapter`; it is refused while a
+  job runs for the dataset. Cleanup removes other rungs' adapters and their state files (375 MB
+  each at rank 32), the previews of other rungs (the base take stays), optionally this run's
+  resume state and the dataset's other unfinished runs, then marks the run finished.
 
 ## YuE2 NAR audio-domain loss
 
@@ -851,6 +1276,20 @@ side level, 16/20). It did not beat the flow-only step-3000 checkpoint, and its
 vocal envelope stayed at the companion-only baseline. Its checkpoints varied less
 from one to the next than the flow-only ones did. On the bench alone it does not earn
 a place in the full broad run at this weight; the listening test decides.
+
+`ace-train yue2-joint-train --audio-loss <w> --vae <yue2-vae-standard-*.gguf>` brings the
+same term to the joint trainer, CLI only (`train/yue2-aitk-audio.h`). On steps with
+t <= `--audio-tmax` (0.4) it decodes `x0_hat = x_t - t*v` over a centred window of
+`--audio-frames` (150) plus `--audio-margin` (25) each side through the decoder twin,
+and adds `-t * w * d aux/d x0_hat` to the NAR velocity gradient. `train.jsonl` gains
+`nar_audio` on those steps; at 0 the run is unchanged (same losses and checkpoint
+sha256). The reference audio comes from the dataset's copy of `source-manifest.json`,
+joined by item name, at its `loudness_gain_db`; a dataset prepared before the gain
+was recorded is refused. Sources other than WAV/MP3 decode through `ffmpeg` on PATH.
+Start-up decodes one clip's clean latents and stops unless they align with the
+source; `--audio-check` runs that gate plus one aux backward and exits. A skipped
+step (crop shorter than the window, missing source, decode or slice failure) warns
+once, and the run's end prints how many eligible steps skipped.
 
 ## MiniMax-Music3 (MM3) LM adapters
 
@@ -1320,7 +1759,6 @@ End-to-end adapter training **entirely in C++/GGML — no Python anywhere**:
 ```
 Dataset creation → Tensor preprocessing → LM LoRA training (0.6B/1.7B/4B)
                                         → DiT LoRA/LoKR training
-                                        → Pure-LM audition (A/B, no DiT influence)
 ```
 
 That is the ACE-Step pipeline, which most of the sections below describe. The
@@ -1337,14 +1775,11 @@ Side-Step (`D:\Ace-Step-Latest\Side-Step`, local) is the Python reference implem
 | Preprocess | `ace-train preprocess` (`engine/src/train/preprocess-*.h`, `st-write.h`) | `preprocessRunner.ts`, `preprocessStatus.ts`, `aceTrain.ts` | `Preprocess{Panel,OptionsForm,VariantCard}.tsx` |
 | LM training | `ace-train train-lm` (`lm-*.h`: graph/optim/ckpt/bf16/vram/data/extract/export/selftest/train-run) | `trainLmRunner.ts`, `trainLmStatus.ts` | `TrainPanel.tsx`, `TrainLmForm.tsx`, `TrainingChart.tsx`, `TrainingRunStats.tsx` |
 | DiT training | `ace-train train-dit` (`dit-*.h`: same family) | `trainDitRunner.ts`, `trainDitStatus.ts` | `TrainDitForm.tsx` (+ shared chart/stats) |
-| Audition | `POST /codes-decode` on **ace-server** (`hot-step-server.cpp`, ~174 lines) | `audition{Service,Runner,Store}.ts` | `AuditionCard.tsx`, `AuditionPlayer.tsx`, `LmAdapterPicker.tsx` |
 | Engine lifecycle | — | `services/aceEngineProcess.ts` (stop/restart with epoch-guarded respawn cancellation) | engine-paused banners |
 
-### Training review and audition drafts
+### Training review
 
 The review endpoint returns Node-computed rung scores, eligibility, blind labels, the earliest-step best rung and a revision. Finish and manual selection send an explicit run and checkpoint with captured dataset and review revisions; stale or incomplete selections are refused. Node decides whether Further NAR is skipped, rejected or chained, then rechecks the captured pick at job admission before starting a continuation. Selection and cleanup share a dataset lock. Finished runs cannot be linked or cleaned up twice.
-
-Audition-to-Create creates a user-owned server draft from a stored preview. Create retrieves it with authentication and mirrors the recipe only when the user presses Apply. Creating the draft does not generate audio or change the open Create form.
 
 ### Training recipes
 
@@ -1407,6 +1842,8 @@ the state head + LM slices to the standard V4 GGUF).
 - ggml gap catalogue: `out_prod` F32-only upstream (the central constraint; the HOT-ggml fork's `bf16-out-prod` change, Hook 7, lets ggml-cuda's `OUT_PROD` take a BF16 `src0`), no upstream backward for flash-attn (closed 2026-09-01 by HOT-Step's own `GGML_OP_FLASH_ATTN_TRAIN`/`_BACK` ops — CPU + CUDA, GQA, additive masks, bitwise-deterministic; see `docs/dev/ggml-fork.md`) / `SET_ROWS` (KV cache) / fused swiglu; CE labels are dense one-hot; `CONCAT` has no backward (use `ACC`); rms_norm backward is wrong on **non-contiguous (permuted) inputs** — norm before permute.
 - 4B fits ~12 GB via per-layer checkpoint segments + a transient per-layer F32 window + chunked-CE head (BF16 embedding). Naive path preserved byte-identical for 0.6B/1.7B.
 - `--weights bf16` (experimental): backward surgery rewrites `out_prod(W_f32,gT)` → `mul_mat(cont(transpose(W_bf16)),g)`. **1.256× at 4B** measured; gradient cos ~0.9992 vs F32 (BF16 rounding compounds sub-linearly with depth; partly ggml-cuda's dst-BF16 rounding, only fixable by a vendor patch). When this was measured `engine/ggml` was stock upstream; it is now the HOT-ggml fork, whose changes are listed in [ggml-fork.md](ggml-fork.md).
+- **Metal: the `down_proj` input is scaled by 1/16** (`g_lm_train_down_scale` in `train/lm-graph.h`, taken from the loaded LM's `ffn_down_scale`, so 1 on every other backend and the CUDA graph is unchanged). Metal's matrix-matrix kernel stages the f32 activation as half, and the SwiGLU output passes half's 65504, so without it every Metal `train-lm` run had a NaN loss from the first step, the frozen base included (GH #394). The inference side has had the same fix since HOTSTEP-327; see [engine.md](engine.md).
+- **A non-finite loss stops the run** (both trainers): the first NaN or Inf micro-step loss is a `numerics` fatal before the optimizer step, so a NaN epoch can no longer win the best-epoch test and be exported. The train logs write NaN as `null` instead of failing to serialise.
 - `--batch` intentionally **not built** — measured amortisable overhead below the bar where it matters (4B: 9.3% < 10%); flag exits 2 citing the numbers.
 - CLI defaults (Side-Step parity, from real runs): target loss **4.0** (not 0.4!), GA 2, epochs 75, milestone step 1.0, lr 1e-4, LoRA r16/α32, AdamW. The app's own defaults (the form seed `ACE_LM_FORM_DEFAULTS` in `server/src/contracts/trainingRecipes.ts`, and the `train-lm` route fallbacks the batch pipeline's empty option bag lands on) keep target 4.0, GA 2 and lr 1e-4 but run up to 150 epochs with milestones off; the rest of the app recipe is in the next block.
 - **Staged target chain** (2026-08-29, route default): `targetLoss` is the final target, and the route prepends every rung of the 2.0 → 1.5 ladder that sits above it, one `ace-train` leg per rung chained with `--init-adapter`, so each rung restarts the optimizer state and LR schedule. At the default target 4.0 no rung applies and the run is one leg. `targetLossStages` pins the list; an explicit `initAdapter` (a resume) collapses it to the final target. The form sends `initAdapter: 'latest'` by default: the newest run of that adapter name with weights (never a `-calibrated` bake), or a fresh run when there is none.
@@ -1611,6 +2048,7 @@ Same again with the live teacher (drop `--reg-topk`, it does nothing here):
 - **Contiguity guard (found by the self-test, not by reading).** `grad` becomes `mul_mat`'s src1, and the CUDA mul_mat kernels require it row-contiguous — `ggml-cuda/mmf.cu:28` asserts `nb10 == ts_src1` and **aborts** otherwise, where `out_prod` happily takes an arbitrary transposed view. The patch therefore takes the mm arm only when `ggml_is_contiguous(grad)` and otherwise falls back to out_prod. Without the guard the LoKR rung SC3 hard-aborts. `ggml_cont` on grad is not the fix — grad is activation-sized, so copying it costs more than the GEMM saves.
 - **How it is wired.** It is a commit on the HOT-ggml fork that `engine/ggml` is pinned to (originally a vendored patch beside `bf16-out-prod`; [ggml-fork.md](ggml-fork.md)), touching `ggml.c` only, and guarded by **Hook 8** in `engine/verify-hooks.ps1`. The change is **env-gated**: with `GGML_BACKWARD_MM` unset the emitted graph is byte-identical to upstream, so a stock build regresses nothing. `ace-train`'s `--bwd mm` sets the variable in `cmd_train_lm`/`cmd_train_dit` **before** `ggml_time_init()` and any model load — the patch latches it into a static on the first backward it builds, so it must be set before graph construction, and setting it there covers `--self-test` too. `--bwd outprod` deliberately does *not* clear an externally-set variable, so exporting `GGML_BACKWARD_MM=1` still A/Bs the whole self-test battery.
 - **`--weights bf16` (LM) and `--bwd mm` COLLIDE — refused, not coerced.** Lever A reaches the same mul_mat backward by a different route: it lets ggml build the out_prod form and then rewrites those nodes in place, asserting **exactly 7 rewrites / 0 skipped / 0 residual** per segment (its S18 tripwire). Under `--bwd mm` ggml emits mul_mat directly, the surgery finds nothing, and the tripwire `GGML_ABORT`s — correct behaviour, but mid-run, after the model load. `ace-train train-lm` now exits 2 on the pair and the route answers 400. There is no version of that pair worth building: on the `f32-window` path `--bwd mm` gains nothing either, because the weight it transposes is the **F32 window**, so the GEMM stays TF32 and the extra `cont` is pure cost. **The LM already solved this problem its own way; `--bwd mm` is a train-dit lever.**
+- **On Metal, `mm` runs for `train-dit` on M1 to M4 only.** Half-precision matmul tiles lose the small backward gradients: `train-dit --bwd mm` on an M2 Max was up to 43% off CUDA in gradient norm. ggml-metal keeps F32 matmuls of training graphs in float on GPUs without the tensor API, so there `mm` is safe: within 0.14% of strict-F32 CUDA over 7 steps, 2.29 s per step against 4.11 s for `outprod`, and the two export byte-identical adapters. Only the M2 Max has been measured. From M5 on, and for `train-lm` on every Metal GPU, `bwd_apply` in `ace-train.cpp` falls back to `outprod` and logs a line, also when `GGML_BACKWARD_MM=1` is only inherited from the environment. The LM self-test cannot clear `mm`: T16 checks the `--weights bf16` rewrite of `out_prod` nodes, finds none under `mm` and stops the ladder, on CUDA too.
 - **Defaults are deliberately split three ways.** The engine default is `outprod` (a bare `ace-train` invocation is unchanged). The **server** defaults **train-dit to `mm`** and **train-lm to `outprod`** — the LM's `weights` already defaults to `bf16`, so an LM default of `mm` would brick the *default* LM job on the collision above. `buildTrainLmArgs`/`buildTrainDitArgs` always emit `--bwd` so an older `ace-train.exe` rejects it loudly instead of silently running the slow path. Surfaced as "Backward GEMM" in both Advanced drawers; recorded in the `start` JSONL event and in `dit_train_log.json` / `lm_train_log.json`'s `config.bwd`.
 
 **Trigger words (embedded in the adapter)**
@@ -1627,12 +2065,7 @@ Same again with the live teacher (drop `--reg-topk`, it does nothing here):
 - Single source of truth: `server/src/services/training/adapterLayout.ts` (size slugs, the confirmed DiT shorthand map `xl-thirds`/`xl-base-turbo`/`xl-sft-turbo`/…, run stamps, latest-run resolution). `migrate-adapter-layout.mjs` moves an old corpus; its shorthand map must stay in sync.
 - Writes go through `lmRunDirFor`/`ditRunDirFor` (fresh stamped dir); reads through `adapterDirFor`/`adapterDitDirFor` (newest run → unversioned artist dir → legacy flat `lm/<name>-4B` / root DiT dir). Two legacy forms are read-everywhere, written-never.
 - Scanners: `GET /api/adapters/lm` walks all lm-* roots + legacy `lm/` (entries carry `lmSize`, `run`, `trigger`) — this is what the global-bar planner list, Lyric Studio's preset picker and the Training Studio picker all consume. `POST /api/adapters/scan` descends into `dit-*` folders (and their run subdirs) only.
-- The audition's base-LM pinning now derives the size from the `lm-<size>` parent folder (suffix kept as legacy fallback) — do not reintroduce suffix-only derivation.
-
-**Audition (pure-LM preview)**
-- `POST /codes-decode`: codes → `detok_ggml_decode` → tail-call the existing VAE decode worker (layouts are byte-identical; zero changes to `/vae`). Deterministic; full song ≈ 3.1 s warm.
-- A/B = two `/lm` calls, same explicit `lm_seed`, base side **must** byte-match an adapterless run (V5 hard gate). Base LM auto-derived from the adapter's `lm-<size>` parent folder, with the `-<size>` name suffix as the legacy fallback (`lmSizeOfAdapterPath`, then `pickLmFor`) — never let the engine's `resolve_name` fallback pick (sticky 0.6B met a 4B adapter: "36 layers but model has 28").
-- LM-echo sideband trap: never forward the `/lm` reply into another request — build requests fresh (see `generation-request-flow` skill).
+- `lmSizeOfAdapterPath` derives an LM adapter's base size from the `lm-<size>` parent folder (suffix kept as legacy fallback) — do not reintroduce suffix-only derivation.
 
 **Adapter parameterizations beyond LoRA/LoKr (2026-09-04)**
 All are `train-dit --adapter-type lora` variants (rsLoRA and LoRA+ also in `train-lm`); DoRA, HiRA and LoHa exclude each other, rsLoRA and LoRA+ stack with any. None is ear-validated yet — every one passed the gates below and nothing more. Plan and results: `docs/plans/adapter-parameterizations-roadmap.md` (local).
@@ -1677,14 +2110,14 @@ All are `train-dit --adapter-type lora` variants (rsLoRA and LoRA+ also in `trai
 | DiT full-depth, LoRA r16 attn-only, crop 750 frames (**S=375**) | ~147 ms/step, ~23 GB; crop ceiling ~1000–1250 frames @24 GB. **Frames, not tokens: `S = frames / patch_size` and patch is 2, so "crop 750" is 750 frames = 30 s = S 375.** |
 | DiT full-depth **LoKR dim512 + MLP**, crop ~690 frames (S≈344), RTX 5090 | **~195 ms/step, ~2.7 s/epoch at 14 songs** (was 1902 ms/step before the 2026-07-30 `apply()` fix). A 14-song adapter reaches ma5 0.6 in **~9 min / ~196 epochs**, vs ~90 min before |
 | Preprocess | ~6 GB VRAM (vae-chunk 384; 1024 costs ~17 GB), ~3 s/song |
-| Codes decode (audition) | ~200 ms warm 30 s clip; ~3.1 s full song |
+| Codes decode (`/codes-decode`) | ~200 ms warm 30 s clip; ~3.1 s full song |
 | TF32 vs BF16 GEMM (5090) | ~95 vs ~165 TFLOP/s; end-to-end lever 1.256× at 4B |
 
 ## Pending / open decisions
 
 1. ~~One `dev-rebuild` owed~~ — **done**: the 2026-07-28 17:05 rebuild (during the SuperSep work) postdates every one of those source edits; `ace-train train-dit --help` shows `--no-target-mlp` and `ace-server.exe` carries the audition fixes.
 1b. **Trigger stamper awaits approval**: `node server/scripts/stamp-adapter-triggers.mjs --datasets D:\Ace-Step-Latest\Datasets-LoRA-LoKR` prints the proposed table for 179 adapters (28 from real dataset.json ground truth, 151 from the filename). Nothing is written without `--apply`. Also outstanding: the per-adapter **manual trigger override** UI — the server already accepts `triggerSpecs` entries with `source:'override'` and a `path`, but no control emits them yet.
-2. **bf16 listen test**: train twin LM adapters (f32-window vs `--weights bf16`), A/B via audition; ship-call by ear.
+2. **bf16 listen test**: train twin LM adapters (f32-window vs `--weights bf16`), A/B in Custom-Gen; ship-call by ear.
 3. ~~**LoKR for DiT**~~: done. `train-dit --adapter-type lokr` (`dit-adapter-lokr.h`), and the ACE card and `train-dit` route default to it.
 4. **ConvRot bases**: `train-dit` still refuses a DiT GGUF that carries `acestep.convrot_map` (`convrot-unsupported`, `dit-mirror.h`) pending a convrot spike (`…-convrot-*` GGUFs exist). The YuE2 joint trainer has its own CUDA `CONVROT8` path for its ConvRot base.
 5. ~~**BF16 `out_prod` vendor patch**~~: settled. `engine/ggml` is now the HOT-ggml fork, and its `bf16-out-prod` change (Hook 7) gives ggml-cuda's `OUT_PROD` a BF16 `src0`. Small cards were unlocked another way: flash attention plus the bf16 mirror train at full depth on 12 GB free (DiT trainer above).

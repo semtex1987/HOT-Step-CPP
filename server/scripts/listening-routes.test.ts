@@ -1,15 +1,22 @@
 // Path confinement for the ear-test score sheet routes (routes/listening.ts):
 // traversal, an out-of-root symlink, and a real scores.json write+rename.
 // Router-level tests (actual HTTP, Origin/body validation) live in
-// listening-http.test.ts — they need HOT_STEP_ROOT set before config.ts
-// loads, which a static import here (hoisted above any top-level code) would
-// defeat.
+// listening-http.test.ts.
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { resolveConfined, isTrustedOrigin, isScoreEnvelope } from '../src/routes/listening.js';
+
+// Importing the route runs data-root bootstrap. Use a disposable install.
+const appRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'listening-unit-root-'));
+after(() => fs.rmSync(appRoot, { recursive: true, force: true }));
+process.env.HOT_STEP_ROOT = appRoot;
+process.env.HOT_STEP_INSTALL_ROOT = appRoot;
+process.env.HOT_STEP_DATA_ROOT = path.join(appRoot, 'data');
+process.env.HOT_STEP_PROFILE_DIR = path.join(appRoot, 'profile');
+fs.mkdirSync(process.env.HOT_STEP_DATA_ROOT);
+const { resolveConfined, isTrustedOrigin, isScoreEnvelope } = await import('../src/routes/listening.js');
 
 function withTmpRoot(fn: (root: string) => void) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'listening-test-'));

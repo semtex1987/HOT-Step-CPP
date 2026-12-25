@@ -47,7 +47,10 @@ test('settings backup validates, previews and atomically restores only the expor
     const generation = rows.saveGeneration({ profileId: profile.id, provider: 'fixture', model: 'model', lyrics: 'Original lyrics' });
     db.prepare('INSERT INTO audio_generations (generation_id, hotstep_job_id, audio_url) VALUES (?, ?, ?)')
       .run(generation.id, 'fixture-job', '/audio/fixture.wav');
-    rows.upsertPreset(collection.id, { adapterPath: 'fixture.safetensors' });
+    rows.upsertPreset(collection.id, {
+      adapterPath: 'fixture.safetensors', flashLmAdapterPath: 'music.safetensors',
+      flashPlanAdapterPath: 'plan.safetensors', flashDitAdapterPath: null,
+    });
     const lyricPreferences = { prompt_profile: 'Profile instructions', prompt_lyrics: 'Lyric instructions', instagen_system_prompt: 'Inspire instructions' };
     for (const [key, value] of Object.entries(lyricPreferences)) rows.setSetting(key, value);
     const localPreferences = {
@@ -86,6 +89,19 @@ test('settings backup validates, previews and atomically restores only the expor
       assert.equal(rows.getSetting('prompt_profile'), lyricPreferences.prompt_profile);
       assert.equal(rows.getSetting('instagen_system_prompt'), lyricPreferences.instagen_system_prompt);
       assert.equal(rows.getSetting('prompt_new_local'), '');
+    });
+    await t.test('Flash paths and explicit None round trip, and older backups import', async () => {
+      assert.equal(file.lyricStudio.album_presets[0].flash_plan_adapter_path, 'plan.safetensors');
+      assert.equal(file.lyricStudio.album_presets[0].flash_dit_adapter_path, '');
+      assert.equal((await post('import', { backup: file, confirmed: true })).status, 200);
+      assert.equal(rows.getPreset(collection.id)?.flash_plan_adapter_path, 'plan.safetensors');
+      assert.equal(rows.getPreset(collection.id)?.flash_dit_adapter_path, '');
+      const older = structuredClone(file);
+      delete older.lyricStudio.album_presets[0].flash_plan_adapter_path;
+      delete older.lyricStudio.album_presets[0].flash_dit_adapter_path;
+      assert.equal((await post('import', { backup: older, confirmed: true })).status, 200);
+      assert.equal(rows.getPreset(collection.id)?.flash_plan_adapter_path, null);
+      assert.equal(rows.getPreset(collection.id)?.flash_dit_adapter_path, null);
     });
     await t.test('export falls back to defaults for missing or stale stored settings, and the result re-imports', async () => {
       const { downloadVersion, ...older } = appSettings;

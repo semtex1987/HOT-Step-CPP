@@ -73,8 +73,10 @@ is captured before intent resolution when dev capture is enabled.
   - A written song from Lyric Studio (`_executeItem`, `ui/src/stores/audioGenQueueStore.ts:1382-1613`) builds
     its body from the album preset and sets `taskType: "text2music"` and
     `source: "lyric-studio"`.
-- `withTimeout` in `ui/src/services/api.ts:208-211` adds `generationTimeoutMinutes` from Settings when the caller
-  did not set it.
+- The app sends `generationTimeoutMinutes` from Settings with generation requests. For audio workflows it
+  sends the timeout alongside the workflow input, and the server carries it forward into generated queue
+  requests that lack an explicit timeout. The generation envelope captures the timeout at enqueue and
+  clamps it to 5–360 minutes.
 - The server, not the body, chooses the backend: the active backend from `/api/backends`
   (`buildEnvelope` in `server/src/services/generation/envelope.ts`). `backend` in the body is
   log-only; a mismatch is recorded on the job as `submittedBackendMismatch`.
@@ -191,6 +193,33 @@ Any failure, including an empty caption or `cot` off, is `500 { error }`. Closin
 cancels the preview. To render the approved score, send it as `yue2Abc` on an ordinary
 `POST /api/generate` with the returned `seed` pinned.
 
+## VRAM preflight
+
+`POST /api/generate/preflight` asks whether a Generate body would fit in VRAM now, so a
+client can warn before it submits. The body is exactly what `POST /api/generate` takes, and it
+goes through the same checks and the same envelope (`preflightGeneration` in
+`server/src/routes/generate.ts`), so a body generate would refuse gets the same `400`, `401`,
+`409` or `503` here. Nothing is queued, loaded or rendered. The answer
+(`GenerationPreflight` in `server/src/contracts/generation.ts`) is
+`{ verdict, estimateGb?, freeGb?, detail? }`:
+
+| `verdict` | Meaning |
+|---|---|
+| `fits` | Runs as sent without unloading anything |
+| `passes` | Runs, but only after the engine unloads another backend's idle models, or (MM3) plans in a smaller shape: planner cache at Q8_0, fewer ending candidates. `detail` says which |
+| `refused` | The engine would refuse it now |
+| `unknown` | No admission model for this backend, no VRAM measurement on this device, the GPU is busy with another job, or the engine did not answer. `detail` says which |
+
+`estimateGb` is what the request needs at its largest stage and `freeGb` what it can use
+without unloading another backend; both come with every verdict except `unknown`. The numbers
+come from the engine's own admission arithmetic, run as a dry run: `heartmula_admit` through
+`POST /heartmula/preflight`, and the MM3 stage-1 fit (`mm3-vram-fit.h`) through
+`POST /mm3/preflight`. ACE-Step, YuE2 and Stable Audio 3 have no admission model yet and
+always answer `unknown`. A backend adds one by implementing `preflight()` on its
+`EngineBackend`. The answer describes the GPU at the moment of asking: a render queued ahead
+of this one changes it. The UI reads it through `ui/src/services/generatePreflightApi.ts` and
+never estimates VRAM itself.
+
 ## Media
 
 | Mount | Serves | Auth |
@@ -301,6 +330,28 @@ What is kept out, and what cannot be:
 The same function is the comparison point for the resolved-request work: a server-resolved
 request must produce a legacy-shaped body that passes through this capture before envelope
 construction, so old and new can be diffed fixture against fixture.
+
+## Generation control descriptors
+
+`GET /api/generation-controls/descriptors` requires authentication and returns a JSON
+array with one descriptor for each key in `GENERATION_DEFAULTS`. Each entry has a
+`key`, `type`, `label` and `default`. Entries can include `hint`, slider `min`, `max`
+and `step`, or select `options` with string `value` and `label` fields. The defaults
+come from the same dictionary as `GET /api/generation-controls/defaults`.
+
+The scalar types match the plugin schema. `array` and `object` entries carry
+the original JSON defaults for controls that need custom editors. Generation
+and LM seeds use `text` so editors can preserve all 64 bits. Selects that get
+their choices from a model catalogue, plugin registry or saved references omit
+`options`. Bounds describe the classic Create controls in stored units. Check
+the capability manifest and any hints for limits that depend on the backend or
+another control. These descriptors are display metadata. Request validation
+uses the existing generation contract.
+
+Backend controls come from `extensions` on `GET /api/capabilities?backend=<id>`.
+The UI query `backendControlDescriptorsOptions(backend)` exposes those entries
+under `backendParams.<key>` and prefixes conditional visibility keys the same
+way. Use `generationControlDescriptorsOptions()` for the core array.
 
 ## Engine capability manifest
 
@@ -455,7 +506,11 @@ is pinned to the engine active when it is queued. An item whose `meta.lyricLink`
 Recordings) each time an attempt succeeds, a `retry` included.
 
 An item is submitted only while its engine is active. After a backend switch it stays pending
-with a `waiting` message, and the queue does not switch engines itself. At most `maxInFlight`
+with a `waiting` message. The queue switches engines itself only when its own last job on the
+active engine has ended, nothing else is pending for that engine, and the engine is still the
+one it was rendering on (a switch the user made meanwhile is kept). It then switches to the
+engine of the oldest pending item. `GET /items` returns `{ items, activeEngine }`, so a client
+can follow that switch. At most `maxInFlight`
 (4) items are submitted at once, so YuE2 can still render queued songs as one batch. Pause
 stops new submissions; submitted items carry on.
 

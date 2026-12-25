@@ -14,12 +14,15 @@
 
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { Slider } from '../shared/Slider';
-import { StyledSelect } from '../shared/StyledSelect';
-import { ParamLabel } from '../shared/ParamLabel';
-import { VOCAL_LANGUAGES } from '../../constants/languages';
-import { useCapabilities } from '../../hooks/useCapabilities';
-import { useBackendStore } from '../../stores/backendStore';
+import { Slider } from '@/components/shared/controls/Slider';
+import { Toggle } from '@/components/shared/controls/Toggle';
+import { StyledSelect } from '@/components/shared/controls/StyledSelect';
+import { KEY_SIGNATURES, YUE2_KEY_SIGNATURES, keyLabel, keyOption, normalizeKeyScale } from '@/utils/abc/keyScale';
+import { ParamLabel } from '@/components/shared/controls/ParamLabel';
+import { VOCAL_LANGUAGES } from '@/constants/languages';
+import { useCapabilities } from '@/hooks/useCapabilities';
+import { useBackendStore } from '@/stores/backendStore';
+import { useGlobalParamsStore } from '@/stores/globalParamsStore';
 
 /** UI-side ceiling, unchanged from before capability gating existed. Used
  *  whenever the active backend's manifest hasn't defined a duration max yet
@@ -31,14 +34,6 @@ const DEFAULT_DURATION_MAX = 240;
  *  chip look like it had done nothing. */
 const DURATION_ON_LEAVING_AUTO = 120;
 
-const KEY_SIGNATURES = [
-  '', 'C major', 'C minor', 'C# major', 'C# minor',
-  'D major', 'D minor', 'D# major', 'D# minor',
-  'E major', 'E minor', 'F major', 'F minor',
-  'F# major', 'F# minor', 'G major', 'G minor',
-  'G# major', 'G# minor', 'A major', 'A minor',
-  'A# major', 'A# minor', 'B major', 'B minor',
-];
 
 const TIME_SIGNATURES = ['', '4/4', '3/4', '6/8', '2/4'];
 
@@ -58,6 +53,9 @@ interface MetadataSectionProps {
   onVocalLanguageChange: (v: string) => void;
   vocalGender: string;
   onVocalGenderChange: (v: string) => void;
+  /** MM3 with the caption composer available: the only case the field has an effect (its Vocal Details line). */
+  vocalGenderAvailable: boolean;
+  mismatch?: { differs: boolean; modeChange: boolean; songUnavailable: boolean; allowed: boolean; onAllow: (v: boolean) => void; onAbc: () => void; onSong: () => void };
 }
 
 // Every cell is a 24px label row over a 34px control row (a small select's
@@ -65,16 +63,26 @@ interface MetadataSectionProps {
 const CONTROL_ROW = 'h-[34px] flex items-center';
 
 export const MetadataSection: React.FC<MetadataSectionProps> = ({
-  bpm, onBpmChange, keyScale, onKeyScaleChange,
-  timeSignature, onTimeSignatureChange,
+  bpm, onBpmChange, keyScale: sharedKey, onKeyScaleChange: onSharedKeyChange,
+  timeSignature: sharedMetre, onTimeSignatureChange: onSharedMetreChange,
   duration, onDurationChange,
-  vocalLanguage, onVocalLanguageChange,
-  vocalGender, onVocalGenderChange,
+  vocalLanguage: sharedLanguage, onVocalLanguageChange: onSharedLanguageChange,
+  vocalGender, onVocalGenderChange, vocalGenderAvailable, mismatch,
 }) => {
   const { t } = useTranslation();
   const { capabilities } = useCapabilities();
   const mm3Mode = useBackendStore(s => s.activeBackendId) === 'minimax-m3';
   const tagsMode = useBackendStore(s => s.activeBackendId) === 'heartmula';
+  const flashMode = useBackendStore(s => s.activeBackendId) === 'flash';
+  const options = useGlobalParamsStore(s => s.backendParams);
+  const setOption = useGlobalParamsStore(s => s.setBackendParam);
+  const keyScale = flashMode ? String(options?.flashPlanKey ?? '') : sharedKey;
+  const timeSignature = flashMode ? String(options?.flashPlanTimeSignature ?? '') : sharedMetre;
+  const vocalLanguage = flashMode ? String(options?.flashPlanLanguage ?? '') : sharedLanguage;
+  const planCaption = String(options?.flashPlanCaption ?? '');
+  const flashBpmLabel = t('metadataSection.bpm');
+  const planCaptionLabel = t('metadataSection.planCaption', 'Plan caption');
+  const planDecides = t('metadataSection.planDecides', 'Plan decides');
   // YuE2's request carries style, lyrics and an optional score — nothing else.
   // Time signature, vocal gender and language have no slot on the wire and no
   // place in the trained style sentence, so they are dead knobs there. BPM and
@@ -112,14 +120,39 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
     <div className="space-y-3 pt-3 border-t border-zinc-200 dark:border-white/5">
       <h4 className="text-xs font-semibold text-zinc-500 uppercase tracking-wider">{t('metadataSection.musicParameters')}</h4>
 
+      {yue2Mode && mismatch?.differs && (
+        <div className="text-xs text-amber-700 dark:text-amber-300" role="status">
+          {t('metadataSection.abcMismatchStyle', 'The lead sheet key or tempo differs from Song Info or the style tail.')} {' '}
+          <button type="button" className="underline hover:no-underline mr-2" onClick={mismatch.onAbc}>{t('metadataSection.useAbcMetadata', 'Use ABC key/BPM')}</button>
+          <button type="button" className="underline hover:no-underline disabled:opacity-50" disabled={mismatch.modeChange || mismatch.songUnavailable}
+            title={mismatch.modeChange ? t('metadataSection.modeChange', 'A change between major and minor needs a new lead sheet: re-plan or use the ABC key.')
+              : mismatch.songUnavailable ? t('metadataSection.songInfoMissing', 'Set the missing key or BPM in Song Info first.') : undefined}
+            onClick={mismatch.onSong}>{t('metadataSection.useSongInfo', 'Use Song Info')}</button>
+          <details className="mt-2"><summary>{t('metadataSection.advanced', 'Advanced')}</summary>
+            <Toggle size="sm" checked={mismatch.allowed} onChange={mismatch.onAllow}
+              label={t('metadataSection.allowMismatch', 'Allow mismatched key/BPM (for testing)')}
+              info={t('metadataSection.allowMismatchInfo', 'Allow this lead sheet and style to disagree for this test.')} />
+          </details>
+        </div>
+      )}
       <div className="grid grid-cols-[repeat(auto-fit,minmax(min(150px,100%),1fr))] gap-3">
-        {/* BPM */}
+        {flashMode ? (
+          <div>
+            <ParamLabel label={flashBpmLabel} info={t('metadataSection.flashPlanBpmHint', 'Force the tempo in the Flash plan. Leave blank to let the plan choose.')}
+              rootClassName="flex items-center h-6 mb-1.5" className="text-xs font-medium text-zinc-500 uppercase tracking-wider" />
+            <input type="number" min={0.08} max={300} step="any" aria-label={flashBpmLabel}
+              className="w-full h-[34px] px-3 rounded-lg border border-zinc-300 dark:border-white/10 bg-white dark:bg-zinc-800 text-sm"
+              placeholder={planDecides} value={String(options?.flashPlanBpm ?? '')}
+              onChange={e => setOption('flashPlanBpm', e.target.value === '' ? undefined : e.target.valueAsNumber)} />
+          </div>
+        ) : capabilities?.core.bpmKeyControls !== false && (
         <div>
           <Slider label={t('metadataSection.bpm')} value={bpm} onChange={onBpmChange}
             min={0} max={240} step={1} showInput suffix="" defaultValue={0} controlClassName={CONTROL_ROW}
             headerRight={bpm === 0 ? autoHint : undefined}
             info={t('metadataSection.bpmInfo')} infoMeta={t('metadataSection.bpmMeta')} />
         </div>
+        )}
 
         {/* Duration — hidden in MM3 mode.
             MiniMax-Music3 has no length input: the number becomes a frame cap
@@ -155,7 +188,8 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
         </div>
         )}
 
-        {/* Key */}
+        {/* Key — hidden with BPM */}
+        {capabilities?.core.bpmKeyControls !== false && (
         <div>
           <ParamLabel
             label={t('metadataSection.key')}
@@ -163,17 +197,18 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
             meta={t('metadataSection.keyMeta')}
             className="text-xs font-medium text-zinc-500 uppercase tracking-wider"
             rootClassName="flex items-center h-6 mb-1.5"
-            onReset={keyScale !== '' ? () => onKeyScaleChange('') : undefined}
+            onReset={keyScale !== '' ? () => flashMode ? setOption('flashPlanKey', '') : onSharedKeyChange('') : undefined}
           />
           <StyledSelect
             accent="pink"
             size="sm"
-            value={keyScale}
-            onChange={onKeyScaleChange}
+            value={yue2Mode ? normalizeKeyScale(keyScale).replace(/♯/g, '#').replace(/♭/g, 'b') : keyOption(keyScale)}
+            onChange={value => flashMode ? setOption('flashPlanKey', value) : onSharedKeyChange(value)}
             className="w-full"
-            options={KEY_SIGNATURES.map(k => ({ value: k, label: k || t('metadataSection.auto') }))}
+            options={(yue2Mode ? YUE2_KEY_SIGNATURES : KEY_SIGNATURES).map(k => ({ value: k, label: (yue2Mode ? k : keyLabel(k)) || (flashMode ? planDecides : t('metadataSection.auto')) }))}
           />
         </div>
+        )}
 
         {/* Time Signature — no path to MiniMax-Music3 or YuE2, so hidden there */}
         {(capabilities?.core.timeSignature ?? (!mm3Mode && !yue2Mode && !tagsMode)) && (
@@ -184,22 +219,21 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
               meta={t('metadataSection.timeSigMeta')}
               className="text-xs font-medium text-zinc-500 uppercase tracking-wider"
               rootClassName="flex items-center h-6 mb-1.5"
-              onReset={timeSignature !== '' ? () => onTimeSignatureChange('') : undefined}
+              onReset={timeSignature !== '' ? () => flashMode ? setOption('flashPlanTimeSignature', '') : onSharedMetreChange('') : undefined}
             />
             <StyledSelect
               accent="pink"
               size="sm"
               value={timeSignature}
-              onChange={onTimeSignatureChange}
+              onChange={value => flashMode ? setOption('flashPlanTimeSignature', value) : onSharedMetreChange(value)}
               className="w-full"
-              options={TIME_SIGNATURES.map(tSig => ({ value: tSig, label: tSig || t('metadataSection.auto') }))}
+              options={TIME_SIGNATURES.map(tSig => ({ value: tSig, label: tSig || (flashMode ? planDecides : t('metadataSection.auto')) }))}
             />
           </div>
         )}
 
-        {/* Vocal Gender — written into the caption's Vocal Details in MM3 mode,
-            and nowhere at all on YuE2 */}
-        {!tagsMode && (capabilities?.core.languageMeans !== 'lyrics' || mm3Mode) && (
+        {/* Vocal Gender — only MM3 consumes it, via the composed caption's Vocal Details line */}
+        {vocalGenderAvailable && capabilities?.core.vocals !== false && !tagsMode && (
         <div>
           <ParamLabel
             label={t('metadataSection.vocalGender')}
@@ -230,24 +264,45 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
       {/* Language — YuE2 infers it from the lyrics; there is no field for it.
           Kept outside the two-column grid so it stays full width without
           forcing a second column in a narrow Create panel. */}
-      {!tagsMode && (capabilities?.core.languageMeans !== 'lyrics' || mm3Mode) && (
+      {(flashMode || (capabilities?.core.vocals !== false && !tagsMode && (capabilities?.core.languageMeans !== 'lyrics' || mm3Mode))) && (
       <div>
         <ParamLabel
           label={mm3Mode ? t('metadataSection.lyricsLanguage') : t('metadataSection.vocalLanguage')}
           info={mm3Mode ? t('metadataSection.lyricsLanguageHint') : t('metadataSection.vocalLanguageInfo')}
           className="text-xs font-medium text-zinc-500 uppercase tracking-wider"
           rootClassName="flex items-center h-6 mb-1.5"
-          onReset={vocalLanguage !== 'en' ? () => onVocalLanguageChange('en') : undefined}
+          onReset={flashMode ? (vocalLanguage ? () => setOption('flashPlanLanguage', '') : undefined)
+            : (vocalLanguage !== 'en' ? () => onSharedLanguageChange('en') : undefined)}
         />
         <StyledSelect
           accent="pink"
           size="sm"
           value={vocalLanguage}
-          onChange={onVocalLanguageChange}
+          onChange={value => flashMode ? setOption('flashPlanLanguage', value) : onSharedLanguageChange(value)}
           className="w-full"
-          options={VOCAL_LANGUAGES.map(l => ({ value: l.value, label: l.label }))}
+          options={[
+            ...(flashMode ? [{ value: '', label: planDecides }] : []),
+            ...VOCAL_LANGUAGES,
+          ]}
         />
       </div>
+      )}
+      {flashMode && (
+        <div className="space-y-2">
+          <ParamLabel label={planCaptionLabel}
+            info={t('metadataSection.flashPlanCaptionHint', 'Replace the description in the Flash plan after it is written.')}
+            className="text-xs font-medium text-zinc-500 uppercase tracking-wider" />
+          <textarea aria-label={planCaptionLabel} placeholder={planDecides}
+            className="w-full min-h-20 resize-y rounded-lg border border-zinc-300 dark:border-white/10 bg-white dark:bg-zinc-800 p-2 text-sm"
+            value={planCaption} onChange={e => {
+              setOption('flashPlanCaption', e.target.value);
+              if (!e.target.value.trim()) setOption('flashPlanCaptionPrompt', false);
+            }} />
+          <Toggle checked={Boolean(options?.flashPlanCaptionPrompt) && !!planCaption.trim()} disabled={!planCaption.trim()}
+            onChange={value => setOption('flashPlanCaptionPrompt', value)}
+            label={t('metadataSection.flashPlanCaptionPrompt', 'Use plan caption in later prompts')}
+            info={t('metadataSection.flashPlanCaptionPromptHint', 'Use this description as the caption in the score and music prompts. The description and lyrics must fit 4096 characters with their headings.')} />
+        </div>
       )}
     </div>
   );

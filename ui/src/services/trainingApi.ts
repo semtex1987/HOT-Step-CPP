@@ -25,10 +25,16 @@
 import { apiClient, type ReadOptions } from './httpClient';
 import type { CaptionReplaceRequest, CaptionReplacePreview } from '../../../server/src/contracts/captionReplace';
 import type { Sa3DatasetAssets } from '../../../server/src/contracts/training';
+import type { AbcScoresRequest, AbcScoresStatus } from '../../../server/src/contracts/abcScores';
+import type { Yue2TokenizerId } from '../../../server/src/contracts/preferences';
 import type {
   HeartmulaCheckpointNowRequest, HeartmulaDatasetAssets, HeartmulaPrepareRequest, HeartmulaPreviewListResponse, HeartmulaPreviewRenderRequest,
   HeartmulaStatusResponse, HeartmulaTrainRequest,
 } from '../../../server/src/contracts/heartmulaTraining';
+import type {
+  FlashBatchRecipe, FlashDatasetAssets, FlashReviewRow, FlashLadderPreview, FlashLadderResponse, FlashPreviewScoreResponse, FlashPrepareRequest, FlashStatusResponse, FlashTrainRequest, FlashTrainStarted,
+} from '../../../server/src/contracts/flashTraining';
+import { byNumber } from '@/utils/sort';
 
 /** `silent` rides here too: a caller that renders the command's failure
  *  itself (an inline error line) opts out of the global toast per call. */
@@ -128,7 +134,9 @@ export type TrainingJobKind =
   | 'preprocess' | 'train-lm' | 'train-dit' | 'sa3-train'
   // HeartMuLa backbone LoRA; both GPU-lane and engine-stopping.
   | 'heartmula-prepare' | 'heartmula-train'
-  | 'audition' | 'lm-calibrate' | 'dit-calibrate'
+  // Flash LM LoRA (contracts/flashTraining.ts); GPU-lane.
+  | 'flash-prepare' | 'flash-train' | 'flash-follow'
+  | 'lm-calibrate' | 'dit-calibrate'
   // MiniMax-Music3. Both GPU-lane and engine-stopping — an MM3 training step
   // peaks at 31.7 GB of a 32 GB card.
   | 'mm3-codes' | 'mm3-train-lm'
@@ -772,8 +780,10 @@ export interface Yue2JointTrainRequest extends Partial<Yue2OptimOptions> {
    *  (ACE + MM3 + YuE2 sidecars). false = off; absent = on, default provider. */
   autoCaption?: false | { provider: 'gemini' | 'moss'; model?: string };
   /** Dataset-Calibrated Training (base-matched, new runs only): the server
-   *  sizes steps and saveEvery to the album's minutes of audio. Absent = off. */
+   *  sizes steps and the default checkpoint interval to the album's minutes. Absent = off. */
   calibrated?: boolean;
+  /** Scale the built-in preset interval when calibrating a fresh run. */
+  saveEveryIsDefault?: boolean;
   autoPrepare?: boolean;
   preparation?: Partial<Yue2AitkPrepareRequest>;
   checkpoint: string;
@@ -910,6 +920,7 @@ export interface Yue2JointPreviewOptions {
   baseline: boolean;
   control: boolean;
   previewSongId?: string;
+  previewSampleId?: string;
   caption?: string;
   lyrics?: string;
   /** Absent = the dataset's newest Lyric Studio generation (falling back to
@@ -961,6 +972,7 @@ export interface Yue2AitkRunRecord {
 }
 
 export interface Yue2JointPreviewRecord {
+  alternateTrack?: string;
   endReason?: string;
   stageEndReasons?: Record<string, string>;
   score?: { verdict: string; reason: string; bars: number; vocalShare: number; sections: string[];
@@ -978,6 +990,8 @@ export interface Yue2JointPreviewRecord {
   sheetStep?: number;
   /** 'fixed': the ladder's seed, the same on every rung; 'random': a fresh seed. */
   seedKind?: 'fixed' | 'random';
+  /** The rung whose planner (AR) wrote this take, when not `step` (the decoder's rung). */
+  arStep?: number;
   id: string;
   step: number;
   kind: 'artist' | 'baseline' | 'control';
@@ -1140,33 +1154,6 @@ export interface Yue2SheetDefaults {
   fast: boolean;
 }
 
-/** GET /datasets/:id/yue2-sheet — one row of the Lead-sheet preview picker.
- *  `sampleId` is the same id `sampleAudioUrl` expects: this source's original
- *  audio is the existing sample-audio route, not a second endpoint. */
-export interface Yue2SheetSourceStatus {
-  name: string;
-  /** Carries a rendered lead sheet — the picker enables these. */
-  ok: boolean;
-  /** Non-empty `abc_error` — a soft failure; listed with the text, disabled. */
-  error: string;
-  /** Non-empty `abc_repaired` — the picker marks these with an amber note,
-   *  whether the source ended up `ok` or still `error`. */
-  repaired: string;
-  sampleId: string;
-}
-
-/** GET /datasets/:id/yue2-sheet/:name — one source's full lead-sheet row. */
-export interface Yue2SheetSourceDetail {
-  name: string;
-  abc: string;
-  abc_error: string;
-  /** engine/src/yue2/sheetsage-repair.h's own short description of what it
-   *  dropped en route to `abc`/`abc_error` above; "" when no repair fired. */
-  abc_repaired: string;
-  abc_windows: number;
-  abc_producer: string;
-  sampleId: string;
-}
 
 export interface Yue2AlignDefaults {
   only: string;
@@ -1253,8 +1240,8 @@ export interface Yue2ArStatus {
       tokenizerFile: string;
       /** The chosen tokenizer and every choice with whether it is installed
        *  (absent from a server older than the choice). */
-      tokenizer?: 'v9' | 'wannabe-v1' | 'wannabe-v2';
-      tokenizers?: Array<{ id: 'v9' | 'wannabe-v1' | 'wannabe-v2'; label: string; installed: boolean; registryId: string }>;
+      tokenizer?: Yue2TokenizerId;
+      tokenizers?: Array<{ id: Yue2TokenizerId; label: string; installed: boolean; registryId: string }>;
       defaults: Yue2TokenizeDefaults;
     };
     align: {
@@ -1310,7 +1297,7 @@ export interface Yue2TokenizeRequest {
    *  complete source is skipped, which is what makes a resumed run cheap. */
   force?: boolean;
   /** Which tokenizer makes the codes; the stored choice when absent. */
-  tokenizer?: 'v9' | 'wannabe-v1' | 'wannabe-v2';
+  tokenizer?: Yue2TokenizerId;
 }
 
 /** POST /api/training/datasets/:id/yue2-stems
@@ -1347,18 +1334,6 @@ export interface Yue2AlignRequest {
   only?: string;
   limit?: number;
   cpu?: boolean;
-}
-
-/** POST /api/training/datasets/:id/yue2-sheet — the seventh cache stage,
- *  "Lead sheets". Independent of tokenize/align: SheetSage2 reads a source's
- *  own audio, not its codes or cursor spans. */
-export interface Yue2SheetRequest {
-  only?: string;
-  /** Re-transcribe sources that already carry abc/abc_error. Without it an
-   *  already-done source is skipped, which is what makes a resumed run cheap
-   *  — a single transcription can run minutes. */
-  force?: boolean;
-  fast?: boolean;
 }
 
 /** POST /api/training/datasets/:id/yue2-ar-train. No preset field: the NAR
@@ -1513,6 +1488,56 @@ export interface TrainingAdapterHit {
   trainedAt: string;          // ISO or ''
 }
 
+// ── Flash LM LoRA (contracts/flashTraining.ts) ────────────────────────────
+// Flash trains on this PC only: the status, ladder and review routes are local,
+// and a job start follows "Train on" like every other target's.
+
+/** Every dataset's Flash runs, newest first: the Review page (a batch spreads runs over datasets). */
+export function getFlashReview(opts?: ReadOptions): Promise<{ rows: FlashReviewRow[] }> {
+  return localRequest('/flash-review', undefined, opts);
+}
+
+export function getFlashStatus(id: string, opts?: ReadOptions): Promise<FlashStatusResponse> {
+  return localRequest(`/datasets/${encodeURIComponent(id)}/flash`, undefined, opts);
+}
+
+export function startFlashPrepare(id: string, opts: FlashPrepareRequest = {}, target?: TrainingTarget): Promise<{ jobId: string }> {
+  return request(`/datasets/${encodeURIComponent(id)}/flash-prepare`, { method: 'POST', ...jsonBody(opts) }, target);
+}
+
+export function startFlashTraining(id: string, opts: FlashTrainRequest, target?: TrainingTarget): Promise<FlashTrainStarted> {
+  return request(`/datasets/${encodeURIComponent(id)}/flash-train`, { method: 'POST', ...jsonBody(opts) }, target);
+}
+
+/** A Flash run's rungs, takes, scores, blind letters and loss: GET /datasets/:id/flash-previews?run=. */
+export function getFlashLadder(id: string, run: string, reqOpts?: ReadOptions): Promise<FlashLadderResponse> {
+  return localRequest(`/datasets/${encodeURIComponent(id)}/flash-previews?run=${encodeURIComponent(run)}`, undefined, reqOpts);
+}
+
+export function getFlashPreviewScore(id: string, run: string, take: string, reqOpts?: ReadOptions): Promise<FlashPreviewScoreResponse> {
+  const query = new URLSearchParams({ run, take });
+  return localRequest(`/datasets/${encodeURIComponent(id)}/flash-previews/score?${query}`, { silent: true }, reqOpts);
+}
+
+/** One more take of a saved step (0 = the base model). Silent: the ladder shows the error. */
+export function renderFlashLadderTake(id: string, run: string, step: number): Promise<{ previews: FlashLadderPreview[] }> {
+  return localRequest(`/datasets/${encodeURIComponent(id)}/flash-previews/render`,
+    { method: 'POST', ...jsonBody({ run, step }), timeout: 0, silent: true });
+}
+
+/** Check the run's untested steps against their written scores. */
+export function startFlashFollow(id: string, run: string): Promise<{ jobId: string }> {
+  return localRequest(`/datasets/${encodeURIComponent(id)}/flash-follow`, { method: 'POST', ...jsonBody({ run }) });
+}
+
+export function deleteFlashRun(id: string, run: string): Promise<{ run: string; unlinked: boolean; removedDirs: string[] }> {
+  return localRequest(`/datasets/${encodeURIComponent(id)}/flash-runs/${encodeURIComponent(run)}`, { method: 'DELETE', silent: true });
+}
+
+export function setFlashReviewComplete(id: string, run: string, complete: boolean): Promise<{ reviewComplete: boolean }> {
+  return localRequest(`/datasets/${encodeURIComponent(id)}/flash-review-complete`, { method: 'POST', ...jsonBody({ run, complete }), silent: true });
+}
+
 /** Per-dataset pipeline progress, read fresh off disk on every request. Both
  *  the ACE fields and the `mm3`/`yue2` blocks are always present on the wire —
  *  the server computes them unconditionally — so DatasetAssetChips.tsx picks
@@ -1522,6 +1547,8 @@ export interface DatasetAssets {
   sa3?: Sa3DatasetAssets;
   /** Verified HeartMuLa prepare cache and published adapter. */
   heartmula?: HeartmulaDatasetAssets;
+  /** Flash LM: prepared tokens and trained runs. */
+  flash?: FlashDatasetAssets;
   labeled: boolean;          // at least one caption — shared across backends
   built: boolean;             // dataset.json written — shared across backends
   tensorVariants: number;     // preprocessed variant dirs
@@ -1863,7 +1890,63 @@ export interface TrainLmCapabilities {
 export type DitAdapterType = 'lora' | 'lokr';
 export type TrainDitStage  = 'train' | 'export';
 
+/** ACE-Step DiT checkpoint previews (server aceDitPreview.ts). */
+export interface AceDitPreviewOptions {
+  enabled: boolean;
+  everySteps: number;
+  takes: number;
+  seconds: number;
+  seed: number;
+  parallel: boolean;
+  baseline: boolean;
+  previewSampleId?: string;
+  caption?: string;
+  lyrics?: string;
+  lyricsSource?: 'dataset';
+}
+
+export interface AceDitPreviewRecord {
+  id: string;
+  step: number;
+  kind: 'base' | 'step' | 'final';
+  seed: number;
+  seedKind: 'fixed' | 'random';
+  status: 'rendering' | 'done' | 'failed' | 'skipped';
+  seconds: number;
+  alternateTrack?: string;
+  savedEpoch?: number;
+  error?: string;
+  renderMs?: number;
+  createdAt: number;
+  audioUrl: string | null;
+}
+
+export interface AceDitPreviewList {
+  run: string | null;
+  prompt: { caption: string; lyrics: string; track: string | null; lyricsFrom: string; seconds: number; seed: number } | null;
+  checkpoints: number[];
+  previews: AceDitPreviewRecord[];
+  live: { jobId: string; previewEvery: number; parallel: boolean } | null;
+}
+
+/** A DiT run's preview takes; `run` omitted = the training job's, else the newest run. */
+export function getDitPreviews(id: string, run?: string, opts?: TrainingReadOptions): Promise<AceDitPreviewList> {
+  return request(`/datasets/${encodeURIComponent(id)}/dit-previews${run ? `?run=${encodeURIComponent(run)}` : ''}`, undefined, opts);
+}
+
+/** One more take of a checkpoint (step 0 = base, final = the shipped adapter). */
+export function renderDitPreview(id: string, body: { run: string; step: number; final?: boolean; previewSampleId?: string; seed?: number; randomSeed?: boolean }, target?: TrainingTarget): Promise<AceDitPreviewList> {
+  return request(`/datasets/${encodeURIComponent(id)}/dit-previews/render`, { method: 'POST', ...jsonBody(body) }, target);
+}
+
+/** Change the preview interval of the DiT run training now. */
+export function updateTrainDitPreviewEvery(id: string, jobId: string, previewEvery: number, target?: TrainingTarget): Promise<{ previewEvery: number }> {
+  return request(`/datasets/${encodeURIComponent(id)}/train-dit/${encodeURIComponent(jobId)}/params`, { method: 'PATCH', ...jsonBody({ previewEvery }) }, target);
+}
+
 export interface TrainDitOptions {
+  /** Checkpoint previews; absent = none. */
+  preview?: AceDitPreviewOptions;
   /** Which preprocess variant to train from. Omit = the newest variant. */
   variantKey?: string;
   /** Adapter directory name under <adapters>/. Omit = the dataset slug. */
@@ -2138,6 +2221,8 @@ export interface TrainingMetricEvent {
   etaMs?: number;
   ms?: number;
   best?: boolean;
+  /** Resumed runs: epochs of the earlier run. This run's `epoch` counts from 1 again. */
+  priorEpochs?: number;
   // vram
   freeMb?: number;
   totalMb?: number;
@@ -2573,6 +2658,21 @@ export async function getSampleMm3(id: string, sampleId: string, reqOpts?: Train
   return request(`/datasets/${encodeURIComponent(id)}/samples/${encodeURIComponent(sampleId)}/mm3`, undefined, reqOpts);
 }
 
+/** ABC lead sheet (`<stem>.abc`), read-only; `text: ''` when the track has no score yet. */
+export async function getSampleAbc(id: string, sampleId: string, reqOpts?: TrainingReadOptions): Promise<{ text: string }> {
+  return request(`/datasets/${encodeURIComponent(id)}/samples/${encodeURIComponent(sampleId)}/abc`, undefined, reqOpts);
+}
+
+/** The dataset's ABC scores step: how many tracks have a score, and whether the transcriber is installed. */
+export function getAbcScores(id: string, reqOpts?: TrainingReadOptions): Promise<AbcScoresStatus> {
+  return request(`/datasets/${encodeURIComponent(id)}/abc-scores`, undefined, reqOpts);
+}
+
+/** Transcribe the tracks without a score (every track with `redo`). */
+export function startAbcScores(id: string, opts: AbcScoresRequest = {}, target?: TrainingTarget): Promise<{ jobId: string }> {
+  return request(`/datasets/${encodeURIComponent(id)}/abc-scores`, { method: 'POST', ...jsonBody(opts) }, target);
+}
+
 export async function saveSampleMm3(id: string, sampleId: string, text: string, reqOpts?: TrainingTarget): Promise<{ text: string }> {
   return request(
     `/datasets/${encodeURIComponent(id)}/samples/${encodeURIComponent(sampleId)}/mm3`,
@@ -2709,7 +2809,7 @@ export function getMm3Ladder(id: string, run: string, reqOpts?: ReadOptions): Pr
 export function renderMm3LadderTake(id: string, run: string, step: number,
   opts: { seconds?: number; scaleMlp?: number } = {}): Promise<{ previews: TrainingPreview[] }> {
   return localRequest(`/datasets/${encodeURIComponent(id)}/mm3-previews/render`,
-    { method: 'POST', ...jsonBody({ run, step, ...opts }), timeout: 15 * 60_000, silent: true });
+    { method: 'POST', ...jsonBody({ run, step, ...opts }), timeout: 0, silent: true });
 }
 
 /** Delete an MM3 run folder (and its mirror record). `purge` also unlinks any
@@ -2786,6 +2886,10 @@ export async function captionMissingYue2(
   return request(`/datasets/${encodeURIComponent(id)}/yue2-captions-missing`, { method: 'POST', ...jsonBody(opts), silent: true }, reqOpts);
 }
 
+export async function getYue2CalibrationDuration(id: string, reqOpts?: TrainingReadOptions): Promise<{ minutes: number | null }> {
+  return request(`/datasets/${encodeURIComponent(id)}/yue2-joint-calibration-duration`, { silent: true }, reqOpts);
+}
+
 /** The planner gate's default hold-out for a dataset, as Start will pick it. */
 export interface Yue2HoldoutPreview { songs: number; holdoutIds: string[]; training: number; error?: string }
 export async function getYue2JointHoldout(
@@ -2801,6 +2905,10 @@ export async function listYue2AitkRuns(
   id: string, reqOpts?: ReadOptions,
 ): Promise<{ runs: Yue2AitkRunRecord[]; activeJob: TrainingJobSummary | null }> {
   return localRequest(`/datasets/${encodeURIComponent(id)}/yue2-joint-runs`, undefined, reqOpts);
+}
+
+export async function getYue2GateHistory(id: string, run: string, opts?: ReadOptions): Promise<{ readings: Array<{ ep: number; loss: number }>; steps: Array<{ step: number; ep: number; narMse: number; frozen?: boolean }>; frozenAt?: number }> {
+  return localRequest(`/datasets/${encodeURIComponent(id)}/yue2-joint-runs/${encodeURIComponent(run)}/gate-history`, undefined, opts);
 }
 
 /** `core`: YuE2's latents, codes, lead sheets and prepared set, kept by every clear unless asked. */
@@ -2836,13 +2944,14 @@ export async function listYue2JointPreviewsLocal(
  *  there is no history to fall back to: an older local run must never stand
  *  in for a live job that hasn't landed yet. */
 export function pickLadderRun<T extends { jobId: string; live?: boolean; createdAt: number }>(
-  runs: T[], pickedRun: string | undefined, activeJobId: string | undefined,
+  runs: T[], pickedRun: string | undefined, activeJobId: string | undefined, starting = false,
 ): T | undefined {
   const byId = (id: string | undefined) => runs.find(r => r.jobId === id);
   const picked = byId(pickedRun);
   if (picked) return picked;
+  if (starting && !activeJobId) return undefined;
   if (activeJobId && !byId(activeJobId)) return undefined;
-  return byId(activeJobId) ?? runs.find(r => r.live) ?? [...runs].sort((a, b) => b.createdAt - a.createdAt)[0];
+  return byId(activeJobId) ?? runs.find(r => r.live) ?? [...runs].sort(byNumber(x => x.createdAt, 'desc'))[0];
 }
 
 /** Awaiting review: refinement ladders across datasets with score counts. */
@@ -2920,10 +3029,11 @@ export const mm3RungScoresExportUrl = (format: 'csv' | 'json') => `${LOCAL_BASE}
 
 /** POST /datasets/:id/yue2-joint-previews/render — previews for one checkpoint, on demand. */
 export async function renderYue2JointPreviews(
-  id: string, body: { run: string; step: number; seconds?: number; seed?: number; takes?: number; arScale?: number; caption?: string; lyrics?: string; odeSteps?: number; narCacheRatio?: number; sampler?: Record<string, number | string> },
+  id: string, body: { run: string; step: number; arStep?: number; seconds?: number; seed?: number; randomSeed?: boolean; previewSampleId?: string;
+    takes?: number; arScale?: number; caption?: string; lyrics?: string; odeSteps?: number; narCacheRatio?: number; sampler?: Record<string, number | string> },
 ): Promise<{ run: string; step: number; previews: Yue2JointPreviewRecord[] }> {
   // silent: Yue2LadderReview's render error line is the sole notifier.
-  return localRequest(`/datasets/${encodeURIComponent(id)}/yue2-joint-previews/render`, { method: 'POST', ...jsonBody(body), silent: true });
+  return localRequest(`/datasets/${encodeURIComponent(id)}/yue2-joint-previews/render`, { method: 'POST', ...jsonBody(body), timeout: 0, silent: true });
 }
 
 /** POST /api/training/datasets/:id/yue2-joint-prepare (CPU-only import). */
@@ -2989,30 +3099,6 @@ export async function startYue2Align(
     `/datasets/${encodeURIComponent(id)}/yue2-align`,
     { method: 'POST', ...jsonBody(opts) }, reqOpts,
   );
-}
-
-/** Cache stage — lead sheets: the manifest's sources -> abc/abc_error,
- *  rewritten into the same manifest. Independent of tokenize/align: reads a
- *  source's own audio, not its codes or cursor spans. */
-export async function startYue2Sheet(
-  id: string, opts: Yue2SheetRequest = {}, reqOpts?: TrainingTarget,
-): Promise<{ jobId: string; kind: TrainingJobKind; manifest: string; sources: number;
-             sheetModel: string; license: string }> {
-  return request(
-    `/datasets/${encodeURIComponent(id)}/yue2-sheet`,
-    { method: 'POST', ...jsonBody(opts) }, reqOpts,
-  );
-}
-
-/** The Lead-sheet preview picker: every source the manifest names, and which
- *  ones have a lead sheet to show. */
-export async function listYue2SheetSources(id: string, reqOpts?: TrainingReadOptions): Promise<{ sources: Yue2SheetSourceStatus[] }> {
-  return request(`/datasets/${encodeURIComponent(id)}/yue2-sheet`, undefined, reqOpts);
-}
-
-/** One source's rendered lead sheet (or its `abc_error`), for the preview. */
-export async function getYue2SheetSource(id: string, name: string, reqOpts?: TrainingReadOptions): Promise<Yue2SheetSourceDetail> {
-  return request(`/datasets/${encodeURIComponent(id)}/yue2-sheet/${encodeURIComponent(name)}`, undefined, reqOpts);
 }
 
 /** POST /datasets/:id/yue2-stems — separate vocals for the aligner. */
@@ -3132,194 +3218,6 @@ export async function exportToLyricStudio(
   );
 }
 
-// ─── Codes audition (pure-LM preview) ─────────────────────────────────────
-
-/** Which half of an A/B a preview file belongs to. A single-sided audition
- *  (sample codes, or a milestone with no baseline) always uses 'base'. */
-export type AuditionSlot = 'base' | 'adapter';
-
-export type AuditionKind = 'ab' | 'sample' | 'milestone';
-
-/** One LM run to perform. Both sides of an A/B are identical except lmAdapter. */
-export interface AuditionSideSpec {
-  slot: AuditionSlot;
-  label: string;            // free text shown on the player, e.g. 'Base 4B' / 'abba-4B'
-  lmAdapter: string;        // '' = base LM; else a registry name or a path inside adapters/lm
-  lmAdapterScale: number;   // default 1.0, clamp 0..2
-}
-
-export interface AuditionSideResult {
-  slot: AuditionSlot;
-  label: string;
-  lmAdapter: string;
-  lmAdapterScale: number;
-  ok: boolean;
-  error: string;            // '' when ok
-  audioUrl: string;         // '' when !ok — /api/training/previews/<id>/<slot>
-  codesCount: number;       // number of 5 Hz codes the LM emitted
-  codesSha1: string;        // sha1 of the raw audio_codes string — the determinism receipt
-  durationSec: number;      // codesCount / 5, rounded to 0.1
-  caption: string;          // the plan the LM handed back (C13)
-  lyrics: string;
-  bpm: number;              // 0 = not reported
-  keyscale: string;
-  timesignature: string;
-  lmMs: number;             // wall clock of the /lm job
-  decodeMs: number;         // wall clock of the /codes-decode job
-  /** Opt-in DiT render of this side's codes (same DiT/seed/steps both sides,
-   *  NO sound adapter — the LM adapter stays the only variable). Absent on
-   *  previews recorded before the feature and when renderDit was off. */
-  renderUrl?: string;       // /api/training/previews/<id>/<slot>-render
-  renderMs?: number;        // wall clock of the /synth render
-  renderError?: string;     // render failed; the codes sketch above is still valid
-  /** Opt-in SECOND render through the dataset's trained DiT adapter — with
-   *  renderUrl this gives the 2×2 {base LM, LM adapter} × {bare DiT, DiT adapter}. */
-  renderAdapterUrl?: string;   // /api/training/previews/<id>/<slot>-render-adapter
-  renderAdapterMs?: number;
-  renderAdapterError?: string;
-}
-
-export interface AuditionPreview {
-  previewId: string;        // uuid v4
-  datasetId: string;
-  kind: AuditionKind;
-  createdAt: string;        // ISO
-  seed: number;             // the lm_seed actually used — never -1
-  caption: string;          // the prompt that went IN
-  lyrics: string;           // '' = the LM was asked to write its own
-  durationSec: number;      // requested duration
-  lmModel: string;
-  ditModel: string;         // the DiT whose FSQ detokenizer decoded the codes
-  vaeModel: string;
-  sampleId: string;         // '' unless kind === 'sample' or the prompt came from a sample
-  variantKey: string;       // '' when the prompt was free text
-  sides: AuditionSideResult[];
-  /** Set when the sides carry DiT renders — reproducibility receipt. */
-  renderDitModel?: string;
-  renderSteps?: number;
-  /** The resolved DiT-adapter run dir the *-render-adapter files used. */
-  renderDitAdapter?: string;
-  /** Mirrored-generation receipts — what "Send to Custom-Gen" replays.
-   *  Absent on previews recorded before the feature. */
-  captionInput?: string;    // the caption BEFORE the trigger tag was applied
-  bpm?: number;             // metadata pins (0/'' = LM predicted)
-  keyscale?: string;
-  timesignature?: string;   // numerator form ('4')
-  lmTemperature?: number;
-  lmTopP?: number;
-  lmCfgScale?: number;
-  lmRepPenalty?: number;
-}
-
-export interface AuditionOptions {
-  sides: AuditionSideSpec[];      // 1..2 entries, slots must be distinct
-  caption: string;                // required, 1..4000 chars
-  lyrics?: string;                // default ''
-  seed?: number;                  // >= 0; omitted or < 0 → the server picks one and records it
-  durationSec?: number;           // default 30, clamp 10..300
-  lmModel?: string;               // default: the newest variant's LM, else registry[0]
-  ditModel?: string;              // default: variantDitModel(slug, variantKey)
-  vaeModel?: string;              // default: engine's resolve_name default
-  variantKey?: string;            // default: newestVariantKey(slug)
-  sampleId?: string;              // when set, caption/lyrics default from its lm_codes.jsonl row
-  /** Explicit metadata pins (Lyric Studio prompt source) — force_fields'd into
-   *  the CoT like the sample-row pins; win over the row when both present. */
-  bpm?: number;
-  keyscale?: string;
-  timesignature?: string;
-  temperature?: number;           // default 0.85, clamp 0.1..2
-  topP?: number;                  // default 0.9,  clamp 0.05..1
-  cfgScale?: number;              // default 2.0,  clamp 0..10
-  repPenalty?: number;            // default 1.0,  clamp 1..1.5
-  format?: 'wav16' | 'mp3';       // default 'wav16' (C10)
-  coResident?: boolean;           // default true (C15)
-  kind?: 'ab' | 'milestone';      // default 'ab'
-  /** Also render each side's codes through a DiT so the A/B is audible as
-   *  MUSIC, not a 5 Hz sketch. Same DiT, same seed, same steps on both sides
-   *  and never a sound adapter — the LM adapter stays the only variable. */
-  renderDit?: boolean;            // default false
-  renderSteps?: number;           // default 8, clamp 2..60
-  renderDitModel?: string;        // default: newest installed xl-turbo, else the detok DiT
-  /** With renderDit: ALSO render each side through the dataset's latest trained
-   *  DiT adapter (2×2 matrix). Server resolves the adapter and pins every
-   *  render to its training base; 409 when nothing is trained. */
-  renderDitAdapter?: boolean;     // default false
-  renderDitAdapterName?: string;  // default: the dataset slug
-}
-
-export interface AuditionListResponse {
-  previews: AuditionPreview[];    // newest first, max 20
-  engineReady: boolean;
-  engineSuspended: boolean;       // true while a preprocess/train job owns the GPU
-}
-
-/** Sync response of the sample-codes audition. */
-export interface SampleAuditionResponse {
-  preview: AuditionPreview;       // kind 'sample', exactly one side, slot 'base'
-  source: 'lm_codes' | 'label';   // which stored-codes source was used (C12 / §5.3)
-}
-
-/** POST the A/B (or milestone) audition. Returns the training job id — the two
- *  `/lm` runs are far too slow for a synchronous response (C6). */
-export async function startAudition(id: string, opts: AuditionOptions, reqOpts?: TrainingTarget): Promise<{ jobId: string }> {
-  return request<{ jobId: string }>(
-    `/datasets/${encodeURIComponent(id)}/audition`,
-    { method: 'POST', ...jsonBody(opts) }, reqOpts,
-  );
-}
-
-/** One Lyric Studio generation, offered as an audition prompt. */
-export interface LsGeneration {
-  id: number;
-  title: string;
-  caption: string;
-  lyrics: string;
-  bpm: number;          // 0 = unknown
-  key: string;          // '' = unknown
-  duration: number;     // seconds, 0 = unknown
-  createdAt: string;
-}
-
-export interface LsGenerationsResponse {
-  lyricsSetId: number;  // 0 = this dataset has no linked Lyric Studio album
-  artist: string;
-  album: string;
-  generations: LsGeneration[];
-}
-
-/** Generated lyrics of the dataset's linked Lyric Studio album (persisted
- *  link, falling back to artist/album detection which then persists). */
-export async function getLsGenerations(id: string, reqOpts?: TrainingReadOptions): Promise<LsGenerationsResponse> {
-  return request<LsGenerationsResponse>(
-    `/datasets/${encodeURIComponent(id)}/ls-generations`, undefined, reqOpts,
-  );
-}
-
-/** Preview history for one dataset, newest first. */
-export async function getAuditions(id: string, limit = 20, reqOpts?: TrainingReadOptions): Promise<AuditionListResponse> {
-  return request<AuditionListResponse>(
-    `/datasets/${encodeURIComponent(id)}/audition?limit=${encodeURIComponent(String(limit))}`, undefined, reqOpts,
-  );
-}
-
-/** Decode a sample's STORED codes. Synchronous (C7) — no `/lm` call happens. */
-export async function auditionSample(
-  id: string,
-  sampleId: string,
-  format?: 'wav16' | 'mp3', reqOpts?: TrainingTarget,
-): Promise<SampleAuditionResponse> {
-  return request<SampleAuditionResponse>(
-    `/datasets/${encodeURIComponent(id)}/samples/${encodeURIComponent(sampleId)}/audition`,
-    { method: 'POST', ...jsonBody(format ? { format } : {}) }, reqOpts,
-  );
-}
-
-/** Range-served preview audio. `AuditionSideResult.audioUrl` already carries
- *  this string; this helper exists for callers that only hold id + slot. */
-export function previewAudioUrl(previewId: string, slot: AuditionSlot, target?: TrainingTarget): string {
-  return `${trainingBase(target?.worker)}/previews/${encodeURIComponent(previewId)}/${encodeURIComponent(slot)}`;
-}
-
 // ─── Batch pipeline ────────────────────────────────────────────────────────
 
 export async function startPipeline(input: StartPipelineInput, reqOpts?: TrainingTarget): Promise<PipelineSummary> {
@@ -3344,13 +3242,29 @@ export async function resumePipeline(id: string, reqOpts?: TrainingTarget): Prom
   await request<{ ok: boolean }>(`/pipeline/${encodeURIComponent(id)}/resume`, { method: 'POST' }, reqOpts);
 }
 
+/** Delete an ended run's history record; `withDatasets` also deletes the datasets it created. */
+export async function deletePipelineRecord(id: string, withDatasets: boolean, reqOpts?: TrainingTarget): Promise<void> {
+  await request<{ ok: boolean }>(`/pipeline/${encodeURIComponent(id)}/record${withDatasets ? '?datasets=1' : ''}`, { method: 'DELETE' }, reqOpts);
+}
+
+export async function clearFailedPipelines(ids: string[], reqOpts?: TrainingTarget): Promise<number> {
+  return (await request<{ removed: number }>('/pipeline/clear-failed', { method: 'POST', ...jsonBody({ ids }) }, reqOpts)).removed;
+}
+
+/** "Run again": a new pipeline with the same folders, stages and label options. */
+export async function clonePipeline(id: string, reqOpts?: TrainingTarget): Promise<void> {
+  await request<{ pipeline: PipelineSummary }>(`/pipeline/${encodeURIComponent(id)}/clone`, { method: 'POST' }, reqOpts);
+}
+
+export const pipelineLogUrl = (id: string, target?: TrainingTarget) => `${trainingBase(target?.worker)}/pipeline/${encodeURIComponent(id)}/log`;
+
 // ── YuE2 batch (server-owned, resumable) ───────────────────────────────
 export type Yue2BatchStage = 'prepare' | 'captions' | 'cache' | 'codes' | 'sheet' | 'stems' | 'align' | 'train' | 'refine' | 'nar' | 'finish';
 export type Yue2BatchItemStatus = 'pending' | 'running' | 'done' | 'failed' | 'cancelled';
 export interface Yue2BatchStageResult { stage: Yue2BatchStage; jobId: string; status: Yue2BatchItemStatus; error: string | null; startedAt: number | null; finishedAt: number | null }
 export interface Yue2BatchItem { datasetId: string; name: string; status: Yue2BatchItemStatus; currentStage: Yue2BatchStage | null; stages: Yue2BatchStageResult[]; error: string | null; refineRun?: string; pickStep?: number }
 export interface Yue2BatchSummary {
-  family?: 'yue2' | 'heartmula' | 'mm3';
+  family?: 'yue2' | 'heartmula' | 'mm3' | 'flash';
   id: string;
   status: 'running' | 'paused' | 'done' | 'failed' | 'cancelled';
   items: Yue2BatchItem[];
@@ -3368,6 +3282,11 @@ export async function startYue2Batch(input: { datasetIds: string[]; lyricTiming:
 /** One MM3 recipe (the mm3-train-lm body, minus per-dataset fields) for every dataset, in turn. */
 export async function startMm3Batch(datasetIds: string[], recipe: Mm3TrainLmRequest, reqOpts?: TrainingTarget, clearCache?: boolean): Promise<Yue2BatchSummary> {
   const data = await request<{ batch: Yue2BatchSummary }>('/mm3-batch', { method: 'POST', ...jsonBody({ datasetIds, recipe, ...(clearCache ? { clearCache } : {}) }) }, reqOpts);
+  return data.batch;
+}
+/** Flash Train multiple: prepare where needed, then train, one recipe for every dataset in turn. */
+export async function startFlashBatch(datasetIds: string[], recipe: FlashBatchRecipe, reqOpts?: TrainingTarget): Promise<Yue2BatchSummary> {
+  const data = await request<{ batch: Yue2BatchSummary }>('/flash-batch', { method: 'POST', ...jsonBody({ datasetIds, recipe }) }, reqOpts);
   return data.batch;
 }
 export async function startHeartmulaBatch(datasetIds: string[], recipe: HeartmulaTrainRequest, reqOpts?: TrainingTarget): Promise<Yue2BatchSummary> {
@@ -3406,6 +3325,7 @@ export interface TrainingWorkerStatus {
   name: string; url: string; online: boolean; version?: string; versionMatch?: boolean; engine?: string; error?: string;
   commit?: string; dirty?: boolean; relation?: 'current' | 'behind' | 'diverged'; behind?: number;
   engineVersion?: string; engineBuiltAt?: string | null; gpu?: { memoryUsedMiB: number; utilization: number } | null;
+  tensorCoreUnlock?: 'on' | 'off' | 'unknown';
   job?: { kind: string; dataset: string; done: number; total: number; status: string } | null; idle?: boolean;
 }
 export interface WorkerDispatchItem { datasetId: string; name: string; status: 'pending' | 'captioning' | 'pushing' | 'queued' | 'failed'; error: string | null; sent?: number; bytes?: number }
@@ -3429,6 +3349,11 @@ export async function dispatchYue2Batch(worker: string, input: { datasetIds: str
 export async function dispatchMm3Batch(worker: string, input: { datasetIds: string[]; clearCache?: boolean; recipe: Mm3TrainLmRequest }): Promise<WorkerDispatch> {
   // silent: the store error line under Mm3TrainCard is the sole notifier.
   return (await workersRequest<{ dispatch: WorkerDispatch }>(`/${encodeURIComponent(worker)}/mm3-dispatch`, { method: 'POST', ...jsonBody(input), silent: true })).dispatch;
+}
+/** Push each dataset and queue it on the worker's Flash batch (prepare, then train); the mirror copies each run back. */
+export async function dispatchFlashBatch(worker: string, input: { datasetIds: string[]; recipe: FlashBatchRecipe }): Promise<WorkerDispatch> {
+  // silent: the store error line under FlashTrainCard is the sole notifier.
+  return (await workersRequest<{ dispatch: WorkerDispatch }>(`/${encodeURIComponent(worker)}/flash-dispatch`, { method: 'POST', ...jsonBody(input), silent: true })).dispatch;
 }
 export async function getWorkerDispatch(worker: string, reqOpts?: ReadOptions): Promise<WorkerDispatch | null> {
   return (await workersRequest<{ dispatch: WorkerDispatch | null }>(`/${encodeURIComponent(worker)}/yue2-dispatch`, undefined, reqOpts)).dispatch;

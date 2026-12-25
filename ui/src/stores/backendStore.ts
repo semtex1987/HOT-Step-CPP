@@ -10,14 +10,16 @@
 // mount / on backend switch) rather than the store running an interval loop.
 
 import { create } from 'zustand';
-import { queryClient } from '../queries/client';
-import { backendsOptions, backendModelsOptions, capabilitiesOptions, usableCapabilities } from '../queries/global-models/options';
-import { queryManager } from '../queries/invalidation';
-import { keysPlan, writeAndInvalidate } from '../queries/writes';
-import { scopeOf } from '../queries/keys';
-import { apiClient } from '../services/httpClient';
-import { projectQuery } from '../queries/global-models/projection';
+import { queryClient } from '@/queries/client';
+import { backendsOptions, backendModelsOptions, capabilitiesOptions, usableCapabilities } from '@/queries/global-models/options';
+import { queryManager } from '@/queries/invalidation';
+import { keysPlan, writeAndInvalidate } from '@/queries/writes';
+import { scopeOf } from '@/queries/keys';
+import { apiClient } from '@/services/httpClient';
+import { projectQuery } from '@/queries/global-models/projection';
 import type { Query } from '@tanstack/react-query';
+import { errorMessage } from '@/utils/format/errorMessage';
+import type { FlashLmAdapterMeta } from '../../../server/src/contracts/flashTraining';
 
 // ── Active-backend mirror ──
 //
@@ -57,8 +59,14 @@ export interface BackendCoreCapabilities {
    *  from a server older than the flag has no such field. */
   duration: { max: number; auto?: boolean; editable?: boolean };
   captionSource?: 'none' | 'mm3-tracks' | 'yue2-dataset';
+  /** Omitted means supported for compatibility with older manifests. */
+  vocals?: boolean;
+  loraTrigger?: boolean;
   bpm: boolean;
   keyscale: boolean;
+  /** false hides Create's BPM and Key controls, for a backend that picks both itself and
+   *  has no way to take them (Flash's plan). Omitted shows them. */
+  bpmKeyControls?: boolean;
   negativePrompt: boolean;
   batch: { max: number };
   seed: boolean;
@@ -210,10 +218,10 @@ export interface BackendModelCatalogue {
   buckets: Record<string, string[]>;
   adapters?: string[];
   lmAdapters?: string[];
-  /** Optional per-entry detail for `lmAdapters`, keyed by the same reference
-   *  the list carries. `trigger` is the load-bearing one: a YuE2 NAR adapter
-   *  does nothing unless its trigger word leads the style prompt. */
-  lmAdapterMeta?: Record<string, {
+  /** Flash: installed files accepted for plan and ABC score generation. */
+  planAdapters?: string[];
+  /** Per-entry detail for `lmAdapters` and Flash `planAdapters`, keyed by the same file reference. */
+  lmAdapterMeta?: Record<string, Partial<FlashLmAdapterMeta> & {
     label?: string;
     runName?: string;
     trigger?: string;
@@ -237,7 +245,7 @@ export interface BackendModelCatalogue {
   /** What is actually in force right now, per bucket. */
   defaults?: Record<string, unknown>;
   /** Optional per-option metadata. A disabledReason prevents selection. */
-  meta?: Record<string, Record<string, { label?: string; bytes?: number; disabledReason?: string }>>;
+  meta?: Record<string, Record<string, { label?: string; quant?: string; bytes?: number; disabledReason?: string }>>;
 }
 
 interface BackendState {
@@ -298,8 +306,8 @@ export const useBackendStore = create<BackendState>((set, get) => ({
       // Advisory — a failed fetch must not break generation. Every consumer
       // (getGlobalParams, BackendToggle) treats an empty/single-entry list as
       // "no multi-backend UI", which is exactly the pre-feature behaviour.
-      console.warn('[Backends] fetch failed:', err instanceof Error ? err.message : String(err));
-      set({ loading: false, error: err instanceof Error ? err.message : String(err) });
+      console.warn('[Backends] fetch failed:', errorMessage(err));
+      set({ loading: false, error: errorMessage(err) });
     }
   },
 
@@ -309,7 +317,7 @@ export const useBackendStore = create<BackendState>((set, get) => ({
     try {
       await queryClient.query(capabilitiesOptions(backendId));
     } catch (err) {
-      console.warn(`[Backends] capabilities fetch failed for "${backendId}":`, err instanceof Error ? err.message : String(err));
+      console.warn(`[Backends] capabilities fetch failed for "${backendId}":`, errorMessage(err));
     }
   },
 
@@ -321,7 +329,7 @@ export const useBackendStore = create<BackendState>((set, get) => ({
     } catch (err) {
       // Advisory, like fetchCapabilities: an empty catalogue renders as
       // "no models found", which is the honest degrade.
-      console.warn(`[Backends] models fetch failed for "${backendId}":`, err instanceof Error ? err.message : String(err));
+      console.warn(`[Backends] models fetch failed for "${backendId}":`, errorMessage(err));
     }
   },
 

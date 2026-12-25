@@ -8,6 +8,10 @@ panel all live alongside it and are covered on this page too.
 
 ![Library](../../images/hot-step-library.webp)
 
+Open **YuE2 lead sheet** in Song Details to view and play the stored ABC score
+for a YuE2 track. This view is read-only. The score player synthesizes the
+notation, and the main player plays the rendered track.
+
 ## Where to find it
 
 Sidebar entry: Library. No model or backend has to be loaded first, it works
@@ -37,7 +41,7 @@ disk.
 | Per page | 20, 40 (the default), 60, 80, 100, or All. Remembered per browser. |
 | Columns (table view only) | Choose which columns show. The cover thumbnail, Title and Actions are always on. Style, BPM, Key, Model, Quality, Time and Date (and Source on the All tab) show by default; the generation details, such as seed, LM seed, steps, CFG, shift, solver, scheduler, guidance, LoRA, LM and VAE, are off until you tick them. Column widths are drag-resizable and persist. |
 | Rename (pencil icon) | Inline title edit, on the card, row, or table cell. |
-| Track menu (⋯) | Run Post-Processing (shown greyed out, with the reason on hover, when it cannot run), Remove Post-Processed Version (when one exists), Download ABC Lead Sheet (YuE2 renders), Edit (loads the track's parameters back into Custom-Gen), Add to Playlist, Download, Send to Cover Studio, Rename (edits the title inside the menu: Enter or clicking away saves, Esc cancels), Edit Metadata, Export Params, Retranscribe Lyrics (the item spins and a toast names the Whisper model it picked, with a Cancel button; the same toast then reports the line and word counts), Download .LRC (when the track has synced lyrics), Generate/Regenerate Cover Art, Set as Track A / Track B, Delete. The same menu sits on grid cards, list rows, table rows, Recent Songs, the Lyric Studio queue, the playlist and the right sidebar, with the items that surface supports. On phones (1023px wide or less) it opens as a bottom sheet instead of a dropdown: drag the handle down, tap the backdrop or press Esc to close it. |
+| Track menu (⋯) | Run Post-Processing (shown greyed out, with the reason on hover, when it cannot run), Remove Post-Processed Version (when one exists), View ABC Score (Flash renders that wrote a score, and YuE2 renders: opens the score as notation with playback), Download ABC Lead Sheet (YuE2 renders), Edit (loads the track's parameters back into Custom-Gen), Add to Playlist, Download, Send to Cover Studio, Rename (edits the title inside the menu: Enter or clicking away saves, Esc cancels), Edit Metadata, Export Params, Retranscribe Lyrics (the item spins and a toast names the Whisper model it picked, with a Cancel button; the same toast then reports the line and word counts), Download .LRC (when the track has synced lyrics), Generate/Regenerate Cover Art, Set as Track A / Track B, Delete. The same menu sits on grid cards, list rows, table rows, Recent Songs, the Lyric Studio queue, the playlist and the right sidebar, with the items that surface supports. On phones (1023px wide or less) it opens as a bottom sheet instead of a dropdown: drag the handle down, tap the backdrop or press Esc to close it. |
 | Set as Track A / Track B | Pins two tracks for the A/B comparison bar above the list, with a Play A/B button and a Compare button that opens a parameter diff modal. |
 | Upload into Library | Opens the import dialog (see below). Only on the Library page. |
 
@@ -55,12 +59,16 @@ If the song record is missing, the queue shows the title captured at submission.
 Grid cards, list rows and table titles show small parameter badges. YuE2 shows
 the saved AR adapter scale and VAE variant. ACE-Step shows CFG, solver and
 model quantization when the model filename identifies it. MiniMax-Music3 shows
-flow CFG, adapter scale and model quantization when recorded. Stable Audio 3
-shows its saved guidance and sampler. Missing values stay hidden; settings
+flow CFG, adapter scale and model quantization when recorded. The track's
+**How it was made** panel displays Flow CFG with up to three decimal places.
+Stable Audio 3 shows its saved guidance and sampler. Missing values stay hidden; settings
 from another backend's panel do not appear. A track scored by the Quality
 Evaluator (see [Generation](../generation.md)) also shows its score as a
-percentage, Raw and PP when both versions were scored; hover it for the
-metallic, word-cut and noise scores.
+percentage, with Raw and PP badges when both versions were scored. Hover
+or focus a badge to see the overall score and its metallic sound, word
+continuity and noise components. Higher scores are better. The scores come
+from audio signal measurements. Existing badges show the stored scores until
+scoring runs again.
 
 Cover Studio's **Covering band** label appears as a Tag line under the title
 in grid cards and table titles, and beneath the description in list rows.
@@ -113,24 +121,49 @@ Whisper's timings are usually close, and the error is often one constant offset:
 little early or a little late. The other common case is a line that covers two phrases, so it
 appears before it is sung. Both are fixed by hand, in the lyric editor.
 
-Expand the **Lyrics** strip under the waveform and click **Edit** in its header. The pencil is
-there only when the strip is open and the track has word timings (a Whisper retranscription, or
-a render whose lyric aligner wrote them), so editing is never one stray click away. The editor
-opens over the app:
+A song's **…** menu has **Edit Word Placement**, on the Library, Recent Songs, the playlist and
+Song Details alike, so the editor can be opened without going through the player's Lyrics strip.
+That item never asks you to press something else first. A track with line-level lyrics opens
+straight away: every word is split out of its line and placed inside the time that line already
+has, so the lines sit where they should and the words only need dragging within them. The header
+badge says **LRC lines** for those, and the first save writes the word timings beside the audio.
+A track with lyrics and no timing at all starts a retranscription and opens when it lands: Whisper
+listens to the audio, and the result keeps your lyrics as the text and takes only the timing from
+what it heard, so a word it mishears cannot rewrite the lyric sheet. That runs in the background
+with Cancel on its toast, and nothing is written until it finishes. Whether the track is loaded is
+never a question the editor asks either: opening it puts the track in the player, paused, so a row
+nobody has listened to yet — or the track a reload left in the bar without loading its file —
+opens with its audio ready to play.
+
+When the timings you open on are too rough to check by ear — words sharing one instant, or a sheet
+that has only ever been split from line times — the editor's header offers **Align my lyrics**. It
+runs the aligner over the whole track, keeps your lyrics as the text, shows the diff before writing
+anything, and can be cancelled while it listens. A track the aligner already placed is not offered
+it: its remaining work is listening, and the doubtful-word queue is where that happens.
+**Repair timings**, beside Re-align in the word row, runs only the statistics pass — no Whisper and
+no model — so a tail that swallowed the next syllable, an onset a syllable late or a word out of
+order is fixed in seconds, with the same diff-before-apply review.
+
+In the player, expand the **Lyrics** strip under the waveform and click **Edit** in its header. The
+pencil is there only when the strip is open and the track has timed lyrics — word timings from a
+Whisper retranscription or a render's aligner, or a line-level `.lrc` — so editing is never one
+stray click away. Either door opens the editor over the app:
 
 - **Transport**, along the bottom, is the player itself: play/pause, seek by 1 s or 0.1 s, speed
   at 0.5x, 0.75x or 1x, volume, and Follow, which keeps the playhead in view while it plays.
-  Follow can be switched off and the choice is remembered. Dragging the timeline while it is on
-  switches Follow off with a toast saying Follow has been disabled, so the pan is never snapped
-  back; the paging arrows do the same.
+  Follow can be switched off and the choice is remembered. Panning with the wheel or
+  by dragging switches Follow off, as do the paging arrows.
 - **The timeline** is one row per lyric line with a chip per word, against a seconds ruler with
   tenths. Drag a chip to move that word: a timestamp follows its leading edge so the exact
-  landing time is visible while you move it. Click a chip to select it. Dragging empty timeline
-  pans the view (it never moves the playhead); a click that does not drag seeks there. The grey
+  landing time is visible while you move it. The focused word is solid and other selected words
+  have a dashed outline. The playhead is a thin line with a cap. Scroll the mouse wheel or drag
+  an empty part of the timeline to pan the view. Click empty space to seek. The grey
   strip above it is the track's waveform, tall enough to place a word against the transient you
   hear rather than by arithmetic. Arrows on the left and right edges page the view by words: back
   scrolls left one window so the first word on screen ends up last, forward scrolls right one
-  window so the last word on screen becomes the first.
+  window so the last word on screen becomes the first. On a track with harmonies, a line sung
+  under the lead is labelled **BACKING** or **AD-LIB** at the end of its row and its chips are
+  tinted, and a line placed by ear is marked with a green span over it.
 - **The line being sung** is the last row of the editor, under the transport, as karaoke read
   from the editor's own timings, so a placement can be checked without closing the modal.
 - **Zoom** is the point of the modal. It lives in the bottom-left corner of the footer as a short
@@ -181,7 +214,9 @@ agree.
 Keys, while the editor is open: `Space` plays and pauses even when a word is selected, the arrow
 keys move the selected word by the step, `Shift` with them shortens and lengthens it, `Ctrl+-` and
 `Ctrl+=` zoom, `Ctrl+Z` and `Ctrl+Shift+Z` undo and redo, and `Esc` closes. Every button's tooltip
-names the key it answers to.
+names the key it answers to. The word row's **ⓘ** lists the pointer gestures — click to select,
+drag to move, double-click a chip to retype it — instead of spending the row on a sentence when
+no word is selected.
 
 A track whose timings were placed by hand is marked as hand-timed when it is saved.
 **Retranscribe Lyrics** then refuses the first click and says so; clicking again within a minute
@@ -308,11 +343,29 @@ for the track.
 
 ### Measure BPM and key
 
-Choose **Measure BPM and key** in a track's menu, then start the measurement
-in the dialog. Essentia estimates tempo and key from the original audio on
-the CPU, including tracks made with YuE2 or MM3. It uses the existing
-Essentia extractor, with no Beat This! or SheetSage2 download or GPU work.
-If Essentia is missing, the dialog reports it and saves nothing.
+After a track finishes generating, the app estimates any missing BPM or key
+from the original audio. Measurement runs on the CPU in the background, and
+the Library updates when results are ready. You can keep generating and using
+the Library while it runs. Existing BPM and key values are kept.
+
+Choose **Measure BPM and key** in a track's menu. The dialog starts with
+your defaults from **Settings → General**. Choose the BPM and key detectors
+and the detector device for this run, then start the measurement on the
+original audio. Beat This! measures BPM and SheetSage2 measures key by default.
+Both models are available in Model Manager.
+
+- **Auto** uses the GPU when the shared lane is free and switches to the CPU
+  immediately when the lane is busy.
+- **GPU** waits for the shared lane. The dialog shows the queue position.
+  After 10 minutes in the queue, the measurement falls back to Essentia.
+- **CPU** runs the selected models without entering the GPU queue.
+
+Essentia always runs on the CPU. It also measures a field if the selected model
+can't produce an estimate. The results show which detector supplied each value.
+
+Choose **Continue in background** to close the dialog and keep working. When
+the measurement finishes, select **Review** in the notification to reopen the
+result. The notification stays until you use or dismiss it.
 
 The dialog shows the saved values beside the measured estimates. Only
 **Replace saved values** writes the result, through the same metadata save
@@ -323,6 +376,19 @@ Saved results appear in lists and exports. Planned generation tempo stays
 unchanged, and nothing runs automatically after a render.
 
 ## Download and export
+
+On the computer running HOT-Step, open the track menu and choose **Show in
+Explorer** on Windows or **Reveal in Finder** on macOS to select the audio file.
+On Linux, **Show in File Manager** opens the folder containing the file.
+**Copy file path** copies the absolute path so you can paste it into another app.
+Both actions use the mastered version when the track has one and the original
+otherwise. Open HOT-Step through localhost to use these actions. From another
+device on the LAN, use **Download**.
+
+New tracks are saved as `<title>_<id>.wav`, so you can tell them apart in the
+folder. The title part is lowercase ASCII with dashes (`my-song_1a2b….wav`),
+and a title with no Latin letters or digits gives just `<id>.wav`. Tracks made
+before this change keep their old `<id>.wav` names.
 
 A track's Download action uses the format, bitrate, and preferred version
 (original / mastered / both) set on the Settings page. There is no

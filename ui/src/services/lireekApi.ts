@@ -4,7 +4,7 @@
  */
 
 import { apiClient, sseFailure, type ReadOptions } from './httpClient';
-import { changed, readSnapshot } from '../queries/cover-lyrics/reads';
+import { changed, readSnapshot } from '@/queries/cover-lyrics/reads';
 
 const API_BASE = '';
 
@@ -136,6 +136,10 @@ export interface AlbumPreset {
    *  is two experts and a stack needs both — the AR plans, the NAR renders. */
   yue2_ar_adapter_path?: string;
   yue2_nar_adapter_path?: string;
+  /** Flash LM adapter, absolute weights file; "Use this rung" on a Flash ladder sets it. */
+  flash_lm_adapter_path?: string | null;
+  flash_plan_adapter_path?: string | null;
+  flash_dit_adapter_path?: string | null;
   created_at: string;
 }
 
@@ -307,6 +311,11 @@ export const lireekApi = {
   }): Promise<Generation> =>
     api(`/api/lireek/generations/${generationId}/refine`, { method: 'POST', body: params, timeoutMs: 300_000 }),
 
+  regenerateSection: (generationId: number, params: {
+    provider_name: string; model?: string; tag: string; body: string; lyrics: string;
+  }): Promise<{ body: string }> =>
+    api(`/api/lireek/generations/${generationId}/regenerate-section`, { method: 'POST', body: params, timeoutMs: 300_000 }),
+
   updateMetadata: (generationId: number, updates: {
     title?: string;
     caption?: string;
@@ -341,6 +350,10 @@ export const lireekApi = {
     mm3_adapter_path?: string;
     yue2_ar_adapter_path?: string;
     yue2_nar_adapter_path?: string;
+    /** Omitted keeps the stored value; null clears it. */
+    flash_lm_adapter_path?: string | null;
+    flash_plan_adapter_path?: string | null;
+    flash_dit_adapter_path?: string | null;
   }): Promise<{ preset: AlbumPreset }> =>
     api(`/api/lireek/lyrics-sets/${lyricsSetId}/preset`, { method: 'PUT', body: params }),
 

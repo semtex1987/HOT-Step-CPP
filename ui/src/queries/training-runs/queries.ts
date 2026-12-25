@@ -1,15 +1,15 @@
 import { queryOptions, type QueryClient, type QueryKey } from '@tanstack/react-query';
-import * as api from '../../services/trainingApi';
-import * as preparation from '../../services/trainingPreparationApi';
-import { getReviewLadder } from '../../services/trainingReviewApi';
-import { trainingOperation } from '../../services/trainingOperations';
-import type { TrainingRecipe } from '../../services/trainingRecipesApi';
+import * as api from '@/services/trainingApi';
+import * as preparation from '@/services/trainingPreparationApi';
+import { getReviewLadder } from '@/services/trainingReviewApi';
+import { trainingOperation } from '@/services/trainingOperations';
+import type { TrainingRecipe } from '@/services/trainingRecipesApi';
 import type { TrainingRecipeFamily } from '../../../../server/src/contracts/trainingRecipes';
-import { scopeOf, serverKey, resourceKey, SHARED, type Resource, type Worker } from '../keys';
-import { gpusOptions } from '../shell-queue/settings';
-import { trainingQueries } from '../training-data/queries';
-import { pollWhile } from '../contract';
-import { queryManager } from '../invalidation';
+import { scopeOf, serverKey, resourceKey, SHARED, type Resource, type Worker } from '@/queries/keys';
+import { gpusOptions } from '@/queries/shell-queue/settings';
+import { trainingQueries } from '@/queries/training-data/queries';
+import { pollWhile } from '@/queries/contract';
+import { queryManager } from '@/queries/invalidation';
 
 export type { Worker };
 const TR = {
@@ -19,10 +19,14 @@ const TR = {
   arStatus: 'training-runs/ar-status',
   mm3Runs: 'training-runs/mm3-runs',
   mm3Ladder: 'training-runs/mm3-ladder',
+  flashLadder: 'training-runs/flash-ladder',
+  flashPreviewScore: 'training-runs/flash-preview-score',
   narRuns: 'training-runs/nar-runs',
   arRuns: 'training-runs/ar-runs',
   jointRuns: 'training-runs/joint-runs',
+  gateHistory: 'training-runs/gate-history',
   holdout: 'training-runs/holdout',
+  calibrationDuration: 'training-runs/calibration-duration',
   previews: 'training-runs/previews',
   review: 'training-runs/review',
   ladder: 'training-runs/ladder',
@@ -34,8 +38,6 @@ const TR = {
   optimise: 'training-runs/optimise',
   prepare: 'training-runs/prepare',
   jobs: 'training-runs/jobs',
-  sources: 'training-runs/sources',
-  source: 'training-runs/source',
   preparations: 'training-runs/preparations',
 } as const satisfies Record<string, Resource>;
 export const activeJob = (job: { status: string } | null | undefined) =>
@@ -73,6 +75,18 @@ export const runQueries = {
     queryKey: serverKey(TR.mm3Ladder, { id, filters: { run } }),
     queryFn: ({ signal }) => api.getMm3Ladder(id, run, { signal }),
   }),
+  flashLadder: (id: string, run: string) => queryOptions({
+    queryKey: serverKey(TR.flashLadder, { id, filters: { run } }),
+    queryFn: ({ signal }) => api.getFlashLadder(id, run, { signal }),
+    // A rung and its take land while the run trains.
+    refetchInterval: pollWhile<Awaited<ReturnType<typeof api.getFlashLadder>>>(data => !!data?.running, 5000),
+  }),
+  flashPreviewScore: (id: string, run: string, take: string) => queryOptions({
+    queryKey: serverKey(TR.flashPreviewScore, { id, filters: { run, take } }),
+    queryFn: ({ signal }) => api.getFlashPreviewScore(id, run, take, { signal }),
+    staleTime: Infinity,
+    retry: false,
+  }),
   narRuns: (id: string) => queryOptions({
     queryKey: serverKey(TR.narRuns, { id }),
     queryFn: ({ signal }) => api.listYue2Runs(id, { signal }),
@@ -86,6 +100,14 @@ export const runQueries = {
     queryFn: ({ signal }) => api.listYue2AitkRuns(id, { signal }),
     refetchInterval: pollWhile<Awaited<ReturnType<typeof api.listYue2AitkRuns>>>(data =>
       !data || !!data.activeJob && activeJob(data.activeJob) || data.runs.some(run => run.live), 5000),
+  }),
+  gateHistory: (id: string, run: string) => queryOptions({
+    queryKey: serverKey(TR.gateHistory, { id, filters: { run } }),
+    queryFn: ({ signal }) => api.getYue2GateHistory(id, run, { signal }),
+  }),
+  calibrationDuration: (worker: Worker, id: string) => queryOptions({
+    queryKey: serverKey(TR.calibrationDuration, { worker, id }),
+    queryFn: ({ queryKey, signal }) => api.getYue2CalibrationDuration(id, { worker: scopeOf(queryKey)!.worker, signal }),
   }),
   holdout: (worker: Worker, id: string, seed: number) => queryOptions({
     queryKey: serverKey(TR.holdout, { worker, id, filters: { seed } }),
@@ -139,14 +161,6 @@ export const runQueries = {
   jobs: (worker: Worker, id: string) => queryOptions({
     queryKey: serverKey(TR.jobs, { worker, id }),
     queryFn: ({ queryKey, signal }) => api.listJobs(id, { worker: scopeOf(queryKey)!.worker, signal }),
-  }),
-  sources: (worker: Worker, id: string) => queryOptions({
-    queryKey: serverKey(TR.sources, { worker, id }),
-    queryFn: ({ queryKey, signal }) => api.listYue2SheetSources(id, { worker: scopeOf(queryKey)!.worker, signal }),
-  }),
-  source: (worker: Worker, id: string, name: string) => queryOptions({
-    queryKey: serverKey(TR.source, { worker, id, filters: { name } }),
-    queryFn: ({ queryKey, signal }) => api.getYue2SheetSource(id, name, { worker: scopeOf(queryKey)!.worker, signal }),
   }),
   preparations: (id: string) => queryOptions({
     queryKey: serverKey(TR.preparations, { id }),

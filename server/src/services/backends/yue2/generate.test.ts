@@ -1,10 +1,51 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { releaseYue2RenderLane, coverScoreHealth, jobCover, mapYue2Params, planYue2Jobs, waitYue2PlanJob, Yue2PlanStuckError, yue2PlanMode, yue2TrackReplayParams, type Yue2PreparedJob } from './generate.js';
+import { releaseYue2RenderLane, coverScoreHealth, jobCover, mapYue2Params, planYue2Jobs, yue2RequestForJob, waitYue2PlanJob, Yue2PlanStuckError, yue2MovesMelody, yue2PlanMode, yue2PreviewAbc, yue2TrackReplayParams, type Yue2PreparedJob } from './generate.js';
 import { classifyYue2Score } from './scoreHealth.js';
+import { buildYue2LyricSchedule } from './lyricSchedule.js';
 import { yue2Seed, yue2SeedPlus } from './client.js';
 import type { GenerationJob } from '../../generation/jobTypes.js';
 import type { Yue2PersistedSelection } from './index.js';
+
+test('ABC resolution rewrites the actual style tail and records the choice', () => {
+  const abc = 'X:1\nQ:1/4=90\nK:C#\nC|';
+  const result = mapYue2Params({ caption: 'synths 120 BPM, key of Db major.', lyrics: 'words',
+    yue2Abc: abc, bpm: 90, keyScale: 'C# major', yue2MismatchResolution: { side: 'ABC', semitones: 0 } }, pick);
+  assert.equal(result.req.style, 'synths 90 BPM, key of C# major.');
+  assert.ok(result.notes.some(n => n.includes('ABC mismatch: ABC; transpose 0 semitones; final K:C#, Q:1/4=90')));
+  const allowed = mapYue2Params({ caption: 'synths', yue2Abc: abc, bpm: 100, keyScale: 'Db major',
+    yue2MismatchResolution: { side: 'mismatch allowed', semitones: 0 } }, pick);
+  assert.ok(allowed.notes.some(n => n.includes('mismatch allowed') && n.includes('K:C#') && n.includes('Db major') && n.includes('100 BPM')));
+});
+
+test('adapter notes explain missing style template and full caption dropout', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yue2-prompt-'));
+  const write = (name: string, metadata: Record<string, unknown>) => {
+    const header = Buffer.from(JSON.stringify({ __metadata__: metadata }));
+    const len = Buffer.alloc(8);
+    len.writeBigUInt64LE(BigInt(header.length));
+    const file = path.join(dir, `${name}.safetensors`);
+    fs.writeFileSync(file, Buffer.concat([len, header]));
+    return file;
+  };
+  const selection = (file: string): Yue2PersistedSelection => ({
+    ...pick, adapters: { ar: { path: '', scales }, nar: { path: file, scales } },
+  });
+  try {
+    const legacy = mapYue2Params({ caption: 'soft synths' }, selection(write('legacy', { trigger: 'tt' })));
+    assert.ok(legacy.notes.some(n => /records no style_template/.test(n)));
+    assert.equal(legacy.req.style, 'tt, soft synths');
+    const dropout = mapYue2Params({ caption: 'soft synths' }, selection(write('dropout', { trigger: 'tt', style_template: 'upstream', caption_dropout: 1 })));
+    assert.ok(dropout.notes.some(n => /caption dropout 1\.0/.test(n)));
+    const empty = mapYue2Params({ caption: '' }, selection(write('empty', { trigger: 'tt', style_template: 'upstream', caption_dropout: 1 })));
+    assert.ok(!empty.notes.some(n => /full Style Description is off-distribution/.test(n)));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 
 // #S3: a cover job's source identity and approved ABC are captured into the
@@ -218,6 +259,55 @@ test('yue2LyricSchedule defaults to off when a score and lyrics are supplied', (
   assert.ok(!notes.some(n => n.startsWith('Lyric schedule')));
 });
 
+test('a Free-tempo cover job still schedules lyrics from the captured lead sheet', () => {
+  const full = ['X:1', 'M:4/4', 'L:1/4', 'Q:1/4=120', 'K:C', 'V:Vocal',
+    '% verse', 'C4|C4|', '% chorus', 'Q:1/4=60', 'D4|D4|'].join('\n');
+  const sent = full.replace(/^Q:.*\n/gm, '');
+  const job = fakeJob({ yue2Cover: { sourceId: 's', tempo: 'free', clockScore: full }, yue2Abc: sent },
+    { caption: 'piano', lyrics: '[Verse]\none\n[Chorus]\ntwo', yue2LyricSchedule: 'mask', models: {} });
+  (job.envelope as any).models = {};
+  const req = yue2RequestForJob(job);
+  assert.equal(req.abc, sent);
+  assert.deepEqual(req.lyric_schedule?.sections.map(x => x.start_sec), [0, 4]);
+});
+
+test('a Free-tempo cover with a promoted Ins melody clocks from the sent score, not the silent-Vocal full score', () => {
+  const sung = ['X:1', 'M:4/4', 'L:1/4', 'Q:1/4=120', 'K:C', 'V:Vocal',
+    '% verse', 'C4|C4|', '% chorus', 'Q:1/4=60', 'D4|D4|'].join('\n');
+  const silent = sung.replace(/\nC4\|C4\|/, '\nz4|z4|').replace(/\nD4\|D4\|/, '\nz4|z4|');
+  const job = fakeJob({ yue2Cover: { sourceId: 's', tempo: 'free', fullScore: silent, clockScore: sung },
+    yue2Abc: sung.replace(/^Q:.*\n/gm, '') },
+    { caption: 'piano', lyrics: '[Verse]\none\n[Chorus]\ntwo', yue2LyricSchedule: 'mask' });
+  (job.envelope as any).models = {};
+  assert.deepEqual(yue2RequestForJob(job).lyric_schedule?.sections.map(x => x.start_sec), [0, 4]);
+});
+
+test('tempo source sets caption and lyric clock without changing score spans', () => {
+  const score = ['X:1', 'M:4/4', 'L:1/4', 'Q:1/4=96', 'K:C', 'V:Vocal',
+    '% verse', 'C4|C4|', '% chorus', '[Q:1/4=76] D4|D4|',
+    '% verse', '[Q:1/4=116] E4|E4|E4|'].join('\n');
+  const params = { caption: 'piano', lyrics: '[Verse]\none\n[Chorus]\ntwo\n[Verse]\nthree',
+    bpm: 120, yue2Abc: score, yue2LyricSchedule: 'mask', yue2LyricScheduleAbc: true };
+  const scoreReq = mapYue2Params({ ...params, yue2TempoSource: 'score' }, pick).req;
+  const defaultReq = mapYue2Params(params, pick).req;
+  assert.match(scoreReq.style, /96 BPM/);
+  assert.match(defaultReq.style, /120 BPM/);
+  assert.deepEqual(scoreReq.lyric_schedule?.sections.map(s => s.start_sec), [0, 5, 11.316]);
+  assert.deepEqual(defaultReq.lyric_schedule?.sections.map(s => s.start_sec), [0, 5, 10]);
+  // The old clock ignored inline Q:; spaces keep its score spans at the same offsets.
+  const baselineScore = score.replace(/\[Q:[^\]]*\]/g, match => ' '.repeat(match.length));
+  const baseline = buildYue2LyricSchedule(baselineScore, params.lyrics,
+    { mode: 'mask', bias: -4, abc: true, leadSec: 0, behind: -1 }).wire;
+  assert.deepEqual(defaultReq.lyric_schedule, baseline);
+  assert.deepEqual(defaultReq.lyric_schedule?.sections.map(s => s.abc), scoreReq.lyric_schedule?.sections.map(s => s.abc));
+  assert.deepEqual(mapYue2Params({ ...params, yue2TempoSource: 'ui' }, pick).req.lyric_schedule, defaultReq.lyric_schedule);
+  const noUiBpm = mapYue2Params({ ...params, bpm: undefined }, pick).req;
+  assert.deepEqual(noUiBpm.lyric_schedule?.sections.map(s => s.start_sec), [0, 5, 10]);
+  const noTempo = mapYue2Params({ ...params, yue2Abc: score.replace('Q:1/4=96\n', ''), yue2TempoSource: 'score' }, pick);
+  assert.match(noTempo.req.style, /120 BPM/);
+  assert.equal(noTempo.req.lyric_schedule, undefined);
+});
+
 test('an explicit "bias" is honoured with a usable score', () => {
   const { req, notes } = mapYue2Params({ caption: 'folk', lyrics, yue2Abc: abc, yue2LyricSchedule: 'bias' }, pick);
   assert.equal(req.lyric_schedule?.mode, 'bias');
@@ -245,6 +335,24 @@ test('an explicit CFG other than 1 skips an explicitly requested schedule instea
   assert.equal(req.lyric_schedule, undefined);
   assert.equal(req.cfg_scale, 1.2);
   assert.ok(notes.some(n => n.includes('skipped') && n.includes('CFG 1.2')));
+});
+
+test('lyrics CFG: off when blank or equal to the CFG, sent and exclusive of Lyric Timing and CFG refinements when on', () => {
+  const off = mapYue2Params({ caption: 'folk', lyrics, yue2Abc: abc, yue2CfgScale: '2.4', yue2CfgLyrics: '' }, pick);
+  assert.equal(off.req.cfg_lyrics, undefined);
+  const same = mapYue2Params({ caption: 'folk', lyrics, yue2Abc: abc, yue2CfgScale: '2.4', yue2CfgLyrics: '2.4' }, pick);
+  assert.equal(same.req.cfg_lyrics, undefined);
+  // blank CFG = the engine's 1.0 for full/melody, so 1 is the single blend too
+  assert.equal(mapYue2Params({ caption: 'folk', lyrics, yue2Abc: abc, yue2CfgLyrics: '1' }, pick).req.cfg_lyrics, undefined);
+  const on = mapYue2Params({ caption: 'folk', lyrics, yue2Abc: abc, yue2LyricSchedule: 'bias', yue2CfgScale: '1',
+    yue2CfgLyrics: '1.6', yue2CfgMinP: 0.1, yue2CfgLogprob: true }, pick);
+  assert.equal(on.req.cfg_scale, 1);
+  assert.equal(on.req.cfg_lyrics, 1.6);
+  assert.equal(on.req.lyric_schedule, undefined);
+  assert.equal(on.req.cfg_min_p, undefined);
+  assert.equal(on.req.cfg_logprob, undefined);
+  assert.ok(on.notes.some(n => n.includes('skipped') && n.includes('lyrics guidance 1.6')));
+  assert.ok(on.notes.some(n => n.includes('do not combine with lyrics guidance')));
 });
 
 test('an explicitly requested schedule that cannot be built falls back instead of failing the render', () => {
@@ -280,6 +388,15 @@ test('yue2PlanMode: every auto-replan, instrumental, cot and supplied-score comb
   // A planner strength of its own needs a plan job apart from the render.
   assert.equal(yue2PlanMode({ yue2AutoReplan: false }, { cot: 'full', lyrics }, true), 'once');
   assert.equal(yue2PlanMode({ yue2AutoReplan: false }, { cot: 'off', lyrics }, true), null);
+});
+
+test('lyrics of section tags alone render as an instrumental (#430)', () => {
+  const { req } = mapYue2Params({ caption: 'cumbia, instrumental', lyrics: '[Intro]\n\n[Verse]\n\n[Chorus]\n\n[Outro]\n' }, pick);
+  assert.ok(!req.lyrics);
+  assert.match(req.style, /^Instrumental\b/);
+  assert.equal(yue2PlanMode({ yue2AutoReplan: false }, req), 'once');
+  // One sung word keeps it a song.
+  assert.equal(mapYue2Params({ caption: 'folk', lyrics: '[Verse]\nla\n[Chorus]' }, pick).req.lyrics, '[Verse]\nla\n[Chorus]');
 });
 
 test('a supplied score is moved for an instrumental whatever re-planning is, and left alone for a vocal cover', () => {
@@ -390,6 +507,12 @@ test('an unlisted select value or an oversized text param falls back to the plug
 });
 
 // #286: the BPM/key tail is optional per render; absent means on.
+test('base model uses the selected BPM and key in its caption', () => {
+  const params = { caption: 'piano, 72 BPM, key of D minor.', lyrics, bpm: 96, keyScale: 'G minor' };
+  assert.equal(mapYue2Params(params, pick).req.style, 'piano 96 BPM, key of G minor.');
+  assert.equal(mapYue2Params({ ...params, yue2CaptionBpmKey: false }, pick).req.style, 'piano');
+});
+
 test('yue2CaptionBpmKey: on and absent keep the tail, off leaves it out', async () => {
   const fs = await import('node:fs');
   const os = await import('node:os');
@@ -417,6 +540,10 @@ test('yue2CaptionBpmKey: on and absent keep the tail, off leaves it out', async 
   }
 });
 
+// The engine's nar_render wins over the server's guess (HOTSTEP-1108): inline
+// keeps the lane even with keep-loaded on and no Lua plugin, lane hands it
+// over even when the server's stale keep-loaded says off. Absent = older
+// engine, judged by the server's own checks.
 test('inline YuE2 renders hold the lane until completion; eligible renders hand it over', async t => {
   const { config } = await import('../../../config.js');
   const lane = await import('../../generation/gpuLane.js');
@@ -429,10 +556,12 @@ test('inline YuE2 renders hold the lane until completion; eligible renders hand 
       { yue2NarSolver: 'latent_eq' }, { yue2NarSolver: 'tlie' }, { yue2NarScheduler: 'ht_v3' },
       { yue2NarScheduler: 'plan_aware' }, { yue2NarScheduler: 'plan_loose' }, { yue2NarScheduler: 'plan_overdrive' }]) {
       for (const phase of ['queued', 'plan', 'semantic', 'nar', 'vae_decode', 'done']) {
+      for (const narRender of [undefined, 'lane', 'inline']) {
         config.aceServer.keepLoaded = keepLoaded;
         const { req } = mapYue2Params({ caption: 'folk', ...params }, pick);
-        const expected = keepLoaded && !req.infer_method && !req.scheduler
-          && (phase === 'nar' || phase === 'vae_decode');
+        const engineSaysLane = narRender === undefined
+          ? keepLoaded && !req.infer_method && !req.scheduler : narRender === 'lane';
+        const expected = engineSaysLane && (phase === 'nar' || phase === 'vae_decode');
         let finish!: () => void;
         const rendering = new Promise<void>(resolve => { finish = resolve; });
         let lease!: Parameters<typeof lane.releaseGpuLane>[0];
@@ -444,10 +573,10 @@ test('inline YuE2 renders hold the lane until completion; eligible renders hand 
         const released = releaseYue2RenderLane(req, phase, {
           releaseLane: () => { releases++; return lane.releaseGpuLane(lease); },
           nextLaneFamily: lane.gpuLaneNextFamily,
-        });
+        }, narRender);
         await Promise.resolve();
         try {
-          const label = JSON.stringify({ keepLoaded, params, phase });
+          const label = JSON.stringify({ keepLoaded, params, phase, narRender });
           assert.equal(released, expected, label);
           assert.equal(releases, Number(expected), label);
           assert.equal(secondStarted, expected, label);
@@ -456,6 +585,7 @@ test('inline YuE2 renders hold the lane until completion; eligible renders hand 
           await Promise.all([first, second]);
         }
         assert.equal(secondStarted, true, 'the next job starts after completion');
+      }
       }
     }
   }
@@ -629,4 +759,27 @@ test('review: a non-success cancel response must be named in the stuck-planner e
   });
   const ac = new AbortController(); ac.abort();
   await assert.rejects(waitYue2PlanJob('p1', { ...fast, signal: ac.signal }), /cancel request failed.*500/);
+});
+
+// #401: an LM adapter learned its instrumentals with the melody on Vocal.
+test('instrumental melody moves to Ins only without an adapter unless forced', () => {
+  assert.equal(yue2MovesMelody({}, false), true);
+  assert.equal(yue2MovesMelody({}, true), false);
+  assert.equal(yue2MovesMelody({ yue2InstrumentalMelody: 'move' }, true), true);
+  assert.equal(yue2MovesMelody({ yue2InstrumentalMelody: 'keep' }, false), false);
+  assert.equal(yue2MovesMelody({ yue2InstrumentalMode: 'resting' }, true), true);   // Cover Studio's instrumentalise
+  assert.match(mapYue2Params({ caption: 'folk', yue2Abc: abc }, pick).req.abc!, /V: Vocal\nZ\|/);
+  assert.equal(mapYue2Params({ caption: 'folk', yue2Abc: abc, yue2InstrumentalMelody: 'keep' }, pick).req.abc, abc);
+});
+
+// #430: the score preview shows an instrumental as Continue renders it, and the
+// re-submitted score is not moved a second time.
+test('score preview moves an instrumental melody to Ins as the render would', () => {
+  const notes: string[] = [];
+  const shown = yue2PreviewAbc(abc, '', {}, false, notes);
+  assert.match(shown, /V: Vocal\nZ\|/);
+  assert.match(notes[0], /^Instrumental: moved/);
+  assert.equal(mapYue2Params({ caption: 'folk', yue2Abc: shown }, pick).req.abc, shown);
+  assert.equal(yue2PreviewAbc(abc, '[Verse]\nla la', {}, false, []), abc);   // sung: untouched
+  assert.equal(yue2PreviewAbc(abc, '', {}, true, []), abc);                 // adapter keeps Vocal (#401)
 });

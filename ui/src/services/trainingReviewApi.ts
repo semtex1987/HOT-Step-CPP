@@ -1,5 +1,8 @@
+import type { FlashAlbumScore, FlashCleanupPlan, FlashRungScore, FlashTrainedDirection } from '../../../server/src/contracts/flashTraining';
 import type { Mm3AlbumScore, Mm3CleanupPlan, Mm3RungScore, Yue2CleanupChoice, Yue2CleanupPlan, Yue2TrainedDirection } from './trainingApi';
 import { snapshotFor, trainingOperation, type TrainingSnapshot } from './trainingOperations';
+import { apiClient, type ReadOptions } from './httpClient';
+import { newId } from '@/utils/id';
 
 export interface ReviewRung {
   step: number;
@@ -48,7 +51,7 @@ export function pickFromLadder(ladder: ReviewLadder, step: number): ReviewPick {
 }
 
 function snapshot<P>(kind: string, payload: P, picks: ReviewPick[]): TrainingSnapshot<P> {
-  return snapshotFor({ kind, idempotencyKey: crypto.randomUUID(), worker: { kind: 'local' },
+  return snapshotFor({ kind, idempotencyKey: newId(), worker: { kind: 'local' },
     ...(picks.length === 1 ? { dataset: { id: picks[0].datasetId, revision: picks[0].datasetRevision } } : {}),
     sources: picks.map(pick => ({ kind: 'yue2-run', id: pick.runId, revision: String(pick.runRevision) })), payload });
 }
@@ -65,10 +68,18 @@ export function selectReviewRung(pick: ReviewPick) {
   return trainingOperation<{ linked: boolean; alreadyLinked: boolean; plan: Yue2CleanupPlan }>('review', '/select',
     { body: snapshot('review:select', payload, [pick]), silent: true });
 }
-export function cleanupReviewRung(pick: ReviewPick, choice: Yue2CleanupChoice) {
+export interface ReviewCleanupSteps { arStep: number; narStep: number }
+
+export function getReviewCleanupPlan(pick: ReviewPick, steps: ReviewCleanupSteps, options?: ReadOptions) {
+  const query = new URLSearchParams({ run: pick.runId, step: String(pick.step),
+    arStep: String(steps.arStep), narStep: String(steps.narStep) });
+  return apiClient.get<Yue2CleanupPlan>(`/training/datasets/${encodeURIComponent(pick.datasetId)}/yue2-cleanup-plan?${query}`, { ...options, silent: true });
+}
+
+export function cleanupReviewRung(pick: ReviewPick, choice: Yue2CleanupChoice, steps?: ReviewCleanupSteps) {
   const { datasetRevision: _datasetRevision, ...payload } = pick;
   return trainingOperation<{ freedBytes: number; done: string[]; finishError?: string }>('review', '/cleanup',
-    { body: snapshot('review:cleanup', { ...payload, choice }, [pick]), silent: true });
+    { body: snapshot('review:cleanup', { ...payload, ...steps, choice }, [pick]), silent: true });
 }
 
 export function decideReviewUse(pick: ReviewPick, narFurther: boolean, nar: {
@@ -83,14 +94,14 @@ export function decideReviewUse(pick: ReviewPick, narFurther: boolean, nar: {
  *  `step`. Returns the adapter reference the global LM adapter should take. */
 export function selectMm3Checkpoint(dataset: { id: string; revision: string }, runName: string, step: number) {
   return trainingOperation<{ ref: string; presets: number; plan: Mm3CleanupPlan | null }>('mm3', '/select', { body: snapshotFor({
-    kind: 'mm3:select', idempotencyKey: crypto.randomUUID(), worker: { kind: 'local' }, dataset,
+    kind: 'mm3:select', idempotencyKey: newId(), worker: { kind: 'local' }, dataset,
     sources: [], payload: { datasetId: dataset.id, runName, step } }), silent: true });
 }
 /** Cleanup around the MM3 checkpoint just chosen, while it is still linked. */
 export function cleanupMm3Checkpoint(dataset: { id: string; revision: string }, runName: string, step: number,
   choice: Yue2CleanupChoice, blindLabel?: string) {
   return trainingOperation<{ freedBytes: number; done: string[] }>('mm3', '/cleanup', { body: snapshotFor({
-    kind: 'mm3:cleanup', idempotencyKey: crypto.randomUUID(), worker: { kind: 'local' }, dataset,
+    kind: 'mm3:cleanup', idempotencyKey: newId(), worker: { kind: 'local' }, dataset,
     sources: [], payload: { datasetId: dataset.id, runName, step, choice, ...(blindLabel ? { blindLabel } : {}) } }), silent: true });
 }
 /** A rung's likeness, corruption or notes; a field not sent keeps its value. */
@@ -101,4 +112,27 @@ export function scoreMm3Rung(body: { datasetId: string; runName: string; step: n
 export function scoreMm3Album(body: { datasetId: string; runName: string; score?: number | null;
   instruments?: Yue2TrainedDirection | null; vocals?: Yue2TrainedDirection | null; notes?: string }) {
   return trainingOperation<{ score: Mm3AlbumScore }>('mm3', '/album', { body, silent: true });
+}
+
+// ── Flash LM ladder: the same listening test, domain 'flash' ──────────────
+
+/** "Use this rung" on a Flash ladder: returns the adapter path the generation picker takes, and the cleanup plan. */
+export function selectFlashRung(dataset: { id: string; revision: string }, runName: string, step: number) {
+  return trainingOperation<{ ref: string; plan: FlashCleanupPlan | null }>('flash', '/select', { body: snapshotFor({
+    kind: 'flash:select', idempotencyKey: newId(), worker: { kind: 'local' }, dataset,
+    sources: [], payload: { datasetId: dataset.id, runName, step } }), silent: true });
+}
+export function cleanupFlashRung(dataset: { id: string; revision: string }, runName: string, step: number,
+  choice: Yue2CleanupChoice, blindLabel?: string) {
+  return trainingOperation<{ freedBytes: number; done: string[] }>('flash', '/cleanup', { body: snapshotFor({
+    kind: 'flash:cleanup', idempotencyKey: newId(), worker: { kind: 'local' }, dataset,
+    sources: [], payload: { datasetId: dataset.id, runName, step, choice, ...(blindLabel ? { blindLabel } : {}) } }), silent: true });
+}
+export function scoreFlashRung(body: { datasetId: string; runName: string; step: number; likeness?: number | null;
+  corruption?: number | null; notes?: string; blind: boolean; blindLabel: string }) {
+  return trainingOperation<{ score: FlashRungScore }>('flash', '/score', { body, silent: true });
+}
+export function scoreFlashAlbum(body: { datasetId: string; runName: string; score?: number | null;
+  instruments?: FlashTrainedDirection | null; vocals?: FlashTrainedDirection | null; notes?: string }) {
+  return trainingOperation<{ score: FlashAlbumScore }>('flash', '/album', { body, silent: true });
 }

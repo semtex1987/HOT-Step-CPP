@@ -8,14 +8,15 @@
 import React from 'react';
 import { X, Play, Pause, RotateCcw, Pencil, ChevronDown, ChevronRight } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import type { Song } from '../../types';
-import { HoverFullText } from '../shared/HoverFullText';
-import { SongActionsMenu } from '../shared/SongActionsMenu';
-import { CoverImage } from '../shared/CoverImage';
-import { displayTitle, songArtist, songSubject } from '../../utils/songDisplay';
+import type { Song } from '@/types';
+import { HoverFullText } from '@/components/shared/controls/HoverFullText';
+import { SongActionsMenu } from '@/components/shared/songs/SongActionsMenu';
+import { CoverImage } from '@/components/shared/songs/CoverImage';
+import { displayTitle, songArtist, songSubject } from '@/utils/songDisplay';
+import { SongLeadSheet } from './SongScoreModal';
 import { Yue2CoverDrift } from './Yue2CoverDrift';
 import {
-  BACKEND_LABELS, buildFactGroups, buildTrackChips, songBackend,
+  BACKEND_LABELS, buildFactGroups, buildTrackChips, flashScore, songBackend, yue2Score,
   type Fact,
 } from './songFacts';
 
@@ -55,6 +56,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
   const { t } = useTranslation();
 
   const backend = songBackend(song);
+  const score = flashScore(song);
+  const leadSheet = yue2Score(song);
   const chips = React.useMemo(() => buildTrackChips(song), [song]);
   const groups = React.useMemo(() => buildFactGroups(song), [song]);
   const artist = songArtist(song);
@@ -223,6 +226,18 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
                 </div>
               ))}
             </div>
+          </Collapsible>
+        )}
+
+        {score && (
+          <Collapsible title="ABC score">
+            <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs">{score}</pre>
+          </Collapsible>
+        )}
+
+        {leadSheet && (
+          <Collapsible title={t('details.yue2LeadSheet', 'YuE2 lead sheet')} defaultOpen={false}>
+            <SongLeadSheet key={song.id} abc={leadSheet} />
           </Collapsible>
         )}
 

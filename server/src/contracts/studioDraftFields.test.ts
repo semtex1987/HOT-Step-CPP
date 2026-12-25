@@ -16,6 +16,7 @@ const RECORDED: Record<string, string[]> = {
   'cover|null,o,': ['cover-studio-analysis', 'cover-studio-metadata', 'cover-studio-selectedPreset', 'cover-studio-scoreTempoScale', 'cover-studio-approvedSheet', 'cover-studio-buildLyricsDraft', 'cover-studio-coverGuide',
     'cover-studio-heartmulaTags', 'cover-studio-mm3Cover'],
   'cover|null,': ['cover-studio-prepareV2', 'cover-studio-leadSheetSource'],
+  'cover|': ['cover-studio-prepareStep'],
   'cover|s,': ['cover-studio-artistCaption', 'cover-studio-coverNoiseMethod', 'cover-studio-coverTimbreOverride', 'cover-studio-coverVocalLanguage',
     'cover-studio-lyrics', 'cover-studio-songArtist', 'cover-studio-songTitle', 'cover-studio-sourceAssetId', 'cover-studio-sourceAudioUrl',
     'cover-studio-sourceFileName', 'cover-studio-sourceLatentUrl', 'cover-studio-sourceSongId',
@@ -25,11 +26,11 @@ const RECORDED: Record<string, string[]> = {
     'cover-studio-coveringBand', 'cover-studio-buildSessionId', 'cover-studio-draftName', 'cover-studio-sa3Adapter'],
   'cover|n,': ['cover-studio-audioCoverStrength', 'cover-studio-bpmCorrection', 'cover-studio-coverNoiseStrength', 'cover-studio-pitchShift',
     'cover-studio-sepLevel', 'cover-studio-tempoScale', 'cover-studio-coverBpm',
-    'cover-studio-coverKeyShift', 'cover-studio-coverCfgScale', 'cover-studio-heartmulaSeed', 'cover-studio-sa3Transform', 'cover-studio-sa3Seed'],
+    'cover-studio-coverKeyShift', 'cover-studio-flashVocalOctave', 'cover-studio-coverCfgScale', 'cover-studio-heartmulaSeed', 'cover-studio-sa3Transform', 'cover-studio-sa3Seed'],
   'cover|n,null,': ['cover-studio-bpmOverride', 'cover-studio-selectedArtistId',
     'cover-studio-selectedYue2ArtistId', 'cover-studio-selectedYue2LyricsSetId'],
   'cover|b,': ['cover-studio-coverInstrumental', 'cover-studio-datasetAnalysis', 'cover-studio-noFsq',
-    'cover-studio-advancedMode', 'cover-studio-keepChords', 'cover-studio-buildMode'],
+    'cover-studio-advancedMode', 'cover-studio-keepChords', 'cover-studio-dettatoRepair', 'cover-studio-buildMode'],
   'cover|a,': ['cover-studio-scoreSections', 'cover-studio-scoreCuts'],
   'cover|s,null,': ['cover-studio-keyOverride', 'cover-studio-lyricsSource', 'cover-studio-sheetScoreSource', 'cover-studio-chordQuality'],
   '-|': ['cover-studio-nope', 'hs-unknown', 'hs-yue2CaptionSource:ds:a:b', 'lireek-playQueue'],
@@ -38,7 +39,7 @@ const RECORDED: Record<string, string[]> = {
   'create|b,': ['hs-beat-intro', 'hs-instrumental'],
   'create|n,': ['hs-bpm', 'hs-duration', 'hs-intro-bars'],
   'create|null,o,': ['hs-mm3CaptionSource:x', 'hs-mm3CaptionSources', 'hs-yue2CaptionSource:ds:d1', 'hs-yue2CaptionSource:ds:song:d1:s1',
-    'hs-yue2CaptionSources'],
+    'hs-yue2CaptionSources', 'hs-mm3Composition'],
   'repaint|n,': ['hs-repaint-crossfadeFrames', 'hs-repaint-regionEnd', 'hs-repaint-regionStart'],
   'repaint|s,': ['hs-repaint-lyrics', 'hs-repaint-repaintMode', 'hs-repaint-sourceAssetId', 'hs-repaint-sourceAudioUrl', 'hs-repaint-sourceName',
     'hs-repaint-styleCaption'],
@@ -67,6 +68,11 @@ test('every draft key keeps its recorded studio and accepted value kinds', () =>
     assert.equal(studioForDraftKey(key), studio);
     assert.equal(draftFieldType(key), type);
   }
+});
+
+test('the cover draft accepts each Prepare step and rejects unknown steps', () => {
+  for (const step of ['structure', 'lyrics', 'ready']) assert.ok(validDraftField('cover-studio-prepareStep', step));
+  assert.equal(validDraftField('cover-studio-prepareStep', 'build'), false);
 });
 
 test('every Cover Studio field literal belongs to the cover draft allowlist', () => {

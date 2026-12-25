@@ -260,7 +260,8 @@ export class WorkflowJobs {
         issues: parsed.error.issues.map(i => ({ path: i.path.join('.'), message: i.message })),
       });
     }
-    const captured = JSON.stringify(parsed.data);
+    const captured = JSON.stringify(input.generationTimeoutMinutes === undefined ? parsed.data
+      : { ...parsed.data, generationTimeoutMinutes: input.generationTimeoutMinutes });
     if (captured.length > MAX_INPUT_BYTES) throw new WorkflowError(400, `Workflow input is larger than ${MAX_INPUT_BYTES} bytes`);
     const hash = requestVersion(JSON.parse(captured));
     const find = () => this.db.prepare('SELECT * FROM workflow_jobs WHERE user_id = ? AND kind = ? AND idempotency_key = ?')
@@ -400,20 +401,34 @@ export class WorkflowJobs {
     const controller = new AbortController();
     this.running.set(r.id, { controller, kind: r.kind });
     const timeoutMs = def.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    const timer = setTimeout(() => controller.abort(new Error(`Timed out after ${Math.round(timeoutMs / 1000)} s`)), timeoutMs);
-    timer.unref?.();
+    // The generation queue owns the render deadline and can wait for a GPU slot.
+    // Spend the workflow's budget only on work outside that queue.
+    let remainingMs = timeoutMs;
+    let timer: ReturnType<typeof setTimeout>;
+    let startedAt: number;
+    let audioWaiters = 0;
+    const startTimer = () => {
+      startedAt = performance.now();
+      timer = setTimeout(() => controller.abort(new Error(`Timed out after ${Math.round(timeoutMs / 1000)} s`)), remainingMs);
+      timer.unref?.();
+    };
+    startTimer();
     const signal = controller.signal;
     const live = () => { if (!this.owns(r.id, claimId)) throw new Error(`Workflow job ${r.id} is no longer running this step`); };
     const throwIfCancelled = () => { if (signal.aborted) throw signal.reason; };
+    const input = JSON.parse(r.input);
     const ctx: WorkflowContext<any> = {
-      jobId: r.id, userId: r.user_id, input: JSON.parse(r.input), attempt: r.attempt, signal, throwIfCancelled,
+      jobId: r.id, userId: r.user_id, input, attempt: r.attempt, signal, throwIfCancelled,
       emit: (type, data) => this.change(r.id, () => { live(); return [this.append(r.id, type, data)]; }),
       audio: {
         enqueue: (key, request, meta) => {
           throwIfCancelled();
           live();
           const { item } = this.deps.audio.enqueue({
-            idempotencyKey: `workflow:${r.id}:${key}`, request, meta: { ...meta, workflowJobId: r.id, workflowKey: key },
+            idempotencyKey: `workflow:${r.id}:${key}`,
+            request: typeof request.generationTimeoutMinutes === 'number' || input.generationTimeoutMinutes === undefined
+              ? request : { ...request, generationTimeoutMinutes: input.generationTimeoutMinutes },
+            meta: { ...meta, workflowJobId: r.id, workflowKey: key },
           }, r.user_id);
           this.change(r.id, () => {
             live();
@@ -426,15 +441,23 @@ export class WorkflowJobs {
           return item;
         },
         wait: async intentId => {
-          for (;;) {
-            const item = this.deps.audio.get(intentId);
-            if (AUDIO_TERMINAL.has(item.status)) return item;
-            throwIfCancelled();
-            await new Promise<void>((resolve, reject) => {
-              const t = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, this.deps.audioPollMs ?? 1000);
-              const onAbort = () => { clearTimeout(t); reject(signal.reason); };
-              signal.addEventListener('abort', onAbort, { once: true });
-            });
+          if (audioWaiters++ === 0) {
+            clearTimeout(timer);
+            remainingMs = Math.max(0, remainingMs - (performance.now() - startedAt));
+          }
+          try {
+            for (;;) {
+              const item = this.deps.audio.get(intentId);
+              if (AUDIO_TERMINAL.has(item.status)) return item;
+              throwIfCancelled();
+              await new Promise<void>((resolve, reject) => {
+                const t = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, this.deps.audioPollMs ?? 1000);
+                const onAbort = () => { clearTimeout(t); reject(signal.reason); };
+                signal.addEventListener('abort', onAbort, { once: true });
+              });
+            }
+          } finally {
+            if (--audioWaiters === 0 && !signal.aborted && this.owns(r.id, claimId)) startTimer();
           }
         },
       },

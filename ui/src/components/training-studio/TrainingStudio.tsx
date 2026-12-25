@@ -9,23 +9,23 @@
 import React, { useEffect, useRef } from 'react';
 import { AlertTriangle, GraduationCap, Layers } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { useBackendStore } from '../../stores/backendStore';
-import { useTrainingStore, type TrainingPhase } from '../../stores/trainingStore';
-import { CapabilityBanner } from './CapabilityBanner';
-import { DatasetDetail } from './DatasetDetail';
-import { DatasetList } from './DatasetList';
-import { MonitorPanel } from './MonitorPanel';
-import { PhaseStepper } from './PhaseStepper';
-import { RefinePanel } from './RefinePanel';
-import { ReviewPanel } from './ReviewPanel';
-import { PreprocessPanel } from './PreprocessPanel';
-import { TrainPanel } from './TrainPanel';
-import { TrainingWorkerBar } from './TrainingWorkerBar';
-import { Yue2BatchPanel } from './Yue2BatchPanel';
-import { getTrainingPlugin } from './trainingPlugins';
-import { resolvePhase } from './trainingTargets';
-import { useTrainingTarget } from './useTrainingTarget';
-import { useTrainingJobProjection } from '../../queries/training-runs/hooks';
+import { useBackendStore } from '@/stores/backendStore';
+import { useTrainingStore, type TrainingPhase } from '@/stores/trainingStore';
+import { CapabilityBanner } from './panels/CapabilityBanner';
+import { DatasetDetail } from './datasets/DatasetDetail';
+import { DatasetList } from './datasets/DatasetList';
+import { MonitorPanel } from './runs/MonitorPanel';
+import { PhaseStepper } from './panels/PhaseStepper';
+import { RefinePanel } from './panels/RefinePanel';
+import { ReviewPanel } from './runs/ReviewPanel';
+import { PreprocessPanel } from './panels/PreprocessPanel';
+import { TrainPanel } from './panels/TrainPanel';
+import { TrainingWorkerBar } from './panels/TrainingWorkerBar';
+import { Yue2BatchPanel } from './panels/Yue2BatchPanel';
+import { getTrainingPlugin } from './lib/trainingPlugins';
+import { resolvePhase } from './lib/trainingTargets';
+import { useTrainingTarget } from './hooks/useTrainingTarget';
+import { useTrainingJobProjection } from '@/queries/training-runs/hooks';
 
 // ── URL helpers ──────────────────────────────────────────────────────────────
 //
@@ -73,19 +73,14 @@ export const TrainingStudio: React.FC = () => {
   const loadDatasets = useTrainingStore(s => s.loadDatasets);
   const openDataset = useTrainingStore(s => s.openDataset);
   const closeDataset = useTrainingStore(s => s.closeDataset);
-  // WHICH BACKEND THIS STUDIO IS TRAINING FOR. It was invisible, and the phases
-  // change shape with it (ACE preprocesses a tensor cache, MM3 exports RVQ
-  // codes), so a user could reasonably read ACE variants as MM3's and wonder
-  // why nothing matched. The chip below is not decoration.
   const backends = useBackendStore(s => s.backends);
-  const activeBackendId = useBackendStore(s => s.activeBackendId);
   const fetchBackends = useBackendStore(s => s.fetchBackends);
-  const activeBackend = backends.find(b => b.id === activeBackendId);
-  // The ONE effective target (active backend; a running
-  // job pins it). Everything below follows it: chips, preparation, train, previews.
+  // Import multiple submits the ACE-Step pipeline regardless of the picker.
+  // Elsewhere the job target and training pages already agree.
   const { target } = useTrainingTarget();
+  const headerTarget = phase === 'monitor' ? 'ace' : target;
+  const trainingBackend = backends.find(b => b.id === headerTarget);
   const plugin = getTrainingPlugin(target);
-  const multiBackend = backends.length > 1;
 
   const setPhase = useTrainingStore(s => s.setPhase);
 
@@ -169,21 +164,20 @@ export const TrainingStudio: React.FC = () => {
 
   return (
     <div className="h-full overflow-y-auto">
-      <div className="max-w-6xl mx-auto max-[1023px]:px-3 min-[1024px]:px-6 py-8 flex flex-col gap-6">
+      <div className="w-full max-[1023px]:px-3 min-[1024px]:px-6 py-8 flex flex-col gap-6">
         {/* Title */}
         <div className="flex items-start gap-3">
           <GraduationCap size={26} className="text-amber-500 mt-0.5 flex-shrink-0" />
           <div>
             <div className="flex items-center gap-2 flex-wrap">
               <h1 className="text-xl font-bold text-zinc-900 dark:text-white">{t('trainingStudio.title')}</h1>
-              {multiBackend && activeBackend && (
+              {trainingBackend && (
                 <span
-                  title={t('trainingStudio.backendHint',
-                    'Training follows the active generation backend. Switch it with the engine picker at the top of the sidebar.') as string}
+                  title={t('trainingStudio.backendHint', 'Engine for the current training view.')}
                   className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold border border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400"
                 >
                   <Layers size={11} />
-                  {activeBackend.displayName}
+                  {trainingBackend.displayName}
                 </span>
               )}
             </div>

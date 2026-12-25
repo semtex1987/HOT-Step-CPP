@@ -1,3 +1,4 @@
+import './testTrainingDir.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -7,9 +8,10 @@ import { listBackends } from '../backends/registry.js';
 import { runYue2CoverSheetJob } from './yue2ArTrainRunner.js';
 import { createJob, type TrainingJob } from './labelingQueue.js';
 import { gpuLaneOwner, runOnGpuLane } from '../generation/gpuLane.js';
+import { _setEvictionBackends } from '../generation/residency.js';
 import { type RelayState, runYue2AceTrain } from './yue2TrainRunner.js';
 import {
-  buildYue2SheetArgs, readYue2CoverAbc, setSheetTranscriberSource, writeYue2CoverSheetManifest,
+  buildYue2SheetArgs, readYue2AbcStatus, readYue2CoverAbc, setSheetTranscriberSource, writeYue2CoverSheetManifest, yue2SheetsDone,
   type ResolvedYue2SheetOptions,
 } from './yue2Sheet.js';
 
@@ -30,6 +32,11 @@ beforeEach(t => {
 const trainingOptions: ResolvedYue2SheetOptions = {
   manifest: 'training.json', only: '', force: false, fast: false, datasetSlug: 'fixture',
 };
+
+// The fallback path evicts the other families before it retries. These tests
+// are about the engine stop and the queue, and no engine is listening here, so
+// give the eviction nothing to free instead of timing out on HTTP.
+_setEvictionBackends(() => []);
 
 test('dataset sheet arguments keep the full-score default', () => {
   const args = buildYue2SheetArgs(trainingOptions);
@@ -117,9 +124,9 @@ function mockCoverRun(action: (call: number, stopEngine: boolean, args: string[]
   return async <S extends RelayState>(
     _job: TrainingJob, _kind: string, args: string[], _idleMs: number,
     _verify: () => string | null, onLine: (line: string, st: S) => void,
-    st: S, _env?: NodeJS.ProcessEnv, stopEngine = true,
+    st: S, _env?: NodeJS.ProcessEnv, stopEngine: boolean | 'held' = true,
   ): Promise<S> => {
-    await action(++calls, stopEngine, args, onLine as (line: string, st: RelayState) => void, st);
+    await action(++calls, stopEngine === true, args, onLine as (line: string, st: RelayState) => void, st);
     return st;
   };
 }
@@ -243,4 +250,17 @@ test('development fallback hook reruns a completed cover with force', async () =
     else process.env.HOTSTEP_YUE2_COVER_FORCE_FALLBACK = oldForce;
     fs.rmSync(f.root, { recursive: true, force: true });
   }
+});
+
+test('lead sheets count as done from per-source state even when the root abc_present flag is gone', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sheets-done-'));
+  const file = path.join(dir, 'yue2_preprocess.json');
+  try {
+    // A latent re-cut rewrote the root (no abc_present); sources keep their sheets.
+    fs.writeFileSync(file, JSON.stringify({ codec_ids_present: false, sources: [{ name: 'a', abc: 'X:1' }, { name: 'b', abc_error: 'no beats' }] }));
+    assert.equal(yue2SheetsDone(readYue2AbcStatus(file)), true);
+    fs.writeFileSync(file, JSON.stringify({ abc_present: true, sources: [{ name: 'a', abc: 'X:1' }, { name: 'b' }] }));
+    assert.equal(yue2SheetsDone(readYue2AbcStatus(file)), false, 'an untouched source is not done');
+    assert.equal(yue2SheetsDone(null), false);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

@@ -38,9 +38,10 @@
 // matching minimax/client.ts's own workaround.
 
 import { config } from '../../../config.js';
+import { isEngineSuspended, enginePausedError } from '../../aceEngineProcess.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Yue2AlignWord } from './align.js';
+import { hasLyricLines, type Yue2AlignWord } from './align.js';
 import type { Yue2LyricScheduleWire } from './lyricSchedule.js';
 
 const base = () => config.aceServer.url;
@@ -137,6 +138,9 @@ export interface Yue2Props {
     vae_legacy?: Yue2PropsFile;
     vae_dec2x?: Yue2PropsFile;
     vae_rs_x3?: Yue2PropsFile;
+    vae_rs_x3_v2?: Yue2PropsFile;
+    vae_rs_x3_v3_1?: Yue2PropsFile;
+    vae_rs_x3_v3_2?: Yue2PropsFile;
   };
   variants?: {
     lm?: Yue2LmVariants;
@@ -151,6 +155,8 @@ export interface Yue2Props {
   max_plan_batch?: number;
   /** plan_only + plan_continue + abc plans one section on from a kept score; absent on older engines. */
   plan_continue?: boolean;
+  /** plan_follow_tags: one planned section per lyric section tag; absent on older engines. */
+  plan_follow_tags?: boolean;
   nar_resident?: boolean;
   /** The checkpoint's sampler defaults per stage (GGUF yue2.sampling.*). */
   sampling?: { plan?: Yue2StageDefaults; semantic?: Yue2StageDefaults };
@@ -286,6 +292,10 @@ export interface Yue2SynthRequest {
    *  plan_max_tokens then caps generated tokens only. Engines that support
    *  it report props.plan_continue. */
   plan_continue?: boolean;
+  /** Plan one section per lyric section tag, in tag order, each labelled with
+   *  the tag's text. Songs without tags plan freely; ignored under
+   *  plan_continue. Engines that support it report props.plan_follow_tags. */
+  plan_follow_tags?: boolean;
   /** Stop after the semantic stage: the result body is the raw codec id
    *  stream as a JSON array. No NAR, no VAE. A planner probe for training. */
   semantic_only?: boolean;
@@ -296,6 +306,9 @@ export interface Yue2SynthRequest {
   /** Optional override; unset = mode-dependent engine default
    *  (1.01 for cot=off, 1.0 otherwise, per protocol.py's own SongRequest). */
   cfg_scale?: number;
+  /** Dual guidance: the lyrics' own scale on the music tokens (cfg_scale
+   *  then guides the style). Absent = the single blend. */
+  cfg_lyrics?: number;
   ode_steps?: number;
   /** NAR midpoint-solver step-level velocity caching (0 = off/default,
    *  every ODE step computed for real; higher = faster, lower quality).
@@ -421,6 +434,7 @@ export interface Yue2SynthResponse {
   ode_steps?: number;
   nar_cache_ratio?: number;
   cfg_scale?: number;
+  cfg_lyrics?: number;
   vae_variant?: string;
   instrumental?: boolean;
   [k: string]: unknown;
@@ -462,7 +476,7 @@ async function yue2Post<T>(endpoint: string, body: unknown, timeoutMs: number): 
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body ?? {}),
     signal: AbortSignal.timeout(timeoutMs),
-  });
+  }).catch(err => { if (isEngineSuspended()) throw enginePausedError(); throw err; });
   if (!res.ok) throw new Error(await yue2ErrorMessage(res, `POST ${endpoint}`));
   return await res.json() as T;
 }
@@ -471,6 +485,31 @@ async function yue2Post<T>(endpoint: string, body: unknown, timeoutMs: number): 
 
 let lastGoodProps: Yue2Props | null = null;
 let lastGoodAt = 0;
+
+async function addInstalledLmGgufs(props: Yue2Props): Promise<void> {
+  const root = props.models_dir;
+  const lm = props.variants?.lm;
+  if (!root || !lm) return;
+
+  // The engine snapshots its catalogue at discovery, but resolves an explicit
+  // LM type again when a render switches to it. Include files installed since
+  // discovery, using the same names and search order as the engine.
+  const known = new Set(lm.available.map(file => file.type));
+  for (const dir of [path.join(root, 'yue2'), root]) {
+    const names = await fs.promises.readdir(dir).catch(() => []);
+    const additions = await Promise.all(names.map(async filename => {
+      const type = /^yue2-lm-(.+)\.gguf$/.exec(filename)?.[1];
+      if (!type || known.has(type)) return;
+      const stat = await fs.promises.stat(path.join(dir, filename)).catch(() => undefined);
+      if (stat?.isFile() && stat.size > 0) return { type, filename, bytes: stat.size };
+    }));
+    for (const file of additions) {
+      if (!file) continue;
+      lm.available.push(file);
+      known.add(file.type);
+    }
+  }
+}
 
 /** GET /yue2/props with a short timeout and a last-known-good fallback — same
  *  contract as mm3Props(): a timeout here almost always means a YuE2
@@ -481,6 +520,7 @@ export async function yue2Props(timeoutMs = TIMEOUT_PROPS): Promise<Yue2PropsRes
     const res = await fetch(`${base()}/yue2/props`, { signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) throw new Error(await yue2ErrorMessage(res, 'GET /yue2/props'));
     const props = await res.json() as Yue2Props;
+    await addInstalledLmGgufs(props);
     lastGoodProps = props;
     lastGoodAt = Date.now();
     return { props, stale: false, fetchedAt: lastGoodAt };
@@ -514,16 +554,19 @@ export function yue2AssetReason(props: Yue2Props | null, file: Yue2PropsFile | u
 }
 
 /** The engine's VAE variants (YUE2_VAE_VARIANT_NAME in engine/src/yue2/yue2-model.h).
- *  rs-x3 is Ruach Studio's YuE2-VAE-RS x3 decoder. */
-export const YUE2_VAE_VARIANTS = ['standard', 'legacy', 'dec2x', 'rs-x3'] as const;
+ *  rs-x3 is Ruach Studio's YuE2-VAE-RS x3 decoder (v1); rs-x3-v2, -v3.1 and -v3.2 are its later releases. */
+export const YUE2_VAE_VARIANTS = ['standard', 'legacy', 'dec2x', 'rs-x3', 'rs-x3-v2', 'rs-x3-v3.1', 'rs-x3-v3.2'] as const;
 export type Yue2VaeVariant = typeof YUE2_VAE_VARIANTS[number];
 export const isYue2VaeVariant = (v: unknown): v is Yue2VaeVariant =>
   (YUE2_VAE_VARIANTS as readonly unknown[]).includes(v);
-/** The /yue2/props file entry for a variant (`vae_rs_x3` for rs-x3). */
+/** The /yue2/props file entry for a variant (`vae_rs_x3` for rs-x3, `vae_rs_x3_v3_1` for rs-x3-v3.1). */
 export const yue2VaeFile = (props: Yue2Props | null | undefined, v: Yue2VaeVariant): Yue2PropsFile | undefined =>
-  props?.files?.[`vae_${v.replace(/-/g, '_')}` as keyof NonNullable<Yue2Props['files']>];
+  props?.files?.[`vae_${v.replace(/[-.]/g, '_')}` as keyof NonNullable<Yue2Props['files']>];
 
-export type Yue2AssetPick = Pick<Yue2SynthRequest, 'lm_type' | 'plan_only' | 'semantic_only'> & { vae_variant?: string };
+/** A ConvRot LM type: 'convrot' (the 3B) or '<variant>-convrot' (yue2_<variant>_int8_convrot.safetensors). */
+export const yue2IsConvRot = (lm: string): boolean => lm === 'convrot' || lm.endsWith('-convrot');
+
+export type Yue2AssetPick =Pick<Yue2SynthRequest, 'lm_type' | 'plan_only' | 'semantic_only'> & { vae_variant?: string };
 
 /** Validate the captured pick, before planning can spend any GPU time. */
 export function yue2ValidateAssets(props: Yue2Props | null, pick: Yue2AssetPick): void {
@@ -532,10 +575,12 @@ export function yue2ValidateAssets(props: Yue2Props | null, pick: Yue2AssetPick)
     if (reason) throw new Error(`Cannot start generation: YuE2 ${label} ${reason.charAt(0).toLowerCase()}${reason.slice(1)}`);
   };
   const lm = pick.lm_type;
-  if (lm === 'convrot') {
+  if (lm && yue2IsConvRot(lm)) {
     // ConvRot still uses the GGUF for configuration and tokenization.
     requireAsset('base LM', props?.files?.lm);
-    requireAsset('ConvRot LM', props?.files?.convrot);
+    const variant = props?.variants?.lm?.available.find(v => v.type === lm);
+    requireAsset('ConvRot LM', props?.variants?.lm?.selected === lm || (lm === 'convrot' && !variant) ? props?.files?.convrot
+      : variant ? { found: true, name: variant.filename } : { found: false });
   } else if (lm && props?.variants?.lm) {
     const variant = props.variants.lm.available.find(v => v.type === lm);
     const file = props.variants.lm.selected === lm ? props.files?.lm
@@ -720,6 +765,8 @@ export interface Yue2AlignResult {
 export async function yue2Align(
   audio: Buffer, lyrics: string, timeoutMs = 900_000,
 ): Promise<Yue2AlignResult> {
+  // Lyric-free (Instrumental) ranges have nothing to align; the engine would reject them.
+  if (!hasLyricLines(lyrics)) return { audio_s: 0, frames: 0, model: '', words: [] };
   const form = new FormData();
   form.append('audio', new Blob([new Uint8Array(audio)], { type: 'audio/wav' }), 'render.wav');
   form.append('lyrics', lyrics);

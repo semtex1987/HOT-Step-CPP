@@ -92,6 +92,8 @@ export const GENERATION_DEFAULTS = {
   lmCodesMode: 'ratio' as 'ratio' | 'steps',
   lmCodesSteps: 6,
   postProcessingEnabled: true,
+  hissyEnabled: false,
+  hissyStrength: 1.0,
   spectralLifterEnabled: false,
   slDenoiseStrength: 0.3,
   slNoiseFloor: 0.1,
@@ -250,6 +252,8 @@ export const generationControlsSchema = z.object({
   coverNoiseMethod: z.unknown().optional(), // string, unset
   repaintingStart: z.unknown().optional(), // number, unset
   repaintingEnd: z.unknown().optional(), // number, unset
+  repaintInjectionRatio: z.unknown().optional(), // number 0-1, unset (no injection)
+  repaintCrossfadeFrames: z.unknown().optional(), // number, unset (hard splice)
   seedStrength: z.unknown().optional(), // number, unset
   evictLm: z.unknown().optional(), // boolean, default false
   vaeChunk: z.unknown().optional(), // number | boolean, unset
@@ -303,6 +307,8 @@ export const generationControlsSchema = z.object({
 
   // Post-processing master toggle and stages
   postProcessingEnabled: z.unknown().optional(), // boolean, default true
+  hissyEnabled: z.unknown().optional(), // boolean, default false
+  hissyStrength: z.unknown().optional(), // number 0-1.5, default 1.0
   spectralLifterEnabled: z.unknown().optional(), // boolean, default false
   slDenoiseStrength: z.unknown().optional(), // number, default 0.3
   slNoiseFloor: z.unknown().optional(), // number, default 0.1

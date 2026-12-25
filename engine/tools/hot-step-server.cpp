@@ -40,6 +40,7 @@
 #include "audio-resample.h"
 #include "denoiser.h"
 #include "spectral-lifter.h"
+#include "post/hissyfilter.h"
 #include "supersep.h"
 #include "hot-step-params.h"
 #include "lua-plugin-registry.h"
@@ -205,6 +206,9 @@ static std::deque<std::function<void()>> g_work_queue;
 static std::mutex                        mtx_work;
 static std::condition_variable           cv_work;
 static bool                              g_work_stop = false;
+// True while the worker runs a job. The VRAM preflight routes answer "unknown"
+// then: what is free mid-job says nothing about the next one.
+static std::atomic<bool>                 g_work_busy{ false };
 
 static void work_push(std::function<void()> fn) {
     std::lock_guard<std::mutex> lock(mtx_work);
@@ -226,7 +230,9 @@ static void worker_main() {
             fn = std::move(g_work_queue.front());
             g_work_queue.pop_front();
         }
+        g_work_busy = true;
         fn();
+        g_work_busy = false;
     }
 }
 
@@ -335,6 +341,8 @@ enum class JobPhase : int {
     LOADING_REFINER    = 18,
     REFINE_CONDITION   = 19,
     REFINE_BRIDGE      = 20,
+    FLASH_SCORE        = 21,
+    FLASH_MUSIC        = 22,
 };
 
 static const char * job_phase_str(JobPhase p) {
@@ -360,6 +368,8 @@ static const char * job_phase_str(JobPhase p) {
         case JobPhase::LOADING_REFINER:    return "loading_refiner";
         case JobPhase::REFINE_CONDITION:   return "refine_condition";
         case JobPhase::REFINE_BRIDGE:      return "refine_bridge";
+        case JobPhase::FLASH_SCORE:        return "score";
+        case JobPhase::FLASH_MUSIC:        return "music";
     }
     return "unknown";
 }
@@ -390,6 +400,7 @@ struct Job {
     // JSON once the job is done. Empty for every other family and for a
     // cot=off render (no plan stage).
     std::string       result_abc;
+    std::string       result_flash_plan; // serialized plan metadata, published on completion
     // YuE2 batches (docs/plans/yue2/30-upstream-backports.md #6): one entry
     // per track of a multipart result, song-major, as a pre-built JSON array
     // string — [{"song":0,"variation":0,"seed":..,"noise_seed":..,
@@ -400,6 +411,10 @@ struct Job {
     // Why a FAILED job failed, for families that report it (the MM3 refiner).
     // Emitted as "error" in the status JSON; empty for every other family.
     std::string       result_error;
+    // Lines a family records while the job runs (Flash repeat-guard recoveries), emitted as
+    // "warnings" in the status JSON in every state, failed and cancelled included.
+    std::mutex               warnings_mtx;
+    std::vector<std::string> warnings;
     std::atomic<bool> cancel{ false };
 
     // Phase tracking (advisory, independent of `status`). phase_step/phase_total
@@ -413,6 +428,11 @@ struct Job {
     std::atomic<uint32_t> songs_done{ 0 };
     // YuE2 batches: bit b set = song b left the batch (POST /job?drop_songs=).
     std::atomic<uint32_t> songs_dropped{ 0 };
+    // YuE2: where the render half runs, set once composing ends: 1 = the NAR
+    // lane (the work thread is free for the next job), 2 = inline on the work
+    // thread. 0 = not decided yet, and every other family. Emitted as
+    // "nar_render" so the server hands its GPU lane over only for a lane render.
+    std::atomic<int>      nar_render{ 0 };
 
     // memory ordering contract: result_body and result_mime are written
     // before status is stored (seq_cst). the client loads status (seq_cst)
@@ -521,6 +541,7 @@ static const char * job_status_str(int s) {
 // site is yue2_register_routes(svr, models_dir) next to mm3_register_routes().
 // Checked by verify-hooks.ps1.
 #include "yue2/yue2-server.h"
+#include "flash/flash-server.h"
 
 // HOT-STEP: HeartMuLa backend (engine/src/heartmula/). Same posture as yue2-server.h:
 // it needs the job system above, and reclaims idle MM3/YuE2 weights through their
@@ -3169,6 +3190,7 @@ static void handle_props(const httplib::Request &, httplib::Response & res) {
     add_names(models, "embedding", g_registry.text_enc);
     add_names(models, "dit", g_registry.dit);
     add_names(models, "vae", g_registry.vae);
+    add_names(models, "flash", g_registry.flash);
 
     // adapters: available adapter names
     yyjson_mut_val * adapters_arr = yyjson_mut_arr(doc);
@@ -3383,7 +3405,12 @@ int main(int argc, char ** argv) {
 
     // scan models directory (reads GGUF metadata only)
     fprintf(stderr, "[Server] Scanning models in %s\n", models_dir);
-    if (!registry_scan(&g_registry, models_dir)) {
+    const bool root_models = registry_scan(&g_registry, models_dir);
+    const std::string flash_dir = std::string(models_dir) + REGISTRY_SEP + "flash";
+    ModelRegistry flash_registry;
+    registry_scan(&flash_registry, flash_dir.c_str());
+    g_registry.flash.insert(g_registry.flash.end(), flash_registry.flash.begin(), flash_registry.flash.end());
+    if (!root_models && g_registry.flash.empty()) {
         // HOT-STEP: an MM3-only install (mm3-*.gguf in <models>/mm3/ or the
         // root) has nothing the ACE registry recognizes, but the server must
         // still boot to serve /mm3/*. Exiting here left the Node tier with a
@@ -3507,6 +3534,7 @@ int main(int argc, char ** argv) {
     g_und_params.max_batch   = 1;  // matches a batch-1 /lm job's LM ModelKey (lm_worker sizes KV per job)
     g_und_params.vae_chunk   = g_synth_params.vae_chunk;    // share --vae-chunk with /synth
     g_und_params.vae_overlap = g_synth_params.vae_overlap;  // share --vae-overlap with /synth
+    g_mm3_voc_chunk          = g_synth_params.vae_chunk;    // MM3 vocoder window cap (#350)
     if (have_vae) {
         g_und_params.vae_path = g_registry.vae[0].path.c_str();
     }
@@ -3659,31 +3687,34 @@ int main(int argc, char ** argv) {
     // routes above for progress/result/cancel — no /yue2/job route exists).
     // No-op (routes report available:false) when no YuE2 weights are present.
     yue2_register_routes(svr, models_dir);
+    flash::register_routes(svr);
 
     // HOT-STEP: HeartMuLa backend, /heartmula/* (engine/docs/HEARTMULA_CONTRACT.md).
     // Progress, result and cancel ride the shared /job routes like YuE2.
     heartmula_register_routes(svr, models_dir);
-
-    // HOT-STEP: GET /vram — GPU memory usage (CUDA only)
-    svr.Get("/vram", [](const httplib::Request &, httplib::Response & res) {
-#ifdef GGML_USE_CUDA
-        size_t free_bytes = 0, total_bytes = 0;
-        cudaError_t err = cudaMemGetInfo(&free_bytes, &total_bytes);
-        if (err != cudaSuccess) {
-            json_error(res, 500, cudaGetErrorString(err));
-            return;
+    // POST /mm3/preflight counts what Node frees before an MM3 render (the other
+    // families' idle weights); those globals only exist from here on.
+    g_mm3_preflight_others = []() -> uint64_t {
+        uint64_t b = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_hm.mtx);
+            b += g_hm.resident_bytes;
         }
-        size_t used_bytes = total_bytes - free_bytes;
+        std::unique_lock<std::mutex> y(g_yue2_mutex, std::try_to_lock);  // held for a whole YuE2 job
+        return b + (y.owns_lock() ? yue2_vram_bytes(g_yue2) : 0);
+    };
+
+    // HOT-STEP: GET /vram — GPU memory usage (CUDA and ROCm; zeros elsewhere)
+    svr.Get("/vram", [](const httplib::Request &, httplib::Response & res) {
+        size_t free_bytes = 0, total_bytes = 0;
+        backend_gpu_memory(&free_bytes, &total_bytes);  // zeros when not measurable
         char buf[256];
         snprintf(buf, sizeof(buf),
                  "{\"used_mb\":%.0f,\"total_mb\":%.0f,\"free_mb\":%.0f}",
-                 (double) used_bytes / (1024.0 * 1024.0),
+                 (double) (total_bytes - free_bytes) / (1024.0 * 1024.0),
                  (double) total_bytes / (1024.0 * 1024.0),
                  (double) free_bytes / (1024.0 * 1024.0));
         res.set_content(buf, "application/json");
-#else
-        res.set_content("{\"used_mb\":0,\"total_mb\":0,\"free_mb\":0}", "application/json");
-#endif
     });
 
     // List currently-resident GPU modules (manual-unload UI).
@@ -3813,8 +3844,12 @@ int main(int argc, char ** argv) {
         // get only the phase fields above). Read only meaningful
         // once status != running, same convention as result_body/result_mime.
         std::string body = phase_buf;
+        if (const int nr = job->nar_render.load()) {
+            body.pop_back();
+            body += nr == 1 ? ",\"nar_render\":\"lane\"}" : ",\"nar_render\":\"inline\"}";
+        }
         if (!job->result_end_reason.empty() || !job->result_stage_end_reasons.empty() || !job->result_abc.empty() ||
-            !job->result_tracks.empty()) {
+            !job->result_tracks.empty() || !job->result_flash_plan.empty()) {
             body.pop_back();  // drop the closing '}'
             if (!job->result_end_reason.empty()) {
                 body += ",\"end_reason\":\"" + job->result_end_reason + "\"";
@@ -3824,6 +3859,9 @@ int main(int argc, char ** argv) {
             }
             if (!job->result_tracks.empty()) {
                 body += ",\"tracks\":" + job->result_tracks;
+            }
+            if (!job->result_flash_plan.empty()) {
+                body += ",\"flash_plan\":" + job->result_flash_plan;
             }
             if (!job->result_abc.empty()) {
                 // ABC is free text (quotes, backslashes, newlines) — let
@@ -3854,6 +3892,23 @@ int main(int argc, char ** argv) {
                 free(ejson);
             }
             yyjson_mut_doc_free(edoc);
+        }
+        {
+            std::lock_guard<std::mutex> lock(job->warnings_mtx);
+            if (!job->warnings.empty()) {
+                yyjson_mut_doc * wdoc  = yyjson_mut_doc_new(NULL);
+                yyjson_mut_val * wroot = yyjson_mut_obj(wdoc);
+                yyjson_mut_doc_set_root(wdoc, wroot);
+                yyjson_mut_val * list = yyjson_mut_obj_add_arr(wdoc, wroot, "warnings");
+                for (const auto & warning : job->warnings) yyjson_mut_arr_add_strcpy(wdoc, list, warning.c_str());
+                if (char * wjson = yyjson_mut_write(wdoc, 0, NULL)) {
+                    std::string frag = wjson;  // {"warnings":[...]}
+                    body.pop_back();
+                    body += "," + frag.substr(1, frag.size() - 2) + "}";
+                    free(wjson);
+                }
+                yyjson_mut_doc_free(wdoc);
+            }
         }
         res.set_content(body, "application/json");
     });
@@ -3888,6 +3943,76 @@ int main(int argc, char ** argv) {
         }
         json_error(res, 400, "Unknown action");
     });
+
+    // POST /hissyfilter?strength=1.0[&model=<file>][&out_fmt=f32] — Hissyfilter post-filter
+    // (engine/src/post/hissyfilter.h). WAV in, WAV out at the input's rate and length. The weights
+    // file is looked up by name in <models>/flash and <models> on every request, so a download
+    // works without an engine restart. 501 when it is not installed; the chain then skips the stage.
+    svr.Post("/hissyfilter", on_worker([models_dir](const httplib::Request & req, httplib::Response & res) {
+        if (req.body.empty()) {
+            json_error(res, 400, "Empty body (expected WAV audio)");
+            return;
+        }
+        float strength = req.has_param("strength") ? std::strtof(req.get_param_value("strength").c_str(), nullptr) : 1.0f;
+        if (!(strength >= 0.0f)) strength = 0.0f;
+        if (strength > 1.5f) strength = 1.5f;
+        const std::string name = req.has_param("model") ? req.get_param_value("model") : "flash-hissyfilter-f16.gguf";
+        if (name.empty() || name.find_first_of("/\\") != std::string::npos || name.find("..") != std::string::npos) {
+            json_error(res, 400, "model must be a file name");
+            return;
+        }
+        if (strength == 0.0f) {  // off: return the audio as sent, no weights needed
+            int     n0 = 0, sr0 = 0;
+            float * pcm = audio_read_buf((const uint8_t *) req.body.data(), req.body.size(), &n0, &sr0);
+            if (!pcm || n0 <= 0) {
+                free(pcm);
+                json_error(res, 400, "Failed to decode audio");
+                return;
+            }
+            res.set_content(audio_encode_wav(pcm, n0, sr0, wav_fmt_param(req)), "audio/wav");
+            free(pcm);
+            return;
+        }
+        std::string weights;
+        for (const std::string dir : { std::string(models_dir) + REGISTRY_SEP + "flash", std::string(models_dir) }) {
+            const std::string candidate = dir + REGISTRY_SEP + name;
+            if (FILE * f = fopen(candidate.c_str(), "rb")) {
+                fclose(f);
+                weights = candidate;
+                break;
+            }
+        }
+        if (weights.empty()) {
+            json_error(res, 501, ("Hissyfilter weights not installed (" + name + ")").c_str());
+            return;
+        }
+        int     n = 0, sr = 0;
+        float * planar = audio_read_buf((const uint8_t *) req.body.data(), req.body.size(), &n, &sr);
+        if (!planar || n <= 0) {
+            free(planar);
+            json_error(res, 400, "Failed to decode audio");
+            return;
+        }
+        std::vector<float> out;
+        HissyReport        report;
+        std::string        err;
+        const bool         ok = hissy_run(weights.c_str(), planar, n, sr, strength, out, report, err);
+        free(planar);
+        if (!ok) {
+            fprintf(stderr, "[Hissyfilter] failed: %s\n", err.c_str());
+            json_error(res, 500, err.c_str());
+            return;
+        }
+        const WavFormat fmt     = wav_fmt_param(req);
+        size_t          clipped = 0;
+        for (float v : out) clipped += std::fabs(v) > 1.0f;
+        fprintf(stderr,
+                "[Hissyfilter] %.2fs @ %d Hz, strength %.2f, %d chunks, %.1f s, compute %.0f MB, peak %.3f -> %.3f%s\n",
+                (double) n / sr, sr, strength, report.chunks, report.seconds, report.compute_bytes / 1048576.0,
+                report.peak_in, report.peak_out,
+                clipped && fmt != WAV_F32 ? (", " + std::to_string(clipped) + " samples clamped to full scale").c_str() : "");
+        res.set_content(audio_encode_wav(out.data(), n, sr, fmt), "audio/wav");
+    }));
 
     // POST /pp-vae-reencode — synchronous PP-VAE re-encode processing.
     // Accepts WAV audio body. Runs PP-VAE encode→decode round-trip with
@@ -4153,10 +4278,12 @@ int main(int argc, char ** argv) {
                 std::string entry = csv.substr(pos, comma - pos);
                 pos = comma + 1;
                 if (entry.empty()) continue;
-                size_t colon = entry.rfind(':');
+                // name[:scale[:attn:mlp]] (sa3-dit-ggml.h)
+                size_t colon = entry.find(':');
                 std::string name  = (colon == std::string::npos) ? entry : entry.substr(0, colon);
-                float       scale = (colon == std::string::npos) ? 1.0f
-                                    : strtof(entry.c_str() + colon + 1, nullptr);
+                Sa3AdapterSpec sp;
+                sa3_adapter_parse_scales(colon == std::string::npos ? nullptr : entry.c_str() + colon + 1, sp);
+                const float scale = sp.scale;
                 // Name sanitation: bare filename stem only (no path traversal)
                 if (name.empty() || name.find('/') != std::string::npos ||
                     name.find('\\') != std::string::npos || name.find("..") != std::string::npos) {
@@ -4170,8 +4297,9 @@ int main(int argc, char ** argv) {
                     return;
                 }
                 adapter_specs.push_back({ path, scale });
+                sp.path = path;
                 if (!adapter_sig.empty()) adapter_sig += ";";
-                adapter_sig += path + "=" + std::to_string(scale);
+                adapter_sig += sa3_adapter_sig_entry(sp);
             }
             if (!adapter_specs.empty()) {
                 if (!have_gguf) {
@@ -4684,10 +4812,12 @@ int main(int argc, char ** argv) {
                 std::string entry = csv.substr(pos, comma - pos);
                 pos = comma + 1;
                 if (entry.empty()) continue;
-                size_t colon = entry.rfind(':');
+                // name[:scale[:attn:mlp]] (sa3-dit-ggml.h)
+                size_t colon = entry.find(':');
                 std::string name  = (colon == std::string::npos) ? entry : entry.substr(0, colon);
-                float       scale = (colon == std::string::npos) ? 1.0f
-                                    : strtof(entry.c_str() + colon + 1, nullptr);
+                Sa3AdapterSpec sp;
+                sa3_adapter_parse_scales(colon == std::string::npos ? nullptr : entry.c_str() + colon + 1, sp);
+                const float scale = sp.scale;
                 if (name.empty() || name.find('/') != std::string::npos ||
                     name.find('\\') != std::string::npos || name.find("..") != std::string::npos) {
                     json_error(res, 400, "Invalid adapter name");
@@ -4700,8 +4830,9 @@ int main(int argc, char ** argv) {
                     return;
                 }
                 adapter_specs.push_back({ path, scale });
+                sp.path = path;
                 if (!adapter_sig.empty()) adapter_sig += ";";
-                adapter_sig += path + "=" + std::to_string(scale);
+                adapter_sig += sa3_adapter_sig_entry(sp);
             }
             if (!adapter_specs.empty()) {
                 if (!have_gguf) {

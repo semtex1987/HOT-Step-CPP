@@ -151,9 +151,13 @@ static bool transcode_to_wav16k(const std::string & ffmpeg, const std::string & 
     }
 #endif
     out_path = std::string(tmpl) + ".wav";
-    const std::string cmd = "\"\"" + ffmpeg + "\" -y -loglevel error -i \"" + src +
-                            "\" -ac 1 -ar 16000 -c:a pcm_s16le \"" + out_path + "\"\"";
+    const std::string cmd = "\"" + ffmpeg + "\" -y -loglevel error -i \"" + src +
+                            "\" -ac 1 -ar 16000 -c:a pcm_s16le \"" + out_path + "\"";
+#ifdef _WIN32
+    const int rc = hs_system("\"" + cmd + "\"");
+#else
     const int rc = hs_system(cmd);
+#endif
     if (rc != 0) {
         fprintf(stderr, "ace-caption: ffmpeg failed (%d) on %s\n", rc, src.c_str());
         return false;
@@ -223,6 +227,14 @@ static std::string detokenize(const BPETokenizer & tok, const std::vector<int32_
     return out;
 }
 
+// Ignore dots in parent directories when splitting a filename's extension.
+static size_t filename_extension_dot(const std::string & path) {
+    const size_t dot = path.find_last_of('.');
+    const size_t separator = path.find_last_of("/\\");
+    return dot != std::string::npos && (separator == std::string::npos || dot > separator)
+        ? dot : std::string::npos;
+}
+
 // One mode's text to stdout or its file. Several modes -> -o is a prefix and each
 // mode gets its own suffix (out.prose.txt, out.lyrics.txt, ...).
 static bool emit_mode(const char * tag, const std::string & out_file, size_t n_modes,
@@ -236,7 +248,7 @@ static bool emit_mode(const char * tag, const std::string & out_file, size_t n_m
     }
     std::string dst = out_file;
     if (n_modes > 1) {
-        const size_t dot = out_file.find_last_of('.');
+        const size_t dot = filename_extension_dot(out_file);
         const std::string stem = (dot == std::string::npos) ? out_file : out_file.substr(0, dot);
         const std::string ext = (dot == std::string::npos) ? ".txt" : out_file.substr(dot);
         dst = stem + "." + mname + ext;
@@ -631,7 +643,7 @@ int main(int argc, char ** argv) {
             if (line.empty()) { continue; }
             const size_t tab = line.find('\t');
             if (tab == std::string::npos) {
-                const size_t dot = line.find_last_of('.');
+                const size_t dot = filename_extension_dot(line);
                 jobs.emplace_back(line, dot == std::string::npos ? line : line.substr(0, dot));
                 job_hints.emplace_back();
             } else {
@@ -1161,7 +1173,7 @@ int main(int argc, char ** argv) {
             // in one invocation and get predictable filenames.
             std::string dst = out_file;
             if (modes.size() > 1) {
-                const size_t dot = out_file.find_last_of('.');
+                const size_t dot = filename_extension_dot(out_file);
                 const std::string stem = (dot == std::string::npos) ? out_file
                                                                     : out_file.substr(0, dot);
                 const std::string ext = (dot == std::string::npos) ? ".txt"

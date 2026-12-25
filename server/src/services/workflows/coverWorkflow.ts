@@ -28,6 +28,7 @@ import {
 import { instrumentalConflict, preparedPair } from '../../contracts/yue2Prepare.js';
 import { tryAbcCoverLeadSheet, coverRenderRolls, clearCoverScore, sameAbc } from '../coverLeadSheet.js';
 import { sheetTranscriberSetting } from '../training/yue2Sheet.js';
+import { buildFlashCoverScore, flashScoreMetas } from '../backends/flash/cover.js';
 import { heartmulaCoverLyrics, heartmulaCoverTags } from '../backends/heartmula/cover.js';
 import { mm3PlankDir, mm3PlankSiblings, readMm3PlankMeta } from '../backends/minimax/plank.js';
 
@@ -176,8 +177,26 @@ export function effectiveCoverRequest(i: CoverRenderInput, d: CoverDraft, url: s
       mm3A2aStrength: m.soundStrength ?? '', mm3A2aHold: m.soundStrength ? m.soundHold ?? 0 : '',
       mm3A2aSourceSeconds: m.soundStrength && m.plank ? m.trimSeconds ?? '' : '',
       mm3ForceBias: m.forceBias ?? '', mm3ForcePattern: m.pattern ?? undefined,
-      mm3PlankTrimSeconds: m.trimSeconds ?? undefined, mm3ArSeed: m.arSeed >= 0 ? m.arSeed : '',
+      mm3PlankTrimSeconds: m.trimSeconds ?? undefined, mm3ForceContinue: m.forceContinue === true, mm3ArSeed: m.arSeed >= 0 ? m.arSeed : '',
       mm3Takes: 1, mm3HiddensPath: '', mm3SaveHiddens: false };
+  }
+  if (i.expectedBackend === 'flash') {
+    if (!d.approvedAbc) throw new WorkflowError(409, 'Review and approve the score first');
+    const seconds = d.metadata?.duration;
+    if (!seconds || seconds < 0.08) throw new WorkflowError(400, 'Flash needs the source recording duration');
+    try {
+      const { keyShift, vocalOctave = 0 } = c;
+      const score = buildFlashCoverScore(d.approvedAbc, keyShift, vocalOctave);
+      const { bpm, keyscale, timesignature } = flashScoreMetas(score);
+      const flash = Object.fromEntries(Object.entries(e).filter(([key]) => key.startsWith('flash')));
+      return { ...shared, ...flash, backend: 'flash', expectedBackend: 'flash', taskType: 'cover',
+        customMode: true, ...scoreMetadata, source: 'cover-studio', title: coverTitle(i),
+        caption: i.caption, style: i.caption, lyrics: i.instrumental ? '' : i.lyrics, instrumental: i.instrumental,
+        duration: Math.min(seconds, 600), batchSize: 1,
+        ...(i.seed !== undefined ? { seed: i.seed, randomSeed: i.seed < 0 } : {}),
+        flashPlanBpm: bpm, flashPlanKey: keyscale, flashPlanTimeSignature: timesignature,
+        flashCover: { score, sourceId: url, sourceLabel: d.sourceLabel || url, keyShift, vocalOctave } };
+    } catch (error) { throw new WorkflowError(400, error instanceof Error ? error.message : String(error)); }
   }
   if (i.expectedBackend === 'heartmula') {
     if (!d.approvedAbc) throw new WorkflowError(409, 'Review and approve the score first');
@@ -236,7 +255,7 @@ export interface CoverDeps {
   analyze?: (path: string, signal: AbortSignal) => Promise<{ bpm: number | null; key: string; scale: string } | null>;
   datasetAnalysis?: (path: string) => { bpm: number; key: string; scale: string } | null;
   metadata?: (path: string) => Promise<{ artist: string; title: string; album: string; duration: number | null }>;
-  transcribe?: (url: string, label: string, user: string, signal: AbortSignal, force: boolean, source?: CoverLeadSheetSource) => Promise<{ abc: string; scoreSource?: string; leadSheet?: CoverLeadSheetResult; notice?: string }>;
+  transcribe?: (url: string, label: string, user: string, signal: AbortSignal, force: boolean, source?: CoverLeadSheetSource, dettatoRepair?: boolean) => Promise<{ abc: string; scoreSource?: string; leadSheet?: CoverLeadSheetResult; notice?: string }>;
   leadSheetDefault?: () => CoverLeadSheetSource;
   capability?: (backend: string) => Promise<boolean>;
   caption?: (artistId: number, provider: string, model: string, force: boolean, signal: AbortSignal) => Promise<{ text: string; generatedProfileId?: number }>;
@@ -249,15 +268,15 @@ async function defaultMetadata(path: string) {
     return { artist: m.common.artist || '', title: m.common.title || '', album: m.common.album || '', duration: m.format.duration ?? null };
   } catch { return { artist: '', title: '', album: '', duration: null }; }
 }
-async function defaultTranscribe(url: string, label: string, user: string, signal: AbortSignal, force: boolean, source: CoverLeadSheetSource = 'sheetsage2'): Promise<{ abc: string; scoreSource?: string; leadSheet?: CoverLeadSheetResult; notice?: string }> {
+async function defaultTranscribe(url: string, label: string, user: string, signal: AbortSignal, force: boolean, source: CoverLeadSheetSource = 'sheetsage2', dettatoRepair = true): Promise<{ abc: string; scoreSource?: string; leadSheet?: CoverLeadSheetResult; notice?: string }> {
   if (source === 'yourmt3-chordnet') {
     const { message } = yue2CoverService.readiness(source);
     if (message) throw new WorkflowError(400, message);
     return (await import('../leadSheetNative.js')).transcribeNativeLeadSheet(url, signal);
   }
-  if (source === 'muscriptor') {
+  if (source === 'muscriptor' || source === 'dettato') {
     const { transcribeCoverMidi } = await import('../../routes/midiStudio.js');
-    return transcribeCoverMidi(url, signal);
+    return transcribeCoverMidi(url, signal, source, dettatoRepair);
   }
   const started = await yue2CoverService.start({ sourceAudioUrl: url, sourceLabel: label.slice(0, 120), force, transcriber: source }, user);
   if (signal.aborted) {
@@ -356,7 +375,7 @@ function prepareCoverInput(i: CoverRenderInput, docs: WorkflowDocuments, asset: 
   const data = draft(docs, input.documentId, input.revision, userId, true);
   if (data.scoreOnly && input.expectedBackend !== 'yue2') throw new WorkflowError(400, 'A score-only source covers with YuE2 only');
   if (input.stems && input.expectedBackend !== 'ace') throw new WorkflowError(400, 'Stem mixes apply to ACE covers only');
-  if (input.prepare !== undefined && (input.expectedBackend === 'yue2' || input.expectedBackend === 'heartmula')) {
+  if (input.prepare !== undefined && (input.expectedBackend === 'yue2' || input.expectedBackend === 'heartmula' || input.expectedBackend === 'flash')) {
     const pair = preparedPair(input.prepare, data.approvedAbc || undefined);
     if ('error' in pair) throw new WorkflowError(409, pair.error);
     const conflict = instrumentalConflict(pair, input.instrumental);
@@ -429,9 +448,12 @@ export function createCoverKinds(deps: CoverDeps = {}): WorkflowKind<any>[] {
     const changed = selected.sha256 !== data.sha256 || (input.assetId || data.assetId) !== data.assetId;
     const next = changed || input.leadSheetSource !== data.leadSheetSource
       ? clearCoverScore(data, input.leadSheetSource, changed) : data;
+    const metadata = changed ? await (dep('metadata') || defaultMetadata)(selected.path) : data.metadata;
+    ctx.throwIfCancelled();
+    if (asset(input.assetId || data.assetId, ctx.userId).sha256 !== selected.sha256) throw new WorkflowError(409, 'Cover source changed');
     const updated = docs().update(input.documentId, ctx.userId, input.revision, {
       ...next, assetId: input.assetId || data.assetId, sha256: selected.sha256,
-      ...(changed ? { sourceLabel: selected.filename, analysis: null, metadata: null } : {}),
+      ...(changed ? { sourceLabel: selected.filename, analysis: null, metadata } : {}),
     });
     return { documentId: updated.id, revision: updated.revision, leadSheetSource: input.leadSheetSource,
       abc: next.abc, scoreSource: next.scoreSource, leadSheet: next.leadSheet };
@@ -461,9 +483,10 @@ export function createCoverKinds(deps: CoverDeps = {}): WorkflowKind<any>[] {
     const source = asset(data.assetId, ctx.userId);
     if (source.sha256 !== data.sha256) throw new WorkflowError(409, 'Cover source changed');
     const leadSheetSource = data.leadSheetSource || (dep('leadSheetDefault') || defaultLeadSheetSource)();
+    const dettatoRepair = input.dettatoRepair ?? data.dettatoRepair ?? true;
     ctx.emit('stage', { stage: 'Transcribing score' });
     const result = await (dep('transcribe') || defaultTranscribe)(source.url, data.sourceLabel || source.filename,
-      ctx.userId, ctx.signal, input.force, leadSheetSource);
+      ctx.userId, ctx.signal, input.force, leadSheetSource, dettatoRepair);
     ctx.throwIfCancelled();
     if (result.notice) ctx.emit('stage', { stage: result.notice });
     const updated = docs().update(input.documentId, ctx.userId, input.revision, current => {
@@ -471,15 +494,25 @@ export function createCoverKinds(deps: CoverDeps = {}): WorkflowKind<any>[] {
       if (asset(data.assetId, ctx.userId).sha256 !== data.sha256) throw new WorkflowError(409, 'Cover source changed');
       const scoreSource = result.scoreSource || (leadSheetSource === 'sheetsage2-refined' ? 'sheetsage2' : leadSheetSource);
       const sheet = result.leadSheet || tryAbcCoverLeadSheet(result.abc, leadSheetSource, scoreSource as CoverLeadSheetResult['scoreSource']);
-      return { ...current, leadSheetSource, abc: result.abc, approvedAbc: '', scoreSource, leadSheet: sheet };
+      return { ...current, leadSheetSource, dettatoRepair, abc: result.abc, approvedAbc: '', scoreSource, leadSheet: sheet };
     });
     return { documentId: updated.id, revision: updated.revision, abc: result.abc, scoreSource: updated.data.scoreSource, leadSheet: updated.data.leadSheet };
   } }, { kind: 'cover-render', input: render, async run(ctx) {
     const { input, data, source } = prepareCoverInput(ctx.input as CoverRenderInput, docs(), asset, ctx.userId);
     if (!await (dep('capability') || defaultCapability)(input.expectedBackend)) throw new WorkflowError(400, 'Backend does not support covers');
     ctx.throwIfCancelled();
-    const current = draft(docs(), input.documentId, input.revision, ctx.userId, true);
+    let current = draft(docs(), input.documentId, input.revision, ctx.userId, true);
     if (current.assetId !== data.assetId || (source && current.sha256 !== source.sha256)) throw new WorkflowError(409, 'Cover source changed');
+    if (input.expectedBackend === 'flash' && source && (!Number.isFinite(current.metadata?.duration) || (current.metadata?.duration ?? 0) < 0.08)) {
+      const metadata = await (dep('metadata') || defaultMetadata)(source.path);
+      ctx.throwIfCancelled();
+      const latest = draft(docs(), input.documentId, input.revision, ctx.userId, true);
+      if (latest.assetId !== data.assetId || latest.sha256 !== source.sha256 || asset(data.assetId, ctx.userId).sha256 !== source.sha256)
+        throw new WorkflowError(409, 'Cover source changed');
+      if (!Number.isFinite(metadata.duration) || (metadata.duration ?? 0) < 0.08)
+        throw new WorkflowError(400, 'Could not read the source recording duration. Choose a readable audio file and try again.');
+      current = { ...latest, metadata };
+    }
     let url = source?.url ?? '';
     if (input.stems) {
       ctx.emit('stage', { stage: 'Mixing stems' });

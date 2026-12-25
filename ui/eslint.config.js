@@ -26,7 +26,6 @@ const componentQueryExemptions = [
   'src/components/stem-studio/StemStudio.tsx',
   'src/components/training-studio/Yue2OptimisePanel.tsx',
   'src/components/training-studio/Yue2LadderReview.tsx',
-  'src/components/training-studio/sendAuditionToCustomGen.ts',
   'src/components/training-studio/SendToLyricStudio.tsx',
   'src/components/training-studio/BatchImportWizard.tsx',
   'src/components/training-studio/ReviewPanel.tsx',
@@ -41,7 +40,7 @@ const noComponentQuery = {
 }
 
 export default defineConfig([
-  globalIgnores(['dist']),
+  globalIgnores(['dist', 'scripts/skin-fixtures-shells/**']),
   {
     files: ['**/*.{ts,tsx}'],
     extends: [
@@ -68,6 +67,32 @@ export default defineConfig([
           regex: '(^|/)server/src/(?!contracts/)',
           message: 'Import shared contracts from server/src/contracts/ instead of server implementation code.',
         }],
+      }],
+    },
+  },
+  // Shell skins (docs/dev/skins.md#shell-skins) import their own folder, skin-api, react,
+  // lucide-react and the kit, and nothing else from src/. This block replaces the one above
+  // for these files. It catches the common reaches;
+  // scripts/check-skins.mjs resolves every import path exactly.
+  {
+    files: ['src/shells/**/*.{ts,tsx}'],
+    ignores: ['**/*.test.{ts,tsx}'],
+    rules: {
+      'no-restricted-imports': ['error', {
+        patterns: [
+          {
+            regex: '(^|/)server/src/',
+            message: 'A shell may not import from server/src. Types it needs come through skin-api.',
+          },
+          {
+            regex: '^(?![./])(?!react$)(?!react/jsx-runtime$)(?!react-dom$)(?!react-dom/client$)(?!zustand$)(?!i18next$)(?!react-i18next$)(?!lucide-react$)',
+            message: 'A shell may import only approved packages, its own folder, skin-api and the kit.',
+          },
+          {
+            regex: '(^|/)components/(?!shared/kit/)',
+            message: 'A shell may import only components/shared/kit/. Classic components stay in classic.',
+          },
+        ],
       }],
     },
   },

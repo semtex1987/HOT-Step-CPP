@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import type { TrainingSnapshot } from '../../contracts/trainingOperation.js';
 import type { Yue2PreparationPayload } from '../../contracts/trainingPreparation.js';
-import { Yue2PreparationPipeline, type Yue2PreparationAdapter,
+import { sourceRevision, yue2InstrumentalFlagsStale, Yue2PreparationPipeline, type Yue2PreparationAdapter,
   type Yue2PreparationArtifacts } from './yue2PreparationPipeline.js';
 
 const artifacts = (): Yue2PreparationArtifacts => ({
@@ -226,13 +226,13 @@ test('joint alone trains on prepared inputs and refuses missing preparation befo
   const f = fixture();
   try {
     await assert.rejects(f.runner.start(snapshot(['joint'], 'train-after-preparation'), { joint: { steps: 7 } }),
-      /latent cache, codes, lead sheets, vocal stems, lyric cursor spans are missing/);
+      /latent cache, codes, vocal stems, lyric cursor spans are missing/);
     assert.equal(f.started.length, 0);
     assert.equal(f.runner.list('dataset').length, 0);
   } finally { f.cleanup(); }
   const ready = artifacts();
   ready.preprocess = { done: true, captionModeOk: true };
-  ready.tokenize.done = true; ready.sheet.done = true;
+  ready.tokenize.done = true;  // lead sheets are not needed: training transcribes them
   const g = fixture({ artifacts: ready });
   try {
     const timed = snapshot(['joint'], 'train-after-preparation', 'timed');
@@ -273,5 +273,47 @@ test('every method keeps an unnormalized (0 LUFS = off) cache; a joint chain re-
     const run = await f.runner.start(fixed(['latents', 'codes', 'sheet', 'joint'], 'chain'), { joint: {} });
     await until(() => f.runner.get(run.id)?.status === 'done');
     assert.deepEqual(f.started[1], { stage: 'latents', worker: 'local', workerUrl: null, body: { captionMode: 'yue2', loudnessLufs: 0 } });
+  } finally { f.cleanup(); }
+});
+
+test('sourceRevision ignores macOS junk but sees audio and sidecar changes', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'yue2-rev-'));
+  try {
+    writeFileSync(path.join(dir, 'a.wav'), 'x');
+    writeFileSync(path.join(dir, 'a.txt'), 'caption');
+    const base = sourceRevision(dir);
+    writeFileSync(path.join(dir, '.DS_Store'), 'junk');
+    writeFileSync(path.join(dir, '._a.wav'), 'junk');
+    writeFileSync(path.join(dir, 'a.engine.wav'), 'cache');
+    mkdirSync(path.join(dir, '.Spotlight-V100'));
+    writeFileSync(path.join(dir, '.Spotlight-V100', 'b.wav'), 'junk');
+    assert.equal(sourceRevision(dir), base);
+    writeFileSync(path.join(dir, 'a.txt'), 'caption changed');
+    assert.notEqual(sourceRevision(dir), base);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('stale instrumental flags cause Prepare to rewrite the manifest', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'yue2-flags-'));
+  const manifest = path.join(dir, 'yue2_preprocess.json');
+  const audio = path.join(dir, 'track.wav');
+  const writeManifest = (instrumental: boolean) => writeFileSync(manifest, JSON.stringify({ sources: [{ name: 'track.wav', source: audio, instrumental }] }));
+  try {
+    writeFileSync(path.join(dir, 'track.txt'), 'is_instrumental: false\nlyrics: 你好世界');
+    writeManifest(true);
+    assert.equal(yue2InstrumentalFlagsStale(manifest), true);
+    writeManifest(false);
+    assert.equal(yue2InstrumentalFlagsStale(manifest), false);
+    writeFileSync(path.join(dir, 'track.txt'), 'is_instrumental: true\nlyrics: 你好世界');
+    writeManifest(true);
+    assert.equal(yue2InstrumentalFlagsStale(manifest), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  const ready = artifacts();
+  ready.preprocess = { done: true, captionModeOk: true, captionsStale: true };
+  const f = fixture({ artifacts: ready });
+  try {
+    const s = await f.runner.start(snapshot(["latents"]), {});
+    await until(() => f.runner.get(s.id)?.status === "done");
+    assert.equal(f.started[0]?.body.force, true);
   } finally { f.cleanup(); }
 });

@@ -9,6 +9,7 @@
 // event it saw after a drop, and hands back a fresh snapshot (gap: true) when
 // the server no longer holds the events in between.
 
+import { getGenerationTimeoutMinutes } from '@/utils/audio/generationTimer';
 import { getAuthToken } from './axiosClient';
 import { ApiError, HttpStatus } from './apiError';
 import { apiClient, type ClientOptions } from './httpClient';
@@ -35,6 +36,9 @@ const id = (v: string) => encodeURIComponent(v);
 const FINAL = new Set<WorkflowJobStatus>(['succeeded', 'failed', 'cancelled', 'interrupted']);
 
 export const workflowApi = {
+  submitAudio: (kind: string, idempotencyKey: string, input: Record<string, unknown>, opts?: ClientOptions) =>
+    call<{ job: WorkflowJob; created: boolean }>('/jobs', 'POST',
+      { kind, idempotencyKey, input, generationTimeoutMinutes: getGenerationTimeoutMinutes() }, opts),
   submit: (kind: string, idempotencyKey: string, input: Record<string, unknown>, opts?: ClientOptions) =>
     call<{ job: WorkflowJob; created: boolean }>('/jobs', 'POST', { kind, idempotencyKey, input }, opts),
   list: (filter: { kind?: string; status?: WorkflowJobStatus } = {}) =>

@@ -18,7 +18,7 @@ import { closeDb } from '../db/database.js';
 import { getDataLocation, getBusyBlockers } from '../dataroot/pointer.js';
 import { closeLogger } from '../services/logger.js';
 import { killActiveChildren } from '../services/training/labelingQueue.js';
-import { stopAllEngines } from '../services/aceEngineProcess.js';
+import { stopAllEngines, beginEngineShutdown, SHUTDOWN_GRACE_MS } from '../services/aceEngineProcess.js';
 import { stopInstance } from '../services/instance.js';
 import type { ShutdownResponse, RestartResponse } from '../contracts/shutdown.js';
 
@@ -132,15 +132,38 @@ function killSelf(): void {
   }, 500);
 }
 
+/**
+ * Every stop path runs this before it signals the engines (#485): cancel the
+ * running and queued generations, give those cancels a moment to reach the
+ * engine (it finishes the job in flight before it honours SIGTERM), then stop
+ * all engine polling. The Quit dialog already asks first, so no second prompt.
+ */
+export async function endWorkForShutdown(): Promise<void> {
+  try {
+    const { cancelAllGenerationJobs } = await import('./generate.js');
+    const sent = cancelAllGenerationJobs();
+    if (sent.length) {
+      console.log(`[Shutdown] Cancelling ${sent.length} generation job(s), running and queued`);
+      await Promise.race([Promise.allSettled(sent), new Promise(r => setTimeout(r, 2000))]);
+    }
+  } catch (err) {
+    console.error('[Shutdown] Cancelling generation jobs failed:', err);
+  }
+  beginEngineShutdown();
+}
+
 async function stopEverything(restart: boolean): Promise<void> {
   // Resolve the queue at shutdown: its generation/backend imports form a cycle
   // with the worker updater, which imports this restart helper.
   const { audioIntentQueue } = await import('./audioQueue.js');
   audioIntentQueue().stop();
   killTrainingChildren();
+  await endWorkForShutdown();
   // Through the owning module so the exit handler knows this was deliberate —
   // the old port-based taskkill made it log "crash 1/3, restarting in 3 s".
-  await stopAllEngines(restart ? 'Server restarting' : 'Server shutting down', 15_000, { suspend: false });
+  await stopAllEngines(restart ? 'Server restarting' : 'Server shutting down', SHUTDOWN_GRACE_MS, { suspend: false });
+  // Stop the heartbeat before the DB closes under it.
+  try { stopInstance(); } catch (e) { console.error('[Shutdown] stopInstance failed:', e); }
   closeDb();
   if (!restart) killVite();
   // Portable restart: HOT-Step.bat runs node directly, so our parent IS the
@@ -171,7 +194,8 @@ export async function exitForLauncher(): Promise<void> {
     audioIntentQueue().stop();
   } catch (e) { problems.push(`audio queue: ${(e as Error).message}`); }
   killTrainingChildren();
-  if (!await stopAllEngines('Installing an update', 15_000)) problems.push('an engine process did not exit');
+  await endWorkForShutdown();
+  if (!await stopAllEngines('Installing an update', SHUTDOWN_GRACE_MS)) problems.push('an engine process did not exit');
   try { stopInstance(); } catch (e) { console.error('[Shutdown] stopInstance failed:', e); }
   try { closeDb(); } catch (e) { problems.push(`database: ${(e as Error).message}`); }
   console.log(problems.length ? `[Server] Stopped for the updater, not cleanly: ${problems.join('; ')}` : '[Server] Stopped for the updater.');

@@ -25,7 +25,7 @@ import {
   startGenerationLog, logGeneration, logGenerationParams,
   finishGenerationLog, failGenerationLog,
 } from '../logger.js';
-import { runOnGpuLane, gpuLaneBusy, gpuLaneDepth } from './gpuLane.js';
+import { runOnGpuLane, gpuLaneAhead } from './gpuLane.js';
 import { runPostProcessingChain, normalizePpParams, type PostProcessParams } from './postProcessing.js';
 import { registerJobsBusyCheck, trackBusy } from '../../dataroot/pointer.js';
 
@@ -60,13 +60,20 @@ export function pruneJobs(map: Map<string, RePostProcessJob>, now = Date.now()):
 setInterval(() => pruneJobs(jobs), 5 * 60 * 1000).unref();
 
 export function getRePostProcessJob(jobId: string): RePostProcessJob | undefined {
-  return jobs.get(jobId);
+  const job = jobs.get(jobId);
+  return job && withQueuePosition(job);
+}
+
+function withQueuePosition(job: RePostProcessJob): RePostProcessJob {
+  if (job.status !== 'pending') return job;
+  const ahead = gpuLaneAhead('postprocess:' + job.id);
+  return ahead === null ? job : { ...job, stage: ahead ? `Queued (${ahead} ahead)` : 'Queued' };
 }
 
 /** The in-flight job for a song, if any. Lets the UI re-attach after a reload. */
 export function findRePostProcessJobBySong(songId: string): RePostProcessJob | undefined {
   for (const job of jobs.values()) {
-    if (job.songId === songId && (job.status === 'pending' || job.status === 'running')) return job;
+    if (job.songId === songId && (job.status === 'pending' || job.status === 'running')) return withQueuePosition(job);
   }
   return undefined;
 }
@@ -81,6 +88,7 @@ export function findRePostProcessJobBySong(songId: string): RePostProcessJob | u
  */
 export function requestedPpStages(params: PostProcessParams): string[] {
   const stages: string[] = [];
+  if (params.hissyEnabled && (params.hissyStrength ?? 1) > 0) stages.push('Hissyfilter');
   if (params.mm3RefinerEnabled && params.mm3RefinerMix !== 0) stages.push('MM3 refiner');
   if (params.stableStepOn ?? params.stableStep) stages.push('StableStep');
   if (params.ppVaeReencode) stages.push('PP-VAE re-encode');
@@ -176,7 +184,9 @@ export function revertPostProcessing(song: any): boolean {
 
   // Clear the row first. A failed unlink (file locked by a player) must not
   // leave the song pointing at a file we have decided is gone.
-  getDb().prepare("UPDATE songs SET mastered_audio_url = '' WHERE id = ?").run(song.id);
+  getDb().prepare(`UPDATE songs SET mastered_audio_url = '',
+    quality_scores = CASE WHEN json_valid(quality_scores)
+      THEN json_remove(quality_scores, '$.mastered') ELSE '' END WHERE id = ?`).run(song.id);
 
   const filePath = path.join(config.data.audioDir, path.basename(masteredUrl));
   try {
@@ -216,7 +226,7 @@ export function startRePostProcess(song: any, params: PostProcessParams): RePost
     id: jobId,
     songId: song.id,
     status: 'pending',
-    stage: gpuLaneBusy() ? `Queued (${gpuLaneDepth() + 1} ahead)` : 'Queued',
+    stage: 'Queued',
     createdAt: Date.now(),
   };
   jobs.set(jobId, job);
@@ -300,6 +310,7 @@ export function startRePostProcess(song: any, params: PostProcessParams): RePost
 
     const masteredUrl = result.masteredUrls[0] || '';
     if (result.warnings?.length) job.warnings = result.warnings;
+    if (!masteredUrl && result.errors?.length) throw new Error(result.errors.join('; '));
     if (!masteredUrl && result.warnings?.length) {
       job.status = 'succeeded';
       job.stage = result.warnings.join('; ');
@@ -310,7 +321,10 @@ export function startRePostProcess(song: any, params: PostProcessParams): RePost
       // Every requested stage declined to run — a missing model, or a VST that
       // failed to load. Reporting success here would leave the user wondering
       // why nothing changed.
-      throw new Error('The chain ran but no stage produced audio — check the engine log for a missing model or a failed VST');
+      throw new Error(
+        'The chain ran but no stage produced audio — check the engine log for a missing model or a failed VST'
+        + (stages.length ? ` (requested: ${stages.join(', ')})` : ''),
+      );
     }
 
     const quality = result.qualityScores[0];
@@ -342,5 +356,5 @@ export function startRePostProcess(song: any, params: PostProcessParams): RePost
     inFlight.delete(song.id);
   }));
 
-  return job;
+  return withQueuePosition(job);
 }

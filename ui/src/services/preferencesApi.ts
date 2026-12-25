@@ -14,7 +14,7 @@ import type { TypedDocument } from '../../../server/src/contracts/workflow';
 import { apiClient, type ReadOptions } from './httpClient';
 
 export type { ImportPreferenceItem, ImportPreferenceResult };
-export type PresetFamily = 'vst-chain' | 'ai-continue-style' | 'ai-continue-lyric' | 'yue2-joint';
+export type PresetFamily = 'create-style' | 'vst-chain' | 'ai-continue-style' | 'ai-continue-lyric' | 'yue2-joint';
 export type SettingsFamily = 'ai-continue-template' | 'storm-tuning' | 'sheet-transcriber' | 'yue2-tokenizer';
 
 async function request<T>(url: string, method = 'GET', body?: unknown, opts: ReadOptions = {}): Promise<T> {
@@ -24,7 +24,7 @@ async function request<T>(url: string, method = 'GET', body?: unknown, opts: Rea
 const id = (v: string) => encodeURIComponent(v);
 
 /** Browser-safe sha256 of a serialized value, in the `sha256:<hex>` form the
- *  server expects (same hashing as ui/src/components/lyric-studio/playlistStore.ts). */
+ *  server expects (same hashing as ui/src/stores/playlistStore.ts). */
 export async function hashImportValue(raw: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
   return `sha256:${Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('')}`;

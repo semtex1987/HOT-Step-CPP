@@ -49,11 +49,12 @@ In sidebar order. The sidebar lists only the studios the active backend can run.
 
 | Page | What it covers |
 |---|---|
-| [Training Studio](user/studios/training-studio.md) | The UI: datasets, captioning, preprocessing, jobs, previews, auditions |
+| [Training Studio](user/studios/training-studio.md) | The UI: datasets, captioning, preprocessing, jobs, previews |
 | [ACE-Step 1.5](user/training/ace-step.md) | LM and DiT adapters: dataset, settings, checkpoints |
 | [MiniMax-Music3](user/training/minimax-music3.md) | Planner LM adapters: rank, optimiser, steps, which checkpoint to ship |
 | [YuE2](user/training/yue2.md) | AR and NAR adapters: the staged chain, refinement, review |
 | [HeartMuLa](user/training/heartmula.md) | Backbone LoRA: Prepare, Train, checkpoint previews, memory and step time |
+| [ACE Music Flash](user/training/flash.md) | Flash LM LoRA: Prepare tokens, presets, checkpoint previews in two modes, blind rung review |
 | [Stable Audio 3](user/training/sa3.md) | Instrumental Medium DoRA-rows: vocal stripping, recipe, resume and audition |
 
 ## For contributors and agents
@@ -77,6 +78,7 @@ In sidebar order. The sidebar lists only the studios the active backend can run.
 | [Media for frontend clients](dev/frontend-media.md) | Import, export and the two live audio streams |
 | [Plugin authoring](dev/plugins-authoring.md) | Writing a Lua solver, scheduler, guidance or postprocess plugin |
 | [Training internals](dev/training-internals.md) | Trainer architecture, measured numbers, open decisions |
+| [YuE2 training audit](dev/yue2-training-audit/README.md) | What the YuE2 trainers optimise, where the shipped recipes disagree, and which adjustments are worth making |
 | [Releasing](dev/releasing.md) | Cutting and publishing a release, CI caching, gotchas |
 | [RunPod Pod template](dev/runpod.md) | The source-built `runpod` image and the portable release wrapper, the HTTP proxy, and the missing login |
 | [Writing and maintaining the docs](dev/docs-contributing.md) | Layout, page template, generated tables, the checker |

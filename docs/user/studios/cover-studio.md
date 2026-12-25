@@ -8,14 +8,14 @@ and follows the source's feel, with no melody guarantee. HeartMuLa's MuLaCover
 mode uses the approved Prepare lead sheet, four style tag fields and lyrics;
 it needs its separate non-commercial model pack.
 YuE2 and HeartMuLa share a lead-sheet source picker for SheetSage2,
-SheetSage2-Refined, MuScriptor and YourMT3+/ChordNet. Saved drafts keep their
-source choice; MuScriptor chords are estimates.
+SheetSage2-Refined, MuScriptor, dettato and YourMT3+/ChordNet. Saved drafts keep their
+source choice; MuScriptor and dettato chords are estimates.
 
 ![Cover Studio](../../images/hot-step-cover-studio.webp)
 
 ## Where to find it
 
-Sidebar: **Cover Studio**, listed while ACE-Step 1.5, YuE2, Stable Audio 3 or HeartMuLa is the
+Sidebar: **Cover Studio**, listed while ACE-Step 1.5, YuE2, Stable Audio 3, HeartMuLa, MiniMax-Music3 or ACE Music Flash is the
 active backend. Each offers a different workflow. On backends without covers,
 switching away while Cover Studio is open moves the app to Custom-Gen. You need to be signed in to upload
 a source track. The [engine picker](../backends.md#switching-backends) appears once a second
@@ -24,7 +24,7 @@ have to make.
 
 ## Lead-sheet sources in Prepare
 
-YuE2 and HeartMuLa have the same **Lead-sheet source** picker in Prepare.
+YuE2, HeartMuLa and Flash have the same **Lead-sheet source** picker in Prepare.
 Unavailable sources stay selectable; the score panel says what is missing.
 
 | Source | What needs installing |
@@ -32,6 +32,7 @@ Unavailable sources stay selectable; the score panel says what is missing.
 | SheetSage2 | The SheetSage2 model in Model Manager. |
 | SheetSage2-Refined | SheetSage2 and its Refined overlay in Model Manager. |
 | MuScriptor | A MuScriptor transcription model, Beat This! and a build containing `ace-midi`. The readiness message names the chosen model and missing files. |
+| dettato | All four dettato models (transcriber, grouper, drums and repairer, about 112 MB in total), Beat This! and a build containing `ace-midi`. They are not gated and need no token. Prepare runs dettato with the repairer on unless you switch **Evidence repairer** off under the picker; the choice is saved with the draft, and a draft from before the switch counts as on. With it off, the repairer's model is not needed. The readiness message names each missing model. |
 | YourMT3+ / ChordNet | `yourmt3-F32.gguf` and `chordnet-F32.gguf` in the `muscriptor` folder of your models folder, Beat This! and a build containing `ace-midi`. You convert the two models yourself with `engine/tools/convert-yourmt3.py` and `convert-chordnet.py`. There is no download, because we cannot yet redistribute them. The readiness message names each missing file. |
 
 A new draft uses the picker's choice, or snapshots the **Models** default if
@@ -44,14 +45,14 @@ score and changing its source use the same draft and current revision.
 Changing the source or replacing the audio on an open draft clears its score
 and approval. Review and approve the new sheet before rendering. Transcription
 uses the draft's saved source. **Chords: estimated** means the chord symbols are
-an estimate, as with MuScriptor. Check them against the recording before approving.
+an estimate, as with MuScriptor and dettato. Check them against the recording before approving.
 If transcription produces ABC without a readable tempo, the ABC stays editable;
 add a tempo before trying to render.
 
 Dataset sidecar scores and MusicXML imports remain editable and approvable
 without installing a transcriber. A missing source model blocks transcription,
 not approval of a supplied score. There is no MIDI Studio hand-off button;
-MuScriptor can be selected directly here.
+MuScriptor and dettato can be selected directly here.
 
 ## HeartMuLa lead-sheet cover
 
@@ -87,6 +88,18 @@ files and the Qwen3 Embedding BF16 text encoder; without them you can prepare an
 render reports which file is missing.
 Submission errors remain visible beside Generate cover and in the queue.
 
+## ACE Music Flash lead-sheet cover
+
+1. Select ACE Music Flash, open Cover Studio and upload a recording.
+2. Use Prepare to transcribe the recording, review the score, and confirm
+   the lyrics or choose Instrumental. Approve the score.
+3. Enter a caption for the new arrangement. **Key shift** moves the score by
+   up to 12 semitones in either direction. **Vocal octave** moves only the
+   vocal melody, by up to two octaves in either direction.
+4. Select **Generate Cover**. Flash uses the score's tempo, key and metre
+   where the ABC headers provide them. The render targets the source
+   recording's duration, up to 600 seconds.
+
 ## Stable Audio 3 audio transform
 
 1. Select Stable Audio 3, open Cover Studio and upload a source recording.
@@ -114,21 +127,22 @@ the full uploaded audio sent to the transform.
 
 Load a recording in Cover Studio with MiniMax-Music3 active. Source preparation
 runs automatically after upload, Library send or restoring a draft. The progress
-strip shows metadata/BPM/key, lyrics, source caption and encoding. Dataset sidecars
+strip shows metadata/BPM/key, lyrics and source caption. Dataset sidecars
 supply BPM, key, lyrics and the matching `<stem>.mm3.txt` source caption. Otherwise
 the usual source analysis supplies BPM/key and Music-Flamingo supplies lyrics
 when installed. The facts line identifies the source of the analysis.
 
-The source is always laundered through MM3 before its semantic codes are saved as
-a reference plank. This takes roughly the clip duration and about 14.5 GB of VRAM.
+Choose **Encode source** to launder the source through MM3 and save its semantic codes
+as a reference plank. This takes roughly the clip duration and about 14.5 GB of VRAM.
 The rec7 model needs a source longer than about 5.5 seconds.
-Install the missing encoder/rec7 files in Model Manager when prompted. A matching
-saved plank is reused only when the source bytes, launder steps, seed and caption
-match. **Re-encode** always makes a new plank. **Retry** restarts failed preparation.
+Install the missing encoder/rec7 files in Model Manager. When a saved plank matches
+the source bytes, **Use saved encoding for this source** offers it without encoding.
+It retains the original launder settings and caption. **Re-encode** always makes a
+new plank. **Retry** restarts failed preparation.
 
 **Source caption** is read-only until you choose **Edit source caption**. If no
 sidecar caption exists, **Caption with Music-Flamingo** captions the recording
-and re-encodes it with that description. The button explains when Music-Flamingo
+without starting an encode. The button explains when Music-Flamingo
 is unavailable and directs you to Model Manager. A blank source caption uses a
 neutral source description for laundering.
 
@@ -171,6 +185,12 @@ hard-pinned. Lower values allow more freedom: the semantic bias is
 `round(10^(3 * Match/100))`, shown under the slider. Match 50 gives 32, 33 gives 10,
 and 25 gives 6. Try 20 to 60 when the target artist needs more room.
 
+**Continue after the pinned part** (Pin only, default off) lets the planner carry on
+past the reference and end the song itself, up to the usual 300 s ceiling. Pair it
+with **Trim to seconds** to keep only the opening: the cover follows the source for
+those seconds, then writes its own continuation. Without it the cover is exactly as
+long as the reference.
+
 **Advanced** holds launder steps, default 30, and launder seed, default 42.
 Seed -1 chooses a random value, saved in the plank sidecar. Change these or the
 source caption, then Re-encode to apply them. **Trim to seconds** limits the
@@ -191,24 +211,30 @@ the mode and its sliders, launder settings, and the semantic bias when Match is 
    browser reuses the cached result instead of re-analysing.
    An uploaded source is saved as a cover draft on the server. If you close and
    reopen Cover Studio, the draft keeps its source identity and analysis.
-   The studio's fields also save to a server draft about a second after each
-   change. This browser's copy is still the one you edit. The draft belongs
-   to this browser: another browser or tool that edits the same draft never
-   overwrites your fields. If that happens, your next change is saved as a
-   new draft and a short note in the **Drafts** fold says so. If a save fails,
-   a note there says the draft wasn't saved; your edits stay in this browser,
-   and the next change tries again. The **Drafts** fold sits under the Generate
-   button and is collapsed by default, so open it to see these notes. To go
-   back to a saved draft, pick one from **Load saved draft** in that fold; if
-   the form has edits not yet saved
-   to a draft, you are asked first. A draft whose uploaded source has gone
-   missing is reported as unavailable, so you can reupload it. Loading a
-   draft never starts a job.
-   In YuE2 mode, the Drafts fold also has a name box. Enter a name
-   and choose **Save named draft** to keep a separate snapshot of the current
-   score and settings. **Load saved draft** restores that snapshot. Leaving
-   Cover Studio and returning also restores the current browser's score,
-   adapter choices, caption, and other controls without a manual save.
+   The studio's fields autosave about a second after each change. If another
+   editor changes the same autosaved draft, your next autosave creates a new
+   draft. If an autosave fails, your edits stay in this browser and the next
+   change tries again.
+
+   Enter a cover name and choose **Save as** to keep the source, score, lyrics
+   and settings together. The name and save status appear in the same bar.
+   Edits autosave to a separate working copy. Use **Save** to update the named cover.
+   If you switched the source, the first save clears results tied to the old
+   source. When prompted, press **Save** again to include the current source results.
+
+   **Saved covers** shows the source, last modified date and last step for each
+   cover. Open a cover to return to its saved Prepare step or to Build.
+   Select the saved cover's engine first if Cover Studio asks. Reupload an
+   uploaded source if its file is missing. **Rename** changes the name.
+   **Duplicate** copies the saved preparation and settings. The copy starts
+   its own section build, with its own takes. **Delete** asks for confirmation
+   before removing the saved entry.
+
+   **New cover** clears the source, score and lyrics and returns to Prepare.
+   Your engine, adapter and voice choices carry over. If you have unsaved
+   work, Cover Studio asks before clearing the form. When a render saves
+   successfully, **Cover complete** appears above the workspace. Find the
+   rendered song in **Library**.
 3. Fix the analysis if Essentia got it wrong: the ÷2 / Detected / ×2 buttons and a
    free-text BPM box correct tempo halving or doubling, and a key dropdown
    overrides the detected key. The key override changes generation conditioning;
@@ -334,8 +360,14 @@ Cover Studio draft to resume the workflow.
    shows the same score as bar cards grouped by section: click a bar to play from
    it, click a chord to edit or clear it, use **+ chord** to add one at the start
    of a bar, and click the tempo to change it (20 to 300 BPM). Those edits count
-   as structure edits too. The lead sheet's player sounds the Vocal voice on a
-   choir patch so it stands apart from the piano Ins line. **MIDI**, beside the ABC/Chart
+   as structure edits too. The lead sheet plays offline through the installed MIDI Studio
+   SoundFont, such as GeneralUser GS. In Cover Studio, the Vocal voice uses Choir Aahs.
+   Other voices follow their ABC MIDI programs and default to piano.
+   Written drums and the optional bar click use MIDI percussion. If there is no
+   SoundFont, the preview uses the bundled piano, choir and percussion samples
+   and plays other MIDI programs on piano. The notation and section colours
+   follow the app theme.
+   **MIDI**, beside the ABC/Chart
    switch, downloads the score as a MIDI file: the vocal and instrumental lines as
    separate tracks and the chord symbols as a comping track, at the score's tempo
    and meter, for a DAW or notation app.
@@ -393,6 +425,11 @@ Cover Studio draft to resume the workflow.
    are gone. **Sections from lyrics** in step 1 re-sections the score from the
    lyrics, and the lyric suggestions in step 2 never rewrite the score.
    Prepare edits only this cover's draft. Dataset files are not touched.
+   If a score has no markers, **Use the entire score as one section** creates
+   a starting section. Select a section and use **Add section** to split it at
+   a chosen bar. **Sections from written lyrics** uses the written `[tag]`
+   lines and spaces them evenly across the score; check and move the boundaries
+   afterwards. Replacing sections can clear existing lyric assignments.
    When a dataset song's tempo or key differs from the score's, Analysis
    shows the score's values with **Save to dataset**. After a confirmation it
    replaces the BPM and key in the song's `.txt`, keeping the old file as a backup.
@@ -442,7 +479,18 @@ to select it; Shift-click, or Shift with the arrow keys, adds its neighbours. Th
 selected bars are highlighted in the chart and the notation. Clicking a section
 also opens a small popup with the playback buttons (below); hovering the section
 you last clicked brings it back, and clicking another section moves it there.
-**Stop** is in the popup too. Lyrics are not needed in this step.
+**Stop** is in the popup too.
+
+Select one section to arrange its music. **Duplicate** adds a copy just after
+it. To turn one verse into four, set **Total occurrences** to 4 and choose
+**Repeat**. **Move section to…** puts the whole section at a new position.
+Choose **Insert section…** to name a new section and place it before or after
+the selection. You can copy the music of any section or insert bars of rests
+to fill in the ABC editor. Each new section gets its own empty lyric slot.
+Lyrics already assigned to a section follow it when you move it.
+
+**Reset to transcription** restores the original score when it was saved with
+the preparation. **Undo** brings your arrangement back.
 
 When the transcription lumps several lyric sections together (one long "verse"
 holding Verse 1, Verse 2 and a Pre-Chorus), and the pasted lyrics are tagged
@@ -500,26 +548,34 @@ recording (approximate)** plays the source recording from one bar before the
 selection to its end. Its position is worked out from the score's own tempo, so it
 can drift from the real recording; that is why it is labelled approximate. **Loop**
 repeats the selected bars. The recording and the score never play together.
-Recording playback is unavailable for MusicXML sources, which have no recording,
-and after any cut (**Delete section and its music**, or a cut in a draft from an
-earlier version), because the score no longer follows the recording. Score
-playback still works. Undoing every cut brings the recording back.
+Section playback from the recording and recording-based lyric alignment require
+a source recording and a score that follows it. Both turn off when you
+duplicate, repeat, insert, reorder or delete music. You can still play the
+score. Reset to transcription or undo those edits to use the recording again.
 
 **Confirm structure & continue** stays pinned to the bottom of the column, so it is
 always in view. It checks that the score has at least one section
 and that its section names are usable as lyric tags (no square brackets), then
 locks the structure. It does not need lyrics and does not start a transcription.
-The confirmation is tied to the exact score: any later change to the ABC
-withdraws it.
+Changing the music or sections withdraws the confirmation. Moving syllables
+in step 2 keeps it. Once the structure is locked, the same button reads
+**Continue to lyrics**. You can still copy the locked ABC. Choose **Edit ABC** beside the
+box from any step to return to step 1. This clears both confirmations. Apply
+your changes, then confirm the structure and lyrics again.
 
 #### Step 2: Assign lyrics
 
-The left side holds the full lyrics text and, in the collapsed **Lyric Blocks**
-panel, your pasted lyrics as blocks, one per `[Tag]` line. The tag
+The left side holds the full lyrics text: paste it, or use **Load lyrics file
+(.txt or .lrc)**. Until the structure is confirmed, the box is disabled and says
+so. In the collapsed **Lyric Blocks** panel, your lyrics show as blocks, one per
+`[Tag]` line. The tag
 is only a hint about where the words were meant to go; it never renames a section.
+If the file's tags describe a different number of sections, compare the two counts
+in the warning. Go back to **Fix structure** to change the arrangement or keep
+assigning words to the current sections.
 The right side has one row for each section of the confirmed score, in order. Each
 row shows its words, **Instrumental**, or **Needs words**, and a **Hear** button.
-The score itself is read-only here.
+The notes and section boundaries stay locked while you assign words.
 
 - Assign a block to a section from the block's **Assign to…** menu, drag it onto
   the row, or select a block and use **Put selected block here** on the row. Putting a block on a
@@ -533,16 +589,18 @@ The score itself is read-only here.
 - **Exclude** keeps a block in the draft without singing it. **Instrumental**
   marks a section as wordless, and **Mark every empty section Instrumental**
   does that for every section still without words.
-- Suggestions from the tags and the order are made when you first arrive at this
-  step, once per confirmed structure, as long as a section still needs words. They
+- Suggestions are made when you first arrive at this step, once per confirmed
+  structure, as long as a section still needs words. When the source recording is
+  available they use it from the start (see below); otherwise they come from the
+  tags and the order. They
   mark doubtful ones **not sure** and list blocks left unplaced. **Suggest from tags
   and order** makes them again at any time, for instance after discarding the
   recording suggestions. Pick which
   suggestions to take and press **Accept selected**, or **Discard**. Nothing
   changes until you accept, and suggestions are dropped if the score or lyrics
   change while they are being made.
-- **Use the recording to improve suggestions** is a button for when the first
-  suggestions are not good enough. It listens to the vocal in the source recording
+- **Use the recording to improve suggestions** asks again using the recording.
+  The arrival suggestions already do this when a recording is available. It listens to the vocal in the source recording
   to see where each block is sung. It takes longer, and the first run may need to separate the vocals. If it
   fails, you get the tag and order suggestions with a note. It is not offered when
   there is no recording or after a cut. Manual assignment always works.
@@ -554,6 +612,20 @@ The score itself is read-only here.
   Blocks whose text is unchanged keep their assignment. Anything changed or
   ambiguous, such as identical blocks that cannot be told apart, comes in
   unassigned for review. The structure stays confirmed.
+
+In YuE2, choose **Align lyrics (estimate)** above the lead sheet after assigning
+the words. It adds `w:` lines to the Vocal part using the assignments in score
+order. Check the message for syllables that did not fit, skipped sections and
+unmatched tags. **Syllable attachment lines** shows which note each syllable
+starts on.
+
+Drag a syllable or focus it and press Left or Right. Following syllables in the section move
+with it. Hold Alt (Option on Mac) to move just one to a free note. Hold
+Alt+Shift to stretch it to a free note or stack it with another syllable.
+Each move is one **Undo** step. Changing assigned words or sections clears
+the alignment across the score. Align again, or undo the change to restore it.
+To start over without changing the words, choose **Clear syllable alignment**.
+Confirm the lyrics again after a move to send the updated ABC to Generate or Build.
 
 The collapsed **What will be sent, in score order** panel shows exactly the lyrics a
 render receives. **Confirm lyrics & finish** is pinned to the bottom of the column
@@ -744,10 +816,13 @@ it; the composer then leans toward those. **Source adherence** (0 to 1, default
 0.5) is the share of each moment taken from the source: on a 20-second test, 0.5
 kept 83% of the render on the source's top codes and 1.0 kept all of it.
 **Source tokenizer**, below it, picks the real-audio tokenizer that reads the
-recording: v9 (`yue2-tok-f16`, the default) or WannabeTokenizer V1 or V2 by
-ManyOtherFunctions (`yue2-wannabe-v1-f16`, `yue2-wannabe-v2-f16`). Each is a
-separate download from the Model Manager. WannabeTokenizer reads the recording at
-its own level, where v9 first brings it to -14 LUFS. Reading a recording takes a
+recording: v9 (`yue2-tok-f16`, the default) or WannabeTokenizer V1, V2 or V3 by
+ManyOtherFunctions (`yue2-wannabe-v1-f16`, `yue2-wannabe-v2-f16`,
+`yue2-wannabe-v3-f16`). Each is a separate download from the Model Manager. v9
+first brings the recording to -14 LUFS. WannabeTokenizer V1 and V2 read it at its
+own level. V3 moves a recording whose gated RMS level is outside -19 to -13 dBFS
+to the nearer edge of that range, with one gain for the whole song, and reads
+anything inside it as it is. Reading a recording takes a
 few seconds the first time and is cached after that, separately per tokenizer. Follow
 source switches itself off while the pitch is shifted or a BPM is set, because
 the guide carries the source's own key and timing and would pull the render back
@@ -853,6 +928,7 @@ its value has moved from the default; click it to snap that one field back.
 - For ACE-Step and YuE2, splitting into stems is step one of two. The split by itself does not change the
   render; the mixer is where muting or lowering a stem actually removes it from
   the cover.
+- When training pauses the engine, the banner names the job holding it. Retry engine-dependent work when the job finishes.
 - For ACE-Step, BPM/key detection depends on the bundled Essentia analyzer. If it returns a
   wrong value, use the tempo-fix and key-fix controls above to correct it. If it
   fails outright, the source loads with no detected-BPM/key panel at all and

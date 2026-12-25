@@ -1,8 +1,52 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildFactGroups, buildTrackChips } from './songFacts';
-import { normalizeSong } from '../../services/api';
-import type { Song } from '../../types';
+import { BACKEND_LABELS, buildFactGroups, buildTrackChips, songBackend, yue2Score } from './songFacts';
+import { normalizeSong } from '@/services/api';
+import type { Song } from '@/types';
+
+test('HeartMuLa details use the saved backend and actual model pick', () => {
+  const song = normalizeSong({ backend: 'heartmula', generation_params: JSON.stringify({
+    backend: 'heartmula', ditModel: 'stale-ace', bpm: 100,
+    heartmulaRequest: { variant: '3B', global_type: 'Q8_0', local_type: 'Q4_K_M', flow_type: 'Q8_0', scalar_decoder_type: 'F16' },
+    heartmulaResult: { pick: { variant: '3B', global: 'F16', local: 'Q4_K_M', flow: 'Q8_0', scalar_decoder: 'F16' } },
+  }) });
+  assert.equal(BACKEND_LABELS[songBackend(song)], 'HeartMuLa');
+  const facts = buildFactGroups(song).flatMap(g => g.facts);
+  assert.equal(facts.find(f => f.label === 'Global model')?.value, 'F16');
+  assert.equal(facts.find(f => f.label === 'Local model')?.value, 'Q4_K_M');
+  assert.ok(!facts.some(f => f.value.includes('stale-ace')));
+  assert.deepEqual(buildTrackChips(song), []);
+  assert.equal(songBackend({ backend: 'heartmula' } as Song), 'heartmula');
+  const requestOnly = buildFactGroups({ generationParams: { backend: 'heartmula',
+    heartmulaRequest: { variant: '3B', global_type: 'Q8_0', seed: 0 } } } as unknown as Song).flatMap(g => g.facts);
+  assert.equal(requestOnly.find(f => f.label === 'Global model')?.value, 'Q8_0');
+  assert.equal(requestOnly.find(f => f.label === 'Seed')?.value, '0');
+});
+
+test('Flash details show the solver, sampling and the files that rendered it', () => {
+  const facts = (gp: object) => Object.fromEntries(buildFactGroups(normalizeSong({ backend: 'flash',
+    generation_params: JSON.stringify({ backend: 'flash', seed: 7, flashDepth: 2, ...gp }) }))
+    .flatMap(g => g.facts).map(f => [f.label, f.value]));
+  const sampling = { flashPlanTemperature: 1, flashPlanTopK: 30, flashPlanTopP: 0.9, flashPlanPenalty: 1, flashPlanWindow: 0,
+    flashAbcTemperature: 0.7, flashAbcTopK: 30, flashAbcTopP: 0.9, flashAbcPenalty: 1.005, flashAbcWindow: 100 };
+  const now = facts({ flashSampler: 'midpoint', flashSteps: 0, flashAbc: false, flashLoopGuard: false, flashStream: true, flashRedo: '32',
+    flashLm: 'flash-lm-Q8_0.gguf', flashDit: 'dit.gguf', flashDecoder: 'decoder.gguf', ...sampling });
+  assert.equal(now['DiT steps'], '16');
+  assert.equal(now.Score, 'Skipped');
+  assert.equal(now['Loop guard'], 'Off');
+  assert.equal(now['Seam redo'], '32 frames');
+  assert.equal(now['Plan sampling'], 'T 1 · K 30 · P 0.9 · penalty 1 / 0');
+  assert.equal(now['Score sampling'], undefined, 'no score, no score sampling');
+  assert.equal(now.LM, 'flash-lm-Q8_0.gguf');
+  assert.equal(now.Decoder, 'decoder.gguf');
+  // A song saved before these settings existed shows only what it recorded.
+  const old = facts({ flashStream: false, flashLm: 'lm.gguf' });
+  assert.equal(old.Solver, undefined);
+  assert.equal(old['DiT steps'], undefined);
+  assert.equal(old['Seam redo'], undefined);
+  assert.equal(old['Loop guard'], undefined);
+  assert.equal(old.LM, 'lm.gguf');
+});
 
 test('saved musical metadata wins and only ACE-Step falls back to request values (#344)', () => {
   for (const backend of ['ace', 'yue2', 'minimax-m3', 'sa3']) {
@@ -84,4 +128,27 @@ test('MM3 facts show the launder recipe including a zero seed', () => {
   assert.equal(facts.find(f => f.label === 'Launder steps')?.value, '40');
   assert.equal(facts.find(f => f.label === 'Launder seed')?.value, '0');
   assert.equal(facts.find(f => f.label === 'Source caption')?.value, 'acoustic guitar and vocals');
+});
+
+test('MM3 Flow CFG hides float32 noise in saved tracks', () => {
+  const flowCfg = (cfg_flow: unknown) => buildFactGroups({ backend: 'minimax-m3', generationParams: {
+    mm3: { cfg_flow },
+  } } as Song).flatMap(g => g.facts).find(f => f.label === 'Flow CFG')?.value;
+
+  assert.equal(flowCfg(1.7000000476837158), '1.7');
+  assert.equal(flowCfg(1.625), '1.625');
+  assert.equal(flowCfg(0), '0');
+  assert.equal(flowCfg(undefined), undefined);
+});
+
+test('the saved lead sheet uses YuE2 ABC only, including older request records', () => {
+  const saved = 'X:1\nK:D\nD|';
+  const older = 'X:1\nK:G\nG|';
+  const score = (backend: string, fields: object) => yue2Score(normalizeSong({
+    backend, generation_params: JSON.stringify(fields),
+  }));
+  assert.equal(score('yue2', { yue2Abc: saved, yue2Request: { abc: older } }), saved);
+  assert.equal(score('yue2', { yue2Abc: ' ', yue2Request: { abc: older } }), older);
+  assert.equal(score('yue2', {}), '');
+  assert.equal(score('ace', { yue2Abc: saved }), '');
 });

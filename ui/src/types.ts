@@ -30,6 +30,8 @@ export interface Song {
   generationParams?: Record<string, any>;
   // User-edited embed-tag overrides (JSON string: { artist, album, year, comment }) (#60)
   metadata_overrides?: string;
+  /** Star rating 1-5; null/absent = unrated. */
+  rating?: number | null;
   created_at?: string;
   createdAt?: Date | string;
   // UI state
@@ -255,6 +257,10 @@ export interface GenerationParams {
   // Post-processing master toggle
   postProcessingEnabled?: boolean;
 
+  // Post-processing — Hissyfilter (native C++ in engine), strength 0–1.5
+  hissyEnabled?: boolean;
+  hissyStrength?: number;
+
   // Post-processing — Spectral Lifter (native C++ in engine)
   spectralLifterEnabled?: boolean;
   slDenoiseStrength?: number;    // 0.0–1.0, gate aggressiveness
@@ -324,6 +330,7 @@ export interface GenerationParams {
   stableStepStrength?: number; // 0.10–0.60 init noise level (default 0.3)
   stableStepBackend?: StableStepBackend; // engine backend (default 'auto')
   stableStepAdapters?: Array<{ name: string; scale: number }>; // DoRA adapters (GGML backend only)
+  sa3Adapters?: Array<{ name: string; scale: number }>; // DoRA adapters for primary SA3 generation
   stableStepPreserveDynamics?: boolean; // envelope-match refined audio to source dynamics
   stableStepVocalPpVae?: boolean; // re-encode the vocal stem through PP-VAE (default off — lossy)
   stableStepVocalTrimDb?: number; // taste trim on the recombined vocal, dB (default 0)

@@ -8,71 +8,39 @@ import { useQuery } from '@tanstack/react-query';
 import {
   Zap, Download, Tag, Loader2, Settings2,
   ChevronRight, Save,
-  Key, Database, Globe, Gauge, Bug, RefreshCw, Disc3, Image as ImageIcon
+  Key, Database, Globe, Gauge, Bug, RefreshCw, Disc3, Info, Image as ImageIcon
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { FALLBACK_LANGUAGE, SUPPORTED_LANGUAGES } from '../../i18n';
 import { engineWorkersOptions, healthOptions, updatesStatusOptions } from '../../queries/shell-queue/settings';
+import { DEFAULT_SETTINGS, type AppSettings } from '../../app/appSettings';
+import { resolveShell, switchShell, type Shell } from '../../app/shell';
+import { SHELLS } from '../../app/shellRegistry';
+import { SKIN_KEY, themesFor } from '../../themes/registry';
 import { useEnvSettingsForm } from './useEnvSettingsForm';
 import { DataFolderPanel } from './DataFolderPanel';
 import { WorkspaceArchivePanel } from './WorkspaceArchivePanel';
+import { MetadataMeasurementSettings } from '../library/MeasureMetadataDialog';
+import { MidiSoundFontSettings } from './MidiSoundFontSettings';
 import { SettingsBackupPanel } from './SettingsBackupPanel';
 import { UpdatesPanel } from './UpdatesPanel';
 import { ReportIssuePanel } from './ReportIssuePanel';
 import { StemStorage } from './StemStorage';
 import { DangerZone } from './DangerZone';
 import { AdapterReferencesAction } from './AdapterReferencesAction';
-import { FileBrowserModal } from '../shared/FileBrowserModal';
-import { StyledSelect } from '../shared/StyledSelect';
-import { ParamLabel } from '../shared/ParamLabel';
+import { FileBrowserModal } from '@/components/shared/overlays/FileBrowserModal';
+import { StyledSelect } from '@/components/shared/controls/StyledSelect';
+import { ParamLabel } from '@/components/shared/controls/ParamLabel';
 import {
   SettingRow, SelectRow, Toggle,
   EnvTextRow, EnvPasswordRow, EnvPathRow, EnvSubsection,
 } from './SettingsPrimitives';
 import './SettingsPanel.css';
-import { COVER_SETS, FALLBACK_SET, getCoverSet, setCoverSet, type CoverSet } from '../../utils/defaultCover';
+import { COVER_SETS, FALLBACK_SET, getCoverSet, setCoverSet, type CoverSet } from '@/utils/storage/defaultCover';
+import { isPresent } from '@/utils/guards';
 
-export interface AppSettings {
-  coResident: boolean;
-  cacheLmCodes: boolean;
-  speculativeDecoding: boolean;
-  // Download defaults
-  downloadFormat: 'wav' | 'flac' | 'opus' | 'mp3';
-  downloadMp3Bitrate: number;
-  downloadOpusBitrate: number;
-  downloadVersion: 'original' | 'mastered' | 'both';
-  downloadIncludeLatent: boolean;
-  downloadEnhancedLrc: boolean;
-  // Adapter trigger word
-  triggerUseFilename: boolean;
-  triggerPlacement: 'prepend' | 'append' | 'replace';
-  discoKickExtract: boolean;
-  // Pipeline parallelism (opt-in)
-  parallelWhisper: boolean;
-  parallelQualityEval: boolean;
-  parallelCoverArt: boolean;
-  // Generation timeout (minutes) — how long to wait before declaring a generation timed out
-  generationTimeoutMinutes: number;
-}
-
-export const DEFAULT_SETTINGS: AppSettings = {
-  coResident: false,
-  cacheLmCodes: true,
-  speculativeDecoding: true,
-  downloadFormat: 'flac',
-  downloadMp3Bitrate: 192,
-  downloadOpusBitrate: 192,
-  downloadVersion: 'mastered',
-  downloadIncludeLatent: false,
-  downloadEnhancedLrc: false,
-  triggerUseFilename: false,
-  triggerPlacement: 'prepend',
-  discoKickExtract: false,
-  parallelWhisper: false,
-  parallelQualityEval: false,
-  parallelCoverArt: false,
-  generationTimeoutMinutes: 30,
-};
+// Defined in app/appSettings.ts so the studio shell can read them without this panel.
+export { DEFAULT_SETTINGS, type AppSettings };
 
 interface SettingsPanelProps {
   settings: AppSettings;
@@ -87,6 +55,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 }) => {
   const { t, i18n } = useTranslation();
   const [coverSet, setCoverSetState] = useState<CoverSet>(getCoverSet);
+  const classicSkins = themesFor('classic');
+  const [skin, setSkin] = useState(() => { const id = document.documentElement.getAttribute('data-skin') ?? ''; return classicSkins.some(t => t.id === id) ? id : ''; });
   // The release tag the server reports; a git checkout says "dev" (#185).
   const appVersion = String(useQuery(healthOptions()).data?.version || '');
   const updateStatus = useQuery({
@@ -146,7 +116,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const gpuSelectUnknown = !!gpuRaw && gpuRaw.toLowerCase() !== 'all' && !gpuMatch;
 
   // Multi-GPU opt-in: comma-separated UUIDs, same stable ids as the picker above.
-  const workerGpuSet = new Set((envValues.ACESTEPCPP_WORKER_GPUS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean));
+  const workerGpuSet = new Set((envValues.ACESTEPCPP_WORKER_GPUS || '').split(',').map(x => x.trim().toLowerCase()).filter(isPresent));
   const toggleWorkerGpu = (uuid: string) => {
     const key = uuid.toLowerCase();
     const chosen = detectedGpus.filter(g => g.uuid && (g.uuid.toLowerCase() === key ? !workerGpuSet.has(key) : workerGpuSet.has(g.uuid.toLowerCase())));
@@ -164,7 +134,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     setBrowseKey(null);
   };
 
-  type TabId = 'general' | 'environment' | 'ai' | 'storage' | 'performance' | 'updates' | 'report';
+  type TabId = 'general' | 'environment' | 'ai' | 'storage' | 'performance' | 'updates' | 'report' | 'about';
   const [activeTab, setActiveTab] = useState<TabId>('general');
 
   const tabs: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
@@ -175,6 +145,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     { id: 'performance', label: 'Performance', icon: <Gauge size={15} className="settings-tab-icon" /> },
     { id: 'updates', label: t('settings.tabs.updates', 'Updates'), icon: <RefreshCw size={15} className="settings-tab-icon" /> },
     { id: 'report',      label: t('settings.tabs.report', 'Report an issue'), icon: <Bug size={15} className="settings-tab-icon" /> },
+    { id: 'about', label: t('settings.tabs.about', 'About'), icon: <Info size={15} className="settings-tab-icon" /> },
   ];
 
   return (
@@ -691,6 +662,14 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       {/* ═══════════════ GENERAL TAB ═══════════════ */}
       {activeTab === 'general' && (
       <>
+      <div className="settings-section">
+        <div className="settings-section-header">
+          <Gauge size={16} className="settings-section-icon" />
+          <span className="settings-section-title">{t('metadata.measure', 'Measure BPM and key')}</span>
+        </div>
+        <MetadataMeasurementSettings />
+      </div>
+
       {/* Language Section */}
       <div className="settings-section">
         <div className="settings-section-header">
@@ -707,6 +686,33 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           onChange={(v) => i18n.changeLanguage(v)}
           defaultValue={FALLBACK_LANGUAGE}
         />
+
+        <SelectRow
+          id="setting-interface"
+          label="Interface"
+          description="Which layout the app starts with. Switching reloads the page. Studio is an unfinished preview."
+          value={resolveShell()}
+          options={[{ value: 'classic', label: 'Classic' }, ...SHELLS.map(s => ({ value: s.id, label: s.id === 'studio' ? 'Studio (preview)' : s.name }))]}
+          onChange={(v) => switchShell(v as Shell)}
+          defaultValue="classic"
+        />
+
+        {classicSkins.length > 0 && (
+          <SelectRow
+            id="setting-skin"
+            label={t('settings.general.skin', 'Skin')}
+            description={t('settings.general.skinDesc', 'A look for the classic layout. It applies at once and is remembered.')}
+            value={skin}
+            options={[{ value: '', label: t('settings.general.skinDefault', 'Default') }, ...classicSkins.map(t => ({ value: t.id, label: t.name }))]}
+            onChange={(v) => {
+              const html = document.documentElement;
+              if (v) html.setAttribute('data-skin', v); else html.removeAttribute('data-skin');
+              try { localStorage.setItem(SKIN_KEY, v || 'none'); } catch { /* storage blocked: this session only */ }
+              setSkin(v);
+            }}
+            defaultValue=""
+          />
+        )}
       </div>
 
 
@@ -752,6 +758,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           defaultValue={DEFAULT_SETTINGS.discoKickExtract}
         />
       </div>
+
+      <MidiSoundFontSettings />
 
       {/* Downloads Section */}
       <div className="settings-section">
@@ -888,6 +896,20 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
       {activeTab === 'report' && <ReportIssuePanel />}
       {activeTab === 'updates' && <UpdatesPanel />}
+      {activeTab === 'about' && (
+        <section className="settings-section">
+          <div className="settings-section-header">
+            <Info size={16} className="settings-section-icon" />
+            <h2 className="settings-section-title">{t('settings.tabs.about', 'About')} HOT-Step</h2>
+          </div>
+          <div className="setting-row">
+            <div>
+              <p className="setting-label">ACE Music Flash</p>
+              <a className="text-sm underline" href="https://acemusic.ai" target="_blank" rel="noreferrer">ACE Music</a>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* ═══════════════ STORAGE & DATA TAB ═══════════════ */}
       {activeTab === 'storage' && (

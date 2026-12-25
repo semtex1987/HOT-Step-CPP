@@ -8,6 +8,8 @@
 import type { PluginParamSchema } from '../aceClient.js';
 import type { GenerationJob, StageTiming } from '../generation/jobTypes.js';
 import type { LaneLease } from '../generation/gpuLane.js';
+import type { GenerationPreflight } from '../../contracts/generation.js';
+import type { FlashLmAdapterMeta } from '../../contracts/flashTraining.js';
 
 /** Which job queue a backend's generations serialize against (plan §3.2/§4.4). */
 export type ResourcePool = 'gpu' | 'remote';
@@ -38,6 +40,9 @@ export interface BackendCoreCapabilities {
    *  false means "model-ended" — the UI hides the control and `max` is a
    *  ceiling, never a target (see YuE2/MM3, both auto:true). */
   duration: { max: number; auto: boolean; editable?: boolean };
+  /** Omitted means supported for compatibility with older manifests. */
+  vocals?: boolean;
+  loraTrigger?: boolean;
   bpm: boolean;
   keyscale: boolean;
   negativePrompt: boolean;
@@ -129,6 +134,11 @@ export interface BackendFeatureCapabilities {
   stems: boolean;
   understand: boolean;
   conceptSteering: boolean;
+  /** Not declared above: it rides the index signature, and only Flash sets it. The Global Param Bar
+   *  reads it with an `in` check. `lmAdapterCatalogue: true` means the LM adapter picker lists the
+   *  files the backend finds in its own adapter folder (`models().lmAdapters`, absolute paths, one
+   *  request parameter), not a catalogue held in the UI. Flash lists
+   *  `<adapters>/flash-lm-adapters/**.safetensors`, where Training Studio saves every rung of a run. */
   [key: string]: boolean;
 }
 
@@ -185,12 +195,10 @@ export interface BackendModels {
   buckets: Record<string, string[]>;
   adapters?: string[];
   lmAdapters?: string[];
-  /** Optional per-entry detail for `lmAdapters`, keyed by the SAME reference
-   *  the list carries (YuE2: the absolute .safetensors path). Everything here
-   *  is cosmetic — a picker with none of it still works — except `trigger`,
-   *  which is load-bearing: a YuE2 NAR adapter does nothing unless its trigger
-   *  word leads the style prompt, so the user has to be able to read it. */
-  lmAdapterMeta?: Record<string, {
+  /** Flash: installed files accepted for plan and ABC score generation. */
+  planAdapters?: string[];
+  /** Per-entry detail for `lmAdapters` and Flash `planAdapters`, keyed by the same file reference. */
+  lmAdapterMeta?: Record<string, Partial<FlashLmAdapterMeta> & {
     label?: string;
     runName?: string;
     trigger?: string;
@@ -216,7 +224,7 @@ export interface BackendModels {
   defaults?: Record<string, unknown>;
   /** Optional per-bucket metadata, keyed bucket -> option value.
    * A disabledReason prevents selection and explains the missing dependency. */
-  meta?: Record<string, Record<string, { label?: string; bytes?: number; disabledReason?: string }>>;
+  meta?: Record<string, Record<string, { label?: string; quant?: string; bytes?: number; disabledReason?: string }>>;
 }
 
 /** Which model each bucket should use, e.g. { lm: 'q8_0', synth: 'Q4_K_M' }.
@@ -407,4 +415,8 @@ export interface EngineBackend {
    *  because of it. Declared here rather than branching on backend id in
    *  routes/backends.ts — see plan §2 principle 2. */
   releaseVram?(): Promise<void>;
+  /** Dry-run VRAM admission for a resolved request (POST /api/generate/preflight).
+   *  Never loads or renders. A backend without an admission model omits it and
+   *  the route answers `unknown`. */
+  preflight?(envelope: Readonly<GenerationEnvelope>): Promise<GenerationPreflight>;
 }

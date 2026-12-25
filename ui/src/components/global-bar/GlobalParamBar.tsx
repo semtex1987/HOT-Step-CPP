@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { aceModelsOptions } from '../../queries/global-models/options';
+import { aceModelsOptions } from '@/queries/global-models/options';
 // GlobalParamBar.tsx — Horizontal top bar with hover-to-expand engine config sections
 //
 // Renders 5 sections: Models, Adapters, Generation, LM/Thinking, Post-Processing.
@@ -11,14 +11,16 @@ import { createPortal } from 'react-dom';
 import { Cpu, Plug, Sliders, Brain, AudioWaveform, Bookmark, AlertTriangle, Download, X, Menu, ChevronDown, Settings, ListMusic } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { BarSection, ToggleSwitch, ACCENT_STYLES } from './BarSection';
-import { useGlobalParams, useGlobalParamsStore } from '../../context/GlobalParamsContext';
-import { useCapabilities } from '../../hooks/useCapabilities';
-import { useBackendStore } from '../../stores/backendStore';
-import { ModelManagerModal } from '../model-manager/ModelManagerModal';
+import { useGlobalParams, useGlobalParamsStore } from '@/context/GlobalParamsContext';
+import { useCapabilities } from '@/hooks/useCapabilities';
+import { useBackendStore } from '@/stores/backendStore';
+import { ModelManagerModal } from '@/components/model-manager/ModelManagerModal';
 import { ModelsDropdown, ModelsBadge } from './ModelsDropdown';
 import { BackendModelsDropdown, BackendModelsBadge } from './BackendModelsDropdown';
 import { AdaptersDropdown, AdaptersBadge } from './AdaptersDropdown';
+import { Sa3AdapterBadge, Sa3AdapterDropdown } from './Sa3AdapterDropdown';
 import { Mm3LmAdapterDropdown, Mm3LmAdapterBadge } from './Mm3LmAdapterDropdown';
+import { FlashLmAdapterDropdown, FlashLmAdapterBadge } from './FlashLmAdapterDropdown';
 import { Yue2LmAdapterDropdown, Yue2LmAdapterBadge } from './Yue2LmAdapterDropdown';
 import { HeartmulaAdapterDropdown, HeartmulaAdapterBadge } from './HeartmulaAdapterDropdown';
 import { GenerationDropdown, GenerationBadge } from './GenerationDropdown';
@@ -26,14 +28,14 @@ import { BackendGenerationDropdown, BackendGenerationBadge } from './BackendGene
 import { LmThinkingDropdown, LmThinkingBadge } from './LmThinkingDropdown';
 import { BackendLmDropdown, BackendLmBadge } from './BackendLmDropdown';
 import { PostProcessingDropdown, PostProcessingBadge } from './PostProcessingDropdown';
-import { DiscoPulseWrapper } from '../shared/DiscoPulseWrapper';
+import { DiscoPulseWrapper } from '@/components/shared/DiscoPulseWrapper';
 import { MonitorBar } from './MonitorBar';
-import { useVstChainStore } from '../../stores/vstChainStore';
+import { useVstChainStore } from '@/stores/vstChainStore';
 import { ProfilesModal } from './ProfilesModal';
-import { QueryError } from '../shared/QueryError';
+import { QueryError } from '@/components/shared/feedback/QueryError';
 import { healthOptions } from '../../queries/shell-queue/settings';
-import { engineNotice, noModelsRefetchInterval } from '../shared/noModelsPoll';
-import { usePlaylist } from '../lyric-studio/playlistStore';
+import { engineNotice, noModelsRefetchInterval } from '@/components/shared/status/noModelsPoll';
+import { usePlaylist } from '../../stores/playlistStore';
 
 type SectionId = 'models' | 'adapters' | 'generation' | 'lm' | 'postprocessing' | null;
 
@@ -175,11 +177,9 @@ export const GlobalParamBar: React.FC<{ onOpenMobileNav?: () => void; onOpenMobi
   // section reads as a bug. Their contents are still capability-gated inside.
   const showAdapters = true;
   const showPostProcessing = true;
-  const adaptersSupported = capabilities ? capabilities.features.adapters : assumeAce;
-  // A backend can have adapters without having ACE's adapter STACK: MM3's are
-  // runtime LM LoRAs with their own strength dials and nothing else from that
-  // UI (no merge/runtime modes, no per-section masking, no DiT group scales).
-  // So the cluster has a third state between "ACE's panel" and "not yet".
+  const aceAdaptersSupported = assumeAce && (capabilities?.features.adapters ?? true);
+  const isSa3 = activeBackendId === 'sa3';
+  // LM adapters have their own controls and request or engine-state settings.
   const lmAdaptersSupported = !!capabilities && capabilities.features.lmAdapters === true;
   // ...and a second split inside that third state. MM3's LM LoRA rides on the
   // generation request (dials are live per render); YuE2's is merged into the
@@ -188,7 +188,25 @@ export const GlobalParamBar: React.FC<{ onOpenMobileNav?: () => void; onOpenMobi
   // id (plan §2 principle 2).
   const lmAdaptersAreEngineState = lmAdaptersSupported
     && capabilities.features.lmAdapterSelectable === true;
+  const catalogueAdapters = !!capabilities && 'lmAdapterCatalogue' in capabilities.features
+    && capabilities.features.lmAdapterCatalogue === true;
   const heartmulaAdapters = lmAdaptersAreEngineState && activeBackendId === 'heartmula';
+  const adapterBadge = isSa3
+    ? <Sa3AdapterBadge />
+    : aceAdaptersSupported ? <AdaptersBadge />
+    : heartmulaAdapters ? <HeartmulaAdapterBadge />
+    : lmAdaptersAreEngineState ? <Yue2LmAdapterBadge />
+    : lmAdaptersSupported && catalogueAdapters ? <FlashLmAdapterBadge />
+    : lmAdaptersSupported ? <Mm3LmAdapterBadge />
+    : <UnsupportedBadge />;
+  const adapterPanel = isSa3
+    ? <Sa3AdapterDropdown />
+    : aceAdaptersSupported ? <AdaptersDropdown />
+    : heartmulaAdapters ? <HeartmulaAdapterDropdown />
+    : lmAdaptersAreEngineState ? <Yue2LmAdapterDropdown />
+    : lmAdaptersSupported && catalogueAdapters ? <FlashLmAdapterDropdown />
+    : lmAdaptersSupported ? <Mm3LmAdapterDropdown />
+    : <NotYetPanel feature="Adapters" />;
   // Post-processing is NOT all-or-nothing. The VST chain, reference mastering
   // and StableStep read the sample rate from the audio rather than assuming
   // ACE's 48 kHz, so they work for any backend; only PP-VAE re-encode and
@@ -397,25 +415,13 @@ export const GlobalParamBar: React.FC<{ onOpenMobileNav?: () => void; onOpenMobi
             id="adapters"
             label={t('globalBar.adapters')}
             icon={<Plug size={14} />}
-            badge={adaptersSupported ? <AdaptersBadge />
-                 : heartmulaAdapters ? <HeartmulaAdapterBadge />
-                 : lmAdaptersAreEngineState ? <Yue2LmAdapterBadge />
-                 : lmAdaptersSupported ? <Mm3LmAdapterBadge />
-                 : <UnsupportedBadge />}
+            badge={adapterBadge}
             accentColor="emerald"
             isOpen={openSection === 'adapters'}
             onOpen={() => handleOpen('adapters')}
             onClose={() => handleClose('adapters')}
           >
-            {adaptersSupported
-              ? <AdaptersDropdown />
-              : heartmulaAdapters
-              ? <HeartmulaAdapterDropdown />
-              : lmAdaptersAreEngineState
-              ? <Yue2LmAdapterDropdown />
-              : lmAdaptersSupported
-              ? <Mm3LmAdapterDropdown />
-              : <NotYetPanel feature="Adapters" />}
+            {adapterPanel}
           </BarSection>
           </DiscoPulseWrapper>
           )}
@@ -599,24 +605,12 @@ export const GlobalParamBar: React.FC<{ onOpenMobileNav?: () => void; onOpenMobi
               <SheetSection
                 label={t('globalBar.adapters')}
                 icon={<Plug size={14} />}
-                badge={adaptersSupported ? <AdaptersBadge />
-                     : heartmulaAdapters ? <HeartmulaAdapterBadge />
-                     : lmAdaptersAreEngineState ? <Yue2LmAdapterBadge />
-                     : lmAdaptersSupported ? <Mm3LmAdapterBadge />
-                     : <UnsupportedBadge />}
+                badge={adapterBadge}
                 accentColor="emerald"
                 isOpen={sheetOpenSection === 'adapters'}
                 onToggle={() => toggleSheetSection('adapters')}
               >
-                {adaptersSupported
-                  ? <AdaptersDropdown />
-                  : heartmulaAdapters
-                  ? <HeartmulaAdapterDropdown />
-                  : lmAdaptersAreEngineState
-                  ? <Yue2LmAdapterDropdown />
-                  : lmAdaptersSupported
-                  ? <Mm3LmAdapterDropdown />
-                  : <NotYetPanel feature="Adapters" />}
+                {adapterPanel}
               </SheetSection>
               {showGeneration && (
                 <SheetSection

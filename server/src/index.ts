@@ -1,3 +1,4 @@
+import { leveledConsole } from './utils/log.js';
 // index.ts — HOT-Step CPP Server
 //
 // Express server that:
@@ -9,6 +10,7 @@
 import express from 'express';
 import { isLoopbackHost } from './services/security/originPolicy.js';
 import { applySecurityGates } from './services/security/securityGates.js';
+import { serveUiDist } from './services/uiDist.js';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
@@ -32,7 +34,7 @@ import modelRoutes from './routes/models.js';
 import healthRoutes from './routes/health.js';
 import updatesRoutes, { updateDownloads } from './routes/updates.js';
 import { startUpdateCheck } from './services/updates/index.js';
-import shutdownRoutes, { exitForLauncher } from './routes/shutdown.js';
+import shutdownRoutes, { endWorkForShutdown, exitForLauncher } from './routes/shutdown.js';
 import masteringRoutes from './routes/mastering.js';
 import downloadRoutes from './routes/download.js';
 import adapterRoutes from './routes/adapters.js';
@@ -51,11 +53,15 @@ import assistantRoutes from './routes/assistant.js';
 import pluginRoutes from './routes/plugins.js';
 import inspireRoutes from './routes/inspire.js';
 import coverArtRoutes from './routes/coverArt.js';
+import artworkRoutes from './routes/artwork.js';
 import seedsRoutes from './routes/seeds.js';
 import profilesRoutes from './routes/profiles.js';
 import songBuilderRoutes from './routes/songBuilder.js';
 import midiStudioRoutes from './routes/midiStudio.js';
+import soundFontLibraryRoutes from './routes/soundFontLibrary.js';
 import trainingRoutes from './routes/training.js';
+import datasetExportRouter from './routes/datasetExport.js';
+import abcScoresRouter from './routes/training/abcScores.js';
 import workerRoutes, { workerRouter } from './routes/workers.js';
 import { workerTokenGate } from './services/training/trainingWorkers.js';
 import { workerUpdateGate } from './services/training/workerUpdate.js';
@@ -86,13 +92,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Initialize file-based logging BEFORE any console output
 const logDir = initLogger();
 
-console.log(`
+leveledConsole.log(`
 ╔══════════════════════════════════════════╗
 ║         HOT-Step 9000 ⚡ CPP            ║
 ║    High-Performance Music Generation     ║
 ╚══════════════════════════════════════════╝
 `);
-console.log(`[Logger] Session logs: ${logDir}`);
+leveledConsole.log(`[Logger] Session logs: ${logDir}`);
 
 // An update's candidate starts under the maintenance lease (bootstrap.ts has
 // already refused any other process). Its gate stays closed and the startup
@@ -143,7 +149,7 @@ maintenance.whenOpen(() => {
 const app = express();
 
 // Middleware
-// Host allowlist (DNS rebinding), then Origin policy and CORS. See services/security/securityGates.ts.
+// Host allowlist (DNS rebinding), then Origin policy, CORS and the CSP report route. See services/security/securityGates.ts.
 applySecurityGates(app, {
   serverHost: config.server.host,
   corsOrigins: process.env.CORS_ORIGINS,
@@ -197,11 +203,15 @@ app.use('/api/assistant', assistantRoutes);
 app.use('/api/plugins', pluginRoutes);
 app.use('/api/inspire', inspireRoutes);
 app.use('/api/cover-art', coverArtRoutes);
+app.use('/api/artwork', artworkRoutes);
 app.use('/api/seeds', seedsRoutes);
 app.use('/api/profiles', profilesRoutes);
 app.use('/api/builder', songBuilderRoutes);
 app.use('/api/midi-studio', midiStudioRoutes);
+app.use('/api/midi-studio/soundfonts', soundFontLibraryRoutes);
 app.use('/api/training/worker', workerRouter);
+app.use('/api/training', datasetExportRouter);
+app.use('/api/training', abcScoresRouter);
 app.use('/api/training', trainingRoutes);
 app.use('/api/audio', audioRoutes);
 app.use('/api/yue2-cover', yue2CoverRoutes);
@@ -256,27 +266,11 @@ app.use('/references', express.static(refsDir, {
 // Serve React frontend (production only — in dev, Vite handles this)
 const uiDistPath = path.join(PROJECT_ROOT, 'ui', 'dist');
 if (fs.existsSync(uiDistPath)) {
-  // Assets with content hashes get long cache; index.html always revalidates
-  app.use(express.static(uiDistPath, {
-    setHeaders: (res, filePath) => {
-      if (filePath.endsWith('.webmanifest')) res.setHeader('Content-Type', 'application/manifest+json');
-      // index.html, the service worker and the manifest must revalidate so updates reach installed apps.
-      if (filePath.endsWith('.html') || filePath.endsWith('sw.js') || filePath.endsWith('.webmanifest')) {
-        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-      } else {
-        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-      }
-    },
-  }));
-  // SPA fallback: serve index.html for all unmatched routes
-  app.get('/{*splat}', (_req, res) => {
-    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-    res.sendFile(path.join(uiDistPath, 'index.html'));
-  });
-  console.log(`[Server] Serving UI from ${uiDistPath}`);
+  serveUiDist(app, uiDistPath);
+  leveledConsole.log(`[Server] Serving UI from ${uiDistPath}`);
 } else {
-  console.log('[Server] No UI build found — run "npm run build" in ui/ for production');
-  console.log('[Server] For development, run Vite dev server separately');
+  leveledConsole.log('[Server] No UI build found — run "npm run build" in ui/ for production');
+  leveledConsole.log('[Server] For development, run Vite dev server separately');
 }
 
 // The ace-server child lifecycle (spawn, log fan-out, crash-respawn limiter,
@@ -286,7 +280,7 @@ import { setEngineReady, engineReady, engineBootStatus, engineNoModels, engineFa
 import { restoreMm3Selection } from './services/backends/minimax/index.js';
 import { restoreYue2Selection } from './services/backends/yue2/index.js';
 import { aceClient } from './services/aceClient.js';
-import { bootAceServer, onEngineRestarted, retryIfGaveUp, startEngineWorkers, stopAceServer, stopEngineWorkers } from './services/aceEngineProcess.js';
+import { bootAceServer, killEnginesNow, onEngineRestarted, retryIfGaveUp, SHUTDOWN_GRACE_MS, startEngineWorkers, stopAllEngines } from './services/aceEngineProcess.js';
 import { engineWorkers } from './services/engineWorkers.js';
 import { setWorkerConcurrency } from './services/generation/gpuLane.js';
 import { killActiveChildren, recoverStaleJobs } from './services/training/labelingQueue.js';
@@ -296,24 +290,12 @@ import { killActiveChildren, recoverStaleJobs } from './services/training/labeli
 // in the release ZIP (they're ~530 MB). Download them from HuggingFace
 // before starting ace-server, with clear progress and error messages.
 
-import { modelDownloadService } from './services/modelDownloadService.js';
+import { modelDownloadService, ENGINE_VARIANT, CUDA_MAJOR } from './services/modelDownloadService.js';
 import { hasRuntimeFile } from './services/runtimeFiles.js';
-
-/** Detect CUDA major version from engine build marker */
-function detectCudaMajorVersion(): number {
-  try {
-    const versionFile = path.join(path.dirname(config.aceServer.exe), '.cuda-version');
-    if (fs.existsSync(versionFile)) {
-      return parseInt(fs.readFileSync(versionFile, 'utf-8').trim(), 10);
-    }
-  } catch {}
-  return 13; // Default: assume CUDA 13 (latest release)
-}
 
 /** IDs of registry files that must exist before engine start (CUDA only) */
 function getRequiredRuntimeIds(): string[] {
-  const cudaMajor = detectCudaMajorVersion();
-  if (cudaMajor <= 12) {
+  if (CUDA_MAJOR <= 12) {
     return ['cuda-rt-cublas-12', 'cuda-rt-cublaslt-12', 'cuda-rt-cudart-12'];
   }
   return ['cuda-rt-cublas', 'cuda-rt-cublaslt', 'cuda-rt-cudart'];
@@ -340,23 +322,23 @@ async function ensureRequiredRuntime(): Promise<{ ok: boolean; missing: string[]
 
   if (missing.length === 0) return { ok: true, missing: [] };
 
-  console.log('');
-  console.log('╔══════════════════════════════════════════════════════════╗');
-  console.log('║  First-launch setup: downloading GPU runtime libraries  ║');
-  console.log('╚══════════════════════════════════════════════════════════╝');
-  console.log('');
-  console.log(`  Missing: ${missing.map(m => m.filename).join(', ')}`);
-  console.log('  Source:  HuggingFace (scragnog/HOT-Step-CPP-SuperSep)');
-  console.log('');
+  leveledConsole.log('');
+  leveledConsole.log('╔══════════════════════════════════════════════════════════╗');
+  leveledConsole.log('║  First-launch setup: downloading GPU runtime libraries  ║');
+  leveledConsole.log('╚══════════════════════════════════════════════════════════╝');
+  leveledConsole.log('');
+  leveledConsole.log(`  Missing: ${missing.map(m => m.filename).join(', ')}`);
+  leveledConsole.log('  Source:  HuggingFace (scragnog/HOT-Step-CPP-SuperSep)');
+  leveledConsole.log('');
 
   // Start all downloads
   const jobIds: string[] = [];
   for (const m of missing) {
     const jobId = modelDownloadService.startDownload(m.id);
     jobIds.push(jobId);
-    console.log(`  ⬇ Queued: ${m.filename}`);
+    leveledConsole.log(`  ⬇ Queued: ${m.filename}`);
   }
-  console.log('');
+  leveledConsole.log('');
 
   // Wait for all downloads to complete, logging progress
   let lastProgressLog = 0;
@@ -376,7 +358,7 @@ async function ensureRequiredRuntime(): Promise<{ ok: boolean; missing: string[]
             const mb = Math.round(j.bytesDownloaded / 1024 / 1024);
             const totalMb = Math.round(j.totalBytes / 1024 / 1024);
             const speedMb = (j.speed / 1024 / 1024).toFixed(1);
-            console.log(`  ⬇ ${j.filename}: ${mb}/${totalMb} MB (${pct}%) — ${speedMb} MB/s`);
+            leveledConsole.log(`  ⬇ ${j.filename}: ${mb}/${totalMb} MB (${pct}%) — ${speedMb} MB/s`);
           }
         }
       }
@@ -384,26 +366,26 @@ async function ensureRequiredRuntime(): Promise<{ ok: boolean; missing: string[]
       if (allDone) {
         const failed = active.filter(j => j.status === 'failed');
         if (failed.length > 0) {
-          console.log('');
-          console.log('╔══════════════════════════════════════════════════════════╗');
-          console.log('║  ⚠  GPU Runtime Download Failed                         ║');
-          console.log('╠══════════════════════════════════════════════════════════╣');
+          leveledConsole.log('');
+          leveledConsole.log('╔══════════════════════════════════════════════════════════╗');
+          leveledConsole.log('║  ⚠  GPU Runtime Download Failed                         ║');
+          leveledConsole.log('╠══════════════════════════════════════════════════════════╣');
           for (const f of failed) {
-            console.log(`║  ✗ ${f.filename}`);
-            if (f.error) console.log(`║    Error: ${f.error}`);
+            leveledConsole.log(`║  ✗ ${f.filename}`);
+            if (f.error) leveledConsole.log(`║    Error: ${f.error}`);
           }
-          console.log('║                                                          ║');
-          console.log('║  The engine will start on CPU only (much slower).        ║');
-          console.log('║                                                          ║');
-          console.log('║  To fix:                                                 ║');
-          console.log('║  1. Settings → Model Manager → CUDA Runtime → Download  ║');
-          console.log('║  2. Or restart the app with internet access              ║');
-          console.log('╚══════════════════════════════════════════════════════════╝');
-          console.log('');
+          leveledConsole.log('║                                                          ║');
+          leveledConsole.log('║  The engine will start on CPU only (much slower).        ║');
+          leveledConsole.log('║                                                          ║');
+          leveledConsole.log('║  To fix:                                                 ║');
+          leveledConsole.log('║  1. Settings → Model Manager → CUDA Runtime → Download  ║');
+          leveledConsole.log('║  2. Or restart the app with internet access              ║');
+          leveledConsole.log('╚══════════════════════════════════════════════════════════╝');
+          leveledConsole.log('');
         } else {
-          console.log('');
-          console.log('  ✓ GPU runtime downloaded successfully!');
-          console.log('');
+          leveledConsole.log('');
+          leveledConsole.log('  ✓ GPU runtime downloaded successfully!');
+          leveledConsole.log('');
         }
         resolve();
       } else {
@@ -432,26 +414,21 @@ async function ensureRequiredRuntime(): Promise<{ ok: boolean; missing: string[]
 
   if (PORTABLE_MODE && process.platform === 'win32') {
     // CUDA runtime DLLs are only needed for CUDA builds — skip for Vulkan/CPU
-    const variantFile = path.join(path.dirname(config.aceServer.exe), '.variant');
-    const variant = fs.existsSync(variantFile)
-      ? fs.readFileSync(variantFile, 'utf-8').trim()
-      : 'cuda'; // Assume CUDA if no marker (pre-v1.1 builds)
-
-    if (variant === 'cuda') {
+    if (ENGINE_VARIANT === 'cuda') {
       try {
         setEngineReady(false, 'Downloading CUDA runtime...');
         const result = await ensureRequiredRuntime();
         cudaReady = result.ok;
         if (!cudaReady) {
-          console.error(`[Server] CUDA runtime incomplete — missing: ${result.missing.join(', ')}`);
-          console.error('[Server] Engine will start but GPU acceleration will not be available.');
+          leveledConsole.error(`[Server] CUDA runtime incomplete — missing: ${result.missing.join(', ')}`);
+          leveledConsole.error('[Server] Engine will start but GPU acceleration will not be available.');
         }
       } catch (err: any) {
-        console.error('[Server] Runtime bootstrap failed:', err.message);
+        leveledConsole.error('[Server] Runtime bootstrap failed:', err.message);
         cudaReady = false;
       }
     } else {
-      console.log(`[Server] Build variant: ${variant} — skipping CUDA runtime download`);
+      leveledConsole.log(`[Server] Build variant: ${ENGINE_VARIANT} — skipping CUDA runtime download`);
     }
   }
 
@@ -485,7 +462,7 @@ async function ensureRequiredRuntime(): Promise<{ ok: boolean; missing: string[]
   // Fire-and-forget: a failed restore leaves the engine on its default, which
   // still generates — it must never block request serving.
   maintenance.whenOpen(() => void restoreMm3Selection().catch(err => {
-    console.warn('[Server] MM3 model restore failed:', err?.message || err);
+    leveledConsole.warn('[Server] MM3 model restore failed:', err?.message || err);
   }));
 
   // Same restore, but for every LATER respawn. Training stops and restarts the
@@ -502,7 +479,7 @@ async function ensureRequiredRuntime(): Promise<{ ok: boolean; missing: string[]
   // trains an adapter, picks it, restarts, and gets base-model renders while
   // the picker still shows their pick.
   maintenance.whenOpen(() => void restoreYue2Selection().catch(err => {
-    console.warn('[Server] YuE2 model restore failed:', err?.message || err);
+    leveledConsole.warn('[Server] YuE2 model restore failed:', err?.message || err);
   }));
   onEngineRestarted(restoreYue2Selection);
 
@@ -514,7 +491,7 @@ async function ensureRequiredRuntime(): Promise<{ ok: boolean; missing: string[]
   if (config.aceServer.warmOnStartup && config.aceServer.keepLoaded && config.aceServer.warmDit) {
     maintenance.whenOpen(() => void warmEngineOnStartup());
   } else if (config.aceServer.warmOnStartup && config.aceServer.warmDit && !config.aceServer.keepLoaded) {
-    console.log('[Server] warm-on-startup skipped: keep-loaded is off (engine would evict immediately)');
+    leveledConsole.log('[Server] warm-on-startup skipped: keep-loaded is off (engine would evict immediately)');
   }
 })();
 
@@ -531,7 +508,7 @@ async function warmEngineOnStartup(): Promise<void> {
     await new Promise(r => setTimeout(r, 1000));
   }
   if (!healthy) {
-    console.warn('[Server] warm-on-startup: engine /health never came up in 90s — skipping warm');
+    leveledConsole.warn('[Server] warm-on-startup: engine /health never came up in 90s — skipping warm');
     return;
   }
   const cfg = config.aceServer;
@@ -543,10 +520,10 @@ async function warmEngineOnStartup(): Promise<void> {
   }
   try {
     const jobId = await aceClient.warm(req, true);
-    console.log(`[Server] warm-on-startup: posted /warm dit=${cfg.warmDit}${cfg.warmAdapter ? ` adapter=${cfg.warmAdapter}` : ''} job=${jobId}`);
+    leveledConsole.log(`[Server] warm-on-startup: posted /warm dit=${cfg.warmDit}${cfg.warmAdapter ? ` adapter=${cfg.warmAdapter}` : ''} job=${jobId}`);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[Server] warm-on-startup: /warm failed (will warm on first user request instead): ${msg}`);
+    leveledConsole.warn(`[Server] warm-on-startup: /warm failed (will warm on first user request instead): ${msg}`);
   }
 }
 
@@ -554,20 +531,20 @@ async function warmEngineOnStartup(): Promise<void> {
 const server = app.listen(config.server.port, config.server.host, () => {
   // The stable launcher (release/updater/launcher.mjs) learns where to check health from this.
   if (LAUNCHER_PROTOCOL) process.send?.({ type: 'listening', port: (server.address() as { port: number }).port, host: config.server.host });
-  console.log(`[Server] HOT-Step CPP v${APP_VERSION}`);
-  console.log(`[Server] Listening on http://localhost:${config.server.port}`);
+  leveledConsole.log(`[Server] HOT-Step CPP v${APP_VERSION}`);
+  leveledConsole.log(`[Server] Listening on http://localhost:${config.server.port}`);
   if (!isLoopbackHost(config.server.host)) {
-    console.warn(`[Server] WARNING: bound to ${config.server.host}, reachable from other machines on the network.`);
-    console.warn('[Server] Unset SERVER_HOST to keep it local. Browser origins other than this host need CORS_ORIGINS.');
+    leveledConsole.warn(`[Server] WARNING: bound to ${config.server.host}, reachable from other machines on the network.`);
+    leveledConsole.warn('[Server] Unset SERVER_HOST to keep it local. Browser origins other than this host need CORS_ORIGINS.');
   } else if (config.workers.acceptToken) {
-    console.warn('[Server] WORKER_TOKEN is set but the server only listens on loopback. Set SERVER_HOST=0.0.0.0 so the controlling PC can reach this worker.');
+    leveledConsole.warn('[Server] WORKER_TOKEN is set but the server only listens on loopback. Set SERVER_HOST=0.0.0.0 so the controlling PC can reach this worker.');
   }
-  console.log(`[Server] ace-server URL: ${config.aceServer.url}`);
-  if (DATA_ROOT) console.log(`[Server] Data folder: ${DATA_ROOT}`);
-  console.log(`[Server] Data directory: ${config.data.dir}`);
-  console.log('');
-  console.log(`  🎵 Open http://localhost:${config.server.port} in your browser`);
-  console.log('');
+  leveledConsole.log(`[Server] ace-server URL: ${config.aceServer.url}`);
+  if (DATA_ROOT) leveledConsole.log(`[Server] Data folder: ${DATA_ROOT}`);
+  leveledConsole.log(`[Server] Data directory: ${config.data.dir}`);
+  leveledConsole.log('');
+  leveledConsole.log(`  🎵 Open http://localhost:${config.server.port} in your browser`);
+  leveledConsole.log('');
   maintenance.whenOpen(() => {
     // Durable audio queue: surface items a previous process left mid-submit,
     // then start submitting pending ones.
@@ -581,29 +558,29 @@ const server = app.listen(config.server.port, config.server.host, () => {
 
 // Graceful shutdown
 let isShuttingDown = false;
-function shutdown() {
+async function shutdown() {
   if (isShuttingDown) return;
   isShuttingDown = true;
 
-  console.log('\n[Server] Shutting down...');
+  leveledConsole.log('\n[Server] Shutting down...');
 
   // Kill any spawned training child (ace-train) FIRST. It is not detached and
   // not in a job object, so Node exiting without this leaves a GPU-resident
   // process (~3.2 GB) behind that competes with the engine the relaunched
   // server starts — routine with tsx watch's SIGTERM during dev.
-  try { killActiveChildren(); } catch (err) { console.error('[Server] killActiveChildren failed:', err); }
+  try { killActiveChildren(); } catch (err) { leveledConsole.error('[Server] killActiveChildren failed:', err); }
 
-  // Kill ace-server child process — tree kill on Windows, SIGTERM elsewhere.
-  // `suspend: false` — a shutdown is not a preprocess suspension, so
-  // /api/generate must not answer with the "paused for training" message
-  // during the 1 s exit window.
-  // Fire-and-forget: the 1 s process.exit delay below covers the wait.
-  void stopAceServer('Server shutting down', undefined, { suspend: false });
-  void stopEngineWorkers('Server shutting down', undefined, { suspend: false });
+  // Cancel jobs and stop engine polling, then stop every engine — tree kill on
+  // Windows, SIGTERM with a short grace and then SIGKILL elsewhere. Awaited:
+  // exiting first left a busy engine running on its port for the next start
+  // (#483). `suspend: false` — a shutdown is not a preprocess suspension, so
+  // /api/generate must not answer with the "paused for training" message.
+  await endWorkForShutdown();
+  await stopAllEngines('Server shutting down', SHUTDOWN_GRACE_MS, { suspend: false });
 
   // Close HTTP server
   server.close(() => {
-    console.log('[Server] HTTP server closed');
+    leveledConsole.log('[Server] HTTP server closed');
   });
 
   // Close DB and logger. Marking this instance stopped first lets the other
@@ -611,7 +588,7 @@ function shutdown() {
   stopInstance();
   closeDb();
   closeLogger();
-  console.log('[Server] Goodbye!');
+  leveledConsole.log('[Server] Goodbye!');
 
   // Force exit after a short delay to let response flush
   setTimeout(() => {
@@ -619,17 +596,19 @@ function shutdown() {
   }, 1000);
 }
 
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+process.on('SIGINT', () => void shutdown());
+process.on('SIGTERM', () => void shutdown());
+// Whatever path ends this process, no engine may outlive it on its port (#483).
+process.on('exit', killEnginesNow);
 if (LAUNCHER_PROTOCOL) {
   // The launcher stops a server through the updater shutdown path, and a
   // server whose launcher died stops rather than outlive it on the install.
   process.on('message', (m: any) => { if (m?.type === 'stop') void exitForLauncher(); });
-  process.on('disconnect', shutdown);
+  process.on('disconnect', () => void shutdown());
 }
 process.on('uncaughtException', (err) => {
-  console.error('[Server] Uncaught exception:', err);
+  leveledConsole.error('[Server] Uncaught exception:', err);
 });
 process.on('unhandledRejection', (err) => {
-  console.error('[Server] Unhandled rejection:', err);
+  leveledConsole.error('[Server] Unhandled rejection:', err);
 });

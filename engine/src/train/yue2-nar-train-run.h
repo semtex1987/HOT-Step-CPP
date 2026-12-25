@@ -1913,6 +1913,7 @@ static bool yue2_nt_load_manifest(const std::string & path, bool no_abc, Yue2Tra
         return false;
     }
 
+    yyjson_val *    sources = yue2_nt_jsv(root, { "sources", "songs" });
     size_t          idx = 0, max = 0;
     yyjson_val *    it  = nullptr;
     std::string     ferr;
@@ -1921,13 +1922,24 @@ static bool yue2_nt_load_manifest(const std::string & path, bool no_abc, Yue2Tra
             continue;
         }
         Yue2TrainClip cl;
-        cl.id      = yue2_nt_jstr(it, { "id", "clip_id", "name" });
-        cl.source  = yue2_nt_jstr(it, { "source", "file", "audio", "filename", "path" });
-        cl.caption = yue2_nt_jstr(it, { "caption", "text", "prompt", "style" });
-        cl.lyrics  = yue2_nt_jstr(it, { "lyrics" });
-        cl.genre   = yue2_nt_jstr(it, { "genre" });
-        cl.bpm     = yue2_nt_jstr(it, { "bpm" });
-        cl.key     = yue2_nt_jstr(it, { "key" });
+        cl.id = yue2_nt_jstr(it, { "id", "clip_id", "name" });
+        // v2 clips carry `source_index` and take their text from that
+        // sources[] row (yue2-preprocess-run.h, "v2"); v1 clips carry it inline.
+        yyjson_val * text = it;
+        if (yyjson_val * si = yyjson_obj_get(it, "source_index")) {
+            text = yyjson_is_uint(si) && sources && yyjson_is_arr(sources)
+                       ? yyjson_arr_get(sources, (size_t) yyjson_get_uint(si)) : nullptr;
+            if (!text || !yyjson_is_obj(text)) {
+                ferr = "clip \"" + cl.id + "\" has a source_index with no sources[] row";
+                break;
+            }
+        }
+        cl.source  = yue2_nt_jstr(text, { "source", "file", "audio", "filename", "path" });
+        cl.caption = yue2_nt_jstr(text, { "caption", "text", "prompt", "style" });
+        cl.lyrics  = yue2_nt_jstr(text, { "lyrics" });
+        cl.genre   = yue2_nt_jstr(text, { "genre" });
+        cl.bpm     = yue2_nt_jstr(text, { "bpm" });
+        cl.key     = yue2_nt_jstr(text, { "key" });
         const std::string lat = yue2_nt_jstr(it, { "latents", "latent", "latent_file", "latents_file",
                                                    "latent_path", "cache" });
         if (lat.empty()) {

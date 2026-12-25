@@ -102,10 +102,8 @@ const ADAPTER_FOLDER_SETTING = 'yue2_lm_adapter_folder';
  *  model reload. One order, defined once. */
 export const YUE2_ADAPTER_SLOTS: readonly Yue2LmAdapterKind[] = ['ar', 'nar'];
 
-const YUE2_ADAPTER_DEFAULT_SCALE = 1.0;
-
-function yue2DefaultScales(): Yue2AdapterScales {
-  return { global: YUE2_ADAPTER_DEFAULT_SCALE, attn: 1, mlp: 1, early: 1, mid: 1, late: 1 };
+function yue2DefaultScales(kind?: Yue2LmAdapterKind): Yue2AdapterScales {
+  return { global: kind === 'ar' ? 0.6 : 1, attn: 1, mlp: 1, early: 1, mid: 1, late: 1 };
 }
 
 /** A dial value the engine will accept: finite and not negative. Anything else
@@ -129,9 +127,9 @@ function yue2Rebase(raw: unknown): number {
 // The LM variant rule (re-base decisions here, the companion in training).
 export { yue2LmVariant, yue2AdapterHome };
 
-function yue2ReadScales(key: string): Yue2AdapterScales {
-  const base = yue2DefaultScales();
-  const raw = getSetting(key, '');
+function yue2ReadScales(kind: Yue2LmAdapterKind): Yue2AdapterScales {
+  const base = yue2DefaultScales(kind);
+  const raw = getSetting(SLOT_SCALES_SETTING[kind], '');
   if (!raw) return base;
   try {
     const parsed = JSON.parse(raw) as Partial<Record<keyof Yue2AdapterScales, unknown>>;
@@ -181,10 +179,9 @@ function migrateLegacyAdapterPick(): void {
   const alreadySplit = YUE2_ADAPTER_SLOTS.some(k => getSetting(SLOT_PATH_SETTING[k], ''));
   if (!alreadySplit) {
     const kind = yue2AdapterKindOf(legacy) ?? 'nar';
-    const scales = {
-      ...yue2DefaultScales(),
-      global: yue2Dial(getSetting(LM_ADAPTER_SCALE_SETTING, ''), YUE2_ADAPTER_DEFAULT_SCALE),
-    };
+    const scales = yue2DefaultScales(kind);
+    const legacyScale = getSetting(LM_ADAPTER_SCALE_SETTING, '').trim();
+    if (legacyScale) scales.global = yue2Dial(legacyScale, scales.global);
     setSetting(SLOT_PATH_SETTING[kind], legacy);
     setSetting(SLOT_SCALES_SETTING[kind], JSON.stringify(scales));
     console.log(`[Backends] YuE2 adapter pick migrated into the ${kind.toUpperCase()} slot: `
@@ -213,8 +210,8 @@ export function yue2PersistedSelection(): Yue2PersistedSelection {
     lm: getSetting(LM_TYPE_SETTING, ''),
     vae_variant: getSetting(VAE_VARIANT_SETTING, ''),
     adapters: {
-      ar: { path: getSetting(SLOT_PATH_SETTING.ar, ''), scales: yue2ReadScales(SLOT_SCALES_SETTING.ar) },
-      nar: { path: getSetting(SLOT_PATH_SETTING.nar, ''), scales: yue2ReadScales(SLOT_SCALES_SETTING.nar) },
+      ar: { path: getSetting(SLOT_PATH_SETTING.ar, ''), scales: yue2ReadScales('ar') },
+      nar: { path: getSetting(SLOT_PATH_SETTING.nar, ''), scales: yue2ReadScales('nar') },
     },
   };
 }
@@ -343,6 +340,8 @@ export interface Yue2CoverSubmission extends Partial<CoverScoreChoices> {
   sourceLabel?: string;
   /** Reviewed full score, retained beside the score actually rendered. */
   fullScore?: string;
+  /** The rendered score before Free tempo removed its Q: lines (tempo clock only). */
+  clockScore?: string;
   /** Set at submission when Ins supplies the missing vocal melody. */
   melodyFromInstrument?: true;
   /** Follow source: steer the composer with the source recording itself
@@ -378,12 +377,14 @@ export function yue2CoverFromSubmission(submission: Readonly<Record<string, unkn
   // Validate marker fields even when this reads an older captured envelope.
   coverScoreChoices(rawChoices as Partial<CoverScoreChoices>);
   const fullScore = typeof r.fullScore === 'string' ? r.fullScore : undefined;
+  const clockScore = typeof r.clockScore === 'string' ? r.clockScore : undefined;
   const guide = yue2CoverGuide(r.guide);
   if (guide && sourceKind === 'musicxml') throw new Error('Follow source needs a source recording; a MusicXML cover has none.');
   return { ...(sourceId ? { sourceId } : {}), ...(sourceKind === 'musicxml' ? { sourceKind } : {}),
     ...(sourceLabel ? { sourceLabel } : {}),
     ...rawChoices as Partial<CoverScoreChoices>,
     ...(fullScore !== undefined ? { fullScore } : {}),
+    ...(clockScore !== undefined ? { clockScore } : {}),
     ...(r.melodyFromInstrument === true ? { melodyFromInstrument: true as const } : {}),
     ...(guide ? { guide } : {}) };
 }
@@ -449,13 +450,15 @@ function resolveRequest(submission: Readonly<Record<string, unknown>>): Resolved
   if (continuation) options.yue2Continuation = continuation;
   if (cover && coverAbc) {
     const choices = coverScoreChoices(cover);
+    // `choices` spreads the raw cover, so a resubmitted cover carries its old clockScore: drop it, recompute below.
+    const { clockScore: _staleClock, ...pickedChoices } = choices as typeof choices & { clockScore?: string };
     const score = transformCoverScore(coverAbc, choices);
     // Dropping the instrumental voices can leave nothing to sing.
     if (!soundingFor(score.renderedAbc)) throw new Error(EMPTY_COVER_SCORE_ERROR);
     options.yue2Cover = { ...(cover.sourceId ? { sourceId: cover.sourceId } : {}),
       ...(cover.sourceKind ? { sourceKind: cover.sourceKind } : {}),
       ...(cover.sourceLabel ? { sourceLabel: cover.sourceLabel } : {}),
-      ...choices, fullScore: typeof submission.yue2Abc === 'string' ? submission.yue2Abc.trim() : score.fullScore,
+      ...pickedChoices, ...(choices.tempo === 'free' ? { clockScore: score.clockScore } : {}), fullScore: typeof submission.yue2Abc === 'string' ? submission.yue2Abc.trim() : score.fullScore,
       ...(coverAbc !== (submission.yue2Abc as string).trim() ? { melodyFromInstrument: true as const } : {}), ...(cover.guide ? { guide: cover.guide } : {}) } satisfies Yue2CoverSubmission;
     options.yue2Abc = score.renderedAbc;
     options.yue2CfgScale = choices.cfgScale;
@@ -809,6 +812,16 @@ async function capabilities(): Promise<BackendCapabilities> {
         default: '',
       },
       {
+        key: 'yue2CfgLyrics',
+        type: 'text',
+        label: 'Lyrics CFG',
+        hint: 'Blank = off. A number gives the lyrics their own guidance, and CFG Scale then '
+            + 'guides only the style (dual guidance, a third stream: about a third more composer '
+            + 'cache). YuE2-RS-FTW 4.6B was tuned at CFG Scale 2.4 with Lyrics CFG 1.6. '
+            + 'Turns off Lyric Timing and the CFG refinements.',
+        default: '',
+      },
+      {
         key: 'yue2OdeSteps',
         type: 'slider',
         label: 'ODE Steps',
@@ -1127,6 +1140,31 @@ async function capabilities(): Promise<BackendCapabilities> {
         visible_when: { key: 'yue2Cot', not_equals: 'off' },
       },
       {
+        key: 'yue2FollowLyricTags',
+        type: 'toggle',
+        section: 'Lead sheet',
+        label: 'Follow lyric tags',
+        hint: 'The planner writes one section for each [Tag] line in the lyrics, in the same order, '
+            + 'labelled with the tag\'s own text, so the score pairs with the lyrics as you wrote them. '
+            + 'Off = the planner picks its own structure, which can add an intro, interlude or outro, '
+            + 'or split a block in two. Lyrics with no tags are planned freely either way.',
+        default: true,
+        visible_when: { key: 'yue2Cot', not_equals: 'off' },
+      },
+      {
+        key: 'yue2TempoSource',
+        type: 'select',
+        section: 'Lead sheet',
+        label: 'Tempo source',
+        hint: 'Moves the bar grid and lyric timing. YuE2 may not follow tempo changes in the audio.',
+        default: 'ui',
+        options: [
+          { value: 'ui', label: 'UI / preset BPM' },
+          { value: 'score', label: 'Score Q:' },
+        ],
+        visible_when: { key: 'yue2Cot', not_equals: 'off' },
+      },
+      {
         // Off by default (2026-10-12: condition strength 1 with the old
         // soft-by-default ruined lyric adherence). Soft stays worth trying
         // by hand — an ear test went from 2/11 on-time sections to 11/11
@@ -1146,6 +1184,25 @@ async function capabilities(): Promise<BackendCapabilities> {
           { value: 'bias', label: 'Soft (bias toward the score\'s timing)' },
           { value: 'mask', label: 'Hard (hide lyrics until timed)' },
           { value: 'off', label: 'Off' },
+        ],
+        visible_when: { key: 'yue2Cot', not_equals: 'off' },
+      },
+      {
+        // #401: an adapter's instrumental tracks trained with the lead on
+        // Vocal (sheetsage puts it there), so moving it is off-distribution.
+        key: 'yue2InstrumentalMelody',
+        type: 'select',
+        section: 'Lead sheet',
+        label: 'Instrumental melody',
+        hint: 'A render with no lyrics normally moves the planned Vocal melody onto the instrument '
+            + 'line, so the base model does not hum it. An LM adapter learned its instrumental tracks '
+            + 'with the melody on Vocal, so Auto moves it only when no LM adapter is loaded. Move and '
+            + 'Keep force either way.',
+        default: 'auto',
+        options: [
+          { value: 'auto', label: 'Auto (keep with an LM adapter)' },
+          { value: 'move', label: 'Move to instruments' },
+          { value: 'keep', label: 'Keep on Vocal' },
         ],
         visible_when: { key: 'yue2Cot', not_equals: 'off' },
       },
@@ -1265,6 +1322,9 @@ function jointPickerFiles(jointRuns: Yue2AitkRunRecord[]): JointPickerFile[] {
         started ? `${started[2]}-${started[3]} ${started[4]}:${started[5]}` : '',
         typeof run.options.lrSchedule === 'string' ? run.options.lrSchedule : '',
         run.options.refinePlanner === true || run.options.unfreezePlanner === true ? 'refine' : ''].filter(Boolean).join(' · ');
+      // A frozen planner's AR logs no loss of its own: the checkpoint's mean
+      // is the decoder's (or, at the freeze step, the pre-restore planner's).
+      const frozenAr = (kind: Yue2LmAdapterKind) => kind === 'ar' && (ckpt.frozen === true || ckpt.decoderOnly === true);
       const add = (kind: Yue2LmAdapterKind, ref: string): void => {
         const abs = path.resolve(ref);
         const key = JSON.stringify([kind, runName, final, ckpt, yue2AitkWeightStamp(abs), run.jobId, run.datasetSlug, run.datasetId, tags.get(run.datasetId), run.options]);
@@ -1274,7 +1334,7 @@ function jointPickerFiles(jointRuns: Yue2AitkRunRecord[]): JointPickerFile[] {
           const rank = fileMeta?.rank;
           const steps = fileMeta?.steps ?? ckpt.step;
           return {
-            label: [kind.toUpperCase(), runName, `step ${ckpt.step}`, trigger ? `"${trigger}"` : '']
+            label: [kind.toUpperCase(), runName, `step ${ckpt.step}`, frozenAr(kind) ? 'planner frozen' : '', trigger ? `"${trigger}"` : '']
               .filter(Boolean).join(' · '),
             kind,
             runName,
@@ -1286,7 +1346,7 @@ function jointPickerFiles(jointRuns: Yue2AitkRunRecord[]): JointPickerFile[] {
             bytes: (() => { try { return fs.statSync(abs).size; } catch { return undefined; } })(),
             dataset: run.datasetSlug || run.datasetId || undefined,
             final,
-            loss: ckpt.loss,
+            loss: frozenAr(kind) ? undefined : ckpt.loss,
             styleTemplate: fileMeta?.styleTemplate,
             captionDropout: fileMeta?.captionDropout,
             home: yue2AdapterHome(fileMeta?.baseSha),
@@ -1651,13 +1711,14 @@ export function yue2ResolvePick(
 export function yue2PickFromModels(models: Readonly<Record<string, string>>): Yue2PersistedSelection {
   const slot = (kind: Yue2LmAdapterKind): Yue2PersistedSlot => {
     const key = `lm_adapter_${kind}`;
-    const d = yue2DefaultScales();
+    const adapterPath = models[key] ?? '';
+    const d = yue2DefaultScales(adapterPath ? kind : undefined);
     const num = (k: string, fallback: number) => {
       const v = Number(models[k]);
       return models[k] !== undefined && Number.isFinite(v) ? v : fallback;
     };
     return {
-      path: models[key] ?? '',
+      path: adapterPath,
       scales: {
         global: num(`${key}_scale`, d.global),
         attn: num(`${key}_scale_attn`, d.attn),

@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  cancelJob, finishYue2Ladders, getDataset, getJob, getWorkerMirror, jobStreamUrl, listDatasets,
+  cancelJob, finishYue2Ladders, getDataset, getFlashPreviewScore, getJob, getWorkerMirror, jobStreamUrl, listDatasets,
   listYue2AitkRuns, listYue2BatchesLocal, listYue2JointPreviewsLocal, pickLadderRun, scoreYue2Rung,
   setTrainingWorker, syncWorkerMirror,
 } from './trainingApi.js';
@@ -29,6 +29,7 @@ test('with a worker selected, run records/scores/finish/previews hit the local b
     await finishYue2Ladders([{ datasetId: 'ds1', refineRun: 'run1' }]);
     await listYue2BatchesLocal();
     await listYue2JointPreviewsLocal('ds1', 'run1');
+    await getFlashPreviewScore('ds1', 'run1', 'take1');
     const localCalls = urls.length;
     assert.ok(urls.every(u => u.startsWith('/api/training/') && !u.includes('/api/workers/')), `expected only local-base calls, got ${JSON.stringify(urls)}`);
 
@@ -61,6 +62,14 @@ test('pickLadderRun: an explicit pick always wins', () => {
 test('pickLadderRun: an unindexed active job shows live-only instead of falling back to older history', () => {
   const runs = [{ jobId: 'old', live: false, createdAt: 1 }];
   assert.equal(pickLadderRun(runs, undefined, 'unindexed-worker-job'), undefined);
+});
+
+test('pickLadderRun: preparation waits for the new run, while an explicit history pick remains available', () => {
+  const runs = [{ jobId: 'old', live: false, createdAt: 1 }];
+  assert.equal(pickLadderRun(runs, undefined, undefined, true), undefined);
+  assert.equal(pickLadderRun(runs, 'old', undefined, true)?.jobId, 'old');
+  const newRun = { jobId: 'new', live: true, createdAt: 2, checkpoints: [] };
+  assert.equal(pickLadderRun([...runs, newRun], undefined, 'new', true), newRun);
 });
 
 test('pickLadderRun: an indexed active job, or else the live run, or else the newest, when nothing is picked', () => {

@@ -72,6 +72,14 @@ test('quiet YuE2 completion phases survive 900 seconds without losing the result
   assert.equal(cancel.mock.callCount(), 0);
 });
 
+test('the captured timeout lets a render finish past the 45-minute fallback', async t => {
+  const { cancel, job } = clock(t, 'vae_decode', 46 * 60_000);
+  job.envelope = { policy: { timeoutMinutes: 180 } } as GenerationJob['envelope'];
+  await pollUntilDone('long-settings-render', job, new AbortController().signal, undefined,
+    { quietCompletionPhases: ['vae_decode'] });
+  assert.equal(cancel.mock.callCount(), 0);
+});
+
 test('quiet output completion is still bounded by the wall-clock timeout', async t => {
   const { cancel, job, elapsed } = clock(t, 'encoding_output');
   await assert.rejects(pollUntilDone('hung-output', job, new AbortController().signal, 20,

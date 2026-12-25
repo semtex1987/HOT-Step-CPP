@@ -7,7 +7,7 @@
 // POST /api/model-manager/download/:id/resume  — resume download
 // DELETE /api/model-manager/files/:key         — delete installed model (key = filename, or the entry id for MuScriptor models)
 
-import { Router } from 'express';
+import { Router, type Response } from 'express';
 import { modelDownloadService } from '../services/modelDownloadService.js';
 import type { ModelRegistryResponse, DownloadStartResponse } from '../contracts/modelManager.js';
 
@@ -22,6 +22,26 @@ router.get('/registry', (_req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+
+function sendSoundFont(id: string, res: Response): void {
+  const file = modelDownloadService.getInstalledSoundFont(id);
+  if (!file) {
+    res.sendStatus(404);
+    return;
+  }
+  res.set('Cache-Control', 'no-cache');
+  res.type('application/octet-stream').sendFile(file, { cacheControl: false }, error => {
+    if (!error) return;
+    if (res.headersSent) {
+      res.destroy(error);
+      return;
+    }
+    res.sendStatus((error as { status?: number }).status === 404 ? 404 : 500);
+  });
+}
+
+router.get('/midi-soundfont', (_req, res) => sendSoundFont('midi-generaluser-gs', res));
+router.get('/midi-soundfont/:id', (req, res) => sendSoundFont(req.params.id, res));
 
 // POST /api/model-manager/download
 // Body: { fileId, hfToken? } — hfToken is an optional Hugging Face token
@@ -52,23 +72,44 @@ router.get('/downloads', (req, res) => {
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders();
 
-  // Send initial state
-  const sendUpdate = () => {
-    const jobs = modelDownloadService.getJobs();
-    res.write(`data: ${JSON.stringify({ jobs })}\n\n`);
+  // One frame holds the whole job list, so the newest frame supersedes every
+  // earlier one. A client that is not reading (a stalled tunnel, a background
+  // tab) therefore gets the latest state when its socket drains, and nothing is
+  // queued behind it. Writing on every event regardless let the unsent frames
+  // pile up in the heap until the server died of "JavaScript heap out of
+  // memory" during a long bulk download.
+  let needDrain = false;   // last write() returned false: wait for 'drain'
+  let pending = false;     // state changed while waiting
+  let closed = false;
+  let lastFrame = '';
+  const sendUpdate = (periodic = false) => {
+    if (closed) return;
+    if (needDrain) { pending = true; return; }
+    const frame = `data: ${JSON.stringify({ jobs: modelDownloadService.getJobs() })}\n\n`;
+    // The 1 s tick exists so a missed event cannot leave the UI stale; when
+    // nothing changed a comment keeps the connection alive instead of a copy.
+    const out = periodic && frame === lastFrame ? ': keep-alive\n\n' : frame;
+    lastFrame = frame;
+    pending = false;
+    needDrain = !res.write(out);
   };
+  res.on('drain', () => {
+    needDrain = false;
+    if (pending) sendUpdate();
+  });
 
   sendUpdate();
 
-  // Send updates on progress events
+  // Send updates on progress events (the service coalesces byte-count updates)
   const onProgress = () => sendUpdate();
   modelDownloadService.on('progress', onProgress);
 
   // Also send periodic updates (in case events are missed)
-  const interval = setInterval(sendUpdate, 1000);
+  const interval = setInterval(() => sendUpdate(true), 1000);
 
   // Cleanup on disconnect
   req.on('close', () => {
+    closed = true;
     modelDownloadService.off('progress', onProgress);
     clearInterval(interval);
   });

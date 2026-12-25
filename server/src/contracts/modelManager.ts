@@ -10,12 +10,12 @@
 
 export type FileRole =
   | 'dit' | 'lm' | 'embedding' | 'vae' | 'pp-vae' | 'supersep' | 'whisper'
-  | 'stablestep' | 'runtime' | 'mm3' | 'moss' | 'yue2' | 'heartmula' | 'muscriptor';
+  | 'stablestep' | 'runtime' | 'mm3' | 'moss' | 'yue2' | 'heartmula' | 'muscriptor' | 'flash';
 
 /** Which generation backend (or "shared" across several) a file belongs to.
  *  Absent on entries added before this field existed; the UI falls back to
  *  a role -> family mapping in that case. */
-export type FileFamily = 'as1.5' | 'mm3' | 'yue2' | 'sa3' | 'heartmula' | 'shared';
+export type FileFamily = 'as1.5' | 'mm3' | 'yue2' | 'sa3' | 'heartmula' | 'flash' | 'shared';
 
 export interface RegistryCompanion {
   filename: string;
@@ -27,10 +27,11 @@ export interface RegistryCompanion {
   required?: boolean;
 }
 
-/** MIDI Studio models (#228): the four weights folders under
- *  <models>/muscriptor. An entry with this set is located, installed and
+/** MIDI Studio models (#228): the weights folders under
+ *  <models>/muscriptor: MuScriptor's three sizes, Beat This!, and dettato's four models. An entry with this set is located, installed and
  *  deleted through services/muscriptorPaths.ts, not by filename. */
-export type MuscriptorModelId = 'small' | 'medium' | 'large' | 'beat-this';
+export type MuscriptorModelId = 'small' | 'medium' | 'large' | 'beat-this'
+  | 'dettato' | 'dettato-evidence' | 'dettato-grouper' | 'dettato-drums';
 
 /** One catalogue entry, before installed-status enrichment. */
 export interface RegistryFileEntry {
@@ -43,6 +44,8 @@ export interface RegistryFileEntry {
   displayName: string;
   scale?: 'standard' | 'xl' | null;
   variant?: string | null;
+  /** Flash LMs trained without ABC score conditioning. */
+  noScore?: boolean;
   quant: string;
   sizeBytes: number;
   /** sha256 of the published file, lowercase hex. Declared on any entry whose

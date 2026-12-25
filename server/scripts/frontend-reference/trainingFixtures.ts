@@ -35,7 +35,10 @@ export function installTrainerFixtures(): void {
  *  variant, MM3 codes and caption, and a YuE2 latent cache manifest. */
 export function installDatasetFixtures(slug: string, sourceDir: string): void {
   const training = process.env.TRAINING_DIR!;
-  put(path.join(sourceDir, 'dataset.json'), JSON.stringify({ metadata: {}, samples: [{ filename: 'track-01.wav' }] }));
+  put(path.join(sourceDir, 'dataset.json'), JSON.stringify({
+    metadata: {},
+    samples: [{ filename: 'track-01.wav', audio_path: path.join(sourceDir, 'track-01.wav') }],
+  }));
   put(path.join(sourceDir, 'track-01.mm3.txt'), 'fixture caption');
   put(path.join(training, 'tensors', slug, 'fake-dit', 'preprocess_meta.json'),
     JSON.stringify({ created_at: '2026-01-01T00:00:00Z', model_variant: 'fake-dit.gguf', custom_tag: 'trig', tag_position: 'prepend' }));

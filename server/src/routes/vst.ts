@@ -17,8 +17,9 @@ import type {
   VstPlugin, ChainEntry, ChainConfig, ScanPluginsResponse, GetChainResponse, UpdateChainResponse,
   GuiResponse, ProcessResponse, MonitorStartResponse, MonitorStopResponse, MonitorSwitchResponse,
   MonitorStatusResponse, MonitorSeekResponse, MonitorPauseResponse, MonitorResumeResponse, MonitorRestartResponse,
+  MonitorAuditionRequest, MonitorAuditionResponse, MonitorSaveResponse,
 } from '../contracts/vst.js';
-import { createControlWriter, createSerializer, releaseMonitor } from './vstControl.js';
+import { createControlWriter, createSerializer, releaseMonitor, type MonitorControl } from './vstControl.js';
 import { getSessionDir } from '../services/logger.js';
 import { maintenance } from '../services/updates/maintenance.js';
 
@@ -27,6 +28,10 @@ const execFileAsync = promisify(execFile);
 // plugin that bundles a duplicate framework, and forwarding those verbatim grew
 // node_console.log past 100 MB on one machine (#125). Not ours, not logged.
 const isObjcNoise = (line: string): boolean => /^objc\[\d+\]: Class .* is implemented in both/.test(line.trim());
+
+/** stderr minus objc runtime noise, one trimmed line each. */
+export const cleanStderr = (stderr: string): string[] =>
+  stderr.split(/\r?\n/).map(l => l.trim()).filter(l => l && !isObjcNoise(l));
 
 const router = Router();
 
@@ -90,10 +95,27 @@ function statePathForPlugin(uid: string): string {
   return path.join(config.vst.statesDir, `${uid}.vststate`);
 }
 
-// Cached scan results (scanning 40 plugins takes ~2-3 seconds)
-let cachedPlugins: VstPlugin[] | null = null;
-
 // ── GET /scan — Scan for installed VST3 plugins ─────────────
+
+// maxBuffer counts stderr, and on macOS the objc duplicate-class lines alone can
+// pass 1 MB (#429).
+const SCAN_OPTS = { timeout: 60_000, maxBuffer: 256 * 1024 * 1024 };
+
+/** Scan one module in its own vst-host (#429): a plugin that crashes, hangs or
+ *  clashes with another bundle's objc classes fails alone. Plugins it printed
+ *  before dying (a crash on unload) still count. Returns the reason on failure. */
+async function scanModule(exe: string, modulePath: string): Promise<VstPlugin[] | string> {
+  const r: any = await execFileAsync(exe, ['--scan', '--plugin', modulePath], SCAN_OPTS)
+    .catch(err => ({ ...err, failed: true })); // keeps stdout, stderr, code, signal, killed
+  const lines = cleanStderr(r.stderr ?? '');
+  if (lines.length) vstLog(`[scan] ${modulePath}\n${lines.join('\n')}`);
+  let plugins: VstPlugin[] = [];
+  try { plugins = JSON.parse(r.stdout); } catch { /* died before printing */ }
+  if (plugins.length || !r.failed) return plugins;
+  if (r.killed) return `timed out after ${SCAN_OPTS.timeout / 1000} s`;
+  if (r.signal) return `crashed (${r.signal})`;
+  return lines.filter(l => !l.startsWith('[')).at(-1) ?? `exit code ${r.code}`;
+}
 
 router.get('/scan', async (_req, res) => {
   try {
@@ -107,31 +129,24 @@ router.get('/scan', async (_req, res) => {
     }
 
     console.log('[VST] Scanning for plugins...');
-    const { stdout, stderr } = await execFileAsync(exe, ['--scan'], {
-      timeout: 30_000,
-      maxBuffer: 1024 * 1024, // 1MB should be plenty for JSON
-    });
+    const { stdout } = await execFileAsync(exe, ['--list-modules'], SCAN_OPTS);
+    const paths: string[] = JSON.parse(stdout);
+    const results: (VstPlugin[] | string)[] = [];
+    let next = 0;
+    // ponytail: fixed 4-way fan-out; tune if big plugin folders scan slowly.
+    await Promise.all(Array.from({ length: 4 }, async () => {
+      while (next < paths.length) { const i = next++; results[i] = await scanModule(exe, paths[i]); }
+    }));
 
-    if (stderr) {
-      for (const line of stderr.split('\n')) {
-        if (line.trim() && !isObjcNoise(line)) console.log(`[VST] ${line.trim()}`);
-      }
-      vstLog(`[process-chain] ${stderr.trim()}`);
-    }
-
-    if (!stdout || stdout.trim().length === 0) {
-      cachedPlugins = [];
-      res.json({ plugins: [] } satisfies ScanPluginsResponse);
-      return;
-    }
-
-    const plugins: VstPlugin[] = JSON.parse(stdout);
-    cachedPlugins = plugins;
-    console.log(`[VST] Found ${plugins.length} plugin(s)`);
-    res.json({ plugins } satisfies ScanPluginsResponse);
+    const plugins = results.flatMap(r => typeof r === 'string' ? [] : r);
+    const failed = paths.flatMap((p, i) => typeof results[i] === 'string' ? [{ path: p, error: results[i] as string }] : []);
+    for (const f of failed) console.warn(`[VST] Scan failed for ${f.path}: ${f.error}`);
+    console.log(`[VST] Found ${plugins.length} plugin(s) in ${paths.length} module(s), ${failed.length} failed`);
+    res.json({ plugins, failed } satisfies ScanPluginsResponse);
   } catch (err: any) {
-    console.error('[VST] Scan failed:', err.message);
-    res.status(500).json({ error: err.message });
+    const error = cleanStderr(String(err.message)).join('\n');
+    console.error('[VST] Scan failed:', error);
+    res.status(500).json({ error });
   }
 });
 
@@ -286,12 +301,9 @@ router.post('/process', async (req, res) => {
 
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
 
-    if (stderr) {
-      for (const line of stderr.split('\n')) {
-        if (line.trim() && !isObjcNoise(line)) console.log(`[VST] ${line.trim()}`);
-      }
-      vstLog(`[process-chain] ${stderr.trim()}`);
-    }
+    const errLines = cleanStderr(stderr ?? '');
+    for (const line of errLines) console.log(`[VST] ${line}`);
+    if (errLines.length) vstLog(`[process-chain] ${errLines.join('\n')}`);
 
     // Clean up temp chain file
     try { fs.unlinkSync(tempChainFile); } catch {}
@@ -309,14 +321,17 @@ router.post('/process', async (req, res) => {
 let monitorProcess: ChildProcess | null = null;
 let monitorPaused = false;
 let monitorCurrentTrack = '';  // track path currently loaded in monitor
+let monitorPlugins: Pick<ChainEntry, 'uid' | 'name'>[] = [];
+const monitorSupported = process.platform === 'win32' || process.platform === 'darwin';
 const monitorControlFile = () => path.join(config.vst.statesDir, 'monitor_control.json');
 const monitorStatusFile  = () => path.join(config.vst.statesDir, 'monitor_status.json');
 
 // Atomic, seq-stamped, merging writes (see vstControl.ts). Pass reset=true only
 // when starting a fresh monitor process.
 const monitorControl = createControlWriter(monitorControlFile);
-function writeMonitorControl(data: Record<string, unknown>, reset = false): void {
-  monitorControl.write(data, reset);
+function writeMonitorControl(data: MonitorControl, reset = false) {
+  if (reset) fs.rmSync(monitorStatusFile(), { force: true });
+  return monitorControl.write(data, reset);
 }
 
 // Start, restart and stop each await the old host's exit. Run them one at a
@@ -381,6 +396,10 @@ function resolveTrackPath(trackPath: string): string {
 
 // POST /monitor/start — Start real-time monitoring
 router.post('/monitor/start', async (req, res) => {
+  if (!monitorSupported) {
+    res.status(501).json({ error: 'VST monitoring is unavailable on this platform' });
+    return;
+  }
   const { trackPath } = req.body;
   if (!trackPath) {
     res.status(400).json({ error: 'trackPath required' });
@@ -421,7 +440,7 @@ router.post('/monitor/start', async (req, res) => {
     const chainData = {
       plugins: enabled.map(p => ({
         path: p.path,
-        state: fs.existsSync(p.statePath) ? p.statePath : '',
+        state: p.statePath || statePathForPlugin(p.uid),
         enabled: true,
       })),
     };
@@ -445,6 +464,7 @@ router.post('/monitor/start', async (req, res) => {
     });
 
     monitorProcess = child;
+    monitorPlugins = enabled.map(({ uid, name }) => ({ uid, name }));
     attachVstLog(child, 'monitor', child.spawnargs.slice(1));
 
     // Log stderr
@@ -489,7 +509,7 @@ router.post('/monitor/switch', (req, res) => {
     res.status(400).json({ error: 'trackPath required' });
     return;
   }
-  if (!isMonitorAlive()) {
+  if (!isMonitorAlive() || monitorControl.state.action === 'stop') {
     res.status(400).json({ error: 'Monitor is not running' });
     return;
   }
@@ -503,26 +523,89 @@ router.post('/monitor/switch', (req, res) => {
 
   console.log(`[VST] Monitor switching track → ${path.basename(absTrackPath)}`);
   writeMonitorControl({ track: absTrackPath, action: 'play' });
+  monitorCurrentTrack = absTrackPath;
+  monitorPaused = false;
   res.json({ ok: true } satisfies MonitorSwitchResponse);
 });
 
 // GET /monitor/status — Is the monitor running? Returns position too.
 router.get('/monitor/status', (_req, res) => {
   const running = isMonitorAlive();
-  let position = 0;
-  let duration = 0;
+  let status: Partial<MonitorStatusResponse> = {};
   if (running) {
     try {
-      const statusPath = monitorStatusFile();
-      if (fs.existsSync(statusPath)) {
-        const raw = fs.readFileSync(statusPath, 'utf-8');
-        const data = JSON.parse(raw);
-        position = data.position || 0;
-        duration = data.duration || 0;
-      }
+      status = JSON.parse(fs.readFileSync(monitorStatusFile(), 'utf-8'));
     } catch { /* ignore parse errors */ }
   }
-  res.json({ running, paused: monitorPaused, pid: monitorProcess?.pid || null, position, duration } satisfies MonitorStatusResponse);
+  const control = running ? monitorControl.state : {};
+  const mask = Array.isArray(control.bypass) ? control.bypass : [];
+  const track = path.relative(config.data.audioDir, monitorCurrentTrack);
+  res.json({
+    supported: monitorSupported, running, paused: running && monitorPaused,
+    pid: monitorProcess?.pid ?? null,
+    position: status.position ?? 0, duration: status.duration ?? 0,
+    trackUrl: running && track && track === path.basename(track) ? `/audio/${encodeURIComponent(track)}` : null,
+    plugins: running ? monitorPlugins.map((plugin, index) => ({ ...plugin, bypassed: mask[index] === true })) : [],
+    loopIn: status.loopIn ?? null, loopOut: status.loopOut ?? null,
+    ab: status.ab ?? 'chain',
+    wetGainDb: typeof control.wetGainDb === 'number' ? control.wetGainDb : 0,
+    dryDb: status.dryDb ?? null, wetDb: status.wetDb ?? null, latency: status.latency ?? 0,
+    savedSeq: status.savedSeq ?? 0, saveError: status.saveError ?? null,
+  } satisfies MonitorStatusResponse);
+});
+
+// POST /monitor/audition — Update playback controls for the running chain
+router.post('/monitor/audition', (req, res) => {
+  if (!isMonitorAlive() || monitorControl.state.action === 'stop') {
+    res.status(400).json({ error: 'Monitor is not running' });
+    return;
+  }
+
+  const { range, ab, bypass, wetGainDb }: MonitorAuditionRequest = req.body ?? {};
+  const patch: MonitorControl = {};
+  if (range !== undefined) {
+    if (range !== null && (!Number.isFinite(range.start) || !Number.isFinite(range.end))) {
+      res.status(400).json({ error: 'range must be null or have finite start and end times' });
+      return;
+    }
+    patch.loopIn = range?.start ?? null;
+    patch.loopOut = range?.end ?? null;
+  }
+  if (ab !== undefined) {
+    if (ab !== 'raw' && ab !== 'chain') {
+      res.status(400).json({ error: 'ab must be raw or chain' });
+      return;
+    }
+    patch.ab = ab;
+  }
+  if (bypass !== undefined) {
+    const index = monitorPlugins.findIndex(plugin => plugin.uid === bypass?.uid);
+    if (index < 0 || typeof bypass.bypassed !== 'boolean') {
+      res.status(400).json({ error: 'bypass requires a plugin uid from the running monitor and a boolean' });
+      return;
+    }
+    const mask = monitorControl.state.bypass;
+    patch.bypass = monitorPlugins.map((_, i) => i === index ? bypass.bypassed : Array.isArray(mask) && mask[i] === true);
+  }
+  if (wetGainDb !== undefined) {
+    if (!Number.isFinite(wetGainDb)) {
+      res.status(400).json({ error: 'wetGainDb must be a finite number' });
+      return;
+    }
+    patch.wetGainDb = Math.max(-24, Math.min(24, wetGainDb));
+  }
+  writeMonitorControl(patch);
+  res.json({ ok: true } satisfies MonitorAuditionResponse);
+});
+
+// POST /monitor/save — Save plugin state without stopping playback
+router.post('/monitor/save', (_req, res) => {
+  if (!isMonitorAlive() || monitorControl.state.action === 'stop') {
+    res.status(400).json({ error: 'Monitor is not running' });
+    return;
+  }
+  const { seq } = writeMonitorControl({ save: true });
+  res.json({ ok: true, saveSeq: seq } satisfies MonitorSaveResponse);
 });
 
 // POST /monitor/seek — Seek to a position in seconds
@@ -569,6 +652,10 @@ router.post('/monitor/resume', (_req, res) => {
 // POST /monitor/restart — kill and restart monitor, reloading state files from disk
 // This is how GUI parameter changes take effect in the monitor.
 router.post('/monitor/restart', async (_req, res) => {
+  if (!monitorSupported) {
+    res.status(501).json({ error: 'VST monitoring is unavailable on this platform' });
+    return;
+  }
   await monitorTransition(async () => {
     const exe = config.vst.exe;
     const track = monitorCurrentTrack;
@@ -603,7 +690,7 @@ router.post('/monitor/restart', async (_req, res) => {
     const chainData = {
       plugins: enabled.map(p => ({
         path: p.path,
-        state: fs.existsSync(p.statePath) ? p.statePath : '',
+        state: p.statePath || statePathForPlugin(p.uid),
         enabled: true,
       })),
     };
@@ -622,6 +709,7 @@ router.post('/monitor/restart', async (_req, res) => {
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
 
     monitorProcess = child;
+    monitorPlugins = enabled.map(({ uid, name }) => ({ uid, name }));
     attachVstLog(child, 'monitor', child.spawnargs.slice(1));
 
     child.stderr?.on('data', (data: Buffer) => {

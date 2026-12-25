@@ -19,6 +19,7 @@
 
 #include <charconv>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -925,6 +926,23 @@ int ops_build_context(const AceSynth * ctx, const AceRequest * reqs, int batch_n
         for (int b = 0; b < batch_n; b++) {
             memcpy(s.context.data() + b * s.T * s.ctx_ch, context_single.data(), s.T * s.ctx_ch * sizeof(float));
         }
+        // Seam controls (opt-in): the sampler re-injects the noised source
+        // outside the region for the first injection_ratio of steps, then
+        // blends crossfade_frames each side of it. Unset keeps the hard splice.
+        const bool seam = s.rr.repaint_injection_ratio >= 0.0f || s.rr.repaint_crossfade_frames >= 0;
+        if ((s.is_repaint || s.is_lego_region) && seam) {
+            s.repaint_inj = s.rr.repaint_injection_ratio < 0.0f ? 0.0f
+                            : (s.rr.repaint_injection_ratio > 1.0f ? 1.0f : s.rr.repaint_injection_ratio);
+            s.repaint_cf  = s.rr.repaint_crossfade_frames > 0 ? s.rr.repaint_crossfade_frames : 0;
+            s.repaint_src.resize((size_t) s.T * s.Oc);
+            for (int t = 0; t < s.T; t++) {
+                const float * src = (t < s.T_cover) ? s.cover_latents.data() + (size_t) t * s.Oc
+                                                    : ctx->meta->silence_full.data() + (size_t) t * s.Oc;
+                memcpy(s.repaint_src.data() + (size_t) t * s.Oc, src, s.Oc * sizeof(float));
+            }
+            fprintf(stderr, "[Build-Context] Repaint seam: injection=%.2f, crossfade=%d frames\n", s.repaint_inj,
+                    s.repaint_cf);
+        }
     } else {
         // Per-batch context from audio_codes or silence (text2music).
         // use_source_context with neither cover nor codes is an invalid state:
@@ -1238,27 +1256,66 @@ int ops_dit_generate(const AceSynth * ctx, int batch_n, SynthState & s, bool (*c
     // Bias the repaint region's initial noise toward a reference latent (an
     // earlier section) so a repeated section follows its harmonic shape. Only
     // the repaint zone is touched; the post-gen splice still preserves the rest.
+    //
+    // The start must stay N(0,1): x = sqrt(1-w^2) * noise + w * z, where z is
+    // the seed standardised per channel (zero mean, unit std over its frames).
+    // The seed loops when the region is longer than it. A plain (1-w)/w blend
+    // of the raw latent, holding the last frame past the seed's end, shrank the
+    // noise and carried the clean latent's channel means into t=1, and the DiT
+    // returned near-silence (GH #443: -60 to -80 dB after the seam at w=0.4,
+    // against about -18 dB unseeded).
     if (s.is_repaint && g_hotstep_params.seed_strength > 0.0f &&
         !g_hotstep_params.seed_latents.empty() && s.repaint_t1 > s.repaint_t0 &&
         (int) s.noise.size() >= batch_n * s.T * 64) {
-        const std::vector<float> & seed = g_hotstep_params.seed_latents;
-        const int   Oc     = 64;
-        const int   seed_T = (int) (seed.size() / Oc);
-        float       w      = g_hotstep_params.seed_strength > 1.0f ? 1.0f : g_hotstep_params.seed_strength;
-        const int   region = s.repaint_t1 - s.repaint_t0;
+        const std::vector<float> & seed   = g_hotstep_params.seed_latents;
+        const int                  Oc     = 64;
+        const int                  seed_T = (int) (seed.size() / Oc);
+        const float                w      = g_hotstep_params.seed_strength > 1.0f ? 1.0f : g_hotstep_params.seed_strength;
+        const float                a      = sqrtf(1.0f - w * w);
+        const int                  region = s.repaint_t1 - s.repaint_t0;
+        std::vector<double>        mu(Oc, 0.0), var(Oc, 0.0);
+        for (int f = 0; f < seed_T; f++) {
+            for (int ch = 0; ch < Oc; ch++) {
+                mu[ch] += seed[(size_t) f * Oc + ch];
+            }
+        }
+        for (int ch = 0; ch < Oc; ch++) {
+            mu[ch] /= seed_T;
+        }
+        for (int f = 0; f < seed_T; f++) {
+            for (int ch = 0; ch < Oc; ch++) {
+                const double d = seed[(size_t) f * Oc + ch] - mu[ch];
+                var[ch] += d * d;
+            }
+        }
+        // A flat or non-finite channel (one-frame seed, NaN in the latent) has
+        // no shape to follow, so it keeps its noise untouched.
+        std::vector<float> z(seed.size());
+        std::vector<char>  use(Oc, 0);
+        int                used = 0;
+        for (int ch = 0; ch < Oc; ch++) {
+            const double sd = sqrt(var[ch] / seed_T);
+            if (!std::isfinite(mu[ch]) || !std::isfinite(sd) || sd <= 1e-6) continue;
+            use[ch] = 1;
+            used++;
+            for (int f = 0; f < seed_T; f++) {
+                z[(size_t) f * Oc + ch] = (float) ((seed[(size_t) f * Oc + ch] - mu[ch]) / sd);
+            }
+        }
         for (int b = 0; b < batch_n; b++) {
             for (int r = 0; r < region; r++) {
                 const int t = s.repaint_t0 + r;
                 if (t < 0 || t >= s.T) continue;
-                const int sf = (r < seed_T) ? r : (seed_T > 0 ? seed_T - 1 : 0);
+                const float * zf = z.data() + (size_t) (r % seed_T) * Oc;
                 for (int ch = 0; ch < Oc; ch++) {
+                    if (!use[ch]) continue;
                     const size_t idx = ((size_t) b * s.T + t) * Oc + ch;
-                    s.noise[idx] = (1.0f - w) * s.noise[idx] + w * seed[(size_t) sf * Oc + ch];
+                    s.noise[idx]     = a * s.noise[idx] + w * zf[ch];
                 }
             }
         }
-        fprintf(stderr, "[Seed] Biased repaint region [%d,%d) toward %d seed frames (w=%.2f)\n",
-                s.repaint_t0, s.repaint_t1, seed_T, w);
+        fprintf(stderr, "[Seed] Biased repaint region [%d,%d) toward %d seed frames (w=%.2f, %d/%d channels)\n",
+                s.repaint_t0, s.repaint_t1, seed_T, w, used, Oc);
     }
 #ifdef HOT_STEP_TRT
     // TRT path: if DiT model is ONNX (file or directory), use TensorRT acceleration
@@ -1266,67 +1323,76 @@ int ops_dit_generate(const AceSynth * ctx, int batch_n, SynthState & s, bool (*c
 
         fprintf(stderr, "[DiT-Generate] Using TRT path: %s\n", ctx->dit_key.path.c_str());
 
-        // Static TRT context — built once, reused across requests
+        // Static TRT context — built once, reused across requests. The cache
+        // key is the resolved .onnx file, not the request's path: a directory
+        // request never equals the file it resolves to, and a directory can
+        // hold a different dit*.onnx between requests.
         static DitTrt s_trt;
         static bool   s_trt_ready = false;
         static std::string s_trt_onnx_path;
+        // What the last successful refit merged: adapter path, user scale and
+        // group scales (adapter_trt_apply reads the group scales too). Valid
+        // only while s_trt.current_adapter is set; a reload clears that.
+        static std::string s_trt_adapter_sig;
 
-        if (!s_trt_ready || s_trt_onnx_path != ctx->dit_key.path) {
+        // Resolve actual ONNX file: dit_key.path may be a directory or .onnx file
+        std::string onnx_path;
+        {
+            const std::string & p = ctx->dit_key.path;
+            auto ends_onnx = [](const std::string & n) {
+                if (n.size() < 5) return false;
+                std::string tail = n.substr(n.size() - 5);
+                for (char & ch : tail) ch = (char) std::tolower((unsigned char) ch);
+                return tail == ".onnx";
+            };
+            if (ends_onnx(p)) {
+                onnx_path = p;
+            } else {
+                // Directory: first dit*.onnx in sorted order, so readdir order
+                // never picks the model (the Node preflight sorts the same way).
+                std::vector<std::string> names;
+#ifdef _WIN32
+                std::string pattern = p + "\\*";
+                WIN32_FIND_DATAA fd;
+                HANDLE h = FindFirstFileA(pattern.c_str(), &fd);
+                if (h != INVALID_HANDLE_VALUE) {
+                    do { names.emplace_back(fd.cFileName); } while (FindNextFileA(h, &fd));
+                    FindClose(h);
+                }
+#else
+                DIR * d = opendir(p.c_str());
+                if (d) {
+                    while (struct dirent * ent = readdir(d)) names.emplace_back(ent->d_name);
+                    closedir(d);
+                }
+#endif
+                std::sort(names.begin(), names.end());
+                for (const auto & fname : names) {
+                    std::string lower = fname;
+                    for (char & ch : lower) ch = (char) std::tolower((unsigned char) ch);
+                    if (lower.find("dit") != std::string::npos && ends_onnx(lower)) {
+#ifdef _WIN32
+                        onnx_path = p + "\\" + fname;
+#else
+                        onnx_path = p + "/" + fname;
+#endif
+                        break;
+                    }
+                }
+                if (onnx_path.empty()) {
+                    fprintf(stderr, "[DiT-Generate] FATAL: no dit*.onnx found in %s\n", p.c_str());
+                    return -1;
+                }
+            }
+        }
+
+        if (!s_trt_ready || s_trt_onnx_path != onnx_path) {
             // Need to build or load the TRT engine
             if (s_trt_ready) {
                 dit_trt_free(&s_trt);
                 // dit_trt_free already nulls pointers and clears base_weights
                 s_trt.current_adapter.clear();
                 s_trt_ready = false;
-            }
-
-            // Resolve actual ONNX file: dit_key.path may be a directory or .onnx file
-            std::string onnx_path;
-            {
-                const std::string & p = ctx->dit_key.path;
-                size_t plen = p.size();
-                if (plen >= 5 && p.compare(plen - 5, 5, ".onnx") == 0) {
-                    onnx_path = p;  // already a .onnx file path
-                } else {
-                    // Directory: find the dit*.onnx file inside
-#ifdef _WIN32
-                    std::string pattern = p + "\\*.onnx";
-                    WIN32_FIND_DATAA fd;
-                    HANDLE h = FindFirstFileA(pattern.c_str(), &fd);
-                    if (h != INVALID_HANDLE_VALUE) {
-                        do {
-                            std::string fname(fd.cFileName);
-                            std::string lower = fname;
-                            for (auto & c : lower) c = (char)tolower((unsigned char)c);
-                            if (lower.find("dit") != std::string::npos) {
-                                onnx_path = p + "\\" + fname;
-                                break;
-                            }
-                        } while (FindNextFileA(h, &fd));
-                        FindClose(h);
-                    }
-#else
-                    DIR * d = opendir(p.c_str());
-                    if (d) {
-                        struct dirent * ent;
-                        while ((ent = readdir(d)) != nullptr) {
-                            std::string fname(ent->d_name);
-                            std::string lower = fname;
-                            for (auto & c : lower) c = (char)tolower((unsigned char)c);
-                            if (lower.find("dit") != std::string::npos &&
-                                lower.size() >= 5 && lower.compare(lower.size() - 5, 5, ".onnx") == 0) {
-                                onnx_path = p + "/" + fname;
-                                break;
-                            }
-                        }
-                        closedir(d);
-                    }
-#endif
-                    if (onnx_path.empty()) {
-                        fprintf(stderr, "[DiT-Generate] FATAL: no dit*.onnx found in %s\n", p.c_str());
-                        return -1;
-                    }
-                }
             }
 
             // Engine path: same directory, same name but .engine extension
@@ -1363,15 +1429,25 @@ int ops_dit_generate(const AceSynth * ctx, int batch_n, SynthState & s, bool (*c
 
         // LoRA adapter refitting: apply/revert/switch as needed
         // Non-bf16 engines (fp32 from FP8, etc.) need different merge math.
-        if (s_trt.io_dtype != DitTrt::IO_BF16) {
+        if (!dit_trt_caps::adapters_supported(s_trt.io_dtype)) {
             if (!ctx->dit_key.adapter_path.empty()) {
-                fprintf(stderr, "[Adapter-TRT] WARNING: LoRA adapters not yet supported with this engine I/O dtype, skipping\n");
+                fprintf(stderr, "%s\n",
+                        dit_trt_caps::adapter_skip_warning(ctx->dit_key.adapter_path, s_trt.io_dtype).c_str());
                 fflush(stderr);
             }
         } else {
             auto t_adapter_wall = std::chrono::steady_clock::now();
             const std::string& want_adapter = ctx->dit_key.adapter_path;
             const std::string& have_adapter = s_trt.current_adapter;
+            std::string want_sig;
+            if (!want_adapter.empty()) {
+                const AdapterGroupScales & g = ctx->dit_key.adapter_group_scales;
+                char buf[160];
+                snprintf(buf, sizeof(buf), "|%a|%a|%a|%a|%a|%a|%a", ctx->dit_key.adapter_scale, g.self_attn,
+                         g.cross_attn, g.mlp, g.cond_embed, g.time_embed, g.proj_in);
+                want_sig = want_adapter + buf;
+            }
+            const std::string have_sig = have_adapter.empty() ? std::string() : s_trt_adapter_sig;
 
             if (want_adapter.empty() && !have_adapter.empty()) {
                 // Revert to base model
@@ -1383,8 +1459,9 @@ int ops_dit_generate(const AceSynth * ctx, int batch_n, SynthState & s, bool (*c
                     fprintf(stderr, "[Adapter-TRT] Reverted in %lld ms\n", (long long)ms);
                     fflush(stderr);
                 }
-            } else if (!want_adapter.empty() && want_adapter != have_adapter) {
-                // Apply new adapter (or switch from one to another)
+            } else if (!want_adapter.empty() && want_sig != have_sig) {
+                // Apply a new adapter, or re-apply when its path, scale or
+                // group scales changed since the last refit.
                 if (!have_adapter.empty()) {
                     fprintf(stderr, "[Adapter-TRT] Switching adapter '%s' → '%s'\n",
                             have_adapter.c_str(), want_adapter.c_str());
@@ -1399,8 +1476,10 @@ int ops_dit_generate(const AceSynth * ctx, int batch_n, SynthState & s, bool (*c
                                                ctx->dit_key.adapter_scale);
                 if (ms < 0) {
                     fprintf(stderr, "[Adapter-TRT] WARNING: adapter apply failed, continuing with base\n");
+                    s_trt_adapter_sig.clear();
                 } else {
                     fprintf(stderr, "[Adapter-TRT] Applied in %lld ms\n", (long long)ms);
+                    s_trt_adapter_sig = want_sig;
                 }
                 fflush(stderr);
             }
@@ -1415,6 +1494,12 @@ int ops_dit_generate(const AceSynth * ctx, int batch_n, SynthState & s, bool (*c
             }
         }
 
+        // The TRT sampler has no repaint injection/blend: keep the hard splice.
+        if (!s.repaint_src.empty()) {
+            fprintf(stderr, "[DiT-Generate] TRT: repaint seam controls not supported, using hard splice\n");
+            s.repaint_src.clear();
+            s.repaint_cf = 0;
+        }
         s.timer.reset();
         int dit_rc = dit_trt_generate(
             &s_trt, s.noise.data(), s.context.data(), s.enc_hidden.data(), s.enc_S, s.T, batch_n, s.num_steps,
@@ -1554,8 +1639,8 @@ int ops_dit_generate(const AceSynth * ctx, int batch_n, SynthState & s, bool (*c
             s.per_enc_S.data(), s.enc_hidden_nc.empty() ? nullptr : s.enc_hidden_nc.data(),
             s.per_enc_S_nc_final.empty() ? nullptr : s.per_enc_S_nc_final.data(), /*use_sde=*/false, s.seeds.data(),
             ubc,
-            /*repaint_src=*/nullptr, /*repaint_t0=*/0, /*repaint_t1=*/0,
-            /*repaint_injection_ratio=*/0.5f, /*repaint_crossfade_frames=*/0,
+            s.repaint_src.empty() ? nullptr : s.repaint_src.data(), s.repaint_t0, s.repaint_t1, s.repaint_inj,
+            s.repaint_cf,
             /*neg_enc_data=*/s.neg_pooled.empty() ? nullptr : s.neg_pooled.data(),
             /*neg_enc_seq=*/s.neg_enc_seq.empty() ? nullptr : s.neg_enc_seq.data(),
             /*neg_enc_seq_S=*/s.neg_enc_S, s.rr.cfg_interval_start, s.rr.cfg_interval_end);
@@ -1693,7 +1778,7 @@ int ops_vae_decode(const AceSynth * ctx,
         for (int b = 0; b < batch_n; b++) {
             float * dst = s.output.data() + (size_t) b * s.Oc * s.T;
             for (int t = 0; t < copy_T; t++) {
-                if (t < s.repaint_t0 || t >= s.repaint_t1) {
+                if (t < s.repaint_t0 - s.repaint_cf || t >= s.repaint_t1 + s.repaint_cf) {
                     memcpy(dst + (size_t) t * 64, s.cover_latents.data() + (size_t) t * 64, 64 * sizeof(float));
                 }
             }
@@ -1761,8 +1846,10 @@ int ops_vae_decode(const AceSynth * ctx,
         // already the cleanest output we can produce).
         if (have_region && !s.padded_src.empty()) {
             int       T_src   = (int) (s.padded_src.size() / 2);
-            const int start_s = (int) ((size_t) s.repaint_t0 * 1920);
-            const int end_s   = (int) ((size_t) s.repaint_t1 * 1920);
+            // The crossfade band was blended in latent space: keep its decode.
+            const int t0_keep = s.repaint_t0 - s.repaint_cf > 0 ? s.repaint_t0 - s.repaint_cf : 0;
+            const int start_s = (int) ((size_t) t0_keep * 1920);
+            const int end_s   = (int) ((size_t) (s.repaint_t1 + s.repaint_cf) * 1920);
             const int T_clip  = T_audio < T_src ? T_audio : T_src;
             for (int ch = 0; ch < 2; ch++) {
                 float * pred = out[b].samples + (size_t) ch * T_audio;
@@ -1818,7 +1905,7 @@ int ops_vae_decode_postprocess(const AceSynth * ctx,
         for (int b = 0; b < batch_n; b++) {
             float * dst = s.output.data() + (size_t) b * s.Oc * s.T;
             for (int t = 0; t < copy_T; t++) {
-                if (t < s.repaint_t0 || t >= s.repaint_t1) {
+                if (t < s.repaint_t0 - s.repaint_cf || t >= s.repaint_t1 + s.repaint_cf) {
                     memcpy(dst + (size_t) t * 64, s.cover_latents.data() + (size_t) t * 64, 64 * sizeof(float));
                 }
             }
@@ -1908,8 +1995,10 @@ int ops_vae_decode_postprocess(const AceSynth * ctx,
         // Waveform hard splice for repaint/lego (audio path only)
         if (have_region && !s.padded_src.empty()) {
             int       T_src   = (int) (s.padded_src.size() / 2);
-            const int start_s = (int) ((size_t) s.repaint_t0 * 1920);
-            const int end_s   = (int) ((size_t) s.repaint_t1 * 1920);
+            // The crossfade band was blended in latent space: keep its decode.
+            const int t0_keep = s.repaint_t0 - s.repaint_cf > 0 ? s.repaint_t0 - s.repaint_cf : 0;
+            const int start_s = (int) ((size_t) t0_keep * 1920);
+            const int end_s   = (int) ((size_t) (s.repaint_t1 + s.repaint_cf) * 1920);
             const int T_clip  = T_audio < T_src ? T_audio : T_src;
             for (int ch = 0; ch < 2; ch++) {
                 float * pred = out[b].samples + (size_t) ch * T_audio;

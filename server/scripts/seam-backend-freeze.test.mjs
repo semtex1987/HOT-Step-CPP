@@ -7,6 +7,10 @@ import path from 'node:path';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { fileURLToPath } from 'node:url';
+import * as generationContract from '../src/contracts/generation.js';
+import { preparedParams } from '../src/contracts/yue2Prepare.js';
+import * as timeout from '../src/services/generation/timeout.js';
+import { loadLane, queueContext, quietConsole } from './seam-fixtures.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const tsOptions = { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS };
@@ -49,6 +53,8 @@ function makeEnvelopeFixture() {
   const envelope = loadCommonJs('server/src/services/generation/envelope.ts', spec => {
     if (spec.endsWith('/backends/registry.js')) return registry;
     if (spec.endsWith('/backends/types.js')) return { GENERATION_ENVELOPE_VERSION: 1 };
+    if (spec === './timeout.js') return timeout;
+    if (spec === '../../contracts/generation.js') return generationContract;
     throw new Error(`unexpected require ${spec}`);
   });
   const resolver = input => {
@@ -63,7 +69,7 @@ function makeEnvelopeFixture() {
   backends['minimax-m3'] = { operations: ['text2music'], resolveRequest: resolver };
   return {
     ...envelope, backends, calls, setActive: id => { active = id; },
-    getActiveBackendId: registry.getActiveBackendId, shared, modelSelection,
+    ...registry, shared, modelSelection,
   };
 }
 
@@ -111,15 +117,18 @@ test('POST keeps mutable working parameters separate from the immutable submissi
     // The job ledger (services/generation/jobLedger.ts) is best-effort
     // persistence outside what this test checks.
     withLedger() {},
-    // The guards are production code too — the real expectedBackendMismatch
-    // and isGenerationIntent are extracted; the timbre check is mocked because
-    // it walks the data directory.
+    // The timbre check is mocked because it walks the data directory.
     getActiveBackendId: fixture.getActiveBackendId,
+    getBackend: fixture.getBackend,
     expectedBackendMismatch: extractFunction('server/src/routes/generate.ts', 'expectedBackendMismatch'),
-    isGenerationIntent: extractFunction('server/src/contracts/generation.ts', 'isGenerationIntent'),
+    isGenerationIntent: generationContract.isGenerationIntent,
+    readBackendOverride: generationContract.readBackendOverride,
+    withoutPrepareDocument: extractFunction('server/src/routes/generate.ts', 'withoutPrepareDocument', { preparedParams }),
     timbreReferenceMissing: () => false,
+    leveledConsole: quietConsole,
     enqueueGeneration: job => { queued = job; },
   };
+  context.prepareGeneration = extractFunction('server/src/routes/generate.ts', 'prepareGeneration', context);
   context.submitGeneration = extractFunction('server/src/routes/generate.ts', 'submitGeneration', context);
   const handler = vm.runInNewContext(transpile(`(${callback.getText(ast)})`, 'generate.ts'), context);
   const raw = { caption: 'input', seed: 12, nested: { value: 3 } };
@@ -159,7 +168,7 @@ test('queued jobs retain captured ACE/MM3 backends across selector changes', asy
   const envB = fixture.buildEnvelope({ caption: 'B' }, 'u', 'B', 2);
   fixture.setActive('ace');
 
-  const lane = loadCommonJs('server/src/services/generation/gpuLane.ts');
+  const lane = loadLane();
   lane.resetGpuLane();
   const calls = [], enqueued = [], finished = [];
   let finishResolve;
@@ -178,16 +187,17 @@ test('queued jobs retain captured ACE/MM3 backends across selector changes', asy
   const finalizeAttempt = extractFunction('server/src/routes/generate.ts', 'finalizeAttempt', { effectiveSeed });
   const emptyOutcome = extractFunction('server/src/routes/generate.ts', 'emptyOutcome');
   const routeContext = {
-    getBackend: id => backends[id], finalizeAttempt, runGeneration: extractFunction('server/src/routes/generate.ts', 'runGeneration', {
+    ...queueContext(lane),
+    finalizeAttempt, runGeneration: extractFunction('server/src/routes/generate.ts', 'runGeneration', {
       getBackend: id => backends[id], emptyOutcome, pollUntilDone: () => 'poller',
-      awaitBackendRelease: loadCommonJs('server/src/services/generation/backendRelease.ts').awaitBackendRelease,
+      evictOtherFamilies: async () => {},
       jobs: new Map(), releaseGpuLane: lane.releaseGpuLane,
       gpuLaneNextFamily: lane.gpuLaneNextFamily, runOnGpuLane: lane.runOnGpuLane,
-    }), runOnGpuLane: lane.runOnGpuLane, gpuLaneBusy: lane.gpuLaneBusy, gpuLaneDepth: lane.gpuLaneDepth,
+    }),
     noteEnqueued: family => enqueued.push(family), noteFinished: family => {
       finished.push(family); if (finished.length === 2) finishResolve();
-    }, MAX_RETRIES: 1, logGeneration: () => {}, failGenerationLog: () => {},
-    AbortController, setTimeout, console,
+    }, logGeneration: () => {}, failGenerationLog: () => {},
+    AbortController, setTimeout,
     withLedger() {},   // best-effort job ledger, outside this test
   };
   const enqueue = extractFunction('server/src/routes/generate.ts', 'enqueueGeneration', routeContext);
@@ -199,7 +209,13 @@ test('queued jobs retain captured ACE/MM3 backends across selector changes', asy
   enqueue(jobA); enqueue(jobB);
   fixture.setActive('missing');
   release();
-  await Promise.race([finishedAll, new Promise((_, reject) => setTimeout(() => reject(new Error('queue timeout')), 3000))]);
+  let deadline;
+  try {
+    await Promise.race([finishedAll, new Promise((_, reject) => {
+      deadline = setTimeout(() => reject(new Error('queue timeout')), 3000);
+    })]);
+    await Promise.all(routeContext.laneRuns.values());
+  } finally { clearTimeout(deadline); }
   assert.deepEqual(enqueued, ['ace', 'minimax-m3']);
   assert.deepEqual(calls.map(call => [call.id, call.backend]), [['A', 'ace'], ['B', 'minimax-m3']]);
   assert.equal(calls[0].poller(), 'poller');

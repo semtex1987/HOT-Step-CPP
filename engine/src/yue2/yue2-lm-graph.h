@@ -89,10 +89,22 @@
 #include <string>
 #include <vector>
 
-// 28 layers x ~20 nodes (no adapter/CFG-batch/fold-rows branching to inflate
-// it) + up to 30 hidden-tap gathers + embed/head-gather/logits plumbing.
-// Loose on purpose, same posture as MM3_LM_MAX_NODES.
+// Floor for the AR and NAR graph budgets: 28 plain layers fit with room for
+// the hidden-tap gathers and embed/head plumbing. Same posture as
+// MM3_LM_MAX_NODES.
 #define YUE2_LM_MAX_NODES 4096
+
+// Graph, context and scheduler size for one AR or NAR forward. The scheduler
+// hash set must hold every node AND leaf (ggml_backend_sched_alloc_graph
+// asserts it), so the budget grows with depth and with each runtime ConvRot
+// adapter: per layer, a plain ConvRot block is about 50 nodes plus 18 leaves,
+// and each adapter adds 7 sites x (6 ops + 2 factors) plus the shared input
+// rounding. A 38-layer tower with one adapter needs about 4900 slots, past a
+// fixed 4096.
+static inline int yue2_lm_graph_budget(const Yue2Model & m) {
+    const size_t per_layer = 80 + 64 * m.convrot_adapters.size();
+    return (int) std::max<size_t>(YUE2_LM_MAX_NODES, (size_t) m.lm_cfg.block_count * per_layer + 512);
+}
 
 struct Yue2ArStepProfile {
     int64_t calls = 0;
@@ -426,7 +438,7 @@ static bool yue2_ar_forward(const Yue2Model & m, const Yue2ArForwardRequest & re
 
     // ── compute graph ──
     const size_t ctx_bytes =
-        ggml_tensor_overhead() * (YUE2_LM_MAX_NODES + 256) + ggml_graph_overhead_custom(YUE2_LM_MAX_NODES, false);
+        ggml_tensor_overhead() * (yue2_lm_graph_budget(m) + 256) + ggml_graph_overhead_custom(yue2_lm_graph_budget(m), false);
     uint8_t * gbuf = (uint8_t *) malloc(ctx_bytes);
     if (!gbuf) {
         ggml_backend_buffer_free(kv_buf);
@@ -447,7 +459,7 @@ static bool yue2_ar_forward(const Yue2Model & m, const Yue2ArForwardRequest & re
         }
         return false;
     }
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx, YUE2_LM_MAX_NODES, false);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, yue2_lm_graph_budget(m), false);
 
     ggml_tensor * in_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
     ggml_set_name(in_ids, "yue2_ar_ids");
@@ -522,7 +534,7 @@ static bool yue2_ar_forward(const Yue2Model & m, const Yue2ArForwardRequest & re
     }
 
     BackendPair           bp    = { m.backend, m.cpu_backend, strcmp(ggml_backend_name(m.backend), "CPU") != 0 };
-    ggml_backend_sched_t sched = backend_sched_new(bp, YUE2_LM_MAX_NODES);
+    ggml_backend_sched_t sched = backend_sched_new(bp, yue2_lm_graph_budget(m));
     bool                 ok    = sched && ggml_backend_sched_alloc_graph(sched, gf);
     if (!ok) {
         if (sched) {
@@ -679,6 +691,8 @@ struct Yue2ArKvCache {
     // head_lo; the sampler is told the same base.
     int64_t                    head_lo  = 0;
     int64_t                    head_n   = 0;
+    // Set both through yue2_ar_set_head: a head that is never sliced must
+    // leave head_lo at 0, or the sampler's base shifts every drawn id.
     ggml_context *              ctx      = nullptr;
     ggml_backend_buffer_t       buf      = nullptr;
     std::vector<ggml_tensor *> k, v;          // one F16 [D,capacity,Nkv,S] tensor per layer
@@ -686,6 +700,17 @@ struct Yue2ArKvCache {
     // Per set, rewritten by the caller before each decode step; empty = plain causal mask.
     std::vector<std::vector<Yue2MaskSpan>> prompt_bias;
 };
+
+// The lm_head window a stage samples from. ConvRot and imatrix collection
+// never slice the head (yue2_lm_head), so their logits are the full vocabulary
+// from id 0, and the window must say so: the sampler adds head_lo to every
+// drawn index. A semantic window kept on ConvRot read text-token logits as
+// codec ids (GH #367: noise, every draw ran to its cap).
+static void yue2_ar_set_head(Yue2ArKvCache & cache, const Yue2Model & m, int64_t head_lo, int64_t head_n) {
+    const bool full = m.convrot || g_yue2_imatrix.armed;
+    cache.head_lo = full ? 0 : head_lo;
+    cache.head_n  = full ? 0 : head_n;
+}
 
 static bool yue2_ar_kv_cache_alloc(const Yue2Model & m, int64_t capacity, Yue2ArKvCache * out, std::string * err,
                                    int64_t n_sets = 1) {
@@ -904,7 +929,7 @@ static bool yue2_ar_prefill(const Yue2Model & m, Yue2ArKvCache & cache, const st
     const int64_t         head_lo = head_n == V ? 0 : cache.head_lo;
 
     const size_t ctx_bytes =
-        ggml_tensor_overhead() * (YUE2_LM_MAX_NODES + 256) + ggml_graph_overhead_custom(YUE2_LM_MAX_NODES, false);
+        ggml_tensor_overhead() * (yue2_lm_graph_budget(m) + 256) + ggml_graph_overhead_custom(yue2_lm_graph_budget(m), false);
     uint8_t * gbuf = (uint8_t *) malloc(ctx_bytes);
     if (!gbuf) {
         if (err) {
@@ -921,7 +946,7 @@ static bool yue2_ar_prefill(const Yue2Model & m, Yue2ArKvCache & cache, const st
         }
         return false;
     }
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx, YUE2_LM_MAX_NODES, false);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, yue2_lm_graph_budget(m), false);
 
     ggml_tensor * in_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
     ggml_set_input(in_ids);
@@ -975,7 +1000,7 @@ static bool yue2_ar_prefill(const Yue2Model & m, Yue2ArKvCache & cache, const st
     }
 
     BackendPair           bp    = { m.backend, m.cpu_backend, strcmp(ggml_backend_name(m.backend), "CPU") != 0 };
-    ggml_backend_sched_t sched = backend_sched_new(bp, YUE2_LM_MAX_NODES);
+    ggml_backend_sched_t sched = backend_sched_new(bp, yue2_lm_graph_budget(m));
     bool                 ok    = sched && ggml_backend_sched_alloc_graph(sched, gf);
     if (!ok) {
         if (sched) {
@@ -1128,7 +1153,7 @@ static bool yue2_ar_decode_batch(const Yue2Model & m, Yue2ArKvCache & cache, con
     if (d.bucket != n_kv_pad || d.n_sets != S || d.head_lo != head_lo || d.head_n != head_n) {
         yue2_ar_decode_graph_free(&d);
         const size_t ctx_bytes =
-            ggml_tensor_overhead() * (YUE2_LM_MAX_NODES + 256) + ggml_graph_overhead_custom(YUE2_LM_MAX_NODES, false);
+            ggml_tensor_overhead() * (yue2_lm_graph_budget(m) + 256) + ggml_graph_overhead_custom(yue2_lm_graph_budget(m), false);
         d.gbuf = (uint8_t *) malloc(ctx_bytes);
         if (!d.gbuf) {
             if (err) *err = "out of host memory allocating the YuE2 decode-step compute graph context";
@@ -1141,7 +1166,7 @@ static bool yue2_ar_decode_batch(const Yue2Model & m, Yue2ArKvCache & cache, con
             if (err) *err = "ggml_init failed for the YuE2 decode-step compute graph context";
             return false;
         }
-        d.gf = ggml_new_graph_custom(d.ctx, YUE2_LM_MAX_NODES, false);
+        d.gf = ggml_new_graph_custom(d.ctx, yue2_lm_graph_budget(m), false);
         d.in_ids = ggml_new_tensor_1d(d.ctx, GGML_TYPE_I32, S);
         ggml_set_input(d.in_ids);
         d.in_pos = ggml_new_tensor_1d(d.ctx, GGML_TYPE_I32, S);
@@ -1178,7 +1203,7 @@ static bool yue2_ar_decode_batch(const Yue2Model & m, Yue2ArKvCache & cache, con
         tick(g_yue2_ar_step_profile.graph_ms);
 
         BackendPair bp = { m.backend, m.cpu_backend, strcmp(ggml_backend_name(m.backend), "CPU") != 0 };
-        d.sched = backend_sched_new(bp, YUE2_LM_MAX_NODES);
+        d.sched = backend_sched_new(bp, yue2_lm_graph_budget(m));
         if (!d.sched || !ggml_backend_sched_alloc_graph(d.sched, d.gf)) {
             yue2_ar_decode_graph_free(&d);
             if (err) *err = "YuE2 decode-step graph allocation failed (out of VRAM?) at pos=" +

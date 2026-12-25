@@ -141,6 +141,11 @@ endif()
 if(NOT DEFINED GGML_CUDA_GRAPHS)
     set(GGML_CUDA_GRAPHS_DEFAULT ON)
 endif()
+# tinyBLAS (llamafile sgemm) default on: standalone ggml ships it off, llama.cpp ships it on. It is the CPU matrix
+# kernel for F32, F16, BF16, Q8_0 and Q4_0 weights. Overridable with -DGGML_LLAMAFILE=OFF.
+if(NOT DEFINED GGML_LLAMAFILE)
+    set(GGML_LLAMAFILE_DEFAULT ON)
+endif()
 # ── HOT-Step's ggml fork ─────────────────────────────────────────────────────
 # engine/ggml is pinned to HOT-ggml's hot-step-0.29 branch, which carries the ggml
 # changes the engine needs (training ops, BF16 out_prod, quant copies ...) as
@@ -261,6 +266,13 @@ endif()
 # may be unset. Ensure it's always available (SuperSep and the cudart copy
 # below test it).
 find_package(CUDAToolkit QUIET)
+# A found toolkit alone must not turn on GGML_USE_CUDA: a Vulkan/CPU build on a PC
+# with the toolkit would define it without the include path. Gate on GGML_CUDA too.
+if(GGML_CUDA AND CUDAToolkit_FOUND)
+    set(HS_CUDA ON)
+else()
+    set(HS_CUDA OFF)
+endif()
 
 # SuperSep library (STFT front-end + GGML stem models)
 add_library(supersep STATIC src/supersep.cpp)
@@ -283,7 +295,7 @@ endif()
 target_compile_definitions(supersep PUBLIC HOT_STEP_SUPERSEP)
 message(STATUS "SuperSep: ENABLED (native GGML)")
 
-if(CUDAToolkit_FOUND)
+if(HS_CUDA)
     target_compile_definitions(supersep PUBLIC GGML_USE_CUDA)
 endif()
 
@@ -295,9 +307,10 @@ endif()
 # The runtime DLLs/SOs are expected on the library search path at runtime.
 set(TRT_ENABLED FALSE)
 
+# TRT is CUDA-only: Vulkan/CPU builds skip it even when the SDK is present.
 # --- Windows: vendored SDK in engine/deps/tensorrt/ ---
 set(_TRT_DEPS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/tensorrt")
-if(WIN32 AND EXISTS "${_TRT_DEPS_DIR}/include/NvInfer.h" AND EXISTS "${_TRT_DEPS_DIR}/lib/nvinfer_10.lib")
+if(GGML_CUDA AND WIN32 AND EXISTS "${_TRT_DEPS_DIR}/include/NvInfer.h" AND EXISTS "${_TRT_DEPS_DIR}/lib/nvinfer_10.lib")
     set(TRT_ENABLED TRUE)
     set(_TRT_INCLUDE_DIR "${_TRT_DEPS_DIR}/include")
     set(_TRT_LIB_DIR "${_TRT_DEPS_DIR}/lib")
@@ -307,7 +320,7 @@ if(WIN32 AND EXISTS "${_TRT_DEPS_DIR}/include/NvInfer.h" AND EXISTS "${_TRT_DEPS
     message(STATUS "[TRT] Found vendored SDK at ${_TRT_DEPS_DIR}")
 
 # --- Linux: system-installed TRT packages ---
-elseif(NOT WIN32)
+elseif(GGML_CUDA AND NOT WIN32)
     find_path(_TRT_INCLUDE_DIR
         NAMES NvInfer.h
         PATHS /usr/include/x86_64-linux-gnu /usr/local/include /usr/include
@@ -444,7 +457,7 @@ add_executable(ace-synth tools/ace-synth.cpp)
 target_link_libraries(ace-synth PRIVATE acestep-core)
 link_ggml_backends(ace-synth)
 # CUDA runtime for TRT DiT path (cudaMalloc, cudaMemcpy, etc.)
-if(CUDAToolkit_FOUND)
+if(HS_CUDA)
     if(GGML_STATIC)
         target_link_libraries(ace-synth PRIVATE CUDA::cudart_static)
     else()
@@ -457,7 +470,7 @@ add_executable(ace-lm tools/ace-lm.cpp)
 target_link_libraries(ace-lm PRIVATE acestep-core)
 link_ggml_backends(ace-lm)
 # CUDA runtime for TRT LM path (cudaMalloc, cudaMemcpy, etc.)
-if(CUDAToolkit_FOUND)
+if(HS_CUDA)
     if(GGML_STATIC)
         target_link_libraries(ace-lm PRIVATE CUDA::cudart_static)
     else()
@@ -482,6 +495,10 @@ set_source_files_properties(${WEBUI_OUTPUT} PROPERTIES GENERATED TRUE)
 # NOTE: upstream ace-server.cpp is kept as reference but NOT compiled.
 #       Our server binary is hot-step-server.cpp with extension layer support.
 add_executable(ace-server tools/hot-step-server.cpp ${WEBUI_OUTPUT})
+target_sources(ace-server PRIVATE
+    src/flash/flash-server.h
+    src/flash/flash-pipeline.h
+    src/flash/flash-contract.h)
 target_include_directories(ace-server PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 if(hip_FOUND)
     target_link_libraries(ace-server PRIVATE acestep-core httplib supersep hip::host)
@@ -496,7 +513,7 @@ if(MSVC)
 endif()
 # CUDA runtime for GET /vram (cudaMemGetInfo)
 find_package(CUDAToolkit QUIET)
-if(CUDAToolkit_FOUND)
+if(HS_CUDA)
     target_compile_definitions(ace-server PRIVATE GGML_USE_CUDA)
     if(GGML_STATIC)
         target_link_libraries(ace-server PRIVATE CUDA::cudart_static)
@@ -533,6 +550,10 @@ link_ggml_backends(quantize)
 # neural-codec: Oobleck VAE neural audio codec (encode/decode WAV <-> latent)
 add_executable(neural-codec tools/neural-codec.cpp)
 link_ggml_backends(neural-codec)
+
+add_executable(dettato-grouper-decode-test tools/dettato-grouper-decode-test.cpp)
+target_include_directories(dettato-grouper-decode-test PRIVATE src)
+target_link_libraries(dettato-grouper-decode-test PRIVATE yyjson)
 
 # sa3-ggml-test: parity tests for the StableStep GGML SA3 modules vs goldens
 add_executable(sa3-ggml-test tools/sa3-ggml-test.cpp)
@@ -713,6 +734,14 @@ target_include_directories(yue2-clip-non-finite-test PRIVATE src)
 target_link_libraries(yue2-clip-non-finite-test PRIVATE yyjson)
 link_ggml_backends(yue2-clip-non-finite-test)
 
+# yue2-sheet-rhythm-test: GH #413, out-of-bar rhythm rows are dropped on the
+# repair path and still fail with --no-repair. No model, no GPU. See
+# engine/tools/yue2-sheet-rhythm-test.cpp.
+add_executable(yue2-sheet-rhythm-test tools/yue2-sheet-rhythm-test.cpp)
+target_include_directories(yue2-sheet-rhythm-test PRIVATE src)
+target_link_libraries(yue2-sheet-rhythm-test PRIVATE yyjson)
+link_ggml_backends(yue2-sheet-rhythm-test)
+
 # yue2-head-loss-device-test: the head CE/KL device mode (rows already on the
 # backend, as the joint step's Yue2AitkArHeadRows feeds it) must match the host
 # mode (YUE2_AITK_HEAD_HOST=1) bit for bit. CPU backend only, no checkpoint
@@ -760,6 +789,53 @@ add_executable(yue2-probe tools/yue2-probe.cpp)
 add_executable(heartmula-probe tools/heartmula-probe.cpp)
 target_link_libraries(heartmula-probe PRIVATE yyjson)
 link_ggml_backends(heartmula-probe)
+add_executable(flash-tokenizer-test tools/flash-tokenizer-test.cpp)
+target_link_libraries(flash-tokenizer-test PRIVATE acestep-core)
+link_ggml_backends(flash-tokenizer-test)
+# Flash DiT and decoder parity gates against the oracle fixtures (engine/src/flash/).
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tools/flash-audio-probe.cpp)
+    add_executable(flash-audio-probe tools/flash-audio-probe.cpp)
+    target_link_libraries(flash-audio-probe PRIVATE yyjson)
+    link_ggml_backends(flash-audio-probe)
+endif()
+# Flash LM parity gates (logits, sampler, greedy, speed, placement) against the oracle fixtures.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tools/flash-lm-probe.cpp)
+    add_executable(flash-lm-probe tools/flash-lm-probe.cpp)
+    target_link_libraries(flash-lm-probe PRIVATE yyjson)
+    link_ggml_backends(flash-lm-probe)
+endif()
+# Flash quant ladder: imatrix collection and listening renders through the song pipeline.
+add_executable(flash-quant tools/flash-quant.cpp)
+target_link_libraries(flash-quant PRIVATE acestep-core yyjson)
+link_ggml_backends(flash-quant)
+# Flash training corpus: songs with their tokens and latents (HOTSTEP-1511).
+add_executable(flash-corpus tools/flash-corpus.cpp)
+target_link_libraries(flash-corpus PRIVATE acestep-core yyjson)
+link_ggml_backends(flash-corpus)
+# Flash encoder evaluation: frozen DiT flow loss on paired latents (HOTSTEP-1525).
+add_executable(flash-dit-base-loss tools/flash-dit-base-loss.cpp)
+target_link_libraries(flash-dit-base-loss PRIVATE yyjson)
+link_ggml_backends(flash-dit-base-loss)
+# Flash token head listening renders: audio from given tokens (HOTSTEP-1512).
+add_executable(flash-roundtrip tools/flash-roundtrip.cpp)
+target_link_libraries(flash-roundtrip PRIVATE acestep-core yyjson)
+link_ggml_backends(flash-roundtrip)
+# Hissyfilter post-filter on one file: the parity tool for engine/src/post/hissyfilter.h.
+add_executable(hissy-filter tools/hissy-filter.cpp)
+target_link_libraries(hissy-filter PRIVATE acestep-core)
+link_ggml_backends(hissy-filter)
+# Flash LM LoRA: parity gates 2 and 3 against the PyTorch oracle, gate 4 inference vs training (HOTSTEP-1516/1517).
+add_executable(flash-lm-train-gate tools/flash-lm-train-gate.cpp)
+target_link_libraries(flash-lm-train-gate PRIVATE yyjson)
+link_ggml_backends(flash-lm-train-gate)
+# Flash DiT LoRA: parity gates 2 and 3 against the PyTorch oracle (HOTSTEP-1527).
+add_executable(flash-dit-train-gate tools/flash-dit-train-gate.cpp)
+target_link_libraries(flash-dit-train-gate PRIVATE yyjson)
+link_ggml_backends(flash-dit-train-gate)
+# Flash music tokens from the token head's top-k re-ranked by the base LM (token fusion, measured).
+add_executable(flash-fuse tools/flash-fuse.cpp)
+target_link_libraries(flash-fuse PRIVATE yyjson)
+link_ggml_backends(flash-fuse)
 # HeartCodec decode parity probe (RVQ, flow, scalar decoder) against S1's fixtures.
 add_executable(heartcodec-probe tools/heartcodec-probe.cpp)
 target_link_libraries(heartcodec-probe PRIVATE yyjson)
@@ -816,10 +892,44 @@ link_ggml_backends(bs-roformer-test)
 add_executable(mdx23c-test tools/mdx23c-test.cpp)
 link_ggml_backends(mdx23c-test)
 
+# dettato-drums-test: validate the drum stage against the Python oracle.
+add_executable(dettato-drums-test tools/dettato-drums-test.cpp)
+target_link_libraries(dettato-drums-test PRIVATE yyjson)
+link_ggml_backends(dettato-drums-test)
+
+# dettato-repairer-test: validate the evidence repairer against the Python oracle's repairer captures.
+add_executable(dettato-repairer-test tools/dettato-repairer-test.cpp)
+target_link_libraries(dettato-repairer-test PRIVATE yyjson)
+link_ggml_backends(dettato-repairer-test)
+
+# dettato-grouper-test: validate the grouper (features, network, decode) against the oracle and its exact-PCEN reference.
+add_executable(dettato-grouper-test tools/dettato-grouper-test.cpp)
+target_include_directories(dettato-grouper-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/pocketfft)
+target_link_libraries(dettato-grouper-test PRIVATE yyjson)
+link_ggml_backends(dettato-grouper-test)
+
 # ace-midi: MuScriptor audio->MIDI transcription (GGML port, in development —
 # docs/plans/muscriptor-cpp-port.md). Standalone tool, no acestep-core needed.
+# libsoxr 0.1.3-14-ga66f3ee (LGPL-2.1, vendor/soxr): the resampler upstream dettato reads its 16 kHz audio through
+# (python-soxr 1.0.0), built with python-soxr's options; HQ only needs the float32 engines (soxr-config.h).
+set(SOXR_SRC soxr data-io dbesi0 filter fft4g64 cr cr32 fft4g32 cr32s pffft32s util32s)
+list(TRANSFORM SOXR_SRC PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/vendor/soxr/src/)
+list(TRANSFORM SOXR_SRC APPEND .c)
+add_library(soxr STATIC ${SOXR_SRC})
+target_include_directories(soxr PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/soxr/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/soxr)
+target_compile_definitions(soxr PRIVATE SOXR_LIB $<$<C_COMPILER_ID:MSVC>:_USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS>)
+set_target_properties(soxr PROPERTIES C_STANDARD 99 C_EXTENSIONS ON)
+if(MSVC)
+    target_compile_options(soxr PRIVATE /W0)
+else()
+    target_compile_options(soxr PRIVATE -w)
+    target_link_libraries(soxr PRIVATE m)
+endif()
+
 add_executable(ace-midi tools/ace-midi.cpp)
 link_ggml_backends(ace-midi)
+target_include_directories(ace-midi PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/pocketfft)  # dettato grouper's PCEN
+target_link_libraries(ace-midi PRIVATE soxr)  # dettato's 16 kHz input
 # --abc-out renders through SheetSage2's notation headers, whose event code uses yyjson
 target_link_libraries(ace-midi PRIVATE yyjson)
 
@@ -1016,7 +1126,14 @@ add_dependencies(vst-host version)
 
 # macOS: vst-host also needs Apple frameworks
 if(APPLE)
-    target_link_libraries(vst-host PRIVATE ${COCOA_FRAMEWORK} ${COREFOUNDATION_FRAMEWORK})
+    # --monitor output: a CoreAudio default output unit
+    find_library(AUDIOTOOLBOX_FRAMEWORK AudioToolbox)
+    find_library(COREAUDIO_FRAMEWORK CoreAudio)
+    target_link_libraries(vst-host PRIVATE ${COCOA_FRAMEWORK} ${COREFOUNDATION_FRAMEWORK}
+                          ${AUDIOTOOLBOX_FRAMEWORK} ${COREAUDIO_FRAMEWORK})
+    # --gui and --monitor editor windows (NSWindows hosting the plugins' NSViews)
+    target_sources(vst-host PRIVATE tools/vst-host-gui-mac.mm)
+    set_source_files_properties(tools/vst-host-gui-mac.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 endif()
 
 # Monitor chain unit test (no VST plugins needed). Off by default so it is not
@@ -1034,8 +1151,34 @@ if(BUILD_TESTING)
     add_executable(test-monitor-chain tests/test-monitor-chain.cpp)
     add_test(NAME monitor-chain COMMAND test-monitor-chain)
 
+    # wav.h reader: PCM 16/24/32 and float32, classic and EXTENSIBLE headers.
+    add_executable(wav-read-test tests/test-wav-read.cpp)
+    add_test(NAME wav-read COMMAND wav-read-test)
+
     add_executable(yue2-lyrics-instrumental-test tests/test-yue2-lyrics-instrumental.cpp)
     add_test(NAME yue2-lyrics-instrumental COMMAND yue2-lyrics-instrumental-test)
+
+    add_executable(yue2-arabic-align-test tests/test-yue2-arabic-align.cpp)
+    add_test(NAME yue2-arabic-align COMMAND yue2-arabic-align-test)
+
+    # Flash plan given fields (flash-contract.h given_plan_prefix): no models.
+    add_executable(flash-given-plan-test tests/test-flash-given-plan.cpp)
+    link_ggml_backends(flash-given-plan-test)
+    target_link_libraries(flash-given-plan-test PRIVATE yyjson)
+    add_test(NAME flash-given-plan COMMAND flash-given-plan-test)
+
+    # Flash lyric/caption marks and the music-stage repeat guard (flash-contract.h): no models.
+    add_executable(flash-input-guard-test tests/test-flash-input-guard.cpp)
+    link_ggml_backends(flash-input-guard-test)
+    target_link_libraries(flash-input-guard-test PRIVATE yyjson)
+    add_test(NAME flash-input-guard COMMAND flash-input-guard-test)
+
+    # Flash sampler plugins (flash-plugins.h) on a synthetic velocity field: no models.
+    # Loads engine/plugins, so it runs from the repo root.
+    add_executable(flash-plugins-test tests/test-flash-plugins.cpp)
+    link_ggml_backends(flash-plugins-test)
+    target_link_libraries(flash-plugins-test PRIVATE yyjson luajit)
+    add_test(NAME flash-plugins COMMAND flash-plugins-test WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
     # MM3 planning-stage VRAM ladder (mm3-vram-fit.h): pure arithmetic.
     add_executable(mm3-vram-fit-test tests/test-mm3-vram-fit.cpp)
@@ -1095,6 +1238,13 @@ if(BUILD_TESTING)
     target_link_libraries(yue2-recompose-test PRIVATE yyjson luajit)
     link_ggml_backends(yue2-recompose-test)
     add_test(NAME yue2-recompose COMMAND yue2-recompose-test)
+
+    # A semantic draw outside the codec range ends the stream (#367). No GPU, no models.
+    add_executable(yue2-semantic-draw-test tools/yue2-semantic-draw-test.cpp)
+    target_include_directories(yue2-semantic-draw-test PRIVATE src)
+    target_link_libraries(yue2-semantic-draw-test PRIVATE yyjson luajit)
+    link_ggml_backends(yue2-semantic-draw-test)
+    add_test(NAME yue2-semantic-draw COMMAND yue2-semantic-draw-test)
 
     # plan_continue: request parse, section stop rule, tokenizer prefix
     # property. No GPU, no model; the tokenizer part needs YUE2_TOKENIZER_DIR

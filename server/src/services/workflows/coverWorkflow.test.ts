@@ -34,9 +34,11 @@ const input: CoverRenderInput = {
 
 function setup(opts: { leadSheetDefault?: () => import('../../contracts/studioWorkflows.js').CoverLeadSheetSource;
   transcribe?: (signal: AbortSignal, source?: string) => Promise<{ abc: string; scoreSource?: string }>;
+  onRepair?: (repair?: boolean) => void;
   audioStatus?: 'pending' | 'succeeded'; capability?: (backend: string) => Promise<boolean>;
   datasetAnalysis?: () => { bpm: number; key: string; scale: string } | null;
-  analyze?: () => Promise<{ bpm: number | null; key: string; scale: string } | null> } = {}) {
+  analyze?: () => Promise<{ bpm: number | null; key: string; scale: string } | null>;
+  metadata?: () => Promise<{ artist: string; title: string; album: string; duration: number | null }> } = {}) {
   const db = new Database(':memory:');
   const documents = new WorkflowDocuments(db);
   const items = new Map<string, AudioIntentItem>();
@@ -60,10 +62,10 @@ function setup(opts: { leadSheetDefault?: () => import('../../contracts/studioWo
       if (user !== 'owner' || id !== '22222222-2222-4222-8222-222222222222') throw new Error('asset owner mismatch');
       return { url: '/references/source.wav', path: '/fake/source.wav', filename: 'source.wav', sha256: 'sha' };
     },
-    metadata: async () => ({ artist: '', title: '', album: '', duration: null }),
+    metadata: opts.metadata || (async () => ({ artist: '', title: '', album: '', duration: null })),
     datasetAnalysis: opts.datasetAnalysis || (() => null),
     analyze: opts.analyze || (async () => ({ bpm: 100, key: 'C', scale: 'minor' })),
-    transcribe: async (_url, _label, _user, signal, _force, source) => opts.transcribe?.(signal, source) || { abc: 'X:1\nQ:1/4=120\nK:C\nC|' },
+    transcribe: async (_url, _label, _user, signal, _force, source, repair) => { opts.onRepair?.(repair); return opts.transcribe?.(signal, source) || { abc: 'X:1\nQ:1/4=120\nK:C\nC|' }; },
     capability: opts.capability || (async backend => backend === 'ace' || backend === 'yue2'),
     caption: async () => ({ text: 'Resolved style' }),
   })) jobs.register(kind);
@@ -264,6 +266,22 @@ test('score tempo correction and key use the existing ABC transforms', () => {
   assert.throws(() => coverScoreDetails('X:1\nK:C\nC|', 1), /tempo/);
 });
 
+test('dettato repairer switch: new drafts run it, an explicit off is kept on the draft', async () => {
+  const seen: Array<boolean | undefined> = [];
+  const s = setup({ onRepair: r => seen.push(r) });
+  const open = s.submit('cover-open', 'repair-open', { assetId: '22222222-2222-4222-8222-222222222222', leadSheetSource: 'dettato' });
+  await s.jobs.settled();
+  const opened = s.jobs.get(open.job.id).result as { documentId: string; revision: number };
+  assert.equal(s.documents.get(opened.documentId, 'owner').data.dettatoRepair, undefined, 'a draft without the field reads as on');
+  s.submit('cover-transcribe', 'repair-off', { ...opened, force: false, dettatoRepair: false });
+  await s.jobs.settled();
+  assert.equal(s.documents.get(opened.documentId, 'owner').data.dettatoRepair, false);
+  const next = { documentId: opened.documentId, revision: s.documents.get(opened.documentId, 'owner').revision };
+  s.submit('cover-transcribe', 'repair-kept', { ...next, force: true });
+  await s.jobs.settled();
+  assert.deepEqual(seen, [false, false], 'the draft keeps the choice when a later request omits it');
+});
+
 test('headless asset open, idempotency, stale transcript and replay', async () => {
   const s = setup();
   const body = { assetId: '22222222-2222-4222-8222-222222222222' };
@@ -365,6 +383,31 @@ test('audio content change through cover-source clears approval even with the sa
   assert.equal(data.analysis, null);
 });
 
+test('source replacement refreshes metadata and Flash probes a missing duration', async () => {
+  let duration = 23;
+  const s = setup({ metadata: async () => ({ artist: 'new', title: 'new', album: '', duration }), capability: async () => true });
+  const opened = await s.open();
+  const original = s.documents.get(opened.documentId, 'owner').data;
+  s.documents.update(opened.documentId, 'owner', 1, { ...original, sha256: 'old', metadata: { duration: 5 } });
+  const change = s.submit('cover-source', 'replace-metadata', { ...opened, revision: 2, leadSheetSource: 'sheetsage2' }).job;
+  await s.jobs.settled();
+  assert.equal(s.jobs.get(change.id).status, 'succeeded');
+  const changed = s.documents.get(opened.documentId, 'owner');
+  assert.equal((changed.data.metadata as any).duration, 23);
+  assert.equal((changed.data.metadata as any).artist, 'new');
+  s.documents.update(opened.documentId, 'owner', changed.revision, { ...changed.data, metadata: null,
+    approvedAbc: 'X:1\nM:4/4\nL:1/8\nQ:1/4=120\nK:C\n% verse\nV:Vocal\nC8|' });
+  const revision = changed.revision + 1;
+  const render = s.submit('cover-render', 'flash-probe', { ...input, documentId: opened.documentId, revision, expectedBackend: 'flash' }).job;
+  await s.jobs.settled();
+  assert.equal(s.jobs.get(render.id).status, 'succeeded', s.jobs.get(render.id).error || '');
+  assert.equal([...s.items.values()][0].request.duration, 23);
+  duration = 0;
+  const failed = s.submit('cover-render', 'flash-unreadable', { ...input, documentId: opened.documentId, revision, expectedBackend: 'flash' }).job;
+  await s.jobs.settled();
+  assert.match(s.jobs.get(failed.id).error || '', /Could not read the source recording duration/);
+});
+
 test('score sources accept stored import values and native; approved imports need no transcriber', async () => {
   for (const scoreSource of ['dataset', 'musicxml', 'sheetsage2', 'muscriptor', 'yourmt3-chordnet']) {
     assert.equal(coverRenderSchema.parse({ ...input, scoreSource }).scoreSource, scoreSource);
@@ -436,10 +479,14 @@ test('source replacement makes a late transcription fail its revision guard', as
 test('approved ACE render uses the captured asset and returns the audio result', async () => {
   const s = setup();
   const opened = await s.open();
-  const job = s.submit('cover-render', 'render-success', { ...input, ...opened }).job;
+  const job = s.jobs.submit({
+    kind: 'cover-render', idempotencyKey: 'render-success',
+    input: { ...input, ...opened }, generationTimeoutMinutes: 180,
+  }, 'owner').job;
   await s.jobs.settled();
   const result = s.jobs.get(job.id).result as any;
   assert.equal(result.audioIntentId, 'audio-1');
+  assert.equal(s.items.get(result.audioIntentId)?.request.generationTimeoutMinutes, 180);
   assert.deepEqual(result.audio.songIds, ['song-1']);
   assert.equal(result.request.sourceAudioUrl, '/references/source.wav');
   assert.equal(result.request.expectedBackend, 'ace');
@@ -560,6 +607,9 @@ test('MM3 panel request omits retired controls and carries the plank launder set
   assert.equal(request.mm3PlankTrimSeconds, 12);
   assert.equal(request.mm3ForceBias, '');
   assert.equal(request.mm3ForcePattern, undefined);
+  assert.equal(request.mm3ForceContinue, false);
+  assert.equal(effectiveCoverRequest(coverRenderSchema.parse({ ...parsed, mm3Cover: { ...parsed.mm3Cover, forceContinue: true } }),
+    { assetId: 'asset', sha256: 'sha' }, '/references/source.wav').mm3ForceContinue, true);
   assert.equal(request.mm3A2aStrength, '');
   assert.equal(request.mm3PlankLaundered, true);
   assert.equal(request.mm3PlankLaunderSteps, 45);

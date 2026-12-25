@@ -9,12 +9,13 @@
 import { create } from 'zustand';
 import { GENERATION_DEFAULTS as GLOBAL_PARAM_DEFAULTS } from '../../../server/src/contracts/generationControls';
 import type { GenerationParams, LmRepMode, StableStepBackend } from '../types';
-import { DEFAULT_SETTINGS, type AppSettings } from '../components/settings/SettingsPanel';
+import { DEFAULT_SETTINGS, type AppSettings } from '../app/appSettings';
 import { useBackendStore } from './backendStore';
-import { normalizeSeed, type Seed } from '../utils/seed';
+import { normalizeSeed, type Seed } from '@/utils/seed';
+import { writeJson } from '@/utils/storage/storageJson';
 
 const STRING_SEED_BACKENDS = new Set(['heartmula', 'yue2']);
-import { apiClient } from '../services/httpClient';
+import { apiClient } from '@/services/httpClient';
 
 // -- Types --
 
@@ -27,6 +28,23 @@ export interface AdapterGroupScales {
   proj_in: number;
 }
 
+// attn / mlp: SA3 per-group strength multipliers (default 1); StableStep ignores them.
+export type Sa3AdapterSelection = { name: string; scale: number; enabled: boolean; attn?: number; mlp?: number };
+
+function primarySa3Selection(selection: Sa3AdapterSelection[]) {
+  // Older installs could enable several. Keep the first selected adapter.
+  const selected = Array.isArray(selection) && selection.find(a => a?.enabled && a.name);
+  return selected ? [selected] : [];
+}
+
+function enabledSa3Adapters(selection: Sa3AdapterSelection[]) {
+  return selection.filter(a => a.enabled && a.scale !== 0).map(({ name, scale, attn, mlp }) => ({
+    name, scale,
+    ...(attn !== undefined && attn !== 1 ? { attn } : {}),
+    ...(mlp !== undefined && mlp !== 1 ? { mlp } : {}),
+  }));
+}
+
 // -- Per-key localStorage adapter --
 
 function readKey<T>(key: string, fallback: T): T {
@@ -37,7 +55,7 @@ function readKey<T>(key: string, fallback: T): T {
 }
 
 function writeKey<T>(key: string, value: T): void {
-  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* full */ }
+  try { writeJson(key, value); } catch { /* full */ }
 }
 
 type Mm3RefinerSettings = Pick<GenerationParams, 'mm3RefinerEnabled' | 'mm3RefinerSteps'
@@ -112,7 +130,7 @@ function activeBackendId(): string {
  * localStorage key for `base` under `backendId`. Unscoped keys pass through
  * unchanged, so this is safe to call on any hs-* key.
  *
- * Exported because the preset/profile writer (utils/paramProfiles.ts) persists
+ * Exported because the preset/profile writer (utils/training/paramProfiles.ts) persists
  * store fields by key without going through the setters -- applying a preset
  * while MM3 is active must land in MM3's slot, not ACE's.
  */
@@ -124,8 +142,37 @@ export function scopedKey(base: string, backendId: string = activeBackendId()): 
 /** setBackendParam for `backendId`'s bag, whichever backend is active: a
  *  training ladder's "Use this checkpoint" sets MM3's adapter from any mode. */
 export function setBackendParamFor(backendId: string, key: string, v: unknown): void {
-  if (activeBackendId() === backendId) { useGlobalParamsStore.getState().setBackendParam(key, v); return; }
-  writeKey(scopedKey('hs-backendParams', backendId), { ...readScoped<Record<string, unknown>>('hs-backendParams', {}, backendId), [key]: v });
+  setBackendParamsFor(backendId, { [key]: v });
+}
+
+export function setBackendParamsFor(backendId: string, values: Record<string, unknown>): void {
+  const active = activeBackendId() === backendId;
+  const current = active ? useGlobalParamsStore.getState().backendParams
+    : readScoped<Record<string, unknown>>('hs-backendParams', {}, backendId);
+  const next = { ...current, ...values };
+  if (active) useGlobalParamsStore.setState({ backendParams: next });
+  writeKey(scopedKey('hs-backendParams', backendId), next);
+}
+
+/** A supplied score and replay noise seed belong to the same Create draft. */
+export function setYue2ScoreInputs(abc?: string, noiseSeed?: Seed): void {
+  const backendId = 'yue2';
+  const active = activeBackendId() === backendId;
+  const current = active ? useGlobalParamsStore.getState().backendParams
+    : readKey<Record<string, unknown>>(scopedKey('hs-backendParams', backendId), readKey('hs-backendParams', {}));
+  if (!abc && noiseSeed === undefined
+      && current?.yue2Abc === undefined && current?.yue2NoiseSeed === undefined) return;
+  const next = { ...current, yue2Abc: abc, yue2NoiseSeed: noiseSeed };
+  writeKey(scopedKey('hs-backendParams', backendId), next);
+  if (active) useGlobalParamsStore.setState({ backendParams: next });
+}
+
+/** YuE2 mode's settings for Flash's Renderer: YuE2 (the server keeps what the
+ *  renderer reads; the composer's knobs do nothing there). */
+export function yue2RendererSnapshot(): Record<string, unknown> {
+  const bp = readScoped<Record<string, unknown>>('hs-backendParams', {}, 'yue2') ?? {};
+  return Object.fromEntries(Object.entries(bp).filter(([k, v]) => k.startsWith('yue2') && k !== 'yue2FlashCodes'
+    && (typeof v === 'number' || typeof v === 'string' || typeof v === 'boolean')));
 }
 
 /** The YuE2 LM tab's planner/composer sampler settings and CFG, whichever
@@ -320,6 +367,8 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
   lmCodesMode: readKey("hs-lmCodesMode", GLOBAL_PARAM_DEFAULTS.lmCodesMode),
   lmCodesSteps: readKey("hs-lmCodesSteps", GLOBAL_PARAM_DEFAULTS.lmCodesSteps),
   postProcessingEnabled: readKey("hs-postProcessingEnabled", GLOBAL_PARAM_DEFAULTS.postProcessingEnabled),
+  hissyEnabled: readKey("hs-hissyEnabled", GLOBAL_PARAM_DEFAULTS.hissyEnabled),
+  hissyStrength: readKey("hs-hissyStrength", GLOBAL_PARAM_DEFAULTS.hissyStrength),
   spectralLifterEnabled: readKey("hs-spectralLifterEnabled", GLOBAL_PARAM_DEFAULTS.spectralLifterEnabled),
   slDenoiseStrength: readKey("hs-slDenoiseStrength", GLOBAL_PARAM_DEFAULTS.slDenoiseStrength),
   slNoiseFloor: readKey("hs-slNoiseFloor", GLOBAL_PARAM_DEFAULTS.slNoiseFloor),
@@ -356,6 +405,7 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
   stableStepBackend: normalizeModelSelection('stableStepBackend', readKey("hs-stableStepBackend", GLOBAL_PARAM_DEFAULTS.stableStepBackend)),
   // StableStep DoRA adapters: [{name, scale, enabled}] — persisted selection
   stableStepAdapters: readKey("hs-stableStepAdapters", GLOBAL_PARAM_DEFAULTS.stableStepAdapters),
+  sa3Adapters: primarySa3Selection(readKey<Sa3AdapterSelection[]>("hs-sa3Adapters", [])),
   // Preserve source dynamics: envelope-match refined audio to the source
   stableStepPreserveDynamics: readKey("hs-stableStepPreserveDynamics", GLOBAL_PARAM_DEFAULTS.stableStepPreserveDynamics),
   // PP-VAE re-encode of the vocal stem — OFF by default: the round trip is
@@ -543,6 +593,8 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
   setLmCodesMode: (v: any) => { set({ lmCodesMode: v }); writeKey("hs-lmCodesMode", v); },
   setLmCodesSteps: (v: any) => { set({ lmCodesSteps: v }); writeKey("hs-lmCodesSteps", v); },
   setPostProcessingEnabled: (v: any) => { set({ postProcessingEnabled: v }); writeKey("hs-postProcessingEnabled", v); },
+  setHissyEnabled: (v: any) => { set({ hissyEnabled: v }); writeKey("hs-hissyEnabled", v); },
+  setHissyStrength: (v: any) => { set({ hissyStrength: v }); writeKey("hs-hissyStrength", v); },
   setSpectralLifterEnabled: (v: any) => { set({ spectralLifterEnabled: v }); writeKey("hs-spectralLifterEnabled", v); },
   setSlDenoiseStrength: (v: any) => { set({ slDenoiseStrength: v }); writeKey("hs-slDenoiseStrength", v); },
   setSlNoiseFloor: (v: any) => { set({ slNoiseFloor: v }); writeKey("hs-slNoiseFloor", v); },
@@ -578,7 +630,12 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
   setStableStepOn: (v: any) => { set({ stableStepOn: v }); writeKey("hs-stableStepOn", v); },
   setStableStepStrength: (v: any) => { set({ stableStepStrength: v }); writeKey("hs-stableStepStrength", v); },
   setStableStepBackend: (v: any) => { const backend = normalizeModelSelection('stableStepBackend', v); set({ stableStepBackend: backend }); writeKey("hs-stableStepBackend", backend); },
-  setStableStepAdapters: (v: any) => { set({ stableStepAdapters: v }); writeKey("hs-stableStepAdapters", v); },
+  setStableStepAdapters: (v: Sa3AdapterSelection[]) => { set({ stableStepAdapters: v }); writeKey("hs-stableStepAdapters", v); },
+  setSa3Adapters: (v: Sa3AdapterSelection[]) => {
+    const sa3Adapters = primarySa3Selection(v);
+    set({ sa3Adapters });
+    writeKey("hs-sa3Adapters", sa3Adapters);
+  },
   setStableStepPreserveDynamics: (v: any) => { set({ stableStepPreserveDynamics: v }); writeKey("hs-stableStepPreserveDynamics", v); },
   setStableStepVocalPpVae: (v: any) => { set({ stableStepVocalPpVae: v }); writeKey("hs-stableStepVocalPpVae", v); },
   setStableStepVocalTrimDb: (v: any) => { set({ stableStepVocalTrimDb: v }); writeKey("hs-stableStepVocalTrimDb", v); },
@@ -716,12 +773,25 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
       ? (s.lmCodesSteps >= s.inferenceSteps ? 1.0 : Math.max(0, s.lmCodesSteps + 0.5) / s.inferenceSteps)
       : s.lmCodesStrength;
 
+    const backendParams = { ...(s.backendParams || {}) };
+    // A cover marker is per job, never a setting: an older Reuse stored one here and every Custom-Gen render became a cover (#478).
+    delete backendParams.yue2Cover;
+    const mm3Selected = backendState.activeBackendId === 'minimax-m3'
+      && typeof backendParams.mm3LmAdapter === 'string' && !!backendParams.mm3LmAdapter
+      && !/(^|[\\/])artist_token\.safetensors$/i.test(backendParams.mm3LmAdapter);
+    if (!mm3Selected) {
+      for (const key of Object.keys(backendParams)) {
+        if (key.startsWith('mm3LmAdapter') || key === 'mm3LmMergeGpu') delete backendParams[key];
+      }
+    }
     return {
       // Backend-declared knobs (capabilities().extensions), flattened alongside
       // the core params. Spread FIRST on purpose: later properties win in an
       // object literal, so a backend can never shadow a core field by picking a
       // colliding key.
-      ...(s.backendParams || {}),
+      ...backendParams,
+      ...(backendState.activeBackendId === 'flash' && backendParams.flashRenderer === 'yue2'
+        ? { flashYue2: yue2RendererSnapshot() } : {}),
       ...(backendState.activeBackendId === 'heartmula' ? { backendOverride: 'heartmula' } : {}),
       // Freeze component choices with queued requests, including an explicit
       // empty adapter so a later selection cannot change a base-model job.
@@ -744,8 +814,8 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
       // lmAdapterScale is emitted UNCONDITIONALLY: like the DiT loraScale, the
       // global strength governs album-preset planner adapters too (the preset
       // supplies only the path).
-      lmAdapter: s.lmAdapter || undefined,
-      lmAdapterScale: s.lmAdapterScale,
+      lmAdapter: backendState.activeBackendId === 'ace' ? s.lmAdapter || undefined : undefined,
+      lmAdapterScale: backendState.activeBackendId === 'ace' ? s.lmAdapterScale : undefined,
       loraPath: primary, loraScale: stack[0]?.scale ?? 1.0,
       // Multi-adapter stack (>1 entry) — sent alongside loraPath; the engine
       // prefers the stack and applies each adapter with its own scale.
@@ -821,6 +891,8 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
       lmDryMinLen: (s.lmRepPenalty > 1.0 && s.lmRepMode === 'dry') ? s.lmDryMinLen : undefined,
       audioCoverStrength: (!s.skipLm && lmCodesEff < 1.0) ? lmCodesEff : undefined,
       postProcessingEnabled: s.postProcessingEnabled,
+      hissyEnabled: s.postProcessingEnabled ? s.hissyEnabled : false,
+      hissyStrength: (s.postProcessingEnabled && s.hissyEnabled) ? s.hissyStrength : undefined,
       spectralLifterEnabled: s.postProcessingEnabled ? s.spectralLifterEnabled : false,
       slDenoiseStrength: (s.postProcessingEnabled && s.spectralLifterEnabled) ? s.slDenoiseStrength : undefined,
       slNoiseFloor: (s.postProcessingEnabled && s.spectralLifterEnabled) ? s.slNoiseFloor : undefined,
@@ -876,9 +948,11 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
       stableStepBackend: (s.postProcessingEnabled && s.stableStepOn && s.stableStepBackend === 'gguf')
         ? 'gguf' : undefined,
       stableStepAdapters: (s.postProcessingEnabled && s.stableStepOn)
-        ? (s.stableStepAdapters ?? [])
-            .filter((a: any) => a.enabled && a.scale !== 0)
-            .map((a: any) => ({ name: a.name, scale: a.scale }))
+        ? enabledSa3Adapters(s.stableStepAdapters ?? [])
+        : undefined,
+      // An explicit empty list keeps SA3 from falling back to StableStep's selection.
+      sa3Adapters: backendState.activeBackendId === 'sa3'
+        ? enabledSa3Adapters(s.sa3Adapters ?? [])
         : undefined,
       stableStepPreserveDynamics: (s.postProcessingEnabled && s.stableStepOn)
         ? s.stableStepPreserveDynamics !== false : undefined,

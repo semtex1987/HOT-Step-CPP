@@ -28,6 +28,7 @@ export function sa3RenderStage(durationSec: number, steps: number): string {
   return `SA3: rendering ${Math.round(durationSec)}s (${steps} steps)...`;
 }
 
+import { generationTimeoutMinutes } from '../../generation/timeout.js';
 import fs from 'fs';
 import path from 'path';
 import { performance } from 'perf_hooks';
@@ -37,11 +38,12 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 import { config, getFFmpegPath } from '../../../config.js';
+import { captionTitle, libraryAudioFilename } from '../../library/audioFilename.js';
 import { getDb } from '../../../db/database.js';
 import { aceClient } from '../../aceClient.js';
 import { wavDurationSec } from '../../audioCrop.js';
 import { tokenizeForSa3 } from '../../sa3Tokenizer.js';
-import { runPostProcessingChain } from '../../generation/postProcessing.js';
+import { runPostProcessingChain, scoreRawTracks } from '../../generation/postProcessing.js';
 import type { PostProcessParams } from '../../generation/postProcessing.js';
 import { normalizeLufs } from '../../generation/lufsNormalize.js';
 import { resolveSourceAudioPath } from '../../generation/sourceAudio.js';
@@ -75,7 +77,7 @@ interface Sa3SynthWire {
   steps: number;
   sampler: 'pingpong' | 'euler';
   seed: number;
-  adapters: Array<{ name: string; scale: number }>;
+  adapters: Array<{ name: string; scale: number; attn?: number; mlp?: number }>;
   solver?: string;
   scheduler?: string;
   guidanceMode?: string;
@@ -167,15 +169,22 @@ export function mapSa3SamplerPlugins(params: any): Pick<Sa3SynthWire,
  *
  *  Exported so the Storm slot builder can reuse it without duplicating the
  *  adapter-filtering logic. */
-export function mapSa3Adapters(params: any): Array<{ name: string; scale: number }> {
+export function mapSa3Adapters(params: any): Array<{ name: string; scale: number; attn?: number; mlp?: number }> {
   const raw = params.sa3Adapters ?? params.stableStepAdapters;
   if (!Array.isArray(raw)) return [];
+  // attn / mlp: optional per-group multipliers (default 1), only sent when set.
+  const dial = (v: any) => (v === undefined || v === null || !Number.isFinite(Number(v)) ? undefined : Number(v));
   return raw
     .filter((a: any) => a && typeof a.name === 'string' && a.name.trim())
-    .map((a: any) => ({
-      name: String(a.name).trim(),
-      scale: Number.isFinite(Number(a.scale)) ? Number(a.scale) : 1.0,
-    }));
+    .map((a: any) => {
+      const attn = dial(a.attn), mlp = dial(a.mlp);
+      return {
+        name: String(a.name).trim(),
+        scale: Number.isFinite(Number(a.scale)) ? Number(a.scale) : 1.0,
+        ...(attn !== undefined && attn !== 1 ? { attn } : {}),
+        ...(mlp !== undefined && mlp !== 1 ? { mlp } : {}),
+      };
+    });
 }
 
 /** Keep the complete source and its rate; the engine handles resampling and tiling. */
@@ -270,6 +279,8 @@ export async function runSa3Generation(job: GenerationJob, deps: Sa3GenerationDe
   // (deps.signal) is what makes a user cancel actually stop it rather than
   // just flip job.status while the render keeps running server-side.
   const { signal } = deps;
+  const timeoutMinutes = generationTimeoutMinutes(job.envelope?.policy?.timeoutMinutes, 30);
+  const timeoutMs = timeoutMinutes * 60_000;
 
   startGenerationLog(job.id, TASK);
 
@@ -302,7 +313,8 @@ export async function runSa3Generation(job: GenerationJob, deps: Sa3GenerationDe
         + `guidance=${wire.guidanceMode ?? '(none)'}`);
     }
     if (renderAdapters.length > 0) {
-      log('INFO', `[SA3] Adapters: ${renderAdapters.map(a => `${a.name}:${a.scale}`).join(', ')}`);
+      log('INFO', `[SA3] Adapters: ${renderAdapters.map((a: { name: string; scale: number; attn?: number; mlp?: number }) => `${a.name}:${a.scale}`
+        + (a.attn !== undefined || a.mlp !== undefined ? ` (attn ${a.attn ?? 1}, mlp ${a.mlp ?? 1})` : '')).join(', ')}`);
     }
 
     // ── Synth (one synchronous call) ──────────────────────────────────────
@@ -312,7 +324,7 @@ export async function runSa3Generation(job: GenerationJob, deps: Sa3GenerationDe
     const synthStart = performance.now();
     const wavBuf = cover ? await aceClient.submitSa3Refine(cover.source, {
       tokens: ids, nTokens, strength: cover.strength, seed, adapters: cover.adapters,
-      steps: renderSteps, sampler: renderSampler, outSr: cover.sampleRate, outFmt: 'f32', signal,
+      steps: renderSteps, sampler: renderSampler, outSr: cover.sampleRate, outFmt: 'f32', signal, timeoutMs,
     }) : await aceClient.submitSa3Synth({
       synthModel: wire.synthModel,
       onModelResolved(filename) {
@@ -341,7 +353,7 @@ export async function runSa3Generation(job: GenerationJob, deps: Sa3GenerationDe
       // final latent on disk + its RMS in the engine log.
       ...(job.params.sa3DumpLatent ? { dumpLatent: String(job.params.sa3DumpLatent) } : {}),
       ...plugins,
-      signal,
+      signal, timeoutMs,
     });
     const synthMs = Math.round(performance.now() - synthStart);
     timing.push({ name: cover ? 'SA3 cover refine' : 'SA3 synth', ms: synthMs });
@@ -352,7 +364,8 @@ export async function runSa3Generation(job: GenerationJob, deps: Sa3GenerationDe
     job.stage    = 'Stable Audio 3: saving audio...';
     job.progress = 95;
     const saveStart = performance.now();
-    const filename = `${uuidv4()}.wav`;
+    const title: string = captionTitle(job.params.title, caption);
+    const filename = libraryAudioFilename(title, 'wav');
     const filepath = path.join(config.data.audioDir, filename);
     fs.writeFileSync(filepath, wavBuf);
     const audioUrl = `/audio/${filename}`;
@@ -385,8 +398,6 @@ export async function runSa3Generation(job: GenerationJob, deps: Sa3GenerationDe
     timing.push({ name: 'Save', ms: Math.round(performance.now() - saveStart) });
 
     // ── Persist params ────────────────────────────────────────────────────
-    const captionLine = caption.split('\n').map(s => s.trim()).find(s => s.length > 0) || '';
-    const title: string = job.params.title || captionLine.substring(0, 60) || 'Untitled';
     const trackParams = {
       ...job.params,
       backend: 'sa3',
@@ -426,6 +437,8 @@ export async function runSa3Generation(job: GenerationJob, deps: Sa3GenerationDe
         const ppMs = Math.round(performance.now() - ppStart);
         if (masteredUrl) log('INFO', `[SA3] Post-processing produced ${masteredUrl} in ${ppMs} ms`);
         timing.push({ name: 'Post-processing', ms: ppMs });
+      } else {
+        ppQuality = scoreRawTracks([audioUrl], log)[0];
       }
     } catch (ppErr: any) {
       log('WARNING', `[SA3] Post-processing chain failed (non-fatal): ${ppErr?.message || ppErr}`);
@@ -460,6 +473,9 @@ export async function runSa3Generation(job: GenerationJob, deps: Sa3GenerationDe
     finishGenerationLog(job.id, TASK);
 
   } catch (err: any) {
+    if (err?.name === 'TimeoutError' && !signal.aborted) {
+      err = new Error(`Generation timed out (${timeoutMinutes} min limit)`, { cause: err });
+    }
     if (err.message === 'Cancelled' || err?.name === 'AbortError' || (job.status as string) === 'cancelled') {
       job.status = 'cancelled';
       job.stage  = 'Cancelled';

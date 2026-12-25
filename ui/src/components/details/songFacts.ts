@@ -8,11 +8,15 @@
 //
 // So: pick the backend first, then read only that backend's own keys.
 
-import type { Song } from '../../types';
-import { formatDitModel, formatLmModel } from '../global-bar/modelLabels';
-import { seedText } from '../../utils/seed';
+import type { Song } from '@/types';
+import { formatDitModel, formatLmModel } from '@/components/global-bar/modelLabels';
+import { seedText } from '@/utils/seed';
+import { formatClock } from '@/utils/format/format';
+import { formatPercent } from '@/utils/format/format';
+import { plural } from '@/utils/format/plural';
+import { isPresent } from '@/utils/guards';
 
-export type Backend = 'ace' | 'minimax-m3' | 'yue2' | 'sa3';
+export type Backend = 'ace' | 'minimax-m3' | 'yue2' | 'sa3' | 'heartmula' | 'flash';
 
 export interface Fact {
   label: string;
@@ -35,15 +39,37 @@ export const BACKEND_LABELS: Record<Backend, string> = {
   'minimax-m3': 'MiniMax-Music3',
   'yue2': 'YuE2',
   'sa3': 'Stable Audio 3',
+  'heartmula': 'HeartMuLa',
+  'flash': 'ACE Music Flash',
 };
 
 export function songBackend(song: Song): Backend {
   const gp = params(song);
-  const raw = String(song.backend || gp?.backend || 'ace');
+  const raw = String(gp?.backend || song.backend || 'ace');
   if (raw === 'minimax-m3' || raw === 'mm3' || raw === 'minimax') return 'minimax-m3';
   if (raw === 'yue2') return 'yue2';
   if (raw === 'sa3' || raw === 'stable-audio-3') return 'sa3';
+  if (raw === 'heartmula') return 'heartmula';
+  if (raw === 'flash') return 'flash';
   return 'ace';
+}
+
+export function flashScore(song: Song): string {
+  const score = params(song)?.flashScore;
+  return songBackend(song) === 'flash' && typeof score === 'string' ? score : '';
+}
+
+/** Music tokens saved beside a Flash song (frames at 25 per second); 0 for songs from before they were kept. */
+export function flashCodeFrames(song: Song): number {
+  const frames = params(song)?.flashCodeFrames;
+  return songBackend(song) === 'flash' && Number.isInteger(frames) && frames > 0 ? frames : 0;
+}
+
+export function yue2Score(song: Song): string {
+  if (songBackend(song) !== 'yue2') return '';
+  const gp = params(song);
+  return [gp?.yue2Abc, gp?.yue2Request?.abc]
+    .find((abc): abc is string => typeof abc === 'string' && !!abc.trim()) ?? '';
 }
 
 function params(song: Song): any {
@@ -58,9 +84,7 @@ export function formatDuration(value: unknown): string {
   if (typeof value === 'string' && value.includes(':')) return value;
   const secs = Number(value);
   if (!Number.isFinite(secs) || secs <= 0) return '';
-  const m = Math.floor(secs / 60);
-  const s = Math.round(secs % 60);
-  return `${m}:${String(s).padStart(2, '0')}`;
+  return formatClock(secs, { round: true });
 }
 
 /** snake_case and kebab-case engine names to something readable. */
@@ -73,12 +97,12 @@ function pretty(value: string): string {
 
 /** Last path segment of an adapter or model path. */
 function basename(p: string): string {
-  return (p.split(/[\\/]/).filter(Boolean).pop() || p).replace(/^acestep-/, '');
+  return (p.split(/[\\/]/).filter(isPresent).pop() || p).replace(/^acestep-/, '');
 }
 
 /** The adapter's own name, not its timestamped run folder. */
 function adapterName(p: string): string {
-  const parts = p.split(/[\\/]/).filter(Boolean);
+  const parts = p.split(/[\\/]/).filter(isPresent);
   const last = parts[parts.length - 1] || p;
   // Runs are stored as <adapter>/<YYYY-MM-DD_run>, so the parent is the name.
   return /^\d{4}-\d{2}-\d{2}/.test(last) && parts.length > 1
@@ -186,7 +210,8 @@ function mm3Facts(gp: any): FactGroup[] {
 
   const render: Fact[] = [];
   add(render, 'Steps', num(mm3.steps ?? gp.mm3Steps));
-  add(render, 'Flow CFG', num(mm3.cfg_flow));
+  const flowCfg = mm3.cfg_flow;
+  add(render, 'Flow CFG', num(typeof flowCfg === 'number' ? Number(flowCfg.toFixed(3)) : flowCfg));
   if (mm3.max_frames) add(render, 'Max frames', num(mm3.max_frames), { mono: true });
   if (mm3.prompt_tokens) add(render, 'Prompt tokens', num(mm3.prompt_tokens), { mono: true });
   if (mm3.sample_rate) add(render, 'Sample rate', `${Math.round(Number(mm3.sample_rate) / 1000)} kHz`);
@@ -230,7 +255,7 @@ function mm3Facts(gp: any): FactGroup[] {
       add(cover, 'Candidates', num(gp.mm3GuideK));
       const FIX = ['Off', 'Depth', 'Stream 0', 'Both'];
       if (gp.mm3GuideStateFix !== undefined) add(cover, 'State fix', FIX[Number(gp.mm3GuideStateFix)] ?? String(gp.mm3GuideStateFix));
-      if (gp.mm3BlendAmount !== undefined) add(cover, 'Blend', `${Math.round(Number(gp.mm3BlendAmount) * 100)}%`);
+      if (gp.mm3BlendAmount !== undefined) add(cover, 'Blend', `${formatPercent(Number(gp.mm3BlendAmount))}`);
       if (Number(gp.mm3GuideSeconds) > 0) add(cover, 'Trim', `${num(gp.mm3GuideSeconds)} s`);
     } else add(cover, 'Forcing', gp.mm3PlankSemanticOnly ? 'Semantic only' : 'Full replay');
     if (gp.mm3PlankSemanticOnly && !gp.mm3CoverMode) {
@@ -238,7 +263,7 @@ function mm3Facts(gp: any): FactGroup[] {
       const p = gp.mm3ForcePattern;
       if (p) {
         const rules = [p.prefixSeconds && `prefix ${p.prefixSeconds} s`, p.anchorEvery && `every ${p.anchorEvery} frames`,
-          p.pinnedRanges?.length && p.pinnedRanges.map((r: number[]) => `${r[0]}-${r[1]}`).join(', ')].filter(Boolean);
+          p.pinnedRanges?.length && p.pinnedRanges.map((r: number[]) => `${r[0]}-${r[1]}`).join(', ')].filter(isPresent);
         add(cover, 'Pattern', `${rules.join(' + ')}${p.invert ? ' (inverted)' : ''}`);
       }
     }
@@ -281,13 +306,13 @@ function yue2Facts(gp: any): FactGroup[] {
   }
   if (health?.bars) {
     add(plan, 'Bars', `${health.bars}${health.vocalShare !== undefined
-      ? ` · ${Math.round(Number(health.vocalShare) * 100)}% vocal` : ''}`);
+      ? ` · ${formatPercent(Number(health.vocalShare))} vocal` : ''}`);
   }
   if (health?.tempo) add(plan, 'Planned tempo', `${health.tempo} bpm`);
   if (health?.meter) add(plan, 'Meter', String(health.meter));
   const replans = Array.isArray(y.auto_replan?.attempts) ? y.auto_replan.attempts.length : 0;
   if (replans) {
-    add(plan, 'Auto-replan', `${replans} attempt${replans === 1 ? '' : 's'}`,
+    add(plan, 'Auto-replan', `${replans} ${plural(replans, 'attempt')}`,
       { tone: 'warn', title: y.auto_replan.attempts.map((a: any) => `${a.verdict}: ${a.reason}${Array.isArray(a.flags) && a.flags.length ? ` (${a.flags.join('; ')})` : ''}`).join('\n') });
   }
   // Legibility flags on the plan that was rendered (2026-09-27), and whether
@@ -304,6 +329,7 @@ function yue2Facts(gp: any): FactGroup[] {
   if (gp.yue2NarSolver || req.ode_method) add(render, 'Solver', pretty(String(gp.yue2NarSolver || req.ode_method)));
   if (gp.yue2NarScheduler || req.scheduler) add(render, 'Schedule', pretty(String(gp.yue2NarScheduler || req.scheduler)));
   add(render, 'CFG scale', num(y.cfg_scale ?? gp.yue2CfgScale));
+  if (y.cfg_lyrics !== undefined) add(render, 'Lyrics CFG', num(y.cfg_lyrics));
   if (gp.yue2NarCacheRatio) add(render, 'NAR cache', num(gp.yue2NarCacheRatio));
   if (y.vae_variant || gp.yue2VaeVariant) add(render, 'VAE', pretty(String(y.vae_variant || gp.yue2VaeVariant)));
   if (y.instrumental !== undefined) add(render, 'Vocals', y.instrumental ? 'Instrumental' : 'Sung');
@@ -422,6 +448,29 @@ function sa3Facts(gp: any): FactGroup[] {
   return groups;
 }
 
+function heartmulaFacts(gp: any): FactGroup[] {
+  const pick = gp.heartmulaResult?.pick || {};
+  const req = gp.heartmulaRequest || {};
+  const models: Fact[] = [];
+  add(models, 'Model', `HeartMuLa${pick.variant || req.variant ? ` ${pick.variant || req.variant}` : ''}`);
+  for (const [label, key, requestKey] of [
+    ['Global model', 'global', 'global_type'], ['Local model', 'local', 'local_type'],
+    ['Flow model', 'flow', 'flow_type'], ['Scalar decoder', 'scalar_decoder', 'scalar_decoder_type'],
+  ] as const) {
+    const value = pick[key] || req[requestKey];
+    if (value) add(models, label, String(value));
+  }
+  const adapter = pick.adapter || req.adapter;
+  if (adapter) add(models, 'Adapter', adapterName(String(adapter)), { title: String(adapter) });
+  const seeds: Fact[] = [];
+  add(seeds, 'Seed', num(gp.heartmulaResult?.seed ?? gp.seed ?? req.seed), { mono: true });
+  const noise = gp.heartmulaResult?.noise_seed ?? req.noise_seed;
+  if (noise !== undefined && num(noise) !== num(gp.heartmulaResult?.seed ?? gp.seed ?? req.seed)) {
+    add(seeds, 'Noise seed', num(noise), { mono: true });
+  }
+  return [{ title: 'Models', facts: models }, ...(seeds.length ? [{ title: 'Reproduction', facts: seeds }] : [])];
+}
+
 /** Everything the panel shows under "How it was made", for this song's backend. */
 export function buildFactGroups(song: Song): FactGroup[] {
   const gp = params(song);
@@ -433,6 +482,40 @@ export function buildFactGroups(song: Song): FactGroup[] {
     case 'minimax-m3': groups = mm3Facts(gp); break;
     case 'yue2': groups = yue2Facts(gp); break;
     case 'sa3': groups = sa3Facts(gp); break;
+    case 'heartmula': groups = heartmulaFacts(gp); break;
+    case 'flash': {
+      const plan: Fact[] = [];
+      add(plan, 'Tempo', num(gp.flashPlan?.bpm));
+      add(plan, 'Key', gp.flashPlan?.keyscale);
+      add(plan, 'Metre', gp.flashPlan?.timesignature);
+      add(plan, 'Planned length', formatDuration(gp.flashPlan?.duration));
+      const settings: Fact[] = [];
+      add(settings, 'LM depth', num(gp.flashDepth));
+      add(settings, 'Seed', num(gp.seed), { mono: true });
+      add(settings, 'Solver', gp.flashSampler);
+      // 0 = the solver's own count (engine flow_default_steps).
+      if (gp.flashSampler) add(settings, 'DiT steps', num(gp.flashSteps || (gp.flashSampler === 'ab3' ? 15 : 16)));
+      if (gp.flashAbc !== undefined) add(settings, 'Score', gp.flashAbc ? 'Written' : 'Skipped');
+      if (gp.flashLoopGuard !== undefined) add(settings, 'Loop guard', gp.flashLoopGuard ? 'On' : 'Off');
+      if (gp.flashStream !== undefined) add(settings, 'Play while rendering', gp.flashStream ? 'On' : 'Off');
+      if (gp.flashStream && gp.flashRedo) add(settings, 'Seam redo', `${gp.flashRedo} frames`);
+      // Temperature / top-k / top-p / repetition penalty over the window, per LM stage.
+      for (const [label, name] of [['Plan sampling', 'Plan'], ['Score sampling', 'Abc'], ['Music sampling', 'Music']]) {
+        if (gp[`flash${name}Temperature`] === undefined || (name === 'Abc' && gp.flashAbc === false)) continue;
+        add(settings, label, [`T ${gp[`flash${name}Temperature`]}`, `K ${gp[`flash${name}TopK`]}`,
+          `P ${gp[`flash${name}TopP`]}`, `penalty ${gp[`flash${name}Penalty`]} / ${gp[`flash${name}Window`]}`].join(' · '),
+        { mono: true });
+      }
+      const files: Fact[] = [];
+      add(files, 'LM', gp.flashLm);
+      add(files, 'DiT', gp.flashDit);
+      add(files, 'Decoder', gp.flashDecoder);
+      groups = [];
+      if (plan.length) groups.push({ title: 'Flash plan', facts: plan });
+      if (settings.length) groups.push({ title: 'Generation', facts: settings });
+      if (files.length) groups.push({ title: 'Models', facts: files });
+      break;
+    }
     default: groups = aceFacts(gp);
   }
   return cover.length ? [{ title: 'Cover Studio', facts: cover }, ...groups] : groups;

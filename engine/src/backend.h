@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <string>
 #include <thread>
 
 #ifdef _WIN32
@@ -23,7 +25,6 @@
 #  include <windows.h>
 #elif defined(__linux__)
 #  include <dlfcn.h>
-#  include <string>
 #  include <unistd.h>
 #elif defined(__APPLE__)
 #  include <sys/sysctl.h>
@@ -148,6 +149,9 @@ static void acestep_ggml_log(enum ggml_log_level level, const char * text, void 
         return;
     }
 
+    // Backends log from every thread that computes on one.
+    static std::mutex                 lock;
+    const std::lock_guard<std::mutex> guard(lock);
     static char last_norm[256] = { 0 };
     static int  count          = 0;
 
@@ -323,7 +327,7 @@ static BackendPair backend_init(const char * label) {
             } else {
                 fprintf(stderr, "[Load]   All dependency DLLs loaded OK individually.\n");
                 fprintf(stderr, "[Load]   This may be a driver issue. Check: nvidia-smi\n");
-                fprintf(stderr, "[Load]   Minimum driver: 560.xx for CUDA 12.8, 570.xx for CUDA 13.x\n");
+                fprintf(stderr, "[Load]   Minimum driver: 570.xx for CUDA 12.8, 580.xx for CUDA 13.x\n");
             }
         } else if (vulkan_dll) {
             // Vulkan build but Vulkan didn't load — different diagnosis
@@ -520,6 +524,39 @@ static ggml_backend_t backend_init_extra(const char * label) {
         fprintf(stderr, "[Load] %s backend: %s (second instance)\n", label, ggml_backend_name(b));
     }
     return b;
+}
+
+// Free and total VRAM on the GPU the shared backend runs on, or would pick
+// (GGML_BACKEND, else the first GPU, as backend_init does). Asked through ggml,
+// so a ROCm build measures as a CUDA one does without the CUDA runtime headers.
+// CUDA, ROCm and MUSA only: the VRAM gates were tuned on cudaMemGetInfo, and
+// Vulkan and Metal stay unmeasured as before. False on CPU.
+static bool backend_gpu_memory(size_t * free_b, size_t * total_b) {
+    static const bool loaded = (ggml_backend_load_all(), true);  // before any backend_init
+    (void) loaded;
+    ggml_backend_dev_t dev = nullptr;
+    if (g_backend_refs > 0 && g_backend_cache.has_gpu) {
+        dev = ggml_backend_get_device(g_backend_cache.backend);
+    } else if (const char * force = std::getenv("GGML_BACKEND")) {
+        dev = ggml_backend_dev_by_name(force);
+    } else {
+        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    }
+    if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return false;
+    }
+    const char * reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+    if (strcmp(reg, "CUDA") != 0 && strcmp(reg, "ROCm") != 0 && strcmp(reg, "MUSA") != 0) {
+        return false;
+    }
+    size_t f = 0, t = 0;
+    ggml_backend_dev_memory(dev, &f, &t);
+    if (t == 0) {
+        return false;  // the query failed (ggml logs why)
+    }
+    *free_b  = f;
+    *total_b = t;
+    return true;
 }
 
 // Create a scheduler from a backend pair.

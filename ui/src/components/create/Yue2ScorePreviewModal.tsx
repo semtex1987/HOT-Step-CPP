@@ -7,18 +7,16 @@
 // (the engine skips its own plan stage), Retry plans again with a fresh seed,
 // Cancel renders nothing.
 //
-// Playback is abcjs's own SynthController, the same one the Training Studio
-// sheet preview uses; the first Play click is the user gesture the browser
-// needs before an AudioContext may make sound, and it also fetches abcjs's
-// soundfont from its default CDN. Nothing is bundled.
-
-import React, { useEffect, useRef } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import ReactDOM from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { AlertTriangle, CheckCircle2, Download, Loader2, RefreshCw, X } from 'lucide-react';
-import abcjs from 'abcjs';
-import 'abcjs/abcjs-audio.css';
-import { followNoteInBox } from '../../utils/abcFollow';
+import { AlertTriangle, CheckCircle2, Download, Loader2, Minimize2, RefreshCw, X } from 'lucide-react';
+import { saveText } from '@/utils/storage/saveFile';
+import { formatClock } from '@/utils/format/format';
+import { ParamLabel } from '@/components/shared/controls/ParamLabel';
+import { Toggle } from '@/components/shared/controls/Toggle';
+import { useYue2LeadSheet } from '@/components/cover-studio/build/useYue2LeadSheet';
+import { alignLyrics, lyricAttachments, moveLyric, shiftToRequestedKey, transposeAbc, type LyricMove } from './scoreTransforms';
 
 export interface Yue2ScorePreviewData {
   abc: string;
@@ -33,44 +31,86 @@ interface Props {
   data: Yue2ScorePreviewData | null;
   error: string | null;
   onContinue: () => void;
-  onRetry: () => void;
+  /** A typed seed plans with exactly that seed; undefined draws a fresh one. */
+  onRetry: (seed?: number) => void;
+  /** The user edited the ABC; Continue renders the edited text. */
+  onAbcChange: (abc: string) => void;
+  lyrics: string;
+  onLyricsChange: (lyrics: string) => void;
+  requestedKey?: string;
+  /** Hide the sheet but keep the plan (the Create panel shows a chip to reopen it). */
+  onMinimize: () => void;
   onCancel: () => void;
 }
 
-export const Yue2ScorePreviewModal: React.FC<Props> = ({ open, data, error, onContinue, onRetry, onCancel }) => {
+export const Yue2ScorePreviewModal: React.FC<Props> = ({ open, data, error, onContinue, onRetry, onAbcChange, lyrics, onLyricsChange, requestedKey, onMinimize, onCancel }) => {
   const { t } = useTranslation();
-  const scoreRef = useRef<HTMLDivElement | null>(null);
-  const audioRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!open || !data?.abc || !scoreRef.current) return;
-    scoreRef.current.innerHTML = '';
-    let tunes: ReturnType<typeof abcjs.renderAbc> | undefined;
-    try {
-      tunes = abcjs.renderAbc(scoreRef.current, data.abc, { responsive: 'resize', add_classes: true });
-    } catch {
-      return;
+  const [showLines, setShowLines] = useState(true);
+  const [lyricMessage, setLyricMessage] = useState('');
+  const [lyricFocus, setLyricFocus] = useState<{ char: number; verse: number }>();
+  const source = open ? data?.abc ?? '' : '';
+  const move = useCallback((char: number, verse: number, delta: number, mode: LyricMove) => {
+    const result = moveLyric(source, char, verse, delta, mode);
+    const messages: Record<string, string> = {
+      'Occupied note: move blocked.': t('createPanel.scoreLyricOccupied', 'Occupied note: move blocked.'),
+      'No free notes left in this section.': t('createPanel.scoreLyricNoSpace', 'No free notes left in this section.'),
+      'A melisma cannot be moved alone; remove it first.': t('createPanel.scoreLyricMelisma', 'A melisma cannot be moved alone; remove it first with Alt+Shift+Left.'),
+      'No syllable to join there.': t('createPanel.scoreLyricNoJoin', 'No syllable to join there.'),
+      'This verse uses a melisma across a rest; edit its w: text.': t('createPanel.scoreLyricMelismaRest', 'This verse uses a melisma across a rest; edit its w: text.'),
+      'This verse uses unsupported lyric controls; edit its w: text.': t('createPanel.scoreLyricUnsupported', 'This verse uses unsupported lyric controls; edit its w: text.'),
+      'This verse uses tied-note lyrics; edit its w: text.': t('createPanel.scoreLyricTie', 'This verse uses tied-note lyrics; edit its w: text.'),
+      'This verse has words beyond its notes; edit its w: text.': t('createPanel.scoreLyricOverflow', 'This verse has words beyond its notes; edit its w: text.'),
+      'This lyric cannot be moved; edit its w: text.': t('createPanel.scoreLyricUnavailable', 'This lyric cannot be moved; edit its w: text.'),
+      'Select a syllable to move.': t('createPanel.scoreLyricSelect', 'Select a syllable to move.'),
+      'Could not parse the score.': t('createPanel.scoreLyricParse', 'Could not parse the score.'),
+    };
+    setLyricMessage(result.message ? messages[result.message] ?? result.message : '');
+    if (result.abc !== source) {
+      setLyricFocus(result.focusChar === undefined ? undefined : { char: result.focusChar, verse });
+      onAbcChange(result.abc);
     }
-    if (!tunes?.[0] || !audioRef.current || !abcjs.synth.supportsAudio()) return;
-    audioRef.current.innerHTML = '';
-    const control = new abcjs.synth.SynthController();
-    const box = scoreRef.current.parentElement;
-    let lit: Element[] = [];
-    control.load(audioRef.current, {
-      onStart() { lit.forEach(el => el.classList.remove('abcjs-highlight')); lit = []; },
-      onEvent(ev: { elements?: Element[][] }) {
-        lit.forEach(el => el.classList.remove('abcjs-highlight'));
-        lit = (ev.elements ?? []).flat();
-        lit.forEach(el => el.classList.add('abcjs-highlight'));
-        followNoteInBox(lit[0], box);
-      },
-      onFinished() { lit.forEach(el => el.classList.remove('abcjs-highlight')); lit = []; },
-    }, { displayLoop: false, displayRestart: true, displayPlay: true, displayProgress: true, displayWarp: false });
-    control.setTune(tunes[0], false).catch(() => { /* the score still renders without audio */ });
-    // Continue/Cancel/Retry all close or replace the sheet; the synth keeps
-    // playing on its own AudioContext unless it is told to stop.
-    return () => { try { control.pause(); } catch { /* nothing was playing */ } };
-  }, [open, data?.abc]);
+  }, [source, onAbcChange, t]);
+  const lyricEdit = useMemo(() => ({
+    attachments: lyricAttachments(source),
+    showLines, focus: lyricFocus, onMove: move,
+    instruction: t('createPanel.scoreLyricInstruction', 'use left or right arrow to move; hold Alt to move alone, Alt+Shift to stretch or stack'),
+  }), [source, showLines, lyricFocus, move, t]);
+  const { notation, audio } = useYue2LeadSheet({
+    abc: source,
+    maxHeight: '50vh',
+    delay: 300,
+    lyricEdit,
+  });
+  const [seedText, setSeedText] = useState('');
+  const [shiftText, setShiftText] = useState('0');
+  const shiftValid = /^[+-]?0*(?:[0-9]|1[0-2])$/.test(shiftText);
+  const [transformMessage, setTransformMessage] = useState('');
+  const key = requestedKey?.trim();
+  const transform = (fn: () => { abc: string; message?: string }) => {
+    try {
+      const result = fn();
+      if (result.abc !== data?.abc) onAbcChange(result.abc);
+      setTransformMessage(result.message ?? '');
+    }
+    catch (e) { setTransformMessage(e instanceof Error ? e.message : String(e)); }
+  };
+  const cancel = () => { setTransformMessage(''); onCancel(); };
+  const align = (abc: string) => transform(() => {
+    const result = alignLyrics(abc, lyrics);
+    const messages = [result.abc !== abc
+      ? t('createPanel.scoreAligned', 'Estimated alignment added. You can edit the w: lines.')
+      : result.remaining
+        ? t('createPanel.scoreNoVocalNotes', 'No lyrics were added. The matching sections have no singable Vocal notes.')
+        : result.unmatched.length
+          ? t('createPanel.scoreNoMatchingTags', 'No lyrics were added. No lyric tags with words match a score section.')
+          : t('createPanel.scoreNoLyrics', 'No lyrics were added. Enter words within a tagged lyric section.')];
+    if (result.remaining) messages.push(t('createPanel.scoreRemaining', '{{count}} syllables did not fit.', { count: result.remaining }));
+    if (result.skipped.length) messages.push(t('createPanel.scoreSkippedSections', 'Score sections left without words ({{sections}}).', { sections: result.skipped.join(', ') }));
+    if (result.unmatched.length) messages.push(t('createPanel.scoreUnmatchedTags', 'Lyric tags with words and no matching score section ({{tags}}).', { tags: result.unmatched.join(', ') }));
+    return { abc: result.abc, message: messages.join(' ') };
+  });
+  const seedNum = seedText.trim() === '' ? undefined : Number(seedText);
+  const seedBad = seedNum !== undefined && !Number.isInteger(seedNum);
 
   // The whole score is already in the client, so this needs no server round-trip.
   // MuseScore, EasyABC and abcjs all read plain ABC, so a text blob is enough.
@@ -80,14 +120,7 @@ export const Yue2ScorePreviewModal: React.FC<Props> = ({ open, data, error, onCo
     // Anything that is not a letter, number, underscore or hyphen becomes a
     // hyphen — so accented titles survive and slashes never reach the OS.
     const slug = (title.replace(/[^\p{L}\p{N}_-]+/gu, '-').replace(/^-+|-+$/g, '') || 'lead-sheet').slice(0, 60);
-    const url = URL.createObjectURL(new Blob([data.abc], { type: "text/plain;charset=utf-8" }));
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `${slug}.abc`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    saveText(data.abc, `${slug}.abc`, "text/plain;charset=utf-8");
   };
 
   if (!open) return null;
@@ -109,9 +142,14 @@ export const Yue2ScorePreviewModal: React.FC<Props> = ({ open, data, error, onCo
               {t('createPanel.yue2ScorePreviewHint', 'The planner wrote this score for your caption and lyrics. Continue renders exactly this; Retry plans again with a new seed.')}
             </p>
           </div>
-          <button onClick={onCancel} className="p-1 rounded-lg text-zinc-500 hover:text-zinc-900 dark:hover:text-white" title={t('common.cancel', 'Cancel')}>
-            <X size={16} />
-          </button>
+          <div className="flex items-center gap-1">
+            <button onClick={onMinimize} className="p-1 rounded-lg text-zinc-500 hover:text-zinc-900 dark:hover:text-white" title={t('createPanel.yue2ScoreMinimise', 'Minimise (keeps the plan)')}>
+              <Minimize2 size={16} />
+            </button>
+            <button onClick={cancel} className="p-1 rounded-lg text-zinc-500 hover:text-zinc-900 dark:hover:text-white" title={t('common.cancel', 'Cancel')}>
+              <X size={16} />
+            </button>
+          </div>
         </div>
 
         <div className="flex-1 min-h-0 overflow-auto px-5 py-3 space-y-3">
@@ -131,29 +169,52 @@ export const Yue2ScorePreviewModal: React.FC<Props> = ({ open, data, error, onCo
                 {verdict === 'healthy' ? <CheckCircle2 size={14} className="mt-0.5 shrink-0" /> : <AlertTriangle size={14} className="mt-0.5 shrink-0" />}
                 <span>
                   <span className="font-semibold uppercase tracking-wider">{verdict}</span> — {data.health.reason}
-                  {data.health.estSeconds ? ` · ~${Math.floor(data.health.estSeconds / 60)}:${String(data.health.estSeconds % 60).padStart(2, '0')}` : ''}
+                  {data.health.estSeconds ? ` · ~${formatClock(data.health.estSeconds)}` : ''}
                   {` · seed ${data.seed}`}
                   {data.health.sections.length ? ` · ${data.health.sections.join(' → ')}` : ''}
                 </span>
               </div>
-              {/* Same paper as the Training Studio sheet viewer: white, black
-                  ink, the playing note lit amber. Two nested divs on purpose —
-                  abcjs's responsive mode rewrites the inline style of the div
-                  it renders into, so the scroll box must be its parent. */}
-              <div className="bg-white rounded-lg border border-zinc-200 dark:border-white/10 overflow-y-auto overflow-x-hidden" style={{ maxHeight: '50vh' }}>
-                <div ref={scoreRef} className="text-black p-2 [&_svg]:fill-current [&_.abcjs-highlight]:fill-amber-500 [&_.abcjs-highlight]:stroke-amber-500" />
+              <Toggle checked={showLines} onChange={setShowLines} size="sm" aria-label={t('createPanel.scoreLyricLines', 'Syllable attachment lines')} label={t('createPanel.scoreLyricLines', 'Syllable attachment lines')} info={t('createPanel.scoreLyricLinesInfo', 'Show lines from syllables to notes. Drag or use arrow keys to move; hold Alt to move one syllable alone. Hold Alt+Shift to stretch a syllable over the next notes or stack two on one note.')} />
+              {notation}
+              {lyricMessage && <p role="status" className="text-xs text-amber-700 dark:text-amber-300">{lyricMessage}</p>}
+              {audio}
+              <div className="flex flex-wrap items-end gap-2 text-xs">
+                <div>
+                  <ParamLabel label={t('createPanel.scoreTranspose', 'Transpose (semitones)')} info={t('createPanel.scoreTransposeInfo', 'Shift the score by -12 to +12 semitones.')} />
+                  <input aria-label={t('createPanel.scoreTranspose', 'Transpose (semitones)')} type="text" value={shiftText} onChange={e => setShiftText(e.target.value)}
+                    onKeyDown={e => {
+                      const { selectionStart, selectionEnd } = e.currentTarget;
+                      if ((e.key === '-' || e.key === '+') && !e.ctrlKey && !e.metaKey && !e.altKey
+                          && shiftText && selectionStart === selectionEnd) {
+                        e.preventDefault();
+                        setShiftText(e.key + (shiftText === '0' ? '' : shiftText.replace(/^[+-]/, '')));
+                      }
+                    }}
+                    className="w-16 rounded border border-zinc-300 dark:border-white/10 bg-transparent px-2 py-1" />
+                </div>
+                <button className="px-3 py-1 rounded border border-zinc-300 dark:border-white/10" disabled={!shiftValid} onClick={() => transform(() => ({ abc: transposeAbc(data.abc, Number(shiftText)) }))}>{t('createPanel.scoreApplyTranspose', 'Transpose')}</button>
+                {key && <button className="px-3 py-1 rounded border border-zinc-300 dark:border-white/10" onClick={() => transform(() => ({ abc: transposeAbc(data.abc, shiftToRequestedKey(data.abc, key)) }))}>{t('createPanel.scoreToRequestedKey', 'To requested key')}: {key}</button>}
+                <button className="px-3 py-1 rounded border border-zinc-300 dark:border-white/10" onClick={() => align(data.abc)}>{t('createPanel.scoreAlign', 'Align lyrics (estimate)')}</button>
               </div>
-              <div ref={audioRef} className="text-xs" />
-              <details className="text-[11px] text-zinc-500">
-                <summary className="cursor-pointer">{t('createPanel.yue2ScoreRaw', 'Raw ABC')}</summary>
-                <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap font-mono text-[10px] text-zinc-600 dark:text-zinc-400">{data.abc}</pre>
-              </details>
+              {transformMessage && <p role="status" className="text-xs text-amber-700 dark:text-amber-300">{transformMessage}</p>}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="block text-[11px] text-zinc-500">
+                  {t('createPanel.yue2ScoreEdit', 'ABC (editable — Continue renders what is here)')}
+                  <textarea value={data.abc} onChange={e => { setTransformMessage(''); onAbcChange(e.target.value); }} spellCheck={false}
+                    className="mt-1 w-full h-48 resize-y rounded-lg border border-zinc-300 dark:border-white/10 bg-zinc-50 dark:bg-black/30 p-2 font-mono text-[10px] text-zinc-800 dark:text-zinc-300" />
+                </label>
+                <label className="block text-[11px] text-zinc-500">
+                  {t('createPanel.yue2ScoreLyrics', 'Lyrics (editable — Continue uses what is here)')}
+                  <textarea value={lyrics} onChange={e => { setTransformMessage(''); onLyricsChange(e.target.value); }}
+                    className="mt-1 w-full h-48 resize-y rounded-lg border border-zinc-300 dark:border-white/10 bg-zinc-50 dark:bg-black/30 p-2 text-xs text-zinc-800 dark:text-zinc-300" />
+                </label>
+              </div>
             </>
           )}
         </div>
 
         <div className="flex items-center justify-end gap-2 px-5 py-3 border-t border-zinc-200 dark:border-white/10">
-          <button onClick={onCancel}
+          <button onClick={cancel}
             className="px-3 py-1.5 rounded-lg text-xs font-semibold border border-zinc-300 dark:border-white/10 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/5">
             {t('common.cancel', 'Cancel')}
           </button>
@@ -161,11 +222,13 @@ export const Yue2ScorePreviewModal: React.FC<Props> = ({ open, data, error, onCo
             className="px-3 py-1.5 rounded-lg text-xs font-semibold border border-zinc-300 dark:border-white/10 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/5 disabled:opacity-40 flex items-center gap-1.5">
             <Download size={12} /> {t('createPanel.yue2ScoreDownload', 'Download .abc')}
           </button>
-          <button onClick={onRetry} disabled={!data && !error}
+          <input value={seedText} onChange={e => setSeedText(e.target.value)} inputMode="numeric" placeholder={t('createPanel.yue2ScoreSeedPlaceholder', 'seed (blank = new)')}
+            className={`w-28 px-2 py-1.5 rounded-lg text-xs border bg-transparent text-zinc-700 dark:text-zinc-300 ${seedBad ? 'border-red-500' : 'border-zinc-300 dark:border-white/10'}`} />
+          <button onClick={() => { setTransformMessage(''); onRetry(seedNum); }} disabled={(!data && !error) || seedBad}
             className="px-3 py-1.5 rounded-lg text-xs font-semibold border border-amber-500/50 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 disabled:opacity-40 flex items-center gap-1.5">
-            <RefreshCw size={12} /> {t('createPanel.yue2ScoreRetry', 'Retry (new seed)')}
+            <RefreshCw size={12} /> {t('createPanel.yue2ScoreRetry', 'Retry')}
           </button>
-          <button onClick={onContinue} disabled={!data}
+          <button onClick={() => { setTransformMessage(''); onContinue(); }} disabled={!data}
             className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-gradient-to-r from-pink-600 to-purple-600 text-white hover:from-pink-500 hover:to-purple-500 disabled:opacity-40">
             {t('createPanel.yue2ScoreContinue', 'Continue — render this score')}
           </button>

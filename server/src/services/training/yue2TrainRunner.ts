@@ -44,6 +44,7 @@ import { withFfmpegOnPath } from '../../config.js';
 import { resumeEngines, suspendEngines } from '../aceEngineProcess.js';
 import { YUE2_LICENSE_NOTICE } from '../backends/yue2/index.js';
 import type { HeartmulaJobKind } from '../../contracts/heartmulaTraining.js';
+import type { FlashJobKind } from '../../contracts/flashTraining.js';
 import { aceTrainExe } from './aceTrain.js';
 import { getDataset } from './datasetsRepo.js';
 import { buildSamples } from './datasetScan.js';
@@ -59,6 +60,7 @@ import {
   emitJob, emitProgress, finishJob, isCancelled, killJobChild, pushEvent, type TrainingJob,
   trainerLine,
 } from './labelingQueue.js';
+import { TRAINER_IDLE_MS, trainerWatchdog } from './trainerWatchdog.js';
 
 export function log(job: TrainingJob, level: 'info' | 'warn' | 'error', message: string): void {
   pushEvent(job, { type: 'log', level, message, ts: Date.now() });
@@ -373,11 +375,11 @@ function wantsJsonl(kind: string): boolean {
  *  hung. An hour: a whole-song AR step on Apple Silicon measured ~280 s (#199)
  *  and the NAR trainer prints every 10 steps; model loads and exports are
  *  minutes. */
-export const YUE2_IDLE_MS = 60 * 60 * 1000;
+export const YUE2_IDLE_MS = TRAINER_IDLE_MS;
 
 export async function runYue2AceTrain<S extends RelayState>(
   job: TrainingJob,
-  kind: Yue2Kind | HeartmulaJobKind,
+  kind: Yue2Kind | HeartmulaJobKind | FlashJobKind,
   args: string[],
   idleMs: number,
   verifyOutput: () => string | null,
@@ -385,10 +387,14 @@ export async function runYue2AceTrain<S extends RelayState>(
   st: S,
   spawnEnv?: NodeJS.ProcessEnv,
   // false keeps the engine up (generation stays available and shares the GPU),
-  // the mirror of the DiT trainer's stopEngine. Default: stop it.
-  stopEngine = true,
+  // the mirror of the DiT trainer's stopEngine. 'held': the caller has stopped
+  // it (stopEngineForJob) and restarts it. Default: stop it.
+  stopEngine: boolean | 'held' = true,
   // Exit codes that are not a failure (HeartMuLa: 3 = paused at a checkpoint).
   okCodes: readonly number[] = [0],
+  // false: the caller owns the run folder's log files. Flash's trainer claims a fresh --out with
+  // one directory create, and opening the logs here would create it first.
+  logSinks = true,
 ): Promise<S> {
   const exe = aceTrainExe();
   if (!exe) {
@@ -402,20 +408,15 @@ export async function runYue2AceTrain<S extends RelayState>(
   job.startedAt ??= Date.now();
   emitJob(job);
   let engineExited = true;
-  if (stopEngine) {
-    job.phase = 'engine-stop';
-    emitProgress(job);
-    log(job, 'info', 'Stopping the engine to free VRAM…');
-    // Not gated on a live child: a crashed engine leaves a respawn scheduled and
-    // suspendEngines is what cancels it.
-    engineExited = await suspendEngines(`Paused for ${kind}`);
-  } else {
+  if (stopEngine === true) {
+    engineExited = await stopEngineForJob(job, kind);
+  } else if (!stopEngine) {
     log(job, 'info', 'Keeping the engine running: generation stays available and shares the GPU with training.');
   }
 
   try {
     if (!engineExited) {
-      throw new Error(`The engine did not shut down — ${kind.startsWith('heartmula') ? 'HeartMuLa' : 'YuE2'} training needs its VRAM. `
+      throw new Error(`The engine did not shut down — ${kind.startsWith('heartmula') ? 'HeartMuLa' : kind.startsWith('flash') ? 'Flash' : 'YuE2'} training needs its VRAM. `
         + 'Restart the app and try again.');
     }
     if (isCancelled(job)) return st;
@@ -427,21 +428,26 @@ export async function runYue2AceTrain<S extends RelayState>(
     const child = spawn(exe, args, { windowsHide: true, env: withFfmpegOnPath(spawnEnv ?? buildGpuEnv().env) });
     trainerLine(job, `$ ${exe} ${args.join(' ')}`);
     job.child = child;
+    (job.children ??= new Set()).add(child);
 
-    const sinks = openRunLog(args, wantsJsonl(kind));
+    const sinks = logSinks ? openRunLog(args, wantsJsonl(kind)) : { jsonl: null, console: null };
     const record = (stream: fs.WriteStream | null, line: string): void => {
       if (!stream) return;
       try { stream.write(line + '\n'); } catch { /* a full disk must not kill a run */ }
     };
     st.onJsonl = (ev) => record(sinks.jsonl, JSON.stringify(ev));
 
+    const watchdog = trainerWatchdog(() => {
+      log(job, 'error', `${kind} printed nothing for ${Math.round(idleMs / 60000)} min. Stopping the trainer.`);
+      killJobChild(job);
+    }, idleMs);
     const stderrTail: string[] = [];
     // BOTH streams go through the same parser. The trainers write to stderr
     // today, but nothing in their contract says a future line cannot land on
     // stdout, and a parser that reads only one of the two would silently stop
     // reporting progress rather than fail.
     const handle = (line: string): void => {
-      armKiller();
+      watchdog.line(line);
       record(sinks.console, line);
       trainerLine(job, line);
       stderrTail.push(line);
@@ -453,36 +459,21 @@ export async function runYue2AceTrain<S extends RelayState>(
     const rlOut = readline.createInterface({ input: child.stdout! });
     rlOut.on('line', l => { const t = l.trim(); if (t) handle(t); });
 
-    // An inactivity watchdog, not a wall-clock budget: every output line resets
-    // it. A total budget has to guess the step time, and a guess calibrated on
-    // CUDA killed healthy Apple Silicon runs at 18% (#196, #199). The trainers
-    // print at least every few steps, so silence is what a hang looks like.
-    let timedOut = false;
-    let killer: NodeJS.Timeout | undefined;
-    function armKiller(): void {
-      clearTimeout(killer);
-      killer = setTimeout(() => {
-        timedOut = true;
-        log(job, 'error', `${kind} printed nothing for ${Math.round(idleMs / 60000)} min — stopping it as hung.`);
-        killJobChild(job);
-      }, idleMs);
-    }
-    armKiller();
-
     const code: number | null = await new Promise<number | null>((resolve, reject) => {
       child.on('error', err => reject(new Error(`Failed to launch ace-train: ${err.message}`)));
       child.on('close', (c, signal) => resolve(signal ? null : c));
     }).finally(() => {
-      clearTimeout(killer);
+      watchdog.stop();
       try { rlErr.close(); } catch { /* already closed */ }
       try { rlOut.close(); } catch { /* already closed */ }
       try { sinks.jsonl?.end(); } catch { /* already closed */ }
       try { sinks.console?.end(); } catch { /* already closed */ }
-      job.child = undefined;
+      job.children?.delete(child);
+      if (job.child === child) job.child = job.children?.values().next().value;
     });
 
     if (isCancelled(job)) return st;
-    if (timedOut) {
+    if (watchdog.expired) {
       throw new Error(`${kind} printed nothing for ${Math.round(idleMs / 60000)} min and was stopped as hung`
         + (stderrTail.length ? `: ${stderrTail.slice(-3).join(' | ')}` : ''));
     }
@@ -506,18 +497,30 @@ export async function runYue2AceTrain<S extends RelayState>(
     if (problem) throw new Error(problem);
   } finally {
     // ALWAYS restore a stopped engine — success, failure, cancel, timeout.
-    if (stopEngine) {
-    job.phase = 'engine-restart';
-    emitProgress(job);
-    log(job, 'info', 'Restarting the engine…');
-    pushLog(`[Training] ${kind} job ${job.id}: restarting the engine…`);
-    const back = await resumeEngines();
-    if (!back) {
-      log(job, 'warn', 'Engine did not answer /health within 90 s — restart the app if generation fails');
-    }
-    }
+    if (stopEngine === true) await restartEngineForJob(job, kind);
   }
   return st;
+}
+
+/** Stop the engines so a trainer has the VRAM; false when they did not stop. Pair with restartEngineForJob, always. */
+export async function stopEngineForJob(job: TrainingJob, kind: string): Promise<boolean> {
+  job.phase = 'engine-stop';
+  emitProgress(job);
+  log(job, 'info', 'Stopping the engine to free VRAM…');
+  // Not gated on a live child: a crashed engine leaves a respawn scheduled and
+  // suspendEngines is what cancels it.
+  return suspendEngines(`Paused for ${kind}`);
+}
+
+export async function restartEngineForJob(job: TrainingJob, kind: string): Promise<void> {
+  job.phase = 'engine-restart';
+  emitProgress(job);
+  log(job, 'info', 'Restarting the engine…');
+  pushLog(`[Training] ${kind} job ${job.id}: restarting the engine…`);
+  const back = await resumeEngines();
+  if (!back) {
+    log(job, 'warn', 'Engine did not answer /health within 90 s — restart the app if generation fails');
+  }
 }
 
 // ── yue2-preprocess ─────────────────────────────────────────────────────────

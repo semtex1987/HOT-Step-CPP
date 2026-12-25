@@ -79,21 +79,26 @@ router.post('/backends/active', (req, res) => {
     res.status(400).json({ error: 'Missing "id" in request body' });
     return;
   }
-  const previousId = getActiveBackendId();
-  const ok = setActiveBackendId(id);
-  if (!ok) {
+  if (!switchActiveBackend(id)) {
     res.status(404).json({ error: `Unknown backend: ${id}` });
     return;
   }
+  res.json({ activeId: getActiveBackendId() });
+});
 
+/** Make `id` the active backend; the outgoing one releases its VRAM in the
+ *  background. False for an unknown id. The audio queue also calls this when
+ *  it moves on to another engine's waiting songs (routes/audioQueue.ts). */
+export function switchActiveBackend(id: string): boolean {
+  const previousId = getActiveBackendId();
+  if (!setActiveBackendId(id)) return false;
   if (previousId !== id) {
     const outgoing = getBackend(previousId);
     if (outgoing?.releaseVram) releaseOnEveryWorker(previousId, () => outgoing.releaseVram!());
     console.log(`[backends] active backend: ${previousId} → ${id}`);
   }
-
-  res.json({ activeId: getActiveBackendId() });
-});
+  return true;
+}
 
 // GET /api/backends/models?backend=<id> — the backend's model catalogue.
 //
@@ -208,6 +213,20 @@ router.get('/capabilities', async (req, res) => {
 /** GET /api/mm3/planks — the saved planks, newest first. */
 router.get('/mm3/planks', (_req, res) => {
   res.json({ planks: listMm3Planks() });
+});
+
+/** Find a saved encoding for the source without starting a job. */
+router.get('/mm3/cover/matching-plank', async (req, res) => {
+  try {
+    const url = typeof req.query.sourceAudioUrl === 'string' ? req.query.sourceAudioUrl : '';
+    const sourcePath = url ? resolveSourceAudioPath(url) : '';
+    if (!sourcePath || !fs.existsSync(sourcePath)) { res.status(400).json({ error: 'Pick or upload a source first' }); return; }
+    const identity = await mm3SourceIdentity(sourcePath);
+    const match = listMm3Planks().find(p => p.launderSteps !== undefined && p.launderSeed !== undefined
+      && matchesMm3CoverPlank(p, identity, { launderSteps: p.launderSteps,
+        launderSeed: p.launderRequestedSeed ?? p.launderSeed, launderCaption: p.launderCaption ?? '' }));
+    res.json({ plank: match?.file ?? null });
+  } catch (err) { res.status(500).json({ error: err instanceof Error ? err.message : String(err) }); }
 });
 
 /** GET /api/mm3/plank-meta?file=<name> — one plank's sidecar metadata.

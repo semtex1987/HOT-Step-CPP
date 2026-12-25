@@ -10,6 +10,32 @@
 
 import { z } from 'zod/v4';
 
+
+export const metadataMeasurementDeviceSchema = z.enum(['auto', 'gpu', 'cpu']);
+export type MetadataMeasurementDevice = z.infer<typeof metadataMeasurementDeviceSchema>;
+
+/** Defaults selected in General settings and sent with each library measurement. */
+export const metadataMeasurementBackendsSchema = z.object({
+  bpmBackend: z.enum(['beat-this', 'essentia']),
+  keyBackend: z.enum(['sheetsage2', 'essentia']),
+  device: metadataMeasurementDeviceSchema,
+});
+export type MetadataMeasurementBackends = z.infer<typeof metadataMeasurementBackendsSchema>;
+
+export interface MetadataMeasurementResult {
+  bpm: number;
+  key: string;
+  scale: string;
+  bpmBackend: MetadataMeasurementBackends['bpmBackend'] | null;
+  keyBackend: MetadataMeasurementBackends['keyBackend'] | null;
+}
+
+export type MetadataMeasurementJobStatus =
+  | { status: 'queued'; ahead: number | null }
+  | { status: 'running' }
+  | { status: 'done'; result: MetadataMeasurementResult }
+  | { status: 'failed'; error: string };
+
 // ── VST chain presets (named snapshots of the VST3 post-processing chain) ──
 
 export const vstChainPresetEntrySchema = z.object({
@@ -117,10 +143,10 @@ export type SheetTranscriberBody = z.infer<typeof sheetTranscriberBodySchema>;
 
 /** The real-audio tokenizer that turns audio into YuE2 semantic codes: v9
  *  (Mothersuperior's head, the default) or ManyOtherFunctions' WannabeTokenizer
- *  V1/V2. `training` makes a dataset's codes (the tokenize stage); `cover` makes
+ *  V1 to V3. `training` makes a dataset's codes (the tokenize stage); `cover` makes
  *  a cover's Follow-source guide. Chosen at the tokenize stage and in the YuE2
  *  cover panel. */
-export const YUE2_TOKENIZER_IDS = ['v9', 'wannabe-v1', 'wannabe-v2'] as const;
+export const YUE2_TOKENIZER_IDS = ['v9', 'wannabe-v1', 'wannabe-v2', 'wannabe-v3'] as const;
 export type Yue2TokenizerId = typeof YUE2_TOKENIZER_IDS[number];
 export const yue2TokenizerBodySchema = z.object({
   training: z.enum(YUE2_TOKENIZER_IDS),

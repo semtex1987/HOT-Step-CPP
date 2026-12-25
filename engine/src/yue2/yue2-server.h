@@ -127,6 +127,8 @@ static void yue2_handle_props(const httplib::Request &, httplib::Response & res)
     yyjson_mut_obj_add_int(doc, root, "max_plan_batch", YUE2_MAX_PLAN_BATCH);
     // plan_only + plan_continue + abc plans one section on from a kept score.
     yyjson_mut_obj_add_bool(doc, root, "plan_continue", true);
+    // plan_follow_tags: one planned section per lyric section tag.
+    yyjson_mut_obj_add_bool(doc, root, "plan_follow_tags", true);
     // The checkpoint's own sampler defaults per stage, so the LM tab can show
     // and reset to them (yue2.sampling.<stage>.* in the GGUF).
     if (g_yue2.lm_file.probe_ok) {
@@ -166,6 +168,9 @@ static void yue2_handle_props(const httplib::Request &, httplib::Response & res)
     yue2_json_add_file(doc, files, "vae_legacy", g_yue2.vae_file[YUE2_VAE_LEGACY]);
     yue2_json_add_file(doc, files, "vae_dec2x", g_yue2.vae_file[YUE2_VAE_DEC2X]);
     yue2_json_add_file(doc, files, "vae_rs_x3", g_yue2.vae_file[YUE2_VAE_RS_X3]);
+    yue2_json_add_file(doc, files, "vae_rs_x3_v2", g_yue2.vae_file[YUE2_VAE_RS_X3_V2]);
+    yue2_json_add_file(doc, files, "vae_rs_x3_v3_1", g_yue2.vae_file[YUE2_VAE_RS_X3_V31]);
+    yue2_json_add_file(doc, files, "vae_rs_x3_v3_2", g_yue2.vae_file[YUE2_VAE_RS_X3_V32]);
 
     // Quant catalogue — what the UI's LM quant picker is built from. Mirrors
     // minimax/mm3-server.h's own "variants" block (add_role), scoped to just
@@ -192,7 +197,7 @@ static void yue2_handle_props(const httplib::Request &, httplib::Response & res)
                 selected = v.type;
             }
         }
-        if (g_yue2.lm_type_want == "convrot" && g_yue2.convrot_probe_ok) selected = "convrot";
+        if (yue2_is_convrot_type(g_yue2.lm_type_want) && g_yue2.convrot_probe_ok) selected = g_yue2.lm_type_want;
         yyjson_mut_obj_add_strcpy(doc, lm_v, "selected", selected.c_str());
         yyjson_mut_obj_add_strcpy(doc, lm_v, "requested", g_yue2.lm_type_want.c_str());
     }
@@ -903,7 +908,14 @@ static void yue2_handle_align(const httplib::Request & req, httplib::Response & 
     const int64_t      frames = ok ? (int64_t) em.size() / C : 0;
     std::vector<float> rows5;
     if (ok) {
-        ok = yue2_cursor_align(em.data(), frames, C, audio_s, m.cfg.labels, lyrics, &rows5, &err);
+        // The star lattice, not the trainer's: an ad-lib, a backing "ah" pad or
+        // an outro chant is parked in a garbage state instead of being explained
+        // by stretching a lyric character over it (see yue2-ctc-align.h).
+        // `ace-train yue2-align` still writes cursor_words with
+        // yue2_cursor_align, so the AR trainer's --cursor-weight targets do not
+        // move with this.
+        ok = yue2_cursor_align_star(em.data(), frames, C, audio_s, m.cfg.labels, lyrics,
+                                    YUE2_ALIGN_STAR_MARGIN, &rows5, &err);
     }
     const auto t2 = std::chrono::steady_clock::now();
     yue2_mmsfa_graph_free(&g);
@@ -958,6 +970,7 @@ static void yue2_handle_synth(const httplib::Request & req, httplib::Response & 
         yue2_json_error(res, 400, err);
         return;
     }
+    preq.vae_chunk = g_synth_params.vae_chunk;  // VAE Chunk Size setting (#350)
     // The job's own model pick (#204): lm_adapter and lm_type with exactly the
     // select-model rules, applied by the work thread when the job starts.
     if (yyjson_doc * d = yyjson_read(req.body.data(), req.body.size(), 0)) {

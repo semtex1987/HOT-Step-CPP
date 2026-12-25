@@ -84,11 +84,16 @@ open, so you can reach a file picker or another window without it collapsing. A 
 section closes when you click its header again, click outside it, or press Esc. Most
 controls have a small help card: hover the label to read what the control does.
 
-The bar changes shape with the active backend. MiniMax-Music3, YuE2 and Stable Audio 3
-show their own model pickers and generation controls, MiniMax-Music3 and YuE2 add their own
-planner controls and adapter panels, and a section the backend has no use for says so
+The bar changes shape with the active backend. MiniMax-Music3, YuE2, Stable Audio 3 and
+ACE Music v1 Flash show their own model pickers and generation controls, MiniMax-Music3,
+YuE2 and Flash add their own planner controls under LM, MiniMax-Music3 and YuE2 add
+adapter panels, and a section the backend has no use for says so
 instead of showing ACE-Step controls that would do nothing. Everything below
 describes the ACE-Step 1.5 layout. For the others, see [Backends](backends.md).
+
+Flash displays its selected solver's default DiT step count until you override it.
+When a sampler plugin solver is selected, the native solver control is hidden;
+choose Native in the plugin picker to use it again.
 
 In Create with YuE2 selected, the Caption source picker can use tracks from a linked
 training dataset. The tags below it come from those captions; clicking one switches
@@ -118,10 +123,19 @@ engine falls back to BF16 and the generation log records the filename it loaded.
 | Text Encoder | Only shown when more than one text encoder is installed. |
 | Get More Models | Opens the Model Manager. |
 
-YuE2 keeps its standard, legacy and rs-x3 VAE choices visible. rs-x3 is Ruach Studio's
-YuE2-VAE-RS x3 decoder: it removes Standard's 100 Hz ripple and the whistle at 6 and
-12 kHz, decodes the same songs, and needs about 0.8 GB more VRAM and a little more time
-(CC BY-NC 4.0, credit Ruach Studio). Missing files or failed metadata
+In ACE Music Flash, the Language Model, Flow DiT and Audio Decoder pickers show
+catalogue names such as King Balance and King Diverse. Each Quantization list
+shows the installed weights for that model. Files outside the catalogue appear
+with their filename and a custom label. Install more quants in Model Manager,
+then restart HOT-Step to refresh the Flash model list. The Flash LM adapter
+picker warns when the adapter was trained on a different LM family. Choosing
+another quantization of the same family keeps the adapter matched.
+
+YuE2 keeps its standard, legacy and four rs-x3 VAE choices visible. The rs-x3 decoders
+are Ruach Studio's YuE2-VAE-RS x3 releases (v1, v2, v3.1, v3.2; CC BY-NC 4.0, credit Ruach
+Studio). They remove Standard's 100 Hz ripple and the whistle at 6 and 12 kHz, decode the
+same songs, and need about 0.8 GB more VRAM and more time. The
+[YuE2 section](backends.md#yue2) compares them. A song saved with rs-x3 keeps decoding with the first release. Missing files or failed metadata
 probes disable the affected choice and show the reason beneath it. Download the model
 in Model Manager or choose an installed VAE. Generation checks the captured model
 selection before planning starts, including files removed while a job was queued.
@@ -234,7 +248,8 @@ set (5 to 30, default 15). After rendering, the audio is scanned from the end fo
 natural ending, a gap of silence of at least two seconds inside the buffer. If one is
 found the track is cut there with no fade. If not, it is cut at your requested length and
 faded out over Fade-Out seconds (0.5 to 5, default 2). The trim happens before
-post-processing, so every later stage works on the trimmed audio.
+post-processing, so every later stage works on the trimmed audio. Hissyfilter is the
+exception: it filters the untrimmed render, then makes the same cut and fade.
 
 Auto-trim only acts when you set a duration. With duration on Auto the LM picks the length
 and no buffer is added. MiniMax-Music3 ignores the buffer entirely.
@@ -299,8 +314,8 @@ plan for roughly the first 30 seconds of music, then go their own way, like a fr
 So re-rendering one track of a batch on its own from its saved seeds gives the same
 opening and a different rest. The same seeds in the same batch give the same plans again. With the LM
 switched off, and for cover and repaint tasks, the extra tracks reuse the same plan with a
-different random DiT seed each. The generation timeout in Settings applies per track, not
-per batch.
+different random DiT seed each. The generation timeout in Settings applies to each engine render. If the
+engine renders several tracks together, they share one timeout.
 
 ## LM / Thinking
 
@@ -365,20 +380,21 @@ processed copy. See [Library](studios/library.md).
 The stages always run in this order, per track:
 
 1. Quality Evaluator on the unprocessed audio (if its target includes Unmastered).
-2. MM3 Latent Refiner, when enabled and its dependencies are installed.
-3. Vocal separation, when StableStep or Whisper's "Isolate vocals first" needs it. Runs once
+2. Hissyfilter. It runs first because it works on the decoder's own time grid.
+3. MM3 Latent Refiner, when enabled and its dependencies are installed.
+4. Vocal separation, when StableStep or Whisper's "Isolate vocals first" needs it. Runs once
    and is shared.
-4. StableStep.
-5. PP-VAE Re-encode.
-6. Spectral Lifter.
-7. Vocal Naturalizer (skipped on instrumentals).
-8. Pre-VST Gain Offset.
-9. VST Chain.
-10. Mastering.
-11. Final Normalizer.
-12. A peak guard that limits the file to just under full scale if a stage that was meant
-    to control peaks failed.
-13. Quality Evaluator on the processed audio (if its target includes Mastered).
+5. StableStep.
+6. PP-VAE Re-encode.
+7. Spectral Lifter.
+8. Vocal Naturalizer (skipped on instrumentals).
+9. Pre-VST Gain Offset.
+10. VST Chain.
+11. Mastering.
+12. Final Normalizer.
+13. A peak guard that limits the file to just under full scale if a stage that was meant
+    to control peaks failed, or if nothing after Hissyfilter brings its peaks back under it.
+14. Quality Evaluator on the processed audio (if its target includes Mastered).
 
 A stage that fails is logged and skipped; the song is still saved. Cover art runs after
 the chain, or alongside it when Parallel Cover Art is on in Settings.
@@ -395,6 +411,7 @@ chain. Your own post-processing settings are left as they are. See
 | Lyric Timestamps (LRC) | on | Synchronised lyric timing for karaoke-style playback, taken from the model's lyric attention during the render: the DiT on ACE-Step, the planner LM on MiniMax-Music3. Hidden on backends that cannot provide it. |
 | Lyric Timestamps (Forced Alignment) | off | YuE2 only. Aligns the finished render against your lyrics for karaoke playback and section markers. Adds a pass per track and needs the YuE2 Lyric Aligner from the Model Manager. |
 | Whisper Lyrics | off | Transcribes the sung lyrics with word-level timestamps, using your lyrics as a spelling guide. Model (Auto-detect, Large v3 Turbo, Large v3, Medium, Base), Language, Beam Size (1 to 10, default 5) and "Isolate vocals first". Needs a Whisper model from the Model Manager and the `whisper-cli` executable ([Whisper lyrics finds no executable](troubleshooting.md#whisper-lyrics-finds-no-executable)). |
+| Hissyfilter | off | Removes the crunchy high-frequency hiss of the ACE Music v1 Flash decoder (raspy vocals, crackling reverb tails). Strength 0 to 1.5, default 1.0: 1.0 is the filter as trained, 0.5 is a true half-strength filter, and above 1.0 it removes more and widens the stereo image. Shown on every backend, but the weights were trained on Flash decoder output and their effect on other models is untested. Adds about 1.5 s per 30 s of audio on a fast GPU. Needs the Hissyfilter weights, which come with the Flash packs in the Model Manager; without them the stage is skipped with a warning. |
 | Tiled Decoder | off | Replaces the built-in VAE decode with a tiled decode plugin (overlap crossfading, optional dual-pass merge, channel suppression and a small DSP chain). Only shown when a postprocess plugin is installed; its settings come from the plugin. With none picked yet, it picks MD Audio Tiled Decoder V2.1 when that is installed. |
 | PP-VAE Re-encode | off | Runs the decoded audio through a second, higher-fidelity autoencoder to clean up fizz and high-frequency noise. Adds roughly 1 to 2 seconds. Original Blend (0 to 1, default 0) mixes the unprocessed audio back in. It runs on GGML and is shown when the PP-VAE model is installed. |
 | StableStep | off | Re-renders the instrumental through Stable Audio 3 to replace VAE fizz with real detail. See [StableStep](#stablestep). |
@@ -410,8 +427,9 @@ chain. Your own post-processing settings are left as they are. See
 
 When the active backend is not ACE-Step, the Tiled Decoder, PP-VAE and Spectral Lifter
 panels are hidden because they depend on ACE-Step's VAE. The VST chain, Mastering and the
-Final Normalizer work with any backend. StableStep works with every backend except Stable
-Audio 3, whose output is already Stable Audio 3.
+Final Normalizer work with any backend, including ACE Music Flash, and so does Hissyfilter. Flash plays
+the raw audio during rendering and saves the processed version when it finishes.
+StableStep is available on ACE-Step, MiniMax-Music3, YuE2 and HeartMuLa.
 
 ### MM3 Latent Refiner
 
@@ -463,22 +481,34 @@ installed the panel says "not installed" and explains what is missing.
 The VST Chain panel inside Post-Processing runs VST3 plugins you already own on every
 render.
 
-1. Click Add Plugin. The first time, the app scans for installed VST3 plugins. Search by
-   name, vendor or category, and click a plugin to add it. The list stays open so you can
-   add several; click Done when finished. Rescan picks up newly installed plugins.
+1. Click Add Plugin. The first time, the app scans for installed VST3 plugins; later opens
+   reuse that list until you click Rescan or reload the page. Search by name, vendor or
+   category, and click a plugin to add it. The list stays open so you can add several;
+   click Done when finished. Rescan picks up newly installed plugins.
 2. Use the arrows to reorder the chain. Plugins run top to bottom.
 3. Use the link icon to open a plugin's own window and set it up. Its settings are saved
-   when you close that window. A green dot marks a plugin whose window is open.
+   when you close that window. A green dot marks a plugin whose window is open. Plugin
+   windows open on Windows and macOS.
 4. The power icon bypasses a plugin without removing it; the bin removes it.
 
 With at least one plugin enabled, "Monitor with VST Chain" plays the track currently loaded
-in the player through the chain, pausing the normal player so you do not hear both. While
-the monitor runs, a strip replaces the Profiles and VRAM controls at the right of the bar,
-with the track name, a seek bar, the time, pause and stop. Changes made in a plugin window
-while monitoring are only heard after you restart the monitor; a banner offers the restart.
+in the player through the chain, pausing the normal player so you do not hear both. It runs
+on Windows and macOS and plays on your default output device. While the monitor runs, the
+right end of the bar shows its transport.
+Click **VST audition** on that strip and drag on the waveform to loop a section. Click
+**Whole track** to clear the range. **A · Raw** and **B · Chain** switch what you hear at the
+same position. Each plugin switch changes the live audition for this session.
+
+After playback measures the loop, click **Match** to apply the displayed fixed gain
+to the chain. Click it again after changing the plugin mix if you want to match the new
+level. **Save** writes plugin states while the monitor keeps running. **Stop** also
+saves them. The plugin editors opened by the monitor apply edits live. If you use a
+separate editor from the VST Chain panel, close it to save and restart the monitor
+to load those settings.
 The monitor plays at the track's own rate (44.1 kHz for some backends, 48 kHz for
 ACE-Step). If your sound device cannot switch to that rate, the monitor converts to the
-device's rate itself, at the same pitch and speed. When the next track has a different rate,
+device's rate itself, at the same pitch and speed. On macOS the system's audio output
+handles any conversion. When the next track has a different rate,
 the plugins are set up again for it. Chains of any length run their plugins in the order
 shown, including three or more. If the monitor misbehaves, `vst_host.log` in the newest
 `logs/<session>` folder records each start, stop, seek and rate change.
@@ -488,7 +518,7 @@ and its presets are both stored by the server, so they are the same in every bro
 Presets an older version saved in this browser move to the server the first time the
 panel loads them; one whose name matches a preset already on the server waits for you to
 pick Keep both or Replace saved.
-<!-- TODO(verify): VST3 scanning and the monitor on Linux and macOS builds. The route and host binary exist, but only the Windows path has been confirmed here. -->
+<!-- TODO(verify): VST3 scanning on Linux and macOS builds. -->
 
 ### Cover art
 
@@ -503,6 +533,10 @@ visual scene for the image. If it is unavailable or slow, cover art uses the exi
 lyric keywords instead.
 
 ## Adapters
+
+On Flash, the Plan adapter picker lists the kept Plan checkpoint from each run
+first. The Flash LM adapter picker starts with Music checkpoints. Both pickers
+also list combined and unclassified adapters in their own sections.
 
 The Adapters section loads LoRA and LoKr adapters onto the DiT, sets their strength, and
 selects a planner adapter for the LM. It has a Simple mode for one adapter and an Advanced
@@ -571,7 +605,10 @@ re-runs from the Library wait in the same line.
   when it lands at the limit.
 - While the engine is starting or paused for training, queued jobs wait for it rather than
   failing. A song queued for one engine waits, and says so in its row, while another
-  engine is active; the queue never switches engines by itself.
+  engine is active. When the queue finishes its last song for the active engine, it
+  switches to the engine of the oldest waiting song and carries on, so a batch across
+  engines runs to the end unattended. If you pick an engine yourself, the queue leaves
+  it alone until it has finished the songs queued for that engine.
 - YuE2 jobs waiting with matching settings render together as one engine batch when Batch
   Queued Songs is on. See [Backends](backends.md#yue2). The queue boxes those jobs together
   and shows the time the whole batch took, the audio it produced and the ratio of the two;
@@ -642,8 +679,9 @@ These task names describe ACE-Step engine modes. YuE2 Cover Studio submits an or
 YuE2 generation with `yue2Cover` source identity and an approved `yue2Abc` score;
 the AR composer follows that score instead of planning a new one. It does not run
 ACE-Step's `cover` or `cover-nofsq` mode. ACE-Step skips the LM stage for cover,
-cover-nofsq, repaint, lego and extract; the caption and lyrics go to the DiT as
-written. lego, extract and complete need a base or SFT DiT, not a turbo model.
+cover-nofsq, repaint, lego, extract and complete. The DiT receives the source and
+uses the caption and lyrics as written. Use a base or SFT DiT for lego, extract
+and complete.
 Stem Separator's extract jobs run outside the shared queue, through the Stem Separator's
 own route. They use the studio's own model picker with adapters off and a random seed;
 the bar's steps, solver, schedule and guidance settings do not reach them, so the engine

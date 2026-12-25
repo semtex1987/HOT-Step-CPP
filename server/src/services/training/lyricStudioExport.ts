@@ -1,3 +1,4 @@
+import type { FlashRungAdapters } from '../../contracts/flashTraining.js';
 // training/lyricStudioExport.ts — dataset → Lyric Studio artist/album export
 //
 // A labeled dataset already carries everything a lireek artist/album entry
@@ -87,25 +88,39 @@ function detectAlbum(
  * into it (2026-07-31): the existing-album lookup was working fine, it was just
  * being handed a name no album could ever match.
  *
- * The tags are sitting in the files either way, so read them. Only the fields
- * that are actually empty are filled, so a labelled dataset is untouched and
- * the label store stays authoritative where it has an opinion.
- *
- * Bounded and best-effort: a dataset only needs enough of a majority to name an
- * artist and an album, and an unreadable file must never fail an export.
+ * Also repair stored WAV labels that exactly match the old ASCII decoding
+ * of the source tag. For other formats, bound the best-effort metadata reads
+ * used to seed artist and album detection.
  */
 const TAG_PROBE_LIMIT = 24;
+const SAMPLE_TAGS = { artist: 'tagArtist', album: 'tagAlbum', title: 'tagTitle' } as const;
+const TAG_FIELDS = ['artist', 'album', 'title'] as const;
 
-async function fillTagsFromFiles(included: TrainingSample[]): Promise<void> {
-  const needs = included.filter(s => !s.tagArtist.trim() || !s.tagAlbum.trim());
-  if (needs.length === 0) return;
-  for (const s of needs.slice(0, TAG_PROBE_LIMIT)) {
-    try {
+async function fillTagsFromFiles(included: TrainingSample[], detectNames = true): Promise<void> {
+  let otherProbes = 0;
+  for (const s of included) {
+    const isWave = path.extname(s.audioPath).toLowerCase() === '.wav';
+    if (isWave && TAG_FIELDS.some(field => s[SAMPLE_TAGS[field]].trim())) {
+      const repairs = await audioMeta.readWaveTagRepairs(s.audioPath);
+      for (const field of TAG_FIELDS) {
+        const repair = repairs[field];
+        const key = SAMPLE_TAGS[field];
+        if (repair && s[key] === repair.ascii) s[key] = repair.utf8;
+      }
+    }
+
+    const missingName = !s.tagArtist.trim() || !s.tagAlbum.trim();
+    const needsProbe = isWave
+      ? missingName || !s.tagTitle.trim()
+      : detectNames && missingName && otherProbes < TAG_PROBE_LIMIT;
+    if (needsProbe) {
+      if (!isWave) otherProbes++;
       const md = await audioMeta.read(s.audioPath);
-      if (!s.tagArtist.trim() && md.artist) s.tagArtist = md.artist;
-      if (!s.tagAlbum.trim() && md.album) s.tagAlbum = md.album;
-      if (!s.tagTitle.trim() && md.title) s.tagTitle = md.title;
-    } catch { /* unreadable file — the existing fallbacks still apply */ }
+      for (const field of TAG_FIELDS) {
+        const key = SAMPLE_TAGS[field];
+        if (!s[key].trim() && md[field]) s[key] = md[field];
+      }
+    }
   }
 }
 
@@ -537,6 +552,44 @@ export function pointMm3PresetsAt(ds: { slug: string; lyricsSetId?: number }, re
   return updated;
 }
 
+/** The exported-to album and albums already using this dataset's Music rungs
+ *  follow a new pick. On deletion, clear the stack for albums using the run's
+ *  Music and clear individual Plan/DiT references elsewhere. */
+export function pointFlashPresetsAt(ds: { lyricsSetId?: number }, runDirs: string[], adapters: FlashRungAdapters | null): number {
+  const inRun = (p: unknown) => typeof p === 'string' && p !== '' && runDirs.some(dir => {
+    const rel = path.relative(dir, p);
+    return !!rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+  });
+
+  const db = getDb();
+  const update = db.prepare(`UPDATE album_presets SET
+    flash_lm_adapter_path = ?, flash_plan_adapter_path = ?, flash_dit_adapter_path = ?
+    WHERE lyrics_set_id = ?`);
+  let updated = 0;
+  for (const preset of getAllPresets()) {
+    const follows = inRun(preset.flash_lm_adapter_path) || (!!adapters && preset.lyrics_set_id === ds.lyricsSetId);
+    const paths = follows
+      ? [adapters?.flashLmAdapter ?? null, adapters?.flashPlanAdapter ?? '', adapters?.flashDitAdapter ?? '']
+      : adapters ? null : [
+        preset.flash_lm_adapter_path,
+        inRun(preset.flash_plan_adapter_path) ? '' : preset.flash_plan_adapter_path,
+        inRun(preset.flash_dit_adapter_path) ? '' : preset.flash_dit_adapter_path,
+      ];
+    if (!paths || (paths[0] === preset.flash_lm_adapter_path && paths[1] === preset.flash_plan_adapter_path
+      && paths[2] === preset.flash_dit_adapter_path)) continue;
+    updated += update.run(...paths, preset.lyrics_set_id).changes;
+  }
+  if (adapters && ds.lyricsSetId && !getPreset(ds.lyricsSetId)) {
+    upsertPreset(ds.lyricsSetId, {
+      flashLmAdapterPath: adapters.flashLmAdapter,
+      flashPlanAdapterPath: adapters.flashPlanAdapter,
+      flashDitAdapterPath: adapters.flashDitAdapter,
+    });
+    updated++;
+  }
+  return updated;
+}
+
 /** MM3 counterpart of yue2-linked.json, keyed by dataset slug. */
 export interface Mm3LinkedCheckpoint { ref: string; at: string }
 const mm3LinkedFile = () => path.join(config.training.dir, 'mm3-linked.json');
@@ -645,14 +698,13 @@ export async function commitLyricStudioExport(
     throw new LyricStudioExportError('No exportable songs: every sample is excluded or is a vocal track without lyrics.');
   }
 
-  // Only when the caller did NOT name both: the manual path posts explicit
-  // artist/album from the preview the user confirmed, and probing files behind
-  // an explicit choice would be pure latency.
-  if (!(input.artist ?? '').trim() || !(input.album ?? '').trim()) {
-    await fillTagsFromFiles(split.included);
-  }
-  const artistName = (input.artist ?? '').trim() || detectArtist(ds, split.included).value;
-  const albumName = (input.album ?? '').trim() || detectAlbum(ds, split.included).value;
+  // POST gets fresh samples, so apply the same tag repair as the preview even
+  // when the user confirmed or edited the artist and album names.
+  const chosenArtist = (input.artist ?? '').trim();
+  const chosenAlbum = (input.album ?? '').trim();
+  await fillTagsFromFiles(split.included, !chosenArtist || !chosenAlbum);
+  const artistName = chosenArtist || detectArtist(ds, split.included).value;
+  const albumName = chosenAlbum || detectAlbum(ds, split.included).value;
 
   const songs = split.included.map(s => toStoredSong(s, ds, albumName));
 
@@ -677,7 +729,7 @@ export async function commitLyricStudioExport(
   }
 
   // Persist the dataset → album link on the row (Rob, 2026-08-13): the
-  // audition's Lyric Studio prompt source reads it without re-detecting.
+  // ls-generations route reads it without re-detecting.
   try { updateDataset(ds.id, { lyricsSetId }); } catch { /* link is a convenience — never fail the export */ }
 
   if (!artist.image_url && config.lireek.geniusAccessToken) {

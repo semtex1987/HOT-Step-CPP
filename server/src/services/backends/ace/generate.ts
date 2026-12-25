@@ -5,6 +5,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { aceClient, type AceRequest } from '../../aceClient.js';
 import { getDb } from '../../../db/database.js';
 import { config } from '../../../config.js';
+import { libraryAudioFilename } from '../../library/audioFilename.js';
 import { precomputePeaks } from '../../audio/peaks.js';
 import { startGenerationLog, logGeneration, logGenerationParams, finishGenerationLog, failGenerationLog } from '../../logger.js';
 import { autoTrimSilence } from '../../autoTrim.js';
@@ -17,9 +18,9 @@ import { readAdapterTrigger } from '../../adapters/stMetadata.js';
 import { computeLmCacheKey, getLmCache, setLmCache, getLmCacheSize, type LmCacheEntry } from '../../generation/lmCache.js';
 import { degeneratePlanReason } from '../../generation/planGuard.js';
 import { aceLmSongsPerPass, planLmPasses, trackFromPlan } from './lmBatch.js';
-import { claimLmFollowers, runSharedLmPass, songsOf, type LmFollower } from './lmCoalesce.js';
+import { claimLmFollowers, isAceSourceTask, needsAceLm, runSharedLmPass, songsOf, type LmFollower } from './lmCoalesce.js';
 import { loadSourceAudio, loadSourceLatent, applyTempoAndPitch, loadTimbreReference } from '../../generation/sourceAudio.js';
-import { runPostProcessingChain, normalizePpParams } from '../../generation/postProcessing.js';
+import { runPostProcessingChain, normalizePpParams, scoreRawTracks } from '../../generation/postProcessing.js';
 import { getCachedLatent, saveCachedLatent } from '../../generation/sourceLatentCache.js';
 import { releaseMinimaxVramForAce } from '../minimax/generate.js';
 import { pollUntilDone as importedPoller } from '../../generation/pollUntilDone.js';
@@ -59,7 +60,6 @@ export async function runAceGeneration(
   const timing: StageTiming[] = [];
 
   // User-configurable timeout from settings (passed via request body)
-  const timeoutMinutes: number | undefined = job.params.generationTimeoutMinutes;
 
   /** Time a synchronous or async block and record its duration. */
   async function timed<T>(name: string, fn: () => T | Promise<T>): Promise<T> {
@@ -84,8 +84,8 @@ export async function runAceGeneration(
   try {
     // Determine if we need the LM phase
     const skipLm = job.params.skipLm === true;
-    const isCoverTask = ['cover', 'cover-nofsq', 'repaint', 'lego', 'extract'].includes(aceReq.task_type || '');
-    const needsLm = !skipLm && !aceReq.audio_codes && !isCoverTask;
+    const isSourceTask = isAceSourceTask(aceReq.task_type);
+    const needsLm = needsAceLm(job.params, aceReq);
     const taskType = aceReq.task_type || 'text2music';
 
     // Start per-generation log
@@ -94,7 +94,7 @@ export async function runAceGeneration(
 
     let lmResults: AceRequest[] = [aceReq];
 
-    if (skipLm && !isCoverTask) {
+    if (skipLm && !isSourceTask) {
       // LM disabled — fill in sensible defaults for any "auto" metadata
       // The ace-server /lm always generates audio codes, so we can't call it for metadata only
       if (!aceReq.bpm) aceReq.bpm = 120;
@@ -178,7 +178,7 @@ export async function runAceGeneration(
         const runPass = async (body: AceRequest | AceRequest[]): Promise<AceRequest[]> => {
           const lmJobId = await aceClient.submitLm(body, undefined, coResident);
           job.aceJobId = lmJobId;
-          await pollUntilDone(lmJobId, job, deps.signal, timeoutMinutes);
+          await pollUntilDone(lmJobId, job, deps.signal);
           const out = await (await aceClient.getJobResult(lmJobId)).json() as AceRequest[];
           return Array.isArray(out) ? out : [];
         };
@@ -293,7 +293,7 @@ export async function runAceGeneration(
             for (const pass of planLmPasses(retryReq, bad.length, aceLmSongsPerPass(coResident))) {
               const retryJobId = await aceClient.submitLm(pass, undefined, coResident);
               job.aceJobId = retryJobId;
-              await pollUntilDone(retryJobId, job, deps.signal, timeoutMinutes);
+              await pollUntilDone(retryJobId, job, deps.signal);
               const retryRes = await aceClient.getJobResult(retryJobId);
               const out = await retryRes.json() as AceRequest[];
               if (Array.isArray(out)) retryOut.push(...out);
@@ -435,12 +435,12 @@ export async function runAceGeneration(
 
     const coResident = job.params.coResident === true;
 
-    // ── Source audio (for cover/repaint/lego/extract tasks) ──
+    // ── Source audio for source-conditioned tasks ──
     const log = (level: 'INFO' | 'DEBUG' | 'WARNING' | 'ERROR', msg: string) => logGeneration(job.id, level, msg);
     const srcPrepStart = performance.now();
     let srcAudioBuf: Buffer | undefined;
     let srcAudioPath: string | undefined;  // filesystem path for cache key
-    if (isCoverTask && job.params.sourceAudioUrl) {
+    if (isSourceTask && job.params.sourceAudioUrl) {
       srcAudioBuf = loadSourceAudio(job.params.sourceAudioUrl, job.id, log);
       // Resolve URL to filesystem path (mirrors loadSourceAudio resolution)
       const u = job.params.sourceAudioUrl;
@@ -551,6 +551,7 @@ export async function runAceGeneration(
     const anyPpActive = ppEnabled && (
       (!!job.params.mm3RefinerEnabled && job.params.mm3RefinerMix !== 0) ||
       !!job.params.ppVaeReencode ||
+      (!!job.params.hissyEnabled && job.params.hissyStrength !== 0) ||
       !!(job.params.stableStepOn ?? job.params.stableStep) ||
       !!job.params.spectralLifterEnabled ||
       !!job.params.masteringEnabled
@@ -882,7 +883,7 @@ export async function runAceGeneration(
       }
       job.aceJobId = synthJobId;
 
-      await pollUntilDone(synthJobId, job, deps.signal, timeoutMinutes);
+      await pollUntilDone(synthJobId, job, deps.signal);
       } catch (err) {
         if (synthFiniteError) throw new Error(`Generation failed: ${synthFiniteError}`);
         throw err;
@@ -896,7 +897,8 @@ export async function runAceGeneration(
       const contentType = audioRes.headers.get('content-type') || 'audio/mpeg';
       const ext = contentType.includes('wav') ? 'wav' : 'mp3';
 
-      const filename = `${uuidv4()}.${ext}`;
+      // Same expression as the row title below, so file and Library agree.
+      const filename = libraryAudioFilename(job.params.title || lmResults[0]?.caption?.substring(0, 60) || 'Untitled', ext);
       const filepath = path.join(config.data.audioDir, filename);
       fs.writeFileSync(filepath, audioBuffer);
       audioUrls.push(`/audio/${filename}`);
@@ -1108,7 +1110,7 @@ export async function runAceGeneration(
             refJobId = await aceClient.submitSynth(refReq, 'wav16', coResident);
           }
           job.aceJobId = refJobId;
-          await pollUntilDone(refJobId, job, deps.signal, timeoutMinutes);
+          await pollUntilDone(refJobId, job, deps.signal);
 
           const refRes = await aceClient.getJobResult(refJobId);
           const refBuffer = Buffer.from(await refRes.arrayBuffer());
@@ -1161,14 +1163,27 @@ export async function runAceGeneration(
       : 0;
 
     const autoTrimStart = performance.now();
+    // Hissyfilter works on the render's 480-sample grid, so it must see the
+    // untrimmed audio: keep a copy for it, and the chain repeats the cut after
+    // filtering. The raw track itself stays unfiltered. Deleted after the chain.
+    const hissyPreTrim: Array<{ source: string; trimSample: number; fadeSamples: number } | null> = [];
+    const hissyWillRun = job.params.postProcessingEnabled !== false && !!job.params.hissyEnabled
+      && job.params.hissyStrength !== 0;
     if (autoTrimOn && originalDuration > 0) {
-      for (const audioUrl of audioUrls) {
+      for (const [ti, audioUrl] of audioUrls.entries()) {
         const audioFilename = path.basename(audioUrl);
         const rawWavPath = path.join(config.data.audioDir, audioFilename);
         if (!rawWavPath.endsWith('.wav')) continue;
+        const untrimmed = rawWavPath + '.prehissy.wav';
         try {
           const fadeMs = job.params.autoTrimFadeMs || 2000;
+          if (hissyWillRun) fs.copyFileSync(rawWavPath, untrimmed);
           const result = autoTrimSilence(rawWavPath, originalDuration, fadeMs);
+          if (hissyWillRun && result.trimmed && result.trimSample !== undefined) {
+            hissyPreTrim[ti] = { source: untrimmed, trimSample: result.trimSample, fadeSamples: result.fadeSamples ?? 0 };
+          } else if (hissyWillRun) {
+            fs.rmSync(untrimmed, { force: true });
+          }
           if (result.trimmed) {
             // Update the duration metadata to reflect the trimmed length
             duration = Math.round(result.trimmedDurationSec);
@@ -1181,6 +1196,7 @@ export async function runAceGeneration(
               `[Auto-Trim] No trim needed for ${audioFilename} (${result.originalDurationSec.toFixed(1)}s)`);
           }
         } catch (trimErr: any) {
+          if (!hissyPreTrim[ti]) fs.rmSync(untrimmed, { force: true });
           // Trim failed — fall back to original duration
           duration = originalDuration;
           logGeneration(job.id, 'WARNING', `[Auto-Trim] Failed (non-fatal): ${trimErr.message}`);
@@ -1232,16 +1248,17 @@ export async function runAceGeneration(
       const ppResult = await runPostProcessingChain(
         audioUrls, ppParams, totalTracks, job.id,
         log, (stage) => { job.stage = stage; },
-        onVocalStem
+        onVocalStem, { hissyPreTrim },
       );
       masteredUrls.push(...ppResult.masteredUrls);
       if (ppResult.timing && ppResult.timing.length > 0) {
         timing.push(...ppResult.timing);
       }
-      ppQualityScores = ppResult.qualityScores;
+      ppQualityScores = ppParams.postProcessingEnabled === false ? scoreRawTracks(audioUrls, log) : ppResult.qualityScores;
     } catch (err: any) {
       logGeneration(job.id, 'WARNING', `[Post-Processing] Chain failed: ${err.message}`);
     }
+    for (const pre of hissyPreTrim) if (pre) fs.rmSync(pre.source, { force: true });
 
     // Stem-mode Whisper fallback: any deferred track whose callback never fired
     // (PP chain threw, non-WAV track, etc.) still gets a full-mix transcription.

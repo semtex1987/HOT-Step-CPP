@@ -11,6 +11,7 @@ import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
 import { config } from '../config.js';
+import { flashMusicAdapterStep, flashRungAdapters, listFlashRunsByDataset } from '../services/training/flashRuns.js';
 
 let db: Database.Database;
 
@@ -37,6 +38,45 @@ export function getDb(): Database.Database {
     throw new Error('Database not initialized. Call initDb() first.');
   }
   return db;
+}
+
+function backfillFlashPresetPartners(conn: Database.Database): void {
+  const rows = conn.prepare(`SELECT ap.lyrics_set_id, ap.flash_lm_adapter_path AS lm, ls.album,
+      ap.flash_plan_adapter_path AS plan, ap.flash_dit_adapter_path AS dit
+    FROM album_presets ap JOIN lyrics_sets ls ON ls.id = ap.lyrics_set_id
+    WHERE ap.flash_lm_adapter_path <> ''
+      AND (ap.flash_plan_adapter_path IS NULL OR ap.flash_dit_adapter_path IS NULL)`)
+    .all() as Array<{ lyrics_set_id: number; lm: string; album: string; plan: string | null; dit: string | null }>;
+  if (!rows.length) return;
+
+  const runs = Array.from(listFlashRunsByDataset().values()).flat();
+  const pending = rows.flatMap(row => {
+    const run = runs.find(candidate => flashMusicAdapterStep(candidate.musicDir, row.lm) !== undefined);
+    if (!run) return [];
+    const step = flashMusicAdapterStep(run.musicDir, row.lm)!;
+    if (!run.steps.includes(step)) return [];
+    const { flashPlanAdapter, flashDitAdapter } = flashRungAdapters(run.run, run.dir, run.manifest, step);
+    const plan = row.plan === null ? flashPlanAdapter || null : null;
+    const dit = row.dit === null ? flashDitAdapter || null : null;
+    return plan || dit ? [{ ...row, plan, dit }] : [];
+  });
+  if (!pending.length) return;
+
+  const backups = path.join(path.dirname(config.data.dbPath), 'backups');
+  fs.mkdirSync(backups, { recursive: true });
+  const backup = path.join(backups, `hotstep-pre-flash-presets-${Date.now()}-${process.pid}.db`);
+  conn.prepare('VACUUM INTO ?').run(backup);
+  console.log(`[DB] Backed up before filling Flash preset slots: ${backup}`);
+  const updated = conn.transaction(() => {
+    const update = conn.prepare(`UPDATE album_presets
+      SET flash_plan_adapter_path = COALESCE(flash_plan_adapter_path, ?),
+          flash_dit_adapter_path = COALESCE(flash_dit_adapter_path, ?)
+      WHERE lyrics_set_id = ? AND flash_lm_adapter_path = ?
+        AND ((flash_plan_adapter_path IS NULL AND ? IS NOT NULL)
+          OR (flash_dit_adapter_path IS NULL AND ? IS NOT NULL))`);
+    return pending.filter(row => update.run(row.plan, row.dit, row.lyrics_set_id, row.lm, row.plan, row.dit).changes);
+  })();
+  for (const row of updated) console.log(`[DB] Filled Flash preset slots for album ${row.lyrics_set_id}: ${row.album}`);
 }
 
 export function initDb(): void {
@@ -324,6 +364,36 @@ export function initDb(): void {
       updated_at   TEXT DEFAULT (datetime('now'))
     );
 
+    -- Flash LM ladder ear scores, per checkpoint and per run: the same listening test as MM3's,
+    -- in their own tables so one family's verdicts never feed another's.
+    CREATE TABLE IF NOT EXISTS flash_rung_scores (
+      checkpoint_dir TEXT PRIMARY KEY,
+      dataset_id     TEXT NOT NULL,
+      dataset_slug   TEXT NOT NULL,
+      run            TEXT NOT NULL,
+      step           INTEGER NOT NULL,
+      loss           REAL,
+      likeness       INTEGER,
+      corruption     INTEGER,
+      notes          TEXT NOT NULL DEFAULT '',
+      blind          INTEGER NOT NULL DEFAULT 0,
+      blind_label    TEXT NOT NULL DEFAULT '',
+      created_at     TEXT DEFAULT (datetime('now')),
+      updated_at     TEXT DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_flash_rung_scores_run ON flash_rung_scores(dataset_id, run, step);
+    CREATE TABLE IF NOT EXISTS flash_album_scores (
+      run          TEXT PRIMARY KEY,
+      dataset_id   TEXT NOT NULL,
+      dataset_slug TEXT NOT NULL,
+      score        INTEGER,
+      instruments  TEXT,
+      vocals       TEXT,
+      notes        TEXT NOT NULL DEFAULT '',
+      created_at   TEXT DEFAULT (datetime('now')),
+      updated_at   TEXT DEFAULT (datetime('now'))
+    );
+
     -- Compare studio: A/B listening sessions, their takes and per-criterion scores.
     CREATE TABLE IF NOT EXISTS compare_sessions (
       id               TEXT PRIMARY KEY,
@@ -393,8 +463,8 @@ export function initDb(): void {
       alter: `ALTER TABLE training_datasets ADD COLUMN album_name TEXT NOT NULL DEFAULT ''`,
     },
     // Persistent dataset → Lyric Studio link, written by the export commit and
-    // lazily backfilled when the audition's Lyric Studio prompt source resolves
-    // the album by detection. 0 = never linked.
+    // lazily backfilled when GET /datasets/:id/ls-generations resolves the
+    // album by detection. 0 = never linked.
     {
       check: `SELECT COUNT(*) as c FROM pragma_table_info('training_datasets') WHERE name='lyrics_set_id'`,
       alter: `ALTER TABLE training_datasets ADD COLUMN lyrics_set_id INTEGER NOT NULL DEFAULT 0`,
@@ -468,6 +538,11 @@ export function initDb(): void {
       alter: `ALTER TABLE songs ADD COLUMN backend TEXT DEFAULT 'ace'`,
     },
     {
+      // Star rating 1-5 (#470). NULL = unrated; existing rows are left alone.
+      check: `SELECT COUNT(*) as c FROM pragma_table_info('songs') WHERE name='rating'`,
+      alter: `ALTER TABLE songs ADD COLUMN rating INTEGER`,
+    },
+    {
       // Optimistic revision for Song Builder projects: every project edit and
       // late render result goes through bumpRevision (services/workflows/revisions.ts).
       check: `SELECT COUNT(*) as c FROM pragma_table_info('builder_projects') WHERE name='revision'`,
@@ -521,10 +596,34 @@ export function initDb(): void {
     // a preset. Absolute paths, matching what the YuE2 catalogue reports.
     "ALTER TABLE album_presets ADD COLUMN yue2_ar_adapter_path TEXT",
     "ALTER TABLE album_presets ADD COLUMN yue2_nar_adapter_path TEXT",
+    // Flash adapter paths are absolute. For Plan and DiT, NULL means the slot
+    // has never been set; empty text records the user's explicit None.
+    "ALTER TABLE album_presets ADD COLUMN flash_lm_adapter_path TEXT",
+    "ALTER TABLE album_presets ADD COLUMN flash_plan_adapter_path TEXT",
+    "ALTER TABLE album_presets ADD COLUMN flash_dit_adapter_path TEXT",
   ];
   for (const sql of lireekMigrations) {
     try { db.exec(sql); } catch { /* column already exists */ }
   }
+  // Once: Flash rungs picked before presets had the column fill their album's empty slot.
+  if (!db.prepare("SELECT 1 FROM settings WHERE key = 'flash_presets_backfilled'").get()) {
+    db.transaction(() => {
+      let links: Record<string, string> = {};
+      try { links = JSON.parse((db.prepare("SELECT value FROM settings WHERE key = 'flash_lm_linked'").get() as { value?: string } | undefined)?.value ?? '{}'); } catch { /* none */ }
+      for (const [datasetId, ref] of Object.entries(links)) {
+        const ls = (db.prepare('SELECT ds.lyrics_set_id AS id FROM training_datasets ds JOIN lyrics_sets ls ON ls.id = ds.lyrics_set_id WHERE ds.id = ?')
+          .get(datasetId) as { id: number } | undefined)?.id;
+        if (!ls || typeof ref !== 'string' || !ref) continue;
+        const hit = db.prepare('UPDATE album_presets SET flash_lm_adapter_path = ? WHERE lyrics_set_id = ? AND flash_lm_adapter_path IS NULL').run(ref, ls);
+        if (!hit.changes && !db.prepare('SELECT 1 FROM album_presets WHERE lyrics_set_id = ?').get(ls)) {
+          db.prepare('INSERT INTO album_presets (lyrics_set_id, flash_lm_adapter_path) VALUES (?, ?)').run(ls, ref);
+        }
+      }
+      db.prepare("INSERT INTO settings (key, value) VALUES ('flash_presets_backfilled', '1')").run();
+    })();
+  }
+
+  backfillFlashPresetPartners(db);
 
   // ── "These lyrics have been generated" marker ─────────────────────────────
   // Stored on the generations row rather than derived from audio_generations,

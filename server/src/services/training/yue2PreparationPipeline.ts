@@ -7,7 +7,8 @@ import { config } from '../../config.js';
 import type { TrainingSnapshot } from '../../contracts/trainingOperation.js';
 import type { Yue2PreparationPayload, Yue2PreparationStage, Yue2PreparationStageStatus,
   Yue2PreparationSummary } from '../../contracts/trainingPreparation.js';
-import { trainingBaseDir } from './paths.js';
+import { AUDIO_EXTENSIONS, trainingBaseDir } from './paths.js';
+import { readSidecar } from './sidecarIO.js';
 import { getDataset } from './datasetsRepo.js';
 import { activeJobForDataset, cancelJob } from './labelingQueue.js';
 import { hasActivePipeline, registerYue2PreparationActivity } from './pipelineRunner.js';
@@ -16,6 +17,31 @@ import { YUE2_CACHE_LUFS } from './yue2Train.js';
 import { yue2CodesReady, yue2TokenizerSetting } from './yue2Tokenize.js';
 import { pushDataset, workerFetch } from './trainingWorkers.js';
 import { describeOwner, isMine, owner, ownerAlive, type Owner } from '../instance.js';
+
+// Compare original sidecars when staged files are copies or old links.
+export function yue2InstrumentalFlagsStale(manifestPath: string): boolean {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    if (!Array.isArray(manifest.sources)) return false;
+    let originals = new Map<string, string>();
+    try {
+      const rows = JSON.parse(fs.readFileSync(path.join(path.dirname(manifestPath), '_staged_audio.sources.json'), 'utf8'));
+      if (Array.isArray(rows)) originals = new Map(rows.filter(r => typeof r.name === 'string' && typeof r.source === 'string').map(r => [r.name, r.source]));
+    } catch { /* Legacy manifests have no staging map. */ }
+    return manifest.sources.some((row: { source?: unknown; name?: unknown; instrumental?: unknown }) => {
+      if (typeof row.source !== 'string' || typeof row.instrumental !== 'boolean') return false;
+      const audio = originals.get(typeof row.name === 'string' ? row.name : path.basename(row.source)) ?? row.source;
+      const sidecar = audio.slice(0, audio.length - path.extname(audio).length) + '.txt';
+      if (!fs.existsSync(sidecar)) return false;
+      const meta = readSidecar(sidecar);
+      // Mirrors the engine's tag removal and treatment of non-ASCII as words.
+      const words = (meta.lyrics ?? '').replace(/\[[^\]]*\]/g, '').replace(/[^a-zA-Z\u0080-\uFFFF]+/g, ' ').trim().toLowerCase();
+      const instrumental = ['true', '1', 'yes'].includes((meta.is_instrumental ?? '').toLowerCase())
+        || !words || words === 'instrumental' || words === 'this song is an instrumental';
+      return row.instrumental !== instrumental;
+    });
+  } catch { return false; }
+}
 
 type Snapshot = TrainingSnapshot<Yue2PreparationPayload>;
 type Status = Yue2PreparationSummary['status'];
@@ -163,7 +189,8 @@ export class Yue2PreparationPipeline {
     // never adds a preparation stage, so missing preparation is refused here.
     if (snapshot.payload.stages.length === 1 && snapshot.payload.stages[0] === 'joint') {
       const a = await this.adapter.artifacts(snapshot, workerUrl);
-      const needed: Yue2PreparationStage[] = snapshot.payload.lyricTiming ? ['latents', 'codes', 'sheet', 'stems', 'align'] : ['latents', 'codes', 'sheet'];
+      // Not the lead sheets: the training job transcribes the missing ones first (ensureYue2ManifestScores).
+      const needed: Yue2PreparationStage[] = snapshot.payload.lyricTiming ? ['latents', 'codes', 'stems', 'align'] : ['latents', 'codes'];
       // Loudness is not checked here: Start trains on the cache as cut.
       const missing = needed.filter(stage => !this.skip(stage, a)).map(stage => PREPARED_NAME[stage]);
       if (missing.length) throw new Yue2PreparationConflict(`Prepare this dataset before starting joint training: ${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} missing. Use Perform all stages or the Prepare page.`);
@@ -363,7 +390,8 @@ export class Yue2PreparationPipeline {
   private body(r: RecordFile, stage: Yue2PreparationStage, a: Yue2PreparationArtifacts): Record<string, unknown> {
     if (stage === 'latents') {
       const lufs = cacheLufs(r.snapshot);
-      return { captionMode: 'yue2', ...(lufs !== undefined ? { loudnessLufs: lufs } : {}) };
+      return { captionMode: 'yue2', ...(a.preprocess.captionsStale ? { force: true } : {}),
+        ...(lufs !== undefined ? { loudnessLufs: lufs } : {}) };
     }
     const form = stage === 'nar' || stage === 'ar' ? r.snapshot.payload.recipes[stage] : undefined;
     const formTrigger = form && Object.hasOwn(form.overrides, 'trigger') ? form.overrides.trigger : undefined;
@@ -433,16 +461,23 @@ export const defaultYue2PreparationAdapter: Yue2PreparationAdapter = {
   },
 };
 
-/** Signature of the exact source tree used by preparation. Generated training
- *  caches live outside the source folder, so this stays stable across stages. */
+/** Signature of the files preparation reads: audio plus `.txt` caption/lyric
+ *  sidecars. Dotfiles and dot-folders (`.DS_Store`, AppleDouble `._x.wav`,
+ *  `.Spotlight-V100`) and `.engine.wav` caches are ignored: macOS writes them
+ *  on external volumes mid-run and they are never training input. */
 export function sourceRevision(root: string): string {
   const hash = createHash('sha256');
   const walk = (dir: string, relative: string): void => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name.startsWith('.')) continue;
       const rel = path.join(relative, entry.name);
       const file = path.join(dir, entry.name);
       if (entry.isDirectory()) walk(file, rel);
       else if (entry.isFile()) {
+        const lower = entry.name.toLowerCase();
+        if (lower.endsWith('.engine.wav')) continue;
+        const ext = path.extname(lower);
+        if (ext !== '.txt' && !AUDIO_EXTENSIONS.has(ext)) continue;
         const stat = fs.statSync(file);
         hash.update(`${rel.replaceAll('\\', '/')}:${stat.size}:${stat.mtimeMs}\n`);
       }

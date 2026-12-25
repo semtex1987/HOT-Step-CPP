@@ -14,6 +14,7 @@
 // a request must not make them. They are reported in `uiEffects` so the client
 // can keep doing them for now.
 
+import { flashAlbumAdapterParams, type FlashAlbumAdapterPaths } from '../../../contracts/flashTraining.js';
 import { createHash } from 'node:crypto';
 import type {
   CreateIntent, Mm3SourceTrack, ResolveProvenance, WrittenSongIntent, Yue2SourceTrack,
@@ -152,10 +153,10 @@ export interface WrittenSongData {
     caption_mm3?: string | null; caption_yue2?: string | null; bpm?: number | null; key?: string | null;
     duration?: number | null; subject?: string | null;
   };
-  preset: {
+  preset: (FlashAlbumAdapterPaths & {
     adapter_path?: string | null; lm_adapter_path?: string | null; mm3_adapter_path?: string | null;
     reference_track_path?: string | null; yue2_ar_adapter_path?: string | null; yue2_nar_adapter_path?: string | null;
-  } | null;
+  }) | null;
   /** The target album's MM3-captioned source tracks. */
   mm3Tracks?: Mm3SourceTrack[];
   /** The dataset linked to the target album, and its tracks. */
@@ -176,7 +177,13 @@ export function resolveWrittenSongIntent(intent: WrittenSongIntent, engine: stri
 
   let adapterInForce = false;
   if (engine === YUE2_ENGINE_ID) {
-    const pick = intent.yue2Pick ?? yue2PickAtEnqueue(intent.yue2Defaults, preset);
+    const pick = { ...(intent.yue2Pick ?? yue2PickAtEnqueue(intent.yue2Defaults, preset)) };
+    if (settings.useLmAdapter !== true) {
+      for (const key of Object.keys(pick)) if (key.startsWith('lmAdapter')) delete pick[key];
+      // Empty slots explicitly clear any adapter already resident in the engine.
+      pick.lmAdapterAr = '';
+      pick.lmAdapterNar = '';
+    }
     params.yue2Pick = pick;
     adapterInForce = !!yue2CaptionAdapterPath(pick);
   }
@@ -235,7 +242,7 @@ export function resolveWrittenSongIntent(intent: WrittenSongIntent, engine: stri
     }
   }
 
-  if (settings.useLmAdapter === true) {
+  if (engine === 'ace' && settings.useLmAdapter === true) {
     if (preset?.lm_adapter_path) {
       uiEffects.push({ key: 'hs-lmAdapter', value: preset.lm_adapter_path });
       params.lmAdapter = preset.lm_adapter_path;
@@ -245,9 +252,21 @@ export function resolveWrittenSongIntent(intent: WrittenSongIntent, engine: stri
   }
 
   if (engine === MM3_ENGINE_ID) {
-    const ref = preset?.mm3_adapter_path || '';
-    params.mm3LmAdapter = ref;
+    const ref = settings.useLmAdapter === true ? preset?.mm3_adapter_path || '' : '';
+    if (!ref) {
+      for (const key of Object.keys(params)) {
+        if (key.startsWith('mm3LmAdapter') || key === 'mm3LmMergeGpu') delete params[key];
+      }
+    } else params.mm3LmAdapter = ref;
     uiEffects.push({ key: 'backendParams.mm3LmAdapter', value: ref });
+  }
+
+  if (engine === 'flash') {
+    const adapters = flashAlbumAdapterParams(preset, settings.useLmAdapter === true);
+    Object.assign(params, adapters);
+    for (const [key, value] of Object.entries(adapters)) {
+      uiEffects.push({ key: 'backendParams.' + key, value });
+    }
   }
 
   if (preset?.reference_track_path) {
@@ -283,6 +302,9 @@ export function resolveWrittenSongIntent(intent: WrittenSongIntent, engine: stri
         ...(preset?.adapter_path ? { adapterPath: preset.adapter_path } : {}),
         ...(preset?.lm_adapter_path ? { lmAdapterPath: preset.lm_adapter_path } : {}),
         ...(preset?.mm3_adapter_path ? { mm3AdapterPath: preset.mm3_adapter_path } : {}),
+        ...(preset?.flash_lm_adapter_path ? { flashLmAdapterPath: preset.flash_lm_adapter_path } : {}),
+        ...(preset?.flash_plan_adapter_path ? { flashPlanAdapterPath: preset.flash_plan_adapter_path } : {}),
+        ...(preset?.flash_dit_adapter_path ? { flashDitAdapterPath: preset.flash_dit_adapter_path } : {}),
         ...(preset?.reference_track_path ? { referenceTrack: preset.reference_track_path } : {}),
       },
     },

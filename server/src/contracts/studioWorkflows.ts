@@ -57,9 +57,9 @@ export interface InstaRenderResult { request: Record<string, unknown>; audioInte
 /** Every Cover step after `cover-open` references its draft document by
  *  id + revision; a stale revision is a 409 naming the current one. */
 export const coverDraftRefSchema = z.object({ documentId: z.string().uuid(), revision: z.number().int().min(1) });
-export const leadSheetSourceSchema = z.enum(['sheetsage2', 'sheetsage2-refined', 'muscriptor', 'yourmt3-chordnet']);
+export const leadSheetSourceSchema = z.enum(['sheetsage2', 'sheetsage2-refined', 'muscriptor', 'dettato', 'yourmt3-chordnet']);
 export type CoverLeadSheetSource = z.infer<typeof leadSheetSourceSchema>;
-export const coverScoreSourceSchema = z.enum(['dataset', 'musicxml', 'sheetsage2', 'muscriptor', 'yourmt3-chordnet']);
+export const coverScoreSourceSchema = z.enum(['dataset', 'musicxml', 'sheetsage2', 'muscriptor', 'dettato', 'yourmt3-chordnet']);
 /** `cover-source` changes the transcriber or audio at a pinned draft revision.
  * A changed choice or audio clears ABC, approval and timing together. Use this
  * kind rather than copying those fields into a generic document update.
@@ -137,7 +137,9 @@ export interface CoverCaptionResult { documentId: string; revision: number; capt
  *  still requires a readable tempo and supported notation.
  *  HeartMuLa renders record leadSheetRenderingPath: native uses raw seconds,
  *  abc uses parsed score seconds, abc-edited regenerates from approved edits. */
-export const coverTranscribeSchema = coverDraftRefSchema.extend({ force: z.boolean().default(false) });
+export const coverTranscribeSchema = coverDraftRefSchema.extend({ force: z.boolean().default(false),
+  /** dettato only: run its evidence repairer. Absent keeps the draft's choice, which defaults to on. */
+  dettatoRepair: z.boolean().optional() });
 export interface CoverLeadSheetResult {
   abc: string; scoreSource: z.infer<typeof coverScoreSourceSchema>; leadSheetSource: CoverLeadSheetSource;
   chordQuality: 'estimated' | 'transcribed' | 'provided';
@@ -163,7 +165,7 @@ export interface CoverTranscribeResult { documentId: string; revision: number; a
  *  be the approved score, and the lyrics rendered are the ones it exports,
  *  replacing `lyrics` (409 otherwise). */
 export const coverRenderSchema = coverDraftRefSchema.extend({
-  expectedBackend: z.enum(['ace', 'yue2', 'sa3', 'heartmula', 'minimax-m3']), engineParams: z.record(z.string(), z.unknown()),
+  expectedBackend: z.enum(['ace', 'yue2', 'sa3', 'heartmula', 'minimax-m3', 'flash']), engineParams: z.record(z.string(), z.unknown()),
   /** MuLaCover uses four explicit fields; caption is never parsed into tags. */
   heartmulaTags: z.object({ topic: z.string().max(512), genre: z.string().max(512),
     instrument: z.string().max(512), mood: z.string().max(512) }).optional(),
@@ -181,6 +183,8 @@ export const coverRenderSchema = coverDraftRefSchema.extend({
     pattern: z.object({ prefixSeconds: z.number().positive().optional(), anchorEvery: z.number().int().positive().optional(),
       pinnedRanges: z.array(z.tuple([z.number().min(0), z.number().positive()])).optional(), invert: z.boolean().optional() }).nullable().optional(),
     trimSeconds: z.number().positive().nullable(),
+    /** Pin mode: the planner continues past the pinned codes and ends the song. */
+    forceContinue: z.boolean().optional(),
     arSeed: z.number().int().min(-1).max(Number.MAX_SAFE_INTEGER),
     /** Cover mode (absent = pin). The guided modes read the plank's guide and,
      *  for blend, its launder state; see coverWorkflow.ts. */
@@ -213,7 +217,7 @@ export const coverRenderSchema = coverDraftRefSchema.extend({
     triggerUseFilename: z.boolean(), triggerPlacement: z.string(),
     voices: z.enum(['vocal', 'both']), keepChords: z.boolean(),
     tempoMode: z.enum(['free', 'source', 'set']), coverBpm: z.number().finite().positive(),
-    keyShift: z.number().int().min(-12).max(12), cfgScale: z.number().finite(),
+    keyShift: z.number().int().min(-12).max(12), vocalOctave: z.number().int().min(-2).max(2).optional(), cfgScale: z.number().finite(),
     lyricSchedule: z.enum(['off', 'bias', 'mask']).default('off'),
     lmAdapterAr: z.string(), lmAdapterNar: z.string(), pairMode: z.enum(['base', 'pair']),
     yue2Pick: z.record(z.string(), z.union([z.string(), z.number()])),
@@ -238,11 +242,14 @@ export interface HeartmulaCoverRolls {
 /** A persisted `cover-draft` document's body, as `cover-render` reads it. */
 export interface CoverDraft {
   assetId: string; sha256: string; sourceLabel?: string;
+  metadata?: CoverOpenResult['metadata'] | null;
   analysis?: { bpm: number; key: string; scale?: string } | null;
   /** A score-only draft (`cover-open { score }`): no asset; only the YuE2 render and Build read it. */
   scoreOnly?: boolean;
   abc?: string; approvedAbc?: string; scoreSource?: string;
   leadSheetSource?: CoverLeadSheetSource;
+  /** dettato's evidence repairer; absent (older drafts) means on. */
+  dettatoRepair?: boolean;
   leadSheet?: CoverLeadSheetResult;
 }
 export interface CoverRenderResult { request: Record<string, unknown>; audioIntentId: string; audio: unknown }

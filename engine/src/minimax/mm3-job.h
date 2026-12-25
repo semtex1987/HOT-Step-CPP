@@ -352,22 +352,6 @@ static size_t mm3_vram_need(const MM3Model & m, int64_t n_ctx_needed, int rows, 
     return (size_t) weights + mm3_kv_bytes_estimate(m, n_ctx_needed, rows, kv_q8) + MM3_VRAM_COMPUTE_HEADROOM;
 }
 
-static bool mm3_cuda_free_bytes(size_t * free_b, size_t * total_b) {
-#ifdef GGML_USE_CUDA
-    size_t f = 0, t = 0;
-    if (cudaMemGetInfo(&f, &t) != cudaSuccess) {
-        return false;
-    }
-    *free_b  = f;
-    *total_b = t;
-    return true;
-#else
-    (void) free_b;
-    (void) total_b;
-    return false;
-#endif
-}
-
 // If MM3 will not fit alongside whatever the ACE pipeline has resident, evict
 // the ACE side.
 //
@@ -382,7 +366,7 @@ static bool mm3_cuda_free_bytes(size_t * free_b, size_t * total_b) {
 // mid-flight and no module should be referenced: `still > 0` means something
 // leaked a handle and is worth a loud line in the log.
 //
-// Non-CUDA builds cannot measure free VRAM; there the eviction is
+// Without a CUDA or ROCm GPU free VRAM is not measured; there the eviction is
 // unconditional whenever ACE modules are resident and MM3 is cold, which is
 // the conservative choice.
 static void mm3_arbitrate_vram(const MM3Model & m, int64_t n_ctx_needed, int rows, MM3JobState * st,
@@ -393,7 +377,7 @@ static void mm3_arbitrate_vram(const MM3Model & m, int64_t n_ctx_needed, int row
     const size_t need = mm3_vram_need(m, n_ctx_needed, rows, stage2_only, kv_q8);
 
     size_t free_b = 0, total_b = 0;
-    const bool have_cuda = mm3_cuda_free_bytes(&free_b, &total_b);
+    const bool have_cuda = backend_gpu_memory(&free_b, &total_b);
 
     const size_t ace_bytes = g_store ? store_vram_bytes(g_store) : 0;
     const int    ace_mods  = g_store ? store_gpu_module_count(g_store) : 0;
@@ -424,7 +408,7 @@ static void mm3_arbitrate_vram(const MM3Model & m, int64_t n_ctx_needed, int row
         st->evicted_bytes   = ace_bytes - store_vram_bytes(g_store);
     }
 
-    if (mm3_cuda_free_bytes(&free_b, &total_b)) {
+    if (backend_gpu_memory(&free_b, &total_b)) {
         fprintf(stderr, "[MM3-Job] VRAM: freed %d module(s), free now %.2f GB of %.2f GB\n", freed,
                 (double) free_b / 1073741824.0, (double) total_b / 1073741824.0);
     }
@@ -584,6 +568,22 @@ static std::string mm3_ar_cache_key(const MM3Model & m, const MM3SynthRequest & 
     // differ only here can end on different codes — a shared slot would hand
     // one of them the other's answer.
     add_i("min_frames", req.gen.min_frames > 0 ? req.gen.min_frames : 0);
+    // The semantic sampler knobs pick every draw. Same test as
+    // MM3SamplerKnobs::any_active(), so keys at reference sampling stand; the
+    // rep window/mode/DRY dials only act when the penalty is on.
+    {
+        const MM3GenRequest & g   = req.gen;
+        const bool            rep = g.lm_rep_penalty > 1.0f;
+        if (g.lm_temperature != 1.0f || g.lm_top_k > 0 || (g.lm_top_p > 0.0f && g.lm_top_p < 1.0f) || rep) {
+            add_s("smp", std::to_string(g.lm_temperature) + "," + std::to_string(g.lm_top_k) + "," +
+                             std::to_string(g.lm_top_p));
+        }
+        if (rep) {
+            add_s("rep", std::to_string(g.lm_rep_penalty) + "," + std::to_string(g.lm_rep_window) + "," +
+                             g.lm_rep_mode + "," + std::to_string(g.lm_dry_base) + "," +
+                             std::to_string(g.lm_dry_min_len));
+        }
+    }
 
     // Plank replay pins the codes, which pins the hiddens with them.
     if (!req.forced_semantic.empty()) {
@@ -593,6 +593,9 @@ static std::string mm3_ar_cache_key(const MM3Model & m, const MM3SynthRequest & 
         // hard-pin keys stay what they were.
         if (req.gen.lm_force_bias >= 0.0f) {
             add_s("fb", std::to_string(req.gen.lm_force_bias));
+        }
+        if (req.forced_continue) {
+            add_s("fc", "1");
         }
     }
     // The source guide steers every draw. Only written when set.
@@ -705,6 +708,128 @@ static bool mm3_a2a_encode(MM3SynthRequest * req, std::string * err) {
     return mm3_enc_encode(enc, ch, padded, &req->gen.a2a_src, &req->gen.a2a_cols, err);
 }
 
+// ── Stage-1 VRAM fit inputs ─────────────────────────────────────────────────
+//
+// What mm3_vram_admit sees for a request now. mm3_synth_worker gates on it and
+// POST /mm3/preflight answers from it, so the dry run cannot drift from the
+// gate. Caller holds g_mm3_mutex.
+
+// n_ctx the AR stage will want: prompt + every frame it may emit, plus the
+// slack mm3_lm_prepare() adds for the feedback position.
+static int64_t mm3_n_ctx_needed(const MM3SynthRequest & req) {
+    return req.n_tokens + req.max_frames + 8;
+}
+
+// The plan dial doubles the LM rows (base pairs). Counted whenever it could
+// apply; the AR loop may still stand it down (soft prompt), which only
+// over-reserves.
+static bool mm3_plan_rows(const MM3SynthRequest & req) {
+    return req.lm_adapter_plan < 1.0f && !req.lm_adapter.empty() && req.lm_adapter_mode != "merge";
+}
+
+// The AR slot holds a complete plan under `key`.
+static bool mm3_ar_slot_holds(const std::string & key) {
+    return !g_mm3_ar_cache.key.empty() && g_mm3_ar_cache.key == key && g_mm3_ar_cache.frames > 0 &&
+           (int64_t) g_mm3_ar_cache.hiddens.size() ==
+               g_mm3_ar_cache.frames * (int64_t) g_mm3.lm_cfg.num_codebooks * (int64_t) g_mm3.lm_cfg.embedding_length;
+}
+
+struct MM3FitInputs {
+    bool   q8_in = false, one_song = false, can_q8 = false, measured = false;
+    int    rows_take = 0;
+    size_t kv_row = 0, weights = 0, resident = 0, ace = 0, free_b = 0, budget = 0;
+    double env_gb = 0.0;
+};
+
+// The budget is what stage 1 can have: free VRAM, plus the ACE modules
+// arbitration would evict, plus the MM3 parts and KV cache this run reuses.
+// Stage 1 holds the LM and the depth decoder when staged, everything under
+// keep-loaded. No measurement (Metal, Vulkan, CPU) means no gate unless
+// MM3_VRAM_BUDGET_GB stands in for the whole budget. `dit_backend`: the
+// renderer the job runs on.
+static MM3FitInputs mm3_fit_inputs(const MM3SynthRequest & req, const std::string & dit_backend) {
+    MM3FitInputs in;
+    in.q8_in     = mm3_lm_kv_type(req.lm_kv_q8) == GGML_TYPE_Q8_0;
+    in.can_q8    = mm3_lm_kv_type(true) == GGML_TYPE_Q8_0;
+    in.one_song  = req.gen.require_eos && req.gen.stop_after_first_eos;
+    in.rows_take = mm3_cfg_rows(g_mm3.lm_cfg) * (mm3_plan_rows(req) ? 2 : 1);
+    in.kv_row    = mm3_kv_bytes_estimate(g_mm3, mm3_n_ctx_needed(req), 1);
+    in.weights   = g_keep_loaded
+        ? (size_t) mm3_total_tensor_bytes(g_mm3) + (dit_backend == "tensorrt" ? (size_t) 1 << 30 : 0)
+        : (size_t) (g_mm3.lm_file.tensor_bytes + g_mm3.role_file[MM3_R_DEPTH].tensor_bytes);
+    in.resident = (g_keep_loaded ? mm3_vram_bytes(g_mm3) : g_mm3.vram_lm + g_mm3.vram_depth) + g_mm3_lm.kv_bytes;
+    in.ace      = !g_mm3.loaded && g_store ? store_vram_bytes(g_store) : 0;
+
+    const char * env_b = std::getenv("MM3_VRAM_BUDGET_GB");
+    in.env_gb          = env_b && env_b[0] ? atof(env_b) : 0.0;
+    size_t total_b     = 0;
+    in.measured        = in.env_gb > 0.0 || backend_gpu_memory(&in.free_b, &total_b);
+    in.budget          = in.env_gb > 0.0 ? (size_t) (in.env_gb * 1073741824.0) : in.free_b + in.ace + in.resident;
+    return in;
+}
+
+// ── Per-take diagnostics (T10) ─────────────────────────────────────────────
+//
+// One structured line per rendered take, after planning has settled and the
+// candidate list is compacted. It records why the take stopped (EOS, the frame
+// cap, or a batch stop), where the cap landed, the adapter and its dials, and
+// a cheap drift proxy computed from the semantic code stream: per 25 s block,
+// the number of distinct semantic codes and the top code's share in the last
+// block, plus the longest run of an identical code. A plan that leaves its
+// prompt (looped or collapsed under an adapter) shows a falling distinct count
+// and a rising top share near the cap. This is a code-stream proxy, not an
+// audio tempo/key measurement.
+static void mm3_log_take_diag(const std::string & jid, int t, int K, const MM3GenResult & r,
+                              const MM3SynthRequest & req) {
+    const int64_t cap    = req.max_frames;
+    const int64_t frames = r.ar.n_frames > 0 ? r.ar.n_frames : r.frames;
+    const bool    ended  = r.ar.eos_hit;
+    const bool    capped = !ended && cap > 0 && frames >= cap;
+    const uint64_t base_seed = req.gen.ar_seed_set ? req.gen.ar_seed : req.gen.seed;
+    const uint64_t seed  = r.ar.seed ? r.ar.seed : base_seed + (uint64_t) t;
+    std::string blocks;
+    double      last_top_share = 0.0;
+    // semantic_all[0] is the un-emitted iteration 0 (mm3-ar-loop.h); the
+    // emitted codes are [1:], one per frame.
+    const size_t    n     = r.ar.semantic_all.size() > 1 ? r.ar.semantic_all.size() - 1 : 0;
+    const int32_t * codes = n > 0 ? r.ar.semantic_all.data() + 1 : nullptr;
+    int             max_run = n > 0 ? 1 : 0;
+    for (size_t off = 0; off < n; off += 625) {  // 625 frames = 25 s at 25 fps
+        const size_t           end = std::min(n, off + 625);
+        std::map<int32_t, int> freq;
+        for (size_t i = off; i < end; i++) {
+            freq[codes[i]]++;
+        }
+        int top = 0;
+        for (const auto & kv : freq) {
+            top = std::max(top, kv.second);
+        }
+        blocks += (blocks.empty() ? "" : ",") + std::to_string(freq.size());
+        last_top_share = end > off ? (double) top / (double) (end - off) : 0.0;
+    }
+    for (size_t i = 1, run = 1; i < n; i++) {
+        run = codes[i] == codes[i - 1] ? run + 1 : 1;
+        max_run = std::max(max_run, (int) run);
+    }
+    std::string extra;
+    if (r.rescued) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), " cue=%.1fs handoff_eos=%.1fs", r.handoff_cue, r.handoff_eos);
+        extra = buf;
+    }
+    const MM3LmAdapterScales & sc = req.lm_adapter_scales;
+    fprintf(stderr,
+            "[MM3-Diag] %s: take %d/%d seed %llu round %d frames %lld cap %lld (%.1fs) %s rescued=%d%s "
+            "adapter=%s mode=%s scale=%.2f/%.2f/%.2f plan=%.2f drift: distinct_25s=[%s] top_share_last=%.3f "
+            "max_run=%d\n",
+            jid.c_str(), t + 1, K, (unsigned long long) seed, r.round, (long long) frames, (long long) cap,
+            (double) cap / 25.0, capped ? "capped_at_frame_cap" : (ended ? "ended_eos" : "stopped_early"),
+            r.rescued ? 1 : 0, extra.c_str(), req.lm_adapter.empty() ? "base" : req.lm_adapter.c_str(),
+            req.lm_adapter.empty() ? "-" : req.lm_adapter_mode.c_str(), (double) sc.global, (double) sc.attn,
+            (double) sc.mlp, (double) req.lm_adapter_plan, blocks.empty() ? "-" : blocks.c_str(),
+            last_top_share, max_run);
+}
+
 static void mm3_synth_worker(std::shared_ptr<Job> job, std::shared_ptr<MM3JobState> st, MM3SynthRequest req) {
     auto set_stage = [&](const char * stage, int64_t window, int64_t n_windows, int64_t step, int64_t n_steps) {
         std::lock_guard<std::mutex> lock(st->mtx);
@@ -795,9 +920,10 @@ static void mm3_synth_worker(std::shared_ptr<Job> job, std::shared_ptr<MM3JobSta
     // against. A full plank (both streams, hard pin) replays in one
     // teacher-forced pass; semantic-only or soft forcing still runs every frame.
     if (!req.forced_semantic.empty()) {
-        fprintf(stderr, "[MM3-Job] %s: AR replay — %zu forced iterations (%s)\n", job->id.c_str(),
+        fprintf(stderr, "[MM3-Job] %s: AR replay — %zu forced iterations (%s)%s\n", job->id.c_str(),
                 req.forced_semantic.size(),
-                req.forced_acoustic.empty() ? "semantic only; the frame loop runs" : "codes pinned");
+                req.forced_acoustic.empty() ? "semantic only; the frame loop runs" : "codes pinned",
+                req.forced_continue ? ", then the LM continues to EOS" : "");
     }
 
     if (job->cancel.load()) {
@@ -974,59 +1100,36 @@ static void mm3_synth_worker(std::shared_ptr<Job> job, std::shared_ptr<MM3JobSta
             k               = mm3_ar_cache_key(g_mm3, req, merge_backend);
             req.lm_kv_q8    = keep;
         }
-        return (req.reuse_ar || ar_from_file) && takes <= 1 && !g_mm3_ar_cache.key.empty() &&
-               g_mm3_ar_cache.key == k && g_mm3_ar_cache.frames > 0 &&
-               (int64_t) g_mm3_ar_cache.hiddens.size() ==
-                   g_mm3_ar_cache.frames * (int64_t) g_mm3.lm_cfg.num_codebooks *
-                       (int64_t) g_mm3.lm_cfg.embedding_length;
+        return (req.reuse_ar || ar_from_file) && takes <= 1 && mm3_ar_slot_holds(k);
     };
 
-    // n_ctx the AR stage will want: prompt + every frame it may emit, plus the
-    // slack mm3_lm_prepare() adds for the feedback position.
-    const int64_t n_ctx_needed = req.n_tokens + req.max_frames + 8;
-    // The plan dial doubles the LM rows (base pairs). Counted whenever it could
-    // apply; the AR loop may still stand it down (soft prompt), which only
-    // over-reserves.
-    const bool plan_rows = req.lm_adapter_plan < 1.0f && !req.lm_adapter.empty() && req.lm_adapter_mode != "merge";
+    const int64_t n_ctx_needed = mm3_n_ctx_needed(req);
+    const bool    plan_rows    = mm3_plan_rows(req);
 
     // ── VRAM fit: does stage 1 fit, and in what shape? ──────────────────────
     //
     // mm3_vram_admit (mm3-vram-fit.h) takes the decisions in order. A valid hit
     // as sent skips stage 1 and is never refused. Anything that plans fresh is
     // fitted, including a saved plan ignored or rejected above. A changed shape
-    // is looked up again under its own key. The budget is what stage 1 can
-    // have: free VRAM, plus the ACE modules arbitration would evict, plus the
-    // MM3 parts and KV cache this run reuses. Stage 1 holds the LM and the depth
-    // decoder when staged, everything under keep-loaded. No measurement (Metal,
-    // Vulkan, CPU) means no gate unless MM3_VRAM_BUDGET_GB stands in for the
-    // whole budget. mm3_vram_need stays the eviction figure; it adds every role
-    // file and a 3 GB headroom, so as a gate it would refuse 24 GB cards that work.
+    // is looked up again under its own key. The budget: mm3_fit_inputs.
+    // mm3_vram_need stays the eviction figure; it adds every role file and a
+    // 3 GB headroom, so as a gate it would refuse 24 GB cards that work.
     bool ar_hit = false;
     {
-        const bool   q8_in    = mm3_lm_kv_type(req.lm_kv_q8) == GGML_TYPE_Q8_0;
-        const bool   one_song  = req.gen.require_eos && req.gen.stop_after_first_eos;
-        const int    rows_take = mm3_cfg_rows(g_mm3.lm_cfg) * (plan_rows ? 2 : 1);
-        const size_t kv_row    = mm3_kv_bytes_estimate(g_mm3, n_ctx_needed, 1);
-        const size_t weights   = g_keep_loaded
-            ? (size_t) mm3_total_tensor_bytes(g_mm3) + (g_mm3.dit_backend == "tensorrt" ? (size_t) 1 << 30 : 0)
-            : (size_t) (g_mm3.lm_file.tensor_bytes + g_mm3.role_file[MM3_R_DEPTH].tensor_bytes);
-        const size_t resident  =
-            (g_keep_loaded ? mm3_vram_bytes(g_mm3) : g_mm3.vram_lm + g_mm3.vram_depth) + g_mm3_lm.kv_bytes;
-        const size_t ace = !g_mm3.loaded && g_store ? store_vram_bytes(g_store) : 0;
-
-        const char * env_b    = std::getenv("MM3_VRAM_BUDGET_GB");
-        const double env_gb   = env_b && env_b[0] ? atof(env_b) : 0.0;
-        size_t       free_b   = 0, total_b = 0;
-        const bool   measured = env_gb > 0.0 || mm3_cuda_free_bytes(&free_b, &total_b);
-        const size_t budget   = env_gb > 0.0 ? (size_t) (env_gb * 1073741824.0) : free_b + ace + resident;
-        const double GB       = 1073741824.0;
+        const MM3FitInputs in = mm3_fit_inputs(req, g_mm3.dit_backend);
+        const bool   q8_in = in.q8_in, one_song = in.one_song, measured = in.measured;
+        const int    rows_take = in.rows_take;
+        const size_t kv_row = in.kv_row, weights = in.weights, resident = in.resident, ace = in.ace;
+        const size_t free_b = in.free_b, budget = in.budget;
+        const double env_gb = in.env_gb;
+        const double GB     = 1073741824.0;
         const int    takes_in = st->n_takes;
 
         // The fit reports the effective type; the slot is keyed on the flag.
         // Same flag when the type is unchanged, true when the fit switched it.
         const MM3AdmitResult adm = mm3_vram_admit(
             [&](bool q8, int takes) { return slot_hit(q8 == q8_in ? req.lm_kv_q8 : true, takes); }, measured,
-            budget, weights, kv_row, rows_take, takes_in, q8_in, mm3_lm_kv_type(true) == GGML_TYPE_Q8_0, one_song);
+            budget, weights, kv_row, rows_take, takes_in, q8_in, in.can_q8, one_song);
         const MM3VramFit & f = adm.fit;
 
         std::string note;
@@ -1177,8 +1280,8 @@ static void mm3_synth_worker(std::shared_ptr<Job> job, std::shared_ptr<MM3JobSta
             const size_t resident = mm3_vram_bytes(g_mm3);
             const size_t want     = need > resident ? need - resident : 0;
             size_t       free_b = 0, total_b = 0;
-            if (!mm3_cuda_free_bytes(&free_b, &total_b)) {
-                // No way to measure (CPU/Vulkan build). Do not gamble a
+            if (!backend_gpu_memory(&free_b, &total_b)) {
+                // No way to measure (CPU, Vulkan, Metal). Do not gamble a
                 // several-GB over-commit on an unmeasured guess.
                 fprintf(stderr, "[MM3-Job] %s: streaming stays serial - free VRAM is not measurable on this build\n",
                         job->id.c_str());
@@ -1748,8 +1851,10 @@ static void mm3_synth_worker(std::shared_ptr<Job> job, std::shared_ptr<MM3JobSta
         to.handoff_cue  = rt.handoff_cue;
         to.handoff_eos  = rt.handoff_eos;
         to.handoff_seed = rt.handoff_seed;
-        to.seed        = rt.ar.seed ? rt.ar.seed : req.gen.seed + (uint64_t) t;
+        to.seed        = rt.ar.seed ? rt.ar.seed
+                                     : (req.gen.ar_seed_set ? req.gen.ar_seed : req.gen.seed) + (uint64_t) t;
         to.lrc         = rt.ar.lrc;
+        mm3_log_take_diag(job->id, t, K, rt, req);
         if (t == 0) {
             continue;  // already in job->result_body; do not hold a second copy
         }
@@ -1889,8 +1994,9 @@ static void mm3_handle_synth(const httplib::Request & hreq, httplib::Response & 
     st->n_takes = mm3_clamp_takes(g_mm3.lm_cfg, req.takes,
                                   req.lm_adapter_plan < 1.0f && !req.lm_adapter.empty() && req.lm_adapter_mode != "merge");
     st->takes.resize((size_t) st->n_takes);
+    const uint64_t take_seed0 = req.gen.ar_seed_set ? req.gen.ar_seed : req.gen.seed;
     for (int t = 0; t < st->n_takes; t++) {
-        st->takes[(size_t) t].seed = req.gen.seed + (uint64_t) t;
+        st->takes[(size_t) t].seed = take_seed0 + (uint64_t) t;
         if (req.stream) {
             st->takes[(size_t) t].stream = std::make_shared<MM3StreamQueue>();
         }
@@ -1949,6 +2055,9 @@ static void mm3_handle_synth(const httplib::Request & hreq, httplib::Response & 
     // RESOLVED value (equal to seed unless it was split), reuse_ar is what the
     // job will actually do a lookup with.
     yyjson_mut_obj_add_uint(o, orot, "ar_seed", req.gen.ar_seed_set ? req.gen.ar_seed : req.gen.seed);
+    // Lossless, like seed_str: a uint64 does not survive a JS number.
+    yyjson_mut_obj_add_strcpy(o, orot, "ar_seed_str",
+                              std::to_string(req.gen.ar_seed_set ? req.gen.ar_seed : req.gen.seed).c_str());
     yyjson_mut_obj_add_bool(o, orot, "reuse_ar", req.reuse_ar);
     // Whether GET /mm3/stream will actually serve this job. Today it is simply
     // what was asked for — the serial pipeline can always emit windows as they
@@ -1984,6 +2093,103 @@ static void mm3_handle_synth(const httplib::Request & hreq, httplib::Response & 
     if (json) {
         free(json);
     }
+}
+
+// ── POST /mm3/preflight ─────────────────────────────────────────────────────
+//
+// Dry run of the stage-1 VRAM fit for a /mm3/synth body: the same parse,
+// tokenizer, take clamp, mm3_fit_inputs and mm3_vram_admit as the worker,
+// against what is free now. Never loads, never queues. Answers
+// {verdict, need_bytes, free_bytes, budget_bytes, detail}: free_bytes is the budget
+// without unloading anything, budget_bytes after unloading the idle ACE modules
+// (the worker evicts them) and the other families (Node frees those before every
+// render: evictOtherFamilies). Verdicts as in mm3_preflight_verdict, plus
+// "unknown" while the GPU worker runs a job.
+// Differences from the worker: a saved plan (forced_frame_hiddens_file) is
+// not read, and a merge-mode adapter's AR key needs a backend, so both are
+// fitted as fresh plans. That can only over-report.
+//
+// g_mm3_preflight_others: the other families' idle VRAM (HeartMuLa, YuE2). Their
+// globals come later in hot-step-server.cpp, which sets it before serving.
+static uint64_t (*g_mm3_preflight_others)() = nullptr;
+
+static void mm3_handle_preflight(const httplib::Request & hreq, httplib::Response & res) {
+    auto answer = [&](const char * verdict, size_t need, size_t budget, size_t free_b, const std::string & detail) {
+        yyjson_mut_doc * o = yyjson_mut_doc_new(NULL);
+        yyjson_mut_val * r = yyjson_mut_obj(o);
+        yyjson_mut_doc_set_root(o, r);
+        yyjson_mut_obj_add_str(o, r, "verdict", verdict);
+        yyjson_mut_obj_add_uint(o, r, "need_bytes", need);
+        yyjson_mut_obj_add_uint(o, r, "budget_bytes", budget);
+        yyjson_mut_obj_add_uint(o, r, "free_bytes", free_b);
+        yyjson_mut_obj_add_strcpy(o, r, "detail", detail.c_str());
+        char * json = yyjson_mut_write(o, 0, NULL);
+        yyjson_mut_doc_free(o);
+        res.set_content(json ? json : "{}", "application/json");
+        free(json);
+    };
+    // Before the first g_mm3 read: select-model reprobes it under this mutex, and
+    // the worker holds it for a whole MM3 job, so never wait on it here.
+    std::unique_lock<std::mutex> lock(g_mm3_mutex, std::try_to_lock);
+    if (g_work_busy || !lock.owns_lock()) {
+        answer("unknown", 0, 0, 0, "the GPU is busy with another job");
+        return;
+    }
+    if (!mm3_available(g_mm3)) {
+        mm3_json_error(res, 501, "MiniMax-Music3 model files were not found (see GET /mm3/props)");
+        return;
+    }
+    yyjson_doc * doc  = hreq.body.empty() ? nullptr : yyjson_read(hreq.body.data(), hreq.body.size(), 0);
+    yyjson_val * root = doc ? yyjson_doc_get_root(doc) : nullptr;
+    MM3SynthRequest req;
+    std::string     err;
+    const bool      parsed = root && yyjson_is_obj(root) && mm3_parse_synth_request(g_mm3, root, &req, &err);
+    if (doc) {
+        yyjson_doc_free(doc);
+    }
+    if (!parsed) {
+        mm3_json_error(res, 400, err.empty() ? "body must be a JSON object" : err);
+        return;
+    }
+    if (!mm3_request_tokenize(g_mm3, &g_mm3_tokenizer, &req, &err)) {
+        mm3_json_error(res, 400, err);
+        return;
+    }
+    const int          takes = mm3_clamp_takes(g_mm3.lm_cfg, req.takes, mm3_plan_rows(req));
+    const MM3FitInputs in    = mm3_fit_inputs(req, req.dit_backend);
+    auto slot_hit = [&](bool q8, int t) {
+        if (!req.reuse_ar || t > 1 || (!req.lm_adapter.empty() && req.lm_adapter_mode == "merge")) {
+            return false;
+        }
+        MM3SynthRequest r = req;
+        r.lm_kv_q8        = q8 == in.q8_in ? req.lm_kv_q8 : true;
+        return mm3_ar_slot_holds(mm3_ar_cache_key(g_mm3, r, ""));
+    };
+    // MM3_VRAM_BUDGET_GB stands in for the whole budget, as in the worker.
+    const size_t others = in.env_gb > 0.0 || !g_mm3_preflight_others ? 0 : (size_t) g_mm3_preflight_others();
+    const size_t budget = in.budget + others;
+    const MM3AdmitResult adm = mm3_vram_admit(slot_hit, in.measured, budget, in.weights, in.kv_row, in.rows_take,
+                                              takes, in.q8_in, in.can_q8, in.one_song);
+    const size_t own = in.env_gb > 0.0 ? in.budget : in.budget - in.ace;
+    const MM3Preflight v = mm3_preflight_verdict(adm, in.measured, in.q8_in, takes, own);
+    const MM3VramFit & f = adm.fit;
+    std::string detail;
+    if (v == MM3Preflight::UNKNOWN) {
+        detail = "no VRAM measurement on this device";
+    } else if (v == MM3Preflight::REFUSED) {
+        detail = "planning does not fit even with the planner cache at Q8_0";
+    } else if (v == MM3Preflight::PASSES) {
+        if (f.q8 != in.q8_in) detail = "planner cache at Q8_0";
+        if (f.takes != takes) {
+            detail += (detail.empty() ? "" : ", ") + std::string("ending candidates cut from ") + std::to_string(takes) +
+                      " to " + std::to_string(f.takes);
+        }
+        if (detail.empty()) detail = "idle models of other backends are unloaded first";
+    }
+    if (adm.what == MM3Admit::HIT) {
+        detail += (detail.empty() ? "" : "; ") + std::string("the plan is in the AR cache, so planning is skipped");
+    }
+    answer(mm3_preflight_str(v), f.need, budget, own, detail);
 }
 
 // ── GET /mm3/job?id=... ─────────────────────────────────────────────────────
@@ -2330,6 +2536,7 @@ static void mm3_handle_take(const httplib::Request & hreq, httplib::Response & r
 // The second half of the hook. Called next to mm3_register_routes().
 static void mm3_register_job_routes(httplib::Server & svr) {
     svr.Post("/mm3/synth", mm3_handle_synth);
+    svr.Post("/mm3/preflight", mm3_handle_preflight);
     svr.Get("/mm3/take", mm3_handle_take);
     svr.Get("/mm3/job", mm3_handle_job);
     svr.Get("/mm3/stream", mm3_handle_stream);

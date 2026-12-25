@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
-import { backendModelsOptions } from '../../queries/global-models/options';
-import { QueryError } from '../shared/QueryError';
+import { backendModelsOptions } from '@/queries/global-models/options';
+import { QueryError } from '@/components/shared/feedback/QueryError';
 // BackendModelsDropdown.tsx — model picker for backends whose model choice is
 // ENGINE STATE rather than a per-request parameter.
 //
@@ -18,71 +18,27 @@ import { QueryError } from '../shared/QueryError';
 
 import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ParamLabel } from '../shared/ParamLabel';
+import { ParamLabel } from '@/components/shared/controls/ParamLabel';
 import { Download } from 'lucide-react';
-import { useBackendStore } from '../../stores/backendStore';
-import { useCapabilities } from '../../hooks/useCapabilities';
-import { useGlobalParamsStore } from '../../stores/globalParamsStore';
-import { ModelManagerModal } from '../model-manager/ModelManagerModal';
+import { useBackendStore } from '@/stores/backendStore';
+import { useCapabilities } from '@/hooks/useCapabilities';
+import { useGlobalParamsStore } from '@/stores/globalParamsStore';
+import { ModelManagerModal } from '@/components/model-manager/ModelManagerModal';
 import { VariantModelSelect } from './ModelSelect';
 import { splitModel } from './modelLabels';
-import type { Mm3DitRuntime } from './Mm3RendererRow';
-import { Mm3RendererRow } from './Mm3RendererRow';
-import { snapshotOptions } from '../../queries/cover-lyrics/reads';
-import type { Yue2CoverReadiness } from '../../services/yue2CoverApi';
-import { useSheetTranscriber, type SheetTranscriber } from '../cover-studio/sheetTranscriber';
-import { StyledSelect } from '../shared/StyledSelect';
-import { Toggle } from '../shared/Toggle';
-
-/** The lead-sheet transcriber: SheetSage2 or SheetSage2-Refined, and Refined's
- *  modal keys. Stored on the server; covers, the AR sheet stage and labelling
- *  all use it. */
-const Yue2SheetTranscriberRow: React.FC = () => {
-  const { t } = useTranslation();
-  const { choice, set: setSheetTranscriberChoice } = useSheetTranscriber();
-  const { data: readiness } = useQuery(snapshotOptions<Yue2CoverReadiness>('cover', '/yue2-cover/readiness'));
-  const refinedInstalled = readiness?.refined === true;
-  const refined = choice.transcriber === 'sheetsage2-refined';
-  return (
-    <div className="border-t border-zinc-200 dark:border-white/5 pt-3">
-      <label htmlFor="yue2-sheet-transcriber">
-        <ParamLabel
-          label={t('globalBar.yue2SheetTranscriber', 'Lead-sheet transcriber')}
-          info={t('globalBar.yue2SheetTranscriberInfo', 'Writes the ABC lead sheets that YuE2 covers follow, that the AR sheet stage trains on and that labelling saves beside each track. SheetSage2-Refined (anime-song) reads odd meters, slash chords and tension chords that SheetSage2 writes as 4/4 and plain triads. It needs SheetSage2 installed too: it reuses its encoder.')}
-          className="text-xs font-medium text-zinc-500 uppercase tracking-wider"
-          rootClassName="block mb-1.5" />
-      </label>
-      <StyledSelect<SheetTranscriber>
-        id="yue2-sheet-transcriber"
-        value={choice.transcriber}
-        onChange={(v) => setSheetTranscriberChoice({ transcriber: v })}
-        options={[
-          { value: 'sheetsage2', label: 'SheetSage2' },
-          { value: 'sheetsage2-refined', label: `SheetSage2-Refined${refinedInstalled ? '' : ' (not installed)'}`,
-            disabled: !refinedInstalled && !refined },
-        ]}
-        className="w-full"
-      />
-      {refined && (
-        <Toggle
-          className="mt-2"
-          checked={choice.keyMode}
-          onChange={(v) => setSheetTranscriberChoice({ keyMode: v })}
-          label={t('globalBar.yue2SheetKeyMode', 'Keys with modes (dorian, mixolydian, ...)')}
-        />
-      )}
-      {refined && !refinedInstalled && (
-        <p className="text-[10px] text-amber-500 mt-1.5">
-          {t('globalBar.yue2SheetRefinedMissing', 'Not installed: get yue2-sheetsage2-refined-f16 in Model Manager.')}
-        </p>
-      )}
-    </div>
-  );
-};
+import { Mm3RendererRow, type Mm3DitRuntime } from './Mm3RendererRow';
+import { SheetTranscriberPicker } from '@/components/cover-studio/lyrics/SheetTranscriberPicker';
+import { formatBytes } from '@/utils/format/format';
+import { isPresent } from '@/utils/guards';
 
 /** Friendly names for the buckets we know about. Unknown buckets fall back to
  *  their raw key rather than being hidden — a backend that grows a bucket
  *  should show up in the UI without a matching edit here. */
+// YuE2 ConvRot LM types: 'convrot' (the 3B) or '<variant>-convrot'.
+const isConvRot = (opt: string) => opt === 'convrot' || opt.endsWith('-convrot');
+const convRotLabel = (opt: string): string | undefined => !isConvRot(opt) ? undefined
+  : opt === 'convrot' ? 'INT8 ConvRot (CUDA)' : `${opt.slice(0, -'-convrot'.length)} INT8 ConvRot (CUDA)`;
+
 const BUCKET_LABELS: Record<string, string> = {
   lm: 'Language Model',
   synth: 'Synth / Flow Model',
@@ -97,16 +53,14 @@ const BUCKET_LABELS: Record<string, string> = {
   local: 'Local decoder',
   flow: 'Codec flow model',
   scalar_decoder: 'Waveform decoder',
+  decoder: 'Audio decoder',
 };
 
-function formatBytes(bytes?: number): string {
-  if (!bytes || bytes <= 0) return '';
-  return `${(bytes / 1e9).toFixed(2)} GB`;
-}
-
-export const BackendModelsDropdown: React.FC = () => {
+/** `backendId` shows another backend's picks (Flash's Renderer: YuE2 shows YuE2's). */
+export const BackendModelsDropdown: React.FC<{ backendId?: string }> = ({ backendId }) => {
   const { t } = useTranslation();
-  const activeBackendId = useBackendStore(s => s.activeBackendId);
+  const storeBackendId = useBackendStore(s => s.activeBackendId);
+  const activeBackendId = backendId ?? storeBackendId;
   const { data: catalogue, isError, error, refetch } = useQuery(backendModelsOptions(activeBackendId));
   const selectModels = useBackendStore(s => s.selectModels);
   // Same path the Generation dropdown's old Renderer hint used to read
@@ -181,12 +135,21 @@ export const BackendModelsDropdown: React.FC = () => {
       {buckets.map(([bucket, options]) => {
         const current = String(catalogue.defaults?.[bucket] ?? '');
         const meta = catalogue.meta?.[bucket] ?? {};
+        const flash = activeBackendId === 'flash';
+        const flashQuant = (name: string) => meta[name]?.quant
+          || splitModel(name).quant.toUpperCase()
+          || t('globalBar.unknownQuant', 'Unknown');
+        // Under Flash's YuE2 renderer the pack only renders: Flash's LM writes the music.
+        const renderer = backendId === 'yue2' && bucket === 'lm';
         return (
           <div key={bucket}>
             <label htmlFor={`backend-model-${bucket}`}>
             <ParamLabel
-              label={t(`globalBar.modelBucket.${bucket}`, BUCKET_LABELS[bucket] ?? bucket)}
-              info={t('globalBar.modelBucketInfo', 'Selects the weights for this component. Different quantizations trade memory use for precision. Incompatible files cannot be selected.')}
+              label={renderer ? t('globalBar.yue2RendererModel', 'YuE2 renderer model')
+                : t(`globalBar.modelBucket.${bucket}`, BUCKET_LABELS[bucket] ?? bucket)}
+              info={renderer
+                ? t('globalBar.yue2RendererModelInfo', "The YuE2 model pack that turns Flash's music into audio. Flash's own language model still writes the music; this pack only renders it, so different packs sound different.")
+                : t('globalBar.modelBucketInfo', 'Selects the weights for this component. Different quantizations trade memory use for precision. Incompatible files cannot be selected.')}
               className="text-xs font-medium text-zinc-500 uppercase tracking-wider"
               rootClassName="block mb-1.5" />
             </label>
@@ -195,21 +158,25 @@ export const BackendModelsDropdown: React.FC = () => {
               value={current}
               onChange={(v) => void onPick(bucket, v)}
               options={options}
-              formatOf={(opt) => activeBackendId === 'yue2' && bucket === 'lm' && opt === 'convrot'
+              splitOption={flash ? (name) => ({
+                variant: meta[name]?.label ?? (name ? t('globalBar.customModel', '{{name}} (custom)', { name }) : ''),
+                quant: flashQuant(name),
+              }) : undefined}
+              formatOf={(opt) => activeBackendId === 'yue2' && bucket === 'lm' && isConvRot(opt)
                 ? 'safetensors' : 'gguf'}
               // Short, fixed list — a filter box would be furniture.
               filterable={false}
               disabled={busy !== null || !catalogue.selectable}
               disabledReason={(opt) => meta[opt]?.disabledReason}
               formatLabel={(opt) =>
-                `${opt === 'convrot' ? 'INT8 ConvRot (CUDA)' : opt}${meta[opt]?.bytes ? ` — ${formatBytes(meta[opt].bytes)}` : ''}`}
+                `${convRotLabel(opt) ?? opt}${meta[opt]?.bytes ? ` — ${formatBytes(meta[opt].bytes)}` : ''}`}
               placeholder={busy === bucket ? 'Switching…' : 'Select model…'}
               variantLabel={(v) => v === '' ? t('globalBar.standardVariant', 'Standard')
-                : v === 'convrot' ? 'INT8 ConvRot (CUDA)' : v}
+                : convRotLabel(v) ?? v}
               quantLabel={(opt) =>
-                `${splitModel(opt).quant || (opt === 'convrot' ? 'INT8' : opt)}${meta[opt]?.bytes ? ` — ${formatBytes(meta[opt].bytes)}` : ''}`}
+                `${flash ? flashQuant(opt) : splitModel(opt).quant || (isConvRot(opt) ? 'INT8' : opt)}${meta[opt]?.bytes ? ` — ${formatBytes(meta[opt].bytes)}` : ''}`}
             />
-            {meta[current]?.label && (
+            {!flash && meta[current]?.label && (
               <p className="text-[10px] text-zinc-500 mt-1.5 font-mono truncate">{meta[current].label}</p>
             )}
             {bucket === 'dit' && ditRuntime && (
@@ -226,7 +193,7 @@ export const BackendModelsDropdown: React.FC = () => {
         );
       })}
 
-      {activeBackendId === 'yue2' && <Yue2SheetTranscriberRow />}
+      {activeBackendId === 'yue2' && !backendId && <div className="border-t border-zinc-200 dark:border-white/5 pt-3"><SheetTranscriberPicker id="yue2-sheet-transcriber" /></div>}
 
       {note && <p className="text-[10px] text-zinc-500 leading-relaxed">{note}</p>}
 
@@ -249,10 +216,17 @@ export const BackendModelsDropdown: React.FC = () => {
 
 /** Summary badge — the quant of each bucket currently in force. */
 export const BackendModelsBadge: React.FC = () => {
+  const { t } = useTranslation();
   const catalogue = useBackendStore(s => s.models[s.activeBackendId] ?? null);
   const parts = Object.keys(catalogue?.buckets ?? {})
-    .map(k => String(catalogue?.defaults?.[k] ?? ''))
-    .filter(Boolean);
+    .map(k => {
+      const selected = String(catalogue?.defaults?.[k] ?? '');
+      if (catalogue?.backend !== 'flash' || !selected) return selected;
+      const meta = catalogue.meta?.[k]?.[selected];
+      return meta?.label ? [meta.label, meta.quant].filter(isPresent).join(' ')
+        : t('globalBar.customModel', '{{name}} (custom)', { name: selected });
+    })
+    .filter(isPresent);
   return (
     <span className="text-[10px] text-zinc-500 font-mono truncate">
       {parts.length ? parts.join(' · ') : '—'}

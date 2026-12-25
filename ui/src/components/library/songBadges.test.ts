@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { Song } from '../../types';
+import type { Song } from '@/types';
 import { buildSongBadges, coverTag } from './songBadges';
 
 const song = (backend: string, generationParams: Record<string, unknown>) => ({ backend, generationParams }) as Song;
@@ -40,4 +40,9 @@ test('MM3 and SA3 use their own request values, including zero and unity', () =>
     mm3LmAdapter: 'adapter', mm3LmAdapterScale: 1 })), [{ label: 'cfg', value: '1.7' }, { label: 'scale', value: '1' }]);
   assert.deepEqual(buildSongBadges(song('sa3', { guidanceScale: 99,
     sa3Request: { guidanceScale: 0, solver: 'euler' } })), [{ label: 'cfg', value: '0' }, { label: 'solver', value: 'Euler' }]);
+});
+
+test('numeric badges hide float32 noise and preserve three decimals', () => {
+  assert.deepEqual(buildSongBadges(song('minimax-m3', { mm3: { cfg_flow: 1.7000000476837158 }, mm3LmAdapter: 'a', mm3LmAdapterScale: 1.625 })),
+    [{ label: 'cfg', value: '1.7' }, { label: 'scale', value: '1.625' }]);
 });

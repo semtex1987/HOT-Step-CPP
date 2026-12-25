@@ -18,6 +18,15 @@ import type {
   PreprocessOptions, TrainDitStage, TrainLmStage,
 } from './types.js';
 
+/** Epoch count of the run a resumed ace-train continues from, parsed from its
+ *  `[train-dit|train-lm] resuming <adapter> (... @ epoch S)` stderr line.
+ *  0 when the line is not a resume line. The run's own epochs count from 1
+ *  again, so cumulative progress is S + epoch. */
+export function parseResumeEpoch(line: string): number {
+  const m = /\] resuming .* @ epoch (\d+)/.exec(line);
+  return m ? Number(m[1]) : 0;
+}
+
 /** Model-file extensions stripped when deriving a variant key. */
 const MODEL_EXTENSIONS = ['.gguf', '.safetensors', '.bin', '.pt', '.pth', '.onnx'];
 
@@ -80,6 +89,13 @@ export function engineGpuBackend(): EngineGpuBackend {
 export function engineSupportsFlashAttnTraining(): boolean {
   const backend = engineGpuBackend();
   return backend !== 'vulkan' && backend !== 'metal';
+}
+
+/** Whether the Flash LM trainer's backward ops exist for this build: CUDA, and Metal since
+ *  HOTSTEP-1584. ggml's Metal backend still declines them on tensor-API GPUs (M5 and later),
+ *  where the trainer's init probe stops with the reason; this file cannot see the GPU family. */
+export function engineSupportsFlashTraining(backend: EngineGpuBackend = engineGpuBackend()): boolean {
+  return backend === 'cuda' || backend === 'metal';
 }
 
 export interface Sa3Recipe {
@@ -684,6 +700,17 @@ export interface ResolvedTrainDitOptions {
    *  kernels rather than the TF32 tensor-core ones 'flash' selects. API-only:
    *  the Training Studio checkbox never produces it. */
   attnBackend: 'exact' | 'flash' | 'flash-f32';
+  /** Checkpoint previews (aceDitPreview.ts); absent = none. */
+  preview?: import('./aceDitPreview.js').AceDitPreviewOptions;
+}
+
+/** Per-segment flags of a previewed run (dit-pause.h). */
+export interface TrainDitSegment {
+  pauseAt?: number;
+  checkpointEvery?: number;
+  resumeState?: string;
+  paramsFile?: string;
+  paramsRev?: number;
 }
 
 /**
@@ -737,9 +764,10 @@ export function pickDitBaseFor(variantKey: string, tensorsDirPath: string): stri
 
 /** Full argv for `ace-train train-dit` (§2.1 order). */
 export function buildTrainDitArgs(input: {
-  opts: ResolvedTrainDitOptions; modelsDir: string;
+  opts: ResolvedTrainDitOptions; modelsDir: string; segment?: TrainDitSegment;
 }): string[] {
   const o = input.opts;
+  const seg = input.segment;
   const args = [
     'train-dit',
     '--stages', o.stages.join(','),
@@ -854,7 +882,12 @@ export function buildTrainDitArgs(input: {
     args.push('--muon-min-dim', String(o.muonMinDim));
   }
   if (!o.channelBalance) args.push('--no-channel-balance');
-  if (o.overwrite) args.push('--overwrite');
+  // A resumed segment must keep the adapter the run already saved.
+  if (o.overwrite && !seg?.resumeState) args.push('--overwrite');
+  if (seg?.resumeState) args.push('--resume-state', seg.resumeState);
+  if (seg?.pauseAt) args.push('--pause-at', String(seg.pauseAt));
+  if (seg?.checkpointEvery) args.push('--checkpoint-every', String(seg.checkpointEvery));
+  if (seg?.paramsFile) args.push('--params-file', seg.paramsFile, '--params-rev', String(seg.paramsRev ?? 0));
   args.push('--jsonl');
   return args;
 }

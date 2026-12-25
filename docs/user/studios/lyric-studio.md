@@ -60,10 +60,14 @@ An external agent (Claude Code, Codex) can also drive Lyric Studio through the
    profile. Set a count to generate several at once, and an optional subject
    to steer the topic.
 6. Expand a generated song to edit its title, subject, BPM, key, duration,
-   lyrics, and its caption fields; each saves when you click away. Or click
+   and caption fields. These fields save when you click away. Or click
    **Refine** to have the refinement LLM write a revised copy, saved as a new
    song marked **Refined** (title and lyrics change; the metadata generated
    with them does not).
+   On a lyric section's card, click **Edit** to change its lines or **Add Tag**
+   to label an untagged section. **Edit Tag** changes an existing label. Click
+   **Save** to apply the edit. **Regenerate** uses your selected refinement model
+   to rewrite just that section.
 7. Click **Generate Audio** to queue a render from this song's lyrics and
    caption, or **Send to Custom-Gen** to open [Custom-Gen](create.md) with
    the lyrics, caption, title, artist, key/BPM and the album's adapter preset
@@ -144,15 +148,16 @@ the whole song; it does not regenerate individual sections.
 | Generate Audio | Queues an audio render of this song through the active backend, using the current global generation parameters plus the album's adapter preset. |
 | Send to Custom-Gen | Opens [Custom-Gen](create.md) with this song's lyrics, caption, title, artist, subject, key/BPM/duration and the album's adapter preset (or MM3/YuE2 adapter) already applied. |
 | Render as… (on an expanded song) | Renders this song with another album's settings: pick the album, then Generate Audio or Send to Custom-Gen. The song keeps its lyrics, captions, tempo and key; the adapters, reference track and artist name come from the chosen album, and on YuE2 so does the caption source (nearest tempo among that album's tracks). On MiniMax-Music3 the song keeps its own MM3 caption unless you pick Automatic or a named track, which then come from the chosen album. The recording is listed in the chosen album's Generated Songs tab, marked with the album the song came from, and not under its own album. |
+| Copy lyrics (on an expanded song) | Copies the whole song, every section with its tag, to the clipboard as one block of text. Hidden on instrumental songs. |
 | Render from… (Generated Lyrics toolbar) | The same thing from the other side: in the album you want to render as, pick another album and one of its written songs. |
-| Album Preset | Per-album settings for the active backend: on ACE-Step, a DiT adapter folder with per-group scale sliders (self-attn, cross-attn, MLP, cond-embed), a planner-LM adapter folder, and a reference audio track for timbre conditioning; on MiniMax-Music3, one LM adapter, picked from the runs trained on this album's own dataset or any other installed adapter; on YuE2, the AR (song planner) and NAR (audio renderer) adapter halves, picked from the installed adapters or filled in from an Adapter folder you point at (for example `yue2-joint-adapters\refined`), which is scanned for both halves. See [Adapters](../adapters.md) and [Backends](../backends.md). |
+| Album Preset | Per-album settings for the active backend: on ACE-Step, a DiT adapter folder with per-group scale sliders (self-attn, cross-attn, MLP, cond-embed), a planner-LM adapter folder, and a reference audio track for timbre conditioning; on MiniMax-Music3, one LM adapter, picked from the runs trained on this album's own dataset or any other installed adapter; on YuE2, the AR (song planner) and NAR (audio renderer) adapter halves, picked from the installed adapters or filled in from an Adapter folder you point at (for example `yue2-joint-adapters\refined`), which is scanned for both halves. On Flash, choose Plan & score, Music (LM) and DiT. Plan & score lists the kept checkpoint from each run first, followed by other Plan saves. Music (LM) lists Music saves first. Both lists also group combined and unclassified adapters. Picking a Music rung fills its available partners. Each slot can then be changed or set to None. See [Adapters](../adapters.md) and [Backends](../backends.md). |
 | Edit System Prompts | Views and overrides the four Lyric Studio system prompts (Generation, Metadata Planning, Artist Profiler, Refinement), with a reset to the built-in prompt. The code icon beside Bulk Operations opens it. |
 | LLM providers (Profile / Generate / Refine rows) | Independent provider+model choice for each of the three LLM roles, under the LLM Models fold in the sidebar. See [LLM providers](#llm-providers) below. |
 | Filename Prepend | Text added to the front of downloaded audio filenames. One value for this browser, used by every track download in the app, not only this artist's songs. |
 | LLM Duration | On by default: renders use the duration saved with the song, the one in its Duration field. Off: the duration is recalculated from the lyrics and BPM at render time instead. |
 | Master to Album Track | Off by default. When on, every Lyric Studio render is mastered to a random track from the album's training dataset, a different one each time, with Mastering turned on and the VST chain skipped for those renders. Your post-processing settings are not changed. An album with no training dataset keeps the mastering reference as set. |
 | Randomize Timbre | Picks a random track from the reference folder as the timbre conditioner on each render, instead of the album preset's one fixed reference track. ACE-Step only; hidden on the other backends. |
-| Use LM Adapter | Off by default. When on, Generate Audio and Send to Custom-Gen also apply the album preset's planner-LM adapter alongside the DiT adapter; when off, they clear the planner-LM adapter. ACE-Step only; hidden on the other backends. |
+| Use LM Adapter | Off by default. On ACE-Step, controls the album preset's planner-LM adapter. On Flash, controls both Plan & score and Music (LM). Generate Audio and Send to Create use the preset's DiT selection in either setting. |
 | Bulk Operations | Opens the queue panel described below. |
 
 ### Bulk operations
@@ -211,6 +216,8 @@ both a username and a password or `UNSLOTH_KEYLESS=1` ("Keyless local Studio"
 in Settings). Ollama, LM Studio and llama.cpp are always listed, whether or not
 they are running. Three roles, Profiling, Generation and Refinement, each get an independent
 provider and model choice, all persisted locally in the browser.
+If you haven't saved a refinement selection, **Refine** and section
+**Regenerate** use the first available provider and its default model.
 
 Settings > AI Services > "LLM call timeout (ms)" sets `LLM_TIMEOUT_MS`, which
 defaults to 300000 ms, or 5 minutes. For streamed calls this limits the pause
@@ -234,9 +241,11 @@ changed the song enough to need it.
 New and refined titles end with the name of the model that wrote them, for
 example "Title - Model Name".
 
-"Curated Profile" (building a profile from hand-picked songs across several
-albums, offered on an artist with two or more albums) is present in the UI but
-its backend endpoint is not implemented yet. Expect it to fail.
+For an artist with two or more albums, choose **Build Curated Profile**, then
+pick songs with lyrics from the artist's albums. Lyric Studio uses the selected
+profiling model and saves the result to a dedicated **Curated Profile** album.
+Building it again replaces the song selection in that album. Any album you
+created with the same name keeps its songs.
 
 MM3 and YuE2 caption source pickers (nearest tempo / named track / custom)
 follow the active engine's capability manifest and appear when the album's own
@@ -252,6 +261,10 @@ profiles, presets or drafts refreshes their saved lists while unsaved lyric
 text stays in the editor. Reconnecting a workflow stream refreshes its status
 without repeating the render command.
 
+## Arrangement notes
+
+In Tiers Create, select Lab. In the lyric sheet, choose a section and an arrangement note to insert a tag such as `[Chorus - Full Band]`. The searchable suggestions come from ACE Music Flash example prompts. Edit the inserted tag to combine notes or change the section name.
+
 ## Related
 
 - [Custom-Gen](create.md)
@@ -260,3 +273,4 @@ without repeating the render command.
 - [Adapters](../adapters.md)
 - [Getting started](../getting-started.md)
 - [Configuration reference](../../dev/config.md)
+

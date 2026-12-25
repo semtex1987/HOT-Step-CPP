@@ -33,12 +33,14 @@ import { performance } from 'perf_hooks';
 import { v4 as uuidv4 } from 'uuid';
 import { clampYue2SemanticSampling } from './semanticGuard.js';
 import { applyContinuation, buildContinuation, jobContinuation } from './continuation.js';
+import { readFlashCodes } from '../flash/codes.js';
 
 import { config } from '../../../config.js';
+import { libraryAudioFilename } from '../../library/audioFilename.js';
 import { getDb } from '../../../db/database.js';
 import { aceClient } from '../../aceClient.js';
 import { wavDurationSec } from '../../audioCrop.js';
-import { runPostProcessingChain } from '../../generation/postProcessing.js';
+import { runPostProcessingChain, scoreRawTracks } from '../../generation/postProcessing.js';
 import type { PostProcessParams } from '../../generation/postProcessing.js';
 import {
   startGenerationLog, logGeneration, logGenerationParams,
@@ -52,7 +54,9 @@ import { isYue2VaeVariant, yue2Align, yue2Synth, yue2FinalDetail, yue2Props, yue
 import { yue2LyricsJson } from './align.js';
 import { applyYue2DurationCap, YUE2_TRIM_FADE_SEC } from './durationCap.js';
 import { buildYue2LyricSchedule } from './lyricSchedule.js';
-import { classifyYue2Score, repairYue2ScoreHeader, type Yue2ScoreHealth, yue2PlanUsable, yue2PickPlan, yue2PlanDraws, readYue2StyleNorms, type Yue2StyleNorms } from './scoreHealth.js';
+import { openingScoreBpm } from './scoreClock.js';
+import { abcKeyString } from '../../training/abcSidecar.js';
+import { classifyYue2Score, lyricSectionTags, repairYue2ScoreHeader, suppliedScoreNorms, type Yue2ScoreHealth, yue2PlanUsable, yue2PickPlan, yue2PlanDraws, readYue2StyleNorms, type Yue2StyleNorms } from './scoreHealth.js';
 import {
   yue2PickFromModels, yue2ResolvePick, yue2StackFrom, yue2PlanStackFrom, yue2PlanScaleDiffers, yue2CoverFromSubmission,
   type Yue2PersistedSelection, type Yue2CoverSubmission,
@@ -77,7 +81,7 @@ export function jobCover(job: GenerationJob): { cover: Yue2CoverSubmission; abc:
   const abc = typeof opts.yue2Abc === 'string' ? opts.yue2Abc : '';
   return { cover, abc };
 }
-import { applyYue2StyleTemplate, splitYue2Tail, type Yue2StyleTemplate } from './style.js';
+import { applyYue2StyleTemplate, splitYue2Tail, stripYue2Bpm, type Yue2StyleTemplate } from './style.js';
 import { instrumentalScore, instrumentalStyle, type InstrumentalMode } from './instrumentalScore.js';
 import type { GenerationJob, StageTiming } from '../../generation/jobTypes.js';
 import type { PollWatchdogOptions } from '../../generation/pollUntilDone.js';
@@ -107,13 +111,18 @@ export interface Yue2GenerationDeps {
   assignFollower?(follower: GenerationJob, lead: GenerationJob | null): void;
 }
 
-/** Release only when the server knows no inline-render restriction applies.
- *  The engine can still refuse overlap for device or residency reasons. */
+/** Release only when the render runs on the engine's NAR lane. The engine
+ *  says so in /job's nar_render; an engine that predates the field gets the
+ *  server's own guess (keep-loaded on, no Lua NAR solver or scheduler), which
+ *  misses the engine-side reasons such as low free VRAM or a stale keep-loaded. */
 export function releaseYue2RenderLane(
   req: Yue2SynthRequest, phase: string | undefined,
   deps: Pick<Yue2GenerationDeps, 'releaseLane' | 'nextLaneFamily'>,
+  narRender?: string,
 ): boolean {
-  if (!config.aceServer.keepLoaded || req.infer_method || req.scheduler) return false;
+  if (narRender === undefined
+    ? !config.aceServer.keepLoaded || req.infer_method || req.scheduler
+    : narRender !== 'lane') return false;
   return !!deps.releaseLane && (phase === 'nar' || phase === 'vae_decode')
     && deps.nextLaneFamily?.() === 'yue2' && deps.releaseLane();
 }
@@ -206,7 +215,13 @@ function yue2StyleForAdapter(
   // share a trigger and the question does not arise; when they differ, say so
   // rather than silently addressing one of them.
   const adapter = picked.nar.path || picked.ar.path;
-  if (!adapter) return { style: caption, notes, halves, trainedCot: '' };
+  if (!adapter) {
+    const bpm = !noTail && Number(params.bpm) > 0 ? String(Math.round(Number(params.bpm))) : '';
+    const key = noTail ? '' : String(params.keyScale || '').trim();
+    const split = bpm || key ? splitYue2Tail(caption) : { caption, bpm: '', key: '' };
+    const inner = bpm ? stripYue2Bpm(split.caption).caption : split.caption;
+    return { style: bpm || key ? applyYue2StyleTemplate({ caption: inner, bpm: bpm || split.bpm, key: key || split.key }) : caption, notes, halves, trainedCot: '' };
+  }
   const other = adapter === picked.nar.path ? picked.ar.path : '';
 
   const name = path.basename(adapter);
@@ -246,6 +261,9 @@ function yue2StyleForAdapter(
   // now, so absence is the file's age and not a default to fill in with
   // `upstream`.
   const template: Yue2StyleTemplate = inferred || meta?.styleTemplate === 'upstream' ? 'upstream' : 'bare';
+  if (meta && !inferred && !meta.styleTemplate) {
+    notes.push(`LM adapter "${name}" records no style_template — using the legacy bare "<trigger>, <caption>" grammar. Re-export it with the current trainer to record the template.`);
+  }
   // The genre/BPM/key tail is part of the trained sentence, not an extra this
   // backend lacks: yue2_style_string() (engine/src/train/yue2-sidecar.h) built
   // "<genre>, <bpm> BPM, key of <key>." from the dataset's sidecar on every
@@ -267,12 +285,16 @@ function yue2StyleForAdapter(
   // composed string is byte-identical to what it was before any of this.
   const supplied = !!(userBpm || userKey);
   const split = supplied ? splitYue2Tail(caption) : { caption, bpm: '', key: '' };
+  // #391: a BPM anywhere else in the caption (text typed after it) would
+  // still reach the model next to the field's. The field wins.
+  const inner = userBpm ? stripYue2Bpm(split.caption) : { caption: split.caption, bpms: [] };
+  const captionBpms = [split.bpm, ...inner.bpms].filter((b) => b && b !== userBpm);
   const bpm = userBpm || split.bpm;
   const key = userKey || split.key;
-  const style = applyYue2StyleTemplate({ trigger, caption: split.caption, template, bpm, key });
+  const style = applyYue2StyleTemplate({ trigger, caption: inner.caption, template, bpm, key });
   if (supplied) {
     const replaced = [
-      userBpm && split.bpm && split.bpm !== userBpm ? `BPM ${split.bpm} -> ${userBpm}` : '',
+      userBpm && captionBpms.length ? `BPM ${[...new Set(captionBpms)].join('/')} -> ${userBpm}` : '',
       userKey && split.key && split.key !== userKey ? `key ${split.key} -> ${userKey}` : '',
     ].filter(Boolean).join(', ');
     notes.push('Style tail: '
@@ -292,6 +314,8 @@ function yue2StyleForAdapter(
         + `trained for (caption dropout ${meta.captionDropout}).`
       : `Empty Style Description — sending the trigger "${trigger}" alone, which this adapter never `
         + 'trained on (its header records no caption dropout).');
+  } else if (meta?.captionDropout !== undefined && meta.captionDropout >= 0.999) {
+    notes.push(`LM adapter "${name}" trained with caption dropout 1.0 — a full Style Description is off-distribution; clear it to render from the trigger alone.`);
   } else if (style === caption) {
     notes.push(`Style prompt already carried the "${trigger}" ${template} template — left as typed.`);
   } else {
@@ -303,6 +327,17 @@ function yue2StyleForAdapter(
 /** The Cover Studio's instrumentalise choice; anything but 'resting' is the default. */
 const yue2InstrumentalMode = (params: Record<string, unknown>): InstrumentalMode =>
   params.yue2InstrumentalMode === 'resting' ? 'resting' : 'overlap';
+
+/** Whether a lyric-less render moves the plan's Vocal melody onto Ins.
+ *  'auto' (the default) moves only without an LM adapter: an adapter learned
+ *  its instrumental tracks with the lead on Vocal (sheetsage writes it there),
+ *  so the moved score is one it never saw (#401), the same reason its style is
+ *  left as composed. Cover Studio's instrumentalise choice always moves. */
+export function yue2MovesMelody(params: Record<string, unknown>, adapted: boolean): boolean {
+  if (params.yue2InstrumentalMelody === 'move' || params.yue2InstrumentalMode !== undefined) return true;
+  if (params.yue2InstrumentalMelody === 'keep') return false;
+  return !adapted;
+}
 
 /** An instrumental render's score: the Vocal melody moved onto Ins
  *  (instrumentalScore.ts), with what happened written to `notes`. */
@@ -317,6 +352,12 @@ function yue2InstrumentalAbc(abc: string, notes: string[], mode: InstrumentalMod
       ? `Instrumental: ${moved.keptInsBars} sung bar(s) dropped where Ins already plays; none moved`
       : 'Instrumental: the score has no sung Vocal bars to move to Ins');
   return moved.abc;
+}
+
+/** @internal exported for tests. A previewed plan as the render will play it:
+ *  an instrumental's Vocal melody moved to Ins whenever the render would move it. */
+export function yue2PreviewAbc(abc: string, lyrics: string, params: Record<string, unknown>, adapted: boolean, notes: string[]): string {
+  return !lyrics && yue2MovesMelody(params, adapted) ? yue2InstrumentalAbc(abc, notes, yue2InstrumentalMode(params)) : abc;
 }
 
 /** The LM tab's planner and composer sampler fields, as wire fields. Only
@@ -364,11 +405,37 @@ export function mapYue2Params(params: any, pick: Yue2PersistedSelection = yue2Re
   // must match what the engine-side BPE wrapper expects
   // (docs/plans/yue2/06-engine-port-plan.md §2 — NFC before pre-tokenization).
   const caption = rawCaption.normalize('NFC');
-  const styled = yue2StyleForAdapter(caption, params, pick.adapters);
+  const scoreBpm = params.yue2TempoSource === 'score' && params.yue2Cot !== 'off'
+    ? openingScoreBpm(typeof params.yue2Abc === 'string' ? params.yue2Abc : '') : undefined;
+  const styled = yue2StyleForAdapter(caption, scoreBpm ? { ...params, bpm: scoreBpm } : params, pick.adapters);
+  if (scoreBpm && params.yue2CaptionBpmKey !== false) {
+    const split = splitYue2Tail(styled.style);
+    styled.style = applyYue2StyleTemplate({ caption: stripYue2Bpm(split.caption).caption, bpm: scoreBpm, key: split.key });
+  }
+  if (params.yue2TempoSource === 'score' && !scoreBpm) notes.push('Score tempo unavailable — using the UI/preset BPM.');
   notes.push(...styled.notes);
+  const resolution = params.yue2MismatchResolution;
+  if (['ABC', 'Song Info'].includes(resolution?.side) && params.yue2CaptionBpmKey !== false) {
+    const split = splitYue2Tail(styled.style);
+    const bpm = Number(params.bpm) > 0 ? Math.round(Number(params.bpm)) : split.bpm;
+    const key = String(params.keyScale || split.key || '').trim();
+    styled.style = applyYue2StyleTemplate({ caption: stripYue2Bpm(split.caption).caption, bpm, key });
+  }
+  if (resolution && ['ABC', 'Song Info', 'mismatch allowed'].includes(resolution.side) && params.yue2Cot !== 'off' && typeof params.yue2Abc === 'string' && params.yue2Abc.trim()) {
+    const key = /^\s*K:\s*([^\s%]+)/m.exec(params.yue2Abc)?.[1] ?? '?';
+    const tempo = /^\s*Q:\s*([^\r\n]+)/m.exec(params.yue2Abc.split(/^\s*K:/m, 1)[0])?.[1]?.trim() ?? '?';
+    const finalTail = splitYue2Tail(styled.style);
+    const shift = Number.isInteger(resolution.semitones) ? resolution.semitones : 0;
+    notes.push(`ABC mismatch: ${resolution.side}; transpose ${shift} semitones; final K:${key}, Q:${tempo}; style ${finalTail.key || 'unspecified'}, ${finalTail.bpm || 'unspecified'} BPM.`);
+  }
 
   const lyricsRaw: string = params.instrumental ? '' : (params.lyrics || '');
-  const lyrics = lyricsRaw.normalize('NFC');
+  // Section tags with no words (#430: "[Intro] [Verse] [Chorus] [Outro]") plan
+  // a vocal song whose Vocal staff never sings: a silent runaway. Render it as
+  // the instrumental it is.
+  const tagsOnly = !!lyricsRaw.trim() && !lyricsRaw.replace(/\[[^\]]*\]/g, '').trim();
+  if (tagsOnly) notes.push('Lyrics are section tags with no words — rendering as an instrumental.');
+  const lyrics = tagsOnly ? '' : lyricsRaw.normalize('NFC');
   // Instrumental: upstream's wording on the base model. An adapter's style is
   // the template it trained on, so it is left as composed.
   const adapted = !!(styled.halves.ar.path || styled.halves.nar.path);
@@ -399,6 +466,17 @@ export function mapYue2Params(params: any, pick: Yue2PersistedSelection = yue2Re
   if (cfgRaw !== '' && cfg_scale === undefined) {
     notes.push(`Invalid yue2CfgScale "${cfgRaw}" — using the engine default for cot="${cot}"`);
   }
+  // Dual guidance (engine cfg_lyrics): the lyrics get their own scale and
+  // CFG Scale then guides the style alone. Blank, or equal to the CFG, keeps
+  // the single blend and leaves the wire exactly as before.
+  const lyrRaw = String(params.yue2CfgLyrics ?? '').trim();
+  const lyrNum = lyrRaw === '' ? NaN : Number(lyrRaw);
+  const cfgLyrics = Number.isFinite(lyrNum) && lyrNum >= 0 ? lyrNum : undefined;
+  if (lyrRaw !== '' && cfgLyrics === undefined) {
+    notes.push(`Invalid yue2CfgLyrics "${lyrRaw}" — lyrics guidance off`);
+  }
+  const cfg_lyrics = cfgLyrics !== undefined && cfgLyrics !== (cfg_scale ?? (cot === 'off' ? 1.01 : 1.0))
+    ? cfgLyrics : undefined;
 
   const odeRaw = Number(params.yue2OdeSteps);
   const ode_steps = Number.isFinite(odeRaw) && odeRaw > 0 ? Math.round(odeRaw) : 32;
@@ -596,7 +674,20 @@ export function mapYue2Params(params: any, pick: Yue2PersistedSelection = yue2Re
   const abcRaw = typeof params.yue2Abc === 'string' ? params.yue2Abc : '';
   const abcUsed = abcRaw.trim() && cot !== 'off' ? abcRaw : undefined;
   if (abcRaw.trim() && !abcUsed) notes.push('A previewed score was supplied but Chain of Thought is "off" — the score was ignored.');
-  const abc = abcUsed && !lyrics ? yue2InstrumentalAbc(abcUsed, notes, yue2InstrumentalMode(params)) : abcUsed;
+  const moveMelody = !!abcUsed && !lyrics && yue2MovesMelody(params, adapted);
+  const abc = moveMelody ? yue2InstrumentalAbc(abcUsed!, notes, yue2InstrumentalMode(params)) : abcUsed;
+  if (abcUsed && !lyrics && !moveMelody) notes.push('Instrumental: melody kept on Vocal, as the LM adapter trained it');
+
+  // Follow lyric tags (#434): the planner writes one section per [Tag] line,
+  // in order, labelled with the tag's text, so the score pairs with the lyrics
+  // as written. On by default; only meaningful when there is a plan to write.
+  const tagCount = lyricSectionTags(lyrics).length;
+  const plan_follow_tags = params.yue2FollowLyricTags !== false && cot !== 'off' && !abc && tagCount > 0;
+  if (plan_follow_tags) {
+    notes.push(yue2PropsCached()?.plan_follow_tags
+      ? `Planner follows the lyrics' ${tagCount} section tag(s).`
+      : 'Follow lyric tags is on, but this engine cannot follow them yet (update it): the planner chooses its own sections.');
+  }
 
   // C6 lyric schedule: ties each sung lyric block to its score section's
   // timing. Off by default (2026-10-12: condition strength 1 with the old
@@ -620,6 +711,9 @@ export function mapYue2Params(params: any, pick: Yue2PersistedSelection = yue2Re
   if (scheduleMode) {
     if (!abc || !lyrics) {
       notes.push(`Lyric schedule (${scheduleMode}) needs a supplied score and lyrics — rendering without it.`);
+    } else if (cfg_lyrics !== undefined) {
+      notes.push(`Lyric schedule (${scheduleMode}) skipped — lyrics guidance ${cfg_lyrics} is on `
+        + '(Lyric Timing is only tested without guidance); rendering without it.');
     } else if (effectiveCfg !== 1) {
       notes.push(`Lyric schedule (${scheduleMode}) skipped — CFG ${effectiveCfg} is not 1 `
         + '(Lyric Timing is only tested without guidance); rendering without it at the requested CFG.');
@@ -631,6 +725,8 @@ export function mapYue2Params(params: any, pick: Yue2PersistedSelection = yue2Re
           mode: scheduleMode, bias: num(params.yue2LyricScheduleBias, -4),
           abc: params.yue2LyricScheduleAbc === true, leadSec: num(params.yue2LyricScheduleLeadSec, 0),
           behind: num(params.yue2LyricScheduleBehind, -1),
+          inlineTempo: params.yue2TempoSource === 'score',
+          tempoFrom: typeof params.yue2Cover?.clockScore === 'string' ? params.yue2Cover.clockScore : undefined,
         });
         lyric_schedule = built.wire;
         notes.push(`Lyric schedule: ${scheduleMode}${scheduleMode === 'bias' ? ` ${built.wire.bias}` : ''}, `
@@ -662,6 +758,14 @@ export function mapYue2Params(params: any, pick: Yue2PersistedSelection = yue2Re
   const noise_seed = yue2Seed(typeof noiseSeedRaw === 'number' ? Math.floor(noiseSeedRaw) : noiseSeedRaw);
 
   const lmOverrides = yue2LmOverrides(params, notes);
+  // The engine refuses the CFG refinements beside a third guidance stream.
+  const cfgExtras = cfg_lyrics !== undefined
+    && (lmOverrides.cfg_min_p !== undefined || lmOverrides.cfg_rescale !== undefined || params.yue2CfgLogprob === true);
+  if (cfgExtras) {
+    delete lmOverrides.cfg_min_p;
+    delete lmOverrides.cfg_rescale;
+    notes.push('CFG Min-P / Rescale / Log-prob ignored: they do not combine with lyrics guidance.');
+  }
   if (Object.keys(lmOverrides).length) notes.push(`LM overrides: ${Object.entries(lmOverrides).map(([k, v]) => `${k}=${v}`).join(', ')}`);
 
   const req: Yue2SynthRequest = {
@@ -674,13 +778,15 @@ export function mapYue2Params(params: any, pick: Yue2PersistedSelection = yue2Re
     cot,
     ...(lmOverrides as Partial<Yue2SynthRequest>),
     ...(semantic_max_tokens !== undefined ? { semantic_max_tokens } : {}),
-    ...(params.yue2CfgLogprob === true ? { cfg_logprob: true } : {}),
+    ...(params.yue2CfgLogprob === true && cfg_lyrics === undefined ? { cfg_logprob: true } : {}),
     ...(lm_batch_size > 1 ? { lm_batch_size } : {}),
     ...(synth_batch_size > 1 ? { synth_batch_size } : {}),
     ...(noise_seed !== undefined ? { noise_seed } : {}),
     ...(abc ? { abc } : {}),
+    ...(plan_follow_tags ? { plan_follow_tags } : {}),
     ...(lyric_schedule ? { lyric_schedule } : {}),
     ...(cfg_scale !== undefined ? { cfg_scale } : {}),
+    ...(cfg_lyrics !== undefined ? { cfg_lyrics } : {}),
     ode_steps,
     ...(nar_cache_ratio !== undefined ? { nar_cache_ratio } : {}),
     ...(nar_chunk_frames !== undefined ? { nar_chunk_frames } : {}),
@@ -781,7 +887,7 @@ export interface Yue2PreparedJob {
  *  render reads them. */
 function yue2JobParams(job: GenerationJob): any {
   const captured = jobCover(job);
-  return captured ? { ...job.params, yue2Abc: captured.abc,
+  return captured ? { ...job.params, yue2Abc: captured.abc, yue2Cover: captured.cover,
     ...(captured.cover.cfgScale !== undefined ? { yue2CfgScale: captured.cover.cfgScale } : {}) } : job.params;
 }
 
@@ -845,6 +951,17 @@ async function prepareYue2Job(job: GenerationJob, attempt?: GenerationAttempt, s
     }
     delete req.semantic_retries;
     log('INFO', `[YuE2] Rendering ${render.codec_ids!.length} kept codec frames from build session ${String(build.session)}`);
+  }
+  // Same music: a Flash song's tokens rendered as they are, under this job's
+  // style and lyrics. The composer samples nothing, so it has no score to plan.
+  // A cover, continuation or build session brings its own source and wins.
+  const flashSong = job.params?.yue2FlashCodes;
+  if (typeof flashSong === 'string' && flashSong && build?.session === undefined && !section && !captured) {
+    req.codec_ids = readFlashCodes(flashSong, job.userId);
+    for (const key of ['abc', 'lyric_schedule', 'semantic_retries', 'songs', 'continue_codec_ids'] as const) delete req[key];
+    req.cot = 'off';
+    req.lm_batch_size = 1;
+    log('INFO', `[YuE2] Rendering ${req.codec_ids.length} Flash codec frames from song ${flashSong}`);
   }
 
   // Follow source: the cover's recording steers the composer too. Not for a
@@ -917,6 +1034,10 @@ function activeStyleNorms(pick: Yue2PersistedSelection): Yue2StyleNorms | null {
   // Adapters exported before the header carried them: the run folder's copy.
   return readYue2StyleNorms(jointRunForAdapter(adapter)?.output);
 }
+
+/** Seconds the composer can render: Max Song Length, else the checkpoint's frame cap (25 frames/s). */
+const yue2RenderCapSec = (req: Pick<Yue2SynthRequest, 'semantic_max_tokens'>): number =>
+  (req.semantic_max_tokens ?? yue2PropsCached()?.sampling?.semantic?.max_tokens ?? 9000) / 25;
 
 /** Whether a job plans its score before rendering. 'replan': auto-replan,
  *  redrawing bad plans. 'once': re-planning is off, but an instrumental still
@@ -1029,7 +1150,7 @@ export async function planYue2Jobs(members: Yue2PreparedJob[], _leadSignal?: Abo
       const { p } = d;
       const abc = repairYue2ScoreHeader(plans[i].abc, { M: '2/4' });
       if (abc !== plans[i].abc) p.m.log('INFO', '[YuE2] Filled missing score header M:2/4');
-      const health = classifyYue2Score(abc, plans[i].end_reason, p.m.req.lyrics ?? '', norms);
+      const health = classifyYue2Score(abc, plans[i].end_reason, p.m.req.lyrics ?? '', norms, { maxSeconds: yue2RenderCapSec(p.m.req) });
       const flags = health.legibility?.flags ?? [];
       const attempts = p.m.autoReplan!.attempts;
       attempts.push({ seed: d.seed, verdict: health.verdict, reason: health.reason, ...(flags.length ? { flags } : {}) });
@@ -1049,7 +1170,10 @@ export async function planYue2Jobs(members: Yue2PreparedJob[], _leadSignal?: Abo
     autoReplan.accepted = yue2PlanUsable(picked.pick.verdict, p.instrumental);
     if (p.replanFlags) autoReplan.clean = picked.clean;
     const notes: string[] = [];
-    m.req.abc = m.req.lyrics ? p.sheets[picked.index] : yue2InstrumentalAbc(p.sheets[picked.index], notes, yue2InstrumentalMode(m.job.params));
+    const adapted = yue2StackFrom(jobPick(m.job).adapters).length > 0;
+    if (m.req.lyrics) m.req.abc = p.sheets[picked.index];
+    else if (yue2MovesMelody(m.job.params, adapted)) m.req.abc = yue2InstrumentalAbc(p.sheets[picked.index], notes, yue2InstrumentalMode(m.job.params));
+    else { m.req.abc = p.sheets[picked.index]; notes.push('Instrumental: melody kept on Vocal, as the LM adapter trained it'); }
     m.abcPlanned = true;
     for (const n of notes) m.log('INFO', `[YuE2] ${n}`);
     m.req.seed = seed;
@@ -1080,7 +1204,7 @@ export function yue2CoalesceKey(job: GenerationJob, req: Yue2SynthRequest): stri
   // that follows its source batches only with the same source and settings.
   const guide = jobCover(job)?.cover.guide;
   const follow = guide ? [guide, job.params?.sourceAudioUrl ?? ''] : null;
-  return JSON.stringify([job.userId, job.envelope.models, ordered, ...(follow ? [follow] : [])]);
+  return JSON.stringify([job.userId, job.envelope.models, job.envelope.policy?.timeoutMinutes, ordered, ...(follow ? [follow] : [])]);
 }
 
 /** The "songs" entries one prepared job contributes: its lm_batch_size takes
@@ -1161,7 +1285,6 @@ export async function runYue2Generation(job: GenerationJob, deps: Yue2Generation
     return;
   }
   const { log } = lead;
-  const timeoutMinutes: number | undefined = job.params.generationTimeoutMinutes;
 
   // ── Coalesce ──
   const members: Yue2PreparedJob[] = [lead];
@@ -1276,6 +1399,7 @@ export async function runYue2Generation(job: GenerationJob, deps: Yue2Generation
   // member is (one member's X drops its songs, dropYue2BatchMember), and the
   // stage/progress of a member still in it.
   const pollView: GenerationJob = members.length === 1 ? job : {
+    envelope: job.envelope,
     get status() { return allCancelled() ? 'cancelled' : 'running'; },
     get stage() { return (members.find(m => (m.job.status as string) !== 'cancelled') ?? lead).job.stage; },
     get progress() { return (members.find(m => (m.job.status as string) !== 'cancelled') ?? lead).job.progress; },
@@ -1328,7 +1452,7 @@ export async function runYue2Generation(job: GenerationJob, deps: Yue2Generation
       job.params.randomSeed = false;
     }
     log('INFO', `[YuE2] Job ${sub.job_id} submitted — cot=${req.cot}, ode_steps=${req.ode_steps}, `
-      + `cfg=${req.cfg_scale ?? '(default)'}, vae=${req.vae_variant}, `
+      + `cfg=${req.cfg_scale ?? '(default)'}${req.cfg_lyrics !== undefined ? ` lyrics ${req.cfg_lyrics}` : ''}, vae=${req.vae_variant}, `
       + `seed ${Number(reqSeed) >= 0 ? reqSeed : 'random'}${lead.req.lyrics ? '' : ', instrumental'}`);
 
     // ── Progress ticker ──
@@ -1362,12 +1486,11 @@ export async function runYue2Generation(job: GenerationJob, deps: Yue2Generation
             m.job.acePhase = phase;
             if (total > 0) m.job.acePhaseProgress = `step ${step}/${total}`;
           }
-          // With keep-loaded off or Lua NAR plugins, the engine renders
-          // inline on the shared worker. Keep the lane until it finishes.
-          // Otherwise allow the next YuE2 compose to overlap the render;
-          // other families wait because they would evict our weights.
-          // GPU post-processing takes the lane again.
-          if (!laneReleased && releaseYue2RenderLane(req, phase, deps)) {
+          // An inline render holds the engine's shared worker, so keep the
+          // lane until it finishes. A NAR-lane render lets the next YuE2
+          // compose overlap it; other families wait because they would evict
+          // our weights. GPU post-processing takes the lane again.
+          if (!laneReleased && releaseYue2RenderLane(req, phase, deps, status.nar_render)) {
             laneReleased = true;
             log('INFO', '[YuE2] Composed; the GPU lane goes to the next YuE2 job while this one renders');
           }
@@ -1377,7 +1500,7 @@ export async function runYue2Generation(job: GenerationJob, deps: Yue2Generation
     detailTimer.unref?.();
 
     try {
-      await deps.pollUntilDone(sub.job_id, pollView, deps.signal, timeoutMinutes, {
+      await deps.pollUntilDone(sub.job_id, pollView, deps.signal, undefined, {
         // No chunk cap means the engine can render the whole song at 25 fps.
         narChunkFrames: req.nar_chunk_frames || req.semantic_max_tokens || 9000,
         // Decode and output can stay silent while processing a whole batch.
@@ -1506,7 +1629,8 @@ async function finishYue2Job(
   {
     // Healthy-but-long vs runaway: the score says which, when there is one
     // (cot=off renders have no plan stage and no score to read).
-    const scoreHealth = finalDetail.abc ? coverScoreHealth(classifyYue2Score(finalDetail.abc, finalDetail.end_reason, req.lyrics ?? '', activeStyleNorms(jobPick(job))), cover) : undefined;
+    const norms = activeStyleNorms(jobPick(job));
+    const scoreHealth = finalDetail.abc ? coverScoreHealth(classifyYue2Score(finalDetail.abc, finalDetail.end_reason, req.lyrics ?? '', p.abcSupplied ? suppliedScoreNorms(norms) : norms), cover) : undefined;
     if (scoreHealth) {
       log(scoreHealth.verdict === 'runaway' ? 'WARNING' : 'INFO',
         `[YuE2] Score: ${scoreHealth.verdict} — ${scoreHealth.reason}`);
@@ -1537,17 +1661,20 @@ async function finishYue2Job(
     const audioUrls: string[] = [];
     const filepaths: string[] = [];
     const durations: number[] = [];
+    const trackTitles: string[] = [];
     if (p.trimStart) {
       log('INFO', `[YuE2] Starting the built song ${p.trimStart.toFixed(2)} s in, faded in over ${TRIM_FADE_S} s`);
       parts = parts.map(part => trimWavStart(part, p.trimStart!, TRIM_FADE_S));
     }
     for (let i = 0; i < parts.length; i++) {
-      const filename = `${uuidv4()}.wav`;
+      const td = trackDetails[i];
+      const trackTitle = parts.length > 1 ? `${title} (${td.song + 1}.${td.variation + 1})` : title;
+      trackTitles.push(trackTitle);
+      const filename = libraryAudioFilename(trackTitle, 'wav');
       const filepath = path.join(config.data.audioDir, filename);
       fs.writeFileSync(filepath, parts[i]);
       audioUrls.push(`/audio/${filename}`);
       filepaths.push(filepath);
-      const td = trackDetails[i];
 
       // 48 kHz native (yue2vae.sample_rate) — read from the WAV header rather
       // than assumed, same as every other backend.
@@ -1626,6 +1753,8 @@ async function finishYue2Job(
         const ppMs = Math.round(performance.now() - ppStart);
         if (masteredUrls.some(Boolean)) log('INFO', `[YuE2] Post-processing produced ${masteredUrls.filter(Boolean).length} file(s) in ${ppMs} ms`);
         timing.push({ name: 'Post-processing', ms: ppMs });
+      } else {
+        ppQualityScores = scoreRawTracks(audioUrls, log);
       }
     } catch (ppErr: any) {
       log('WARNING', `[YuE2] Post-processing chain failed (non-fatal): ${ppErr?.message || ppErr}`);
@@ -1716,6 +1845,14 @@ async function finishYue2Job(
       timing.push({ name: 'Align', ms: Math.round(performance.now() - alStart) });
     }
 
+    // Preserve metadata supplied with the request or an approved score.
+    const suppliedScore = p.abcSupplied ? req.abc ?? '' : '';
+    const requestedBpm = Number(job.params.bpm);
+    const bpm = openingScoreBpm(suppliedScore) ??
+      (Number.isFinite(requestedBpm) && requestedBpm > 0 ? requestedBpm : 0);
+    const keyScale = abcKeyString(suppliedScore) ||
+      (typeof job.params.keyScale === 'string' ? job.params.keyScale.trim() : '');
+
     // ── Persist: one song row per track ──
     const songIds: string[] = [];
     for (let i = 0; i < parts.length; i++) {
@@ -1739,6 +1876,7 @@ async function finishYue2Job(
         yue2: {
           ode_steps: req.ode_steps,
           cfg_scale: req.cfg_scale,
+          ...(req.cfg_lyrics !== undefined ? { cfg_lyrics: req.cfg_lyrics } : {}),
           vae_variant: req.vae_variant,
           instrumental: instrumental,
           end_reason: td.end_reason ?? finalDetail.end_reason,
@@ -1752,7 +1890,7 @@ async function finishYue2Job(
         },
       };
       const songId = uuidv4();
-      const trackTitle = parts.length > 1 ? `${title} (${td.song + 1}.${td.variation + 1})` : title;
+      const trackTitle = trackTitles[i];
       getDb().prepare(`
         INSERT INTO songs (id, user_id, title, lyrics, style, caption, audio_url,
                            duration, bpm, key_scale, time_signature, tags, dit_model,
@@ -1761,7 +1899,7 @@ async function finishYue2Job(
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         songId, job.userId, trackTitle, req.lyrics || '', style, req.style,
-        audioUrls[i], duration, 0, '', '',
+        audioUrls[i], duration, bpm, keyScale, '',
         JSON.stringify([]), 'yue2', JSON.stringify(trackParams),
         masteredUrls[i] || '', '', (q => (q?.unmastered || q?.mastered) ? JSON.stringify(q) : '')(ppQualityScores[i]),
         '', 'yue2',
@@ -1853,7 +1991,7 @@ export interface Yue2PlanPreview {
 
 export async function runYue2PlanPreview(params: any, signal?: AbortSignal): Promise<Yue2PlanPreview> {
   const pick = yue2ResolvePick(params);
-  const { req, notes } = mapYue2Params(params, pick);
+  const { req, notes, halves } = mapYue2Params(params, pick);
   if (req.cot === 'off') throw new Error('Score preview needs Chain of Thought "melody" or "full" — cot=off has no lead sheet to preview');
   // params.semantic: run the semantic stage too and return its codec ids
   // (about a minute) instead of stopping at the lead sheet (seconds).
@@ -1867,8 +2005,12 @@ export async function runYue2PlanPreview(params: any, signal?: AbortSignal): Pro
   const sub = await yue2Synth(planReq);
   await waitYue2PlanJob(sub.job_id, { signal, cancelMessage: 'Score preview cancelled' });
   const detail = await yue2FinalDetail(sub.job_id);
-  const abc = (detail.abc ?? '').trim();
-  if (!abc) throw new Error('YuE2 returned no score for the plan stage');
+  const planned = (detail.abc ?? '').trim();
+  if (!planned) throw new Error('YuE2 returned no score for the plan stage');
+  // An instrumental shows the score Continue will render (#430): the planner
+  // always writes the tune on Vocal, and the render moves it to Ins under the
+  // same rule. The move is idempotent, so the re-submitted score is unchanged.
+  const abc = yue2PreviewAbc(planned, req.lyrics ?? '', params, !!(halves.ar.path || halves.nar.path), notes);
   const end_reason = detail.end_reason ?? 'completed';
   let semantic_ids: number[] | undefined;
   if (semantic) {
@@ -1876,7 +2018,7 @@ export async function runYue2PlanPreview(params: any, signal?: AbortSignal): Pro
     if (!body.ok) throw new Error(`YuE2 semantic result fetch failed (${body.status})`);
     semantic_ids = await body.json() as number[];
   }
-  return { abc, seed: detail.tracks?.[0]?.seed ?? planReq.seed ?? -1, end_reason, stage_end_reasons: detail.stage_end_reasons, health: classifyYue2Score(abc, end_reason, planReq.lyrics ?? '', activeStyleNorms(pick)), notes, ...(semantic_ids ? { semantic_ids } : {}) };
+  return { abc, seed: detail.tracks?.[0]?.seed ?? planReq.seed ?? -1, end_reason, stage_end_reasons: detail.stage_end_reasons, health: classifyYue2Score(abc, end_reason, planReq.lyrics ?? '', activeStyleNorms(pick), { maxSeconds: yue2RenderCapSec(req) }), notes, ...(semantic_ids ? { semantic_ids } : {}) };
 }
 
 /** The planner could not be confirmed stopped after a cancel or timeout. The

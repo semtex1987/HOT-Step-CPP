@@ -1,12 +1,12 @@
-import { projectQuery } from '../queries/global-models/projection';
-import { vstPresetsApi } from '../queries/global-models/presets';
-import type { MonitorStatus } from '../queries/global-models/options';
-import { queryClient } from '../queries/client';
-import type { ServerKey } from '../queries/keys';
-import { monitorOptions, openGuisOptions, vstChainOptions, vstScanOptions } from '../queries/global-models/options';
-import { queryManager } from '../queries/invalidation';
-import { keysPlan, writeAndInvalidate } from '../queries/writes';
-import { apiClient } from '../services/httpClient';
+import { projectQuery } from '@/queries/global-models/projection';
+import { vstPresetsApi } from '@/queries/global-models/presets';
+import type { MonitorAuditionRequest, MonitorStatusResponse } from '../../../server/src/contracts/vst';
+import { queryClient } from '@/queries/client';
+import type { ServerKey } from '@/queries/keys';
+import { monitorOptions, openGuisOptions, vstChainOptions, vstScanOptions } from '@/queries/global-models/options';
+import { queryManager } from '@/queries/invalidation';
+import { keysPlan, writeAndInvalidate } from '@/queries/writes';
+import { apiClient } from '@/services/httpClient';
 // vstChainStore.ts — Zustand store for VST3 post-processing chain
 //
 // Manages the global VST3 plugin chain: scanning, ordering, enable/disable,
@@ -14,9 +14,10 @@ import { apiClient } from '../services/httpClient';
 
 import { create } from 'zustand';
 import { QueryObserver } from '@tanstack/react-query';
-import { vstApi, type VstPlugin, type VstChainEntry } from '../services/api';
-import { hashImportValue, type VstChainPresetBody } from '../services/preferencesApi';
-import { PresetCollection, type PresetCollectionSnapshot } from '../services/presetCollection';
+import { vstApi, type VstPlugin, type VstChainEntry } from '@/services/api';
+import { hashImportValue, type VstChainPresetBody } from '@/services/preferencesApi';
+import { PresetCollection, type PresetCollectionSnapshot } from '@/services/presetCollection';
+import { readJson } from '@/utils/storage/storageJson';
 
 // ── Presets (named chain snapshots) ──────────────────────────────────────────
 //
@@ -30,10 +31,8 @@ export const PRESETS_KEY = 'vst-chain-presets';
 export const MIGRATED_FLAG = 'vst-chain-presets:server-migrated';
 
 function loadLegacyPresetsFromStorage(): Record<string, VstChainEntry[]> {
-  try {
-    const v = JSON.parse(localStorage.getItem(PRESETS_KEY) || '{}');
-    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
-  } catch { return {}; }
+  const v = readJson<Record<string, VstChainEntry[]>>(PRESETS_KEY, {});
+  return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
 }
 
 export function createVstPresetCollection(): PresetCollection<VstChainPresetBody> {
@@ -68,6 +67,7 @@ interface VstChainState {
   monitorPaused: boolean;
   monitorPosition: number;
   monitorDuration: number;
+  monitorStatus: MonitorStatusResponse | null;
   // track currently loaded in monitor — needed for restart
   monitorTrackPath: string;
 
@@ -93,6 +93,8 @@ interface VstChainState {
   resumeMonitor: () => Promise<void>;
   switchMonitorTrack: (trackPath: string) => Promise<void>;
   seekMonitor: (position: number) => Promise<void>;
+  auditionMonitor: (patch: MonitorAuditionRequest) => Promise<void>;
+  saveMonitor: () => Promise<number | null>;
   pollMonitorStatus: () => Promise<void>;
   loadPresets: () => Promise<void>;
   /** Save the current chain under `name`: updates the one preset with that
@@ -158,6 +160,7 @@ export const useVstChainStore = create<VstChainState>((set, get) => {
   monitorPaused: false,
   monitorPosition: 0,
   monitorDuration: 0,
+  monitorStatus: null,
   monitorTrackPath: '',
   ...attachPresets(set),
 
@@ -333,6 +336,21 @@ export const useVstChainStore = create<VstChainState>((set, get) => {
     } catch { /* transport failure already toasted by the global handler */ }
   },
 
+  auditionMonitor: async patch => {
+    try {
+      await writeAndInvalidate(queryClient, () => vstApi.monitorAudition(patch),
+        keysPlan(monitorOptions().queryKey));
+    } catch { /* transport failure already toasted by the global handler */ }
+  },
+
+  saveMonitor: async () => {
+    try {
+      const result = await writeAndInvalidate(queryClient, vstApi.monitorSave,
+        keysPlan(monitorOptions().queryKey));
+      return result.saveSeq;
+    } catch { return null; /* transport failure already toasted by the global handler */ }
+  },
+
   pollMonitorStatus: async () => {
     try { await queryClient.query(monitorOptions()); }
     catch { /* Keep the last successful scoped projection. */ }
@@ -379,7 +397,8 @@ const detachVstProjections = [
     vstScanOptions().queryKey, data => useVstChainStore.setState({ plugins: data.plugins })),
   projectQuery<{ plugins: VstChainEntry[] }>(queryClient,
     vstChainOptions().queryKey, data => useVstChainStore.setState({ chain: data.plugins ?? [], chainLoaded: true })),
-  projectQuery<MonitorStatus>(queryClient, monitorOptions().queryKey, data => useVstChainStore.setState({
+  projectQuery<MonitorStatusResponse>(queryClient, monitorOptions().queryKey, data => useVstChainStore.setState({
+    monitorStatus: data,
     monitoring: data.running ?? false, monitorPaused: data.paused ?? false,
     monitorPosition: data.position ?? 0, monitorDuration: data.duration ?? 0,
   })),

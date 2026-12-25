@@ -1,3 +1,4 @@
+import { leveledConsole } from '../utils/log.js';
 // modelDownloadService.ts — Concurrent, resumable model downloads from HuggingFace
 //
 // Downloads GGUF files to the configured models directory with:
@@ -18,6 +19,7 @@ import { getBusyBlockers, registerBusyCheck } from '../dataroot/pointer.js';
 import { maintenance } from './updates/maintenance.js';
 import type { RegistryFileEntry as RegistryFile, ModelRegistryResponse, DownloadStatus, DownloadJob } from '../contracts/modelManager.js';
 import { MODEL_ROOTS, getHfToken, looksLikeGatedError, type DownloadableModel, type ModelDownloadState } from './muscriptor.js';
+import { MIDI_SOUNDFONT_DIRECTORY } from './midiSoundFont.js';
 import { MODEL_FILES, resolveModelDir, targetRoot } from './muscriptorPaths.js';
 
 // Load registry - resolve path based on mode:
@@ -28,20 +30,32 @@ const registryPath = PORTABLE_MODE
   ? path.join(PROJECT_ROOT, 'server', 'data', 'model-registry.json')
   : path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'data', 'model-registry.json');
 const registry = JSON.parse(fs.readFileSync(registryPath, 'utf-8'));
+const soundFontEntries = (registry.files as RegistryFile[]).filter(file =>
+  file.subdir === MIDI_SOUNDFONT_DIRECTORY && file.tags?.includes('soundfont') &&
+  file.filename === path.basename(file.filename) && /\.sf[23]$/i.test(file.filename),
+);
 
 // Engine variant detection — controls which registry items are visible.
 // 'cuda' (default for legacy/pre-v1.1 builds) shows everything;
 // 'vulkan' or 'cpu' hides CUDA-specific files, packs, and runtime.
-function detectEngineVariant(): string {
+// Only a missing marker means a legacy CUDA build. A torn or unreadable one is
+// reported and read as 'unknown' (non-CUDA), so a damaged CPU/Vulkan/ROCm
+// marker never starts CUDA runtime downloads.
+const ENGINE_VARIANTS = new Set(['cuda', 'vulkan', 'rocm', 'cpu', 'metal']);
+
+export function detectEngineVariant(engineDir = path.dirname(config.aceServer.exe)): string {
+  const variantFile = path.join(engineDir, '.variant');
   try {
-    const variantFile = path.join(path.dirname(config.aceServer.exe), '.variant');
-    if (fs.existsSync(variantFile)) {
-      return fs.readFileSync(variantFile, 'utf-8').trim();
-    }
-  } catch {}
-  return 'cuda'; // Assume CUDA if no marker
+    const variant = fs.readFileSync(variantFile, 'utf-8').trim().toLowerCase();
+    if (ENGINE_VARIANTS.has(variant)) return variant;
+    leveledConsole.warn(`[ModelManager] .variant is not a known engine variant ("${variant}"); treating it as non-CUDA`);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return 'cuda'; // pre-v1.1 builds ship no marker
+    leveledConsole.warn('[ModelManager] could not read .variant; treating it as non-CUDA:', err);
+  }
+  return 'unknown';
 }
-const ENGINE_VARIANT = detectEngineVariant();
+export const ENGINE_VARIANT = detectEngineVariant();
 
 /**
  * What actually went wrong, in a form a user can act on or paste into an issue.
@@ -89,17 +103,21 @@ export function hfAuthHeader(url: URL, token?: string): Record<string, string> {
     : {};
 }
 
-// Detect CUDA major version for runtime DLL selection
-function detectCudaMajorVersion(): number {
+// Detect CUDA major version for runtime DLL selection. A torn marker used to
+// parse as NaN, which every `<= 12` check silently read as CUDA 13.
+export function detectCudaMajorVersion(engineDir = path.dirname(config.aceServer.exe)): number {
+  const versionFile = path.join(engineDir, '.cuda-version');
   try {
-    const versionFile = path.join(path.dirname(config.aceServer.exe), '.cuda-version');
-    if (fs.existsSync(versionFile)) {
-      return parseInt(fs.readFileSync(versionFile, 'utf-8').trim(), 10);
-    }
-  } catch {}
+    const raw = fs.readFileSync(versionFile, 'utf-8').trim();
+    if (/^\d+$/.test(raw)) return Number(raw);
+    leveledConsole.warn(`[ModelManager] .cuda-version is not a number ("${raw}"); assuming CUDA 13`);
+  } catch (err) {
+    // No marker is normal for a CUDA 13 build; anything else is a real read failure.
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') leveledConsole.warn('[ModelManager] could not read .cuda-version:', err);
+  }
   return 13; // Default: assume CUDA 13 (latest)
 }
-const CUDA_MAJOR = detectCudaMajorVersion();
+export const CUDA_MAJOR = detectCudaMajorVersion();
 
 // IDs of CUDA-only file entries
 const CUDA_ONLY_FILE_PREFIXES = ['cuda-rt-', 'supersep-rt-', 'trt-rt-', 'mm3-dit-trt-'];
@@ -131,9 +149,24 @@ const CUDA_ONLY_PACKS = ['cuda-runtime', 'cuda12-runtime', 'supersep-runtime', '
 
 interface InternalJob extends DownloadJob {
   abortController?: AbortController;
-  speedSamples: { time: number; bytes: number }[];
+  /** Speed is measured over ~1 s windows: the byte count and time at the
+   *  start of the current window. Two numbers, not a per-chunk sample list. */
+  speedMark?: { time: number; bytes: number };
+  /** When the job reached completed/cancelled/failed; finished jobs are
+   *  pruned after a grace period so the job list cannot grow all session. */
+  finishedAt?: number;
   hfToken?: string;   // Optional Hugging Face token for gated repos
 }
+
+/** Progress events to the SSE route are coalesced to at most this many per
+ *  second across all jobs. State changes (start, complete, fail, cancel) are
+ *  still emitted immediately. */
+const PROGRESS_INTERVAL_MS = 250;
+const SPEED_WINDOW_MS = 1000;
+/** Finished jobs stay visible for this long, then leave the job list. */
+const FINISHED_JOB_TTL_MS = 60_000;
+/** Hard cap on finished jobs kept, regardless of age. */
+const FINISHED_JOB_CAP = 50;
 
 // RegistryFile (the catalogue entry, before installed-status enrichment) and
 // RegistryCompanion are imported from contracts/modelManager.ts — that file
@@ -146,6 +179,50 @@ interface Staged { tmp: string; dest: string }
 
 class ModelDownloadService extends EventEmitter {
   private jobs = new Map<string, InternalJob>();
+  private _progressTimer: NodeJS.Timeout | null = null;
+
+  /** Emit 'progress' now (a state change) or, for byte-count updates, at most
+   *  once per PROGRESS_INTERVAL_MS. Before this every network chunk emitted,
+   *  i.e. thousands of events a second on a fast link, each of which made the
+   *  SSE route serialise and write the whole job list to every open stream. */
+  private _progress(immediate = false): void {
+    if (immediate) {
+      if (this._progressTimer) { clearTimeout(this._progressTimer); this._progressTimer = null; }
+      this.emit('progress');
+      return;
+    }
+    if (this._progressTimer) return;
+    this._progressTimer = setTimeout(() => {
+      this._progressTimer = null;
+      this.emit('progress');
+    }, PROGRESS_INTERVAL_MS);
+    this._progressTimer.unref();
+  }
+
+  /** Mark a job finished and emit immediately. */
+  private _finish(job: InternalJob, status: 'completed' | 'cancelled' | 'failed'): void {
+    job.status = status;
+    job.finishedAt = Date.now();
+    this._progress(true);
+  }
+
+  /** Drop finished jobs past their grace period, and the oldest beyond the
+   *  cap. Paused and failed jobs stay: the user can resume them. The UI
+   *  learns about a completion from the immediate emit (and re-reads the
+   *  installed list when its stream reconnects), so nothing is lost. */
+  private _pruneJobs(now = Date.now()): void {
+    const finished: InternalJob[] = [];
+    for (const job of this.jobs.values()) {
+      if (job.status !== 'completed' && job.status !== 'cancelled') continue;
+      if (!job.finishedAt) job.finishedAt = now;
+      finished.push(job);
+    }
+    finished.sort((a, b) => a.finishedAt! - b.finishedAt!);
+    const excess = Math.max(0, finished.length - FINISHED_JOB_CAP);
+    finished.forEach((job, i) => {
+      if (i < excess || now - job.finishedAt! > FINISHED_JOB_TTL_MS) this.jobs.delete(job.jobId);
+    });
+  }
 
   /** Get the models directory path */
   get modelsDir(): string {
@@ -240,7 +317,7 @@ class ModelDownloadService extends EventEmitter {
         // again in the UI's getPackFiles on CUDA (issue #120).
         const packFileIds: string[] = Array.isArray(p.fileIds) ? p.fileIds : [];
         if (!Array.isArray(p.fileIds)) {
-          console.warn(`[Models] Pack "${p.id}" has no fileIds array — listing it empty.`);
+          leveledConsole.warn(`[Models] Pack "${p.id}" has no fileIds array — listing it empty.`);
         }
         if (!isCuda) {
           return { ...p, fileIds: packFileIds.filter((id: string) => !CUDA_ONLY_FILE_PREFIXES.some(pfx => id.startsWith(pfx))) };
@@ -284,11 +361,28 @@ class ModelDownloadService extends EventEmitter {
     };
   }
 
+  /** Serve only complete, registered SoundFonts at their catalogue paths. */
+  getInstalledSoundFont(id: string): string | undefined {
+    const entry = soundFontEntries.find(file => file.id === id);
+    if (!entry) return undefined;
+    const dir = this.getTargetDir(entry);
+    const bank = path.join(dir, entry.filename);
+    const isFile = (file: string) => fs.statSync(file, { throwIfNoEntry: false })?.isFile();
+    if (isFile(bank) && entry.companions?.every(file => !file.required || isFile(path.join(dir, file.filename)))) {
+      return bank;
+    }
+    return undefined;
+  }
+
   /** Scan models directory for installed model files (.gguf, .onnx, .safetensors),
    *  and engine directory for runtime DLLs */
   getInstalledFiles(): Set<string> {
     const dir = this.modelsDir;
     const files = new Set<string>();
+
+    for (const entry of soundFontEntries) {
+      if (this.getInstalledSoundFont(entry.id)) files.add(entry.filename);
+    }
 
     // Scan models root directory
     if (fs.existsSync(dir)) {
@@ -360,6 +454,7 @@ class ModelDownloadService extends EventEmitter {
 
   /** Get all active/recent download jobs */
   getJobs(): DownloadJob[] {
+    this._pruneJobs();
     return Array.from(this.jobs.values()).map(j => ({
       jobId: j.jobId,
       fileId: j.fileId,
@@ -395,7 +490,6 @@ class ModelDownloadService extends EventEmitter {
       bytesDownloaded: 0,
       totalBytes: file.sizeBytes,
       speed: 0,
-      speedSamples: [],
       // MIDI Studio keeps its own token; use it when the request carries none.
       hfToken: hfToken?.trim() || (file.muscriptorModel ? getHfToken() ?? undefined : undefined),
     };
@@ -449,6 +543,7 @@ class ModelDownloadService extends EventEmitter {
     if (job.status !== 'downloading' && job.status !== 'queued') return false;
 
     job.status = 'cancelled';
+    job.finishedAt = Date.now();
     job.abortController?.abort();
 
     // Clean up .part file — resolve correct directory
@@ -460,7 +555,7 @@ class ModelDownloadService extends EventEmitter {
       if (c.required) try { fs.unlinkSync(path.join(targetDir, `${c.filename}.part`)); } catch {}
     }
 
-    this.emit('progress');
+    this._progress(true);
     return true;
   }
 
@@ -486,7 +581,8 @@ class ModelDownloadService extends EventEmitter {
 
     job.status = 'queued';
     job.error = undefined;
-    job.speedSamples = [];
+    job.speedMark = undefined;
+    job.finishedAt = undefined;
     this._executeDownload(job, file);
     return jobId;
   }
@@ -497,6 +593,14 @@ class ModelDownloadService extends EventEmitter {
     // name model.safetensors, so a filename cannot say which one to remove.
     const managed = registry.files.find((f: RegistryFile) => f.id === filename && f.muscriptorModel);
     if (managed) return this._deleteMuscriptor(managed);
+
+    const soundFont = soundFontEntries.find(file => file.filename === filename);
+    if (soundFont) {
+      const filePath = this.getInstalledSoundFont(soundFont.id);
+      if (!filePath) return false;
+      fs.unlinkSync(filePath);
+      return true;
+    }
 
     // Safety: only known model/runtime extensions.
     // .json covers StableStep tokenizer files under onnx/sa3; .i32 is the YuE2 minted
@@ -560,7 +664,7 @@ class ModelDownloadService extends EventEmitter {
     const dirs = [r.shared, r.legacy].map(root => path.join(root, variant));
     let removed = false;
     for (const dir of dirs) {
-      for (const name of MODEL_FILES) {
+      for (const name of [...MODEL_FILES, 'NOTICE']) {
         for (const suffix of ['', '.part', '.sha256']) {
           try { fs.unlinkSync(path.join(dir, name + suffix)); if (!suffix) removed = true; } catch { /* not there */ }
         }
@@ -590,9 +694,8 @@ class ModelDownloadService extends EventEmitter {
     if (file.muscriptorModel) {
       const found = resolveModelDir(this._muscriptorRoots(), file.muscriptorModel);
       if (found.complete && found.source === 'legacy' && await this._matchesRegistry(path.join(found.dir, file.filename), file)) {
-        job.status = 'completed';
         job.bytesDownloaded = job.totalBytes;
-        this.emit('progress');
+        this._finish(job, 'completed');
         return;
       }
     }
@@ -622,21 +725,20 @@ class ModelDownloadService extends EventEmitter {
           if ((job.status as DownloadStatus) !== 'cancelled') this._failJob(job, file, err);
           return;
         }
-        job.status = 'completed';
         job.bytesDownloaded = job.totalBytes;
-        this.emit('progress');
+        this._finish(job, 'completed');
         // Installs that predate a companion (or got the weights placed by
         // hand) would otherwise never receive it.
         this._fetchCompanions(file, targetDir).catch(() => {});
         return;
       }
-      console.log(`[ModelManager] ${file.filename} on disk does not match the registry sha256 — re-downloading`);
+      leveledConsole.log(`[ModelManager] ${file.filename} on disk does not match the registry sha256 — re-downloading`);
       if (file.variant === 'residual') {
         // Adapters may depend on these exact bytes. A failed rename must stop
         // the download before anything can replace the user's only copy.
         const backupPath = `${finalPath}.backup-${Date.now()}-${randomUUID()}`;
         fs.renameSync(finalPath, backupPath);
-        console.log(`[ModelManager] Kept previous PiSSA residual at ${backupPath}`);
+        leveledConsole.log(`[ModelManager] Kept previous PiSSA residual at ${backupPath}`);
       } else {
         try { fs.unlinkSync(finalPath); } catch {}
       }
@@ -646,7 +748,7 @@ class ModelDownloadService extends EventEmitter {
     for (let attempt = 0; attempt < ModelDownloadService.RETRY_DELAYS.length; attempt++) {
       const delay = ModelDownloadService.RETRY_DELAYS[attempt];
       if (delay > 0) {
-        console.log(`[ModelManager] Retry ${attempt + 1}/${ModelDownloadService.RETRY_DELAYS.length} for ${file.filename} in ${delay / 1000}s...`);
+        leveledConsole.log(`[ModelManager] Retry ${attempt + 1}/${ModelDownloadService.RETRY_DELAYS.length} for ${file.filename} in ${delay / 1000}s...`);
         await new Promise(r => setTimeout(r, delay));
       }
 
@@ -660,7 +762,7 @@ class ModelDownloadService extends EventEmitter {
       job.status = 'downloading';
       job.abortController = new AbortController();
       job.error = undefined;
-      this.emit('progress');
+      this._progress(true);
 
       const repoPath = file.repoPath || file.filename;
       // A catalogue entry with no repo builds the URL
@@ -704,10 +806,9 @@ class ModelDownloadService extends EventEmitter {
         fs.renameSync(partPath, finalPath);
         if (file.sha256) this._writeSidecar(finalPath, file.sha256);
         this._publishStaged(staged);
-        job.status = 'completed';
         job.speed = 0;
-        this.emit('progress');
-        console.log(`[ModelManager] Download complete: ${file.filename}`);
+        this._finish(job, 'completed');
+        leveledConsole.log(`[ModelManager] Download complete: ${file.filename}`);
 
         // Best-effort: fetch any companion files (e.g. a LICENSE that must
         // travel with the weights) into the same directory. Never blocks or
@@ -722,14 +823,13 @@ class ModelDownloadService extends EventEmitter {
         const isLastAttempt = attempt === ModelDownloadService.RETRY_DELAYS.length - 1;
         const why = this._describeFailure(err, file);
         if (isLastAttempt) {
-          job.status = 'failed';
           job.error = why;
           job.speed = 0;
-          this.emit('progress');
-          console.error(`[ModelManager] Download failed after ${attempt + 1} attempts: ${file.filename} — ${why}`);
+          this._finish(job, 'failed');
+          leveledConsole.error(`[ModelManager] Download failed after ${attempt + 1} attempts: ${file.filename} — ${why}`);
         } else {
-          console.warn(`[ModelManager] Download attempt ${attempt + 1} failed for ${file.filename}: ${why}`);
-          job.speedSamples = [];
+          leveledConsole.warn(`[ModelManager] Download attempt ${attempt + 1} failed for ${file.filename}: ${why}`);
+          job.speedMark = undefined;
         }
       }
     }
@@ -782,7 +882,7 @@ class ModelDownloadService extends EventEmitter {
         catch { /* A missing or unreadable file can be retried on a later read. */ }
         finally {
           this._hashing.delete(filePath);
-          this.emit('progress');
+          this._progress(true);
         }
       }
     } finally {
@@ -799,11 +899,10 @@ class ModelDownloadService extends EventEmitter {
   }
 
   private _failJob(job: InternalJob, file: RegistryFile, err: any): void {
-    job.status = 'failed';
     job.error = this._describeFailure(err, file);
     job.speed = 0;
-    this.emit('progress');
-    console.error(`[ModelManager] ${file.filename} failed — ${job.error}`);
+    this._finish(job, 'failed');
+    leveledConsole.error(`[ModelManager] ${file.filename} failed — ${job.error}`);
   }
 
   /** sha256 of a file, streamed so a multi-GB model never lands in memory. */
@@ -918,9 +1017,9 @@ class ModelDownloadService extends EventEmitter {
       const url = `https://huggingface.co/${file.repo}/resolve/main/${repoPath}`;
       try {
         await this._downloadSimple(url, dest);
-        console.log(`[ModelManager] Companion file fetched: ${companion.filename}`);
+        leveledConsole.log(`[ModelManager] Companion file fetched: ${companion.filename}`);
       } catch (err: any) {
-        console.warn(`[ModelManager] Companion fetch failed for ${companion.filename}: ${describeDownloadError(err)}`);
+        leveledConsole.warn(`[ModelManager] Companion fetch failed for ${companion.filename}: ${describeDownloadError(err)}`);
       }
     }
   }
@@ -1081,20 +1180,16 @@ class ModelDownloadService extends EventEmitter {
         res.on('data', (chunk: Buffer) => {
           job.bytesDownloaded += chunk.length;
 
-          // Speed tracking
+          // Speed over the last ~1 s window: O(1) per chunk.
           const now = Date.now();
-          job.speedSamples.push({ time: now, bytes: chunk.length });
-          // Keep only last 3 seconds of samples
-          const cutoff = now - 3000;
-          job.speedSamples = job.speedSamples.filter(s => s.time > cutoff);
-          // Calculate speed
-          if (job.speedSamples.length > 1) {
-            const totalSampleBytes = job.speedSamples.reduce((a, s) => a + s.bytes, 0);
-            const elapsed = (now - job.speedSamples[0].time) / 1000;
-            job.speed = elapsed > 0 ? totalSampleBytes / elapsed : 0;
+          if (!job.speedMark) {
+            job.speedMark = { time: now, bytes: job.bytesDownloaded };
+          } else if (now - job.speedMark.time >= SPEED_WINDOW_MS) {
+            job.speed = (job.bytesDownloaded - job.speedMark.bytes) * 1000 / (now - job.speedMark.time);
+            job.speedMark = { time: now, bytes: job.bytesDownloaded };
           }
 
-          this.emit('progress');
+          this._progress();
         });
 
         res.on('end', () => {

@@ -6,23 +6,23 @@
 // reconnect that replays the whole buffer is idempotent.
 
 import { create } from 'zustand';
-import * as trainingApi from '../services/trainingApi';
+import * as trainingApi from '@/services/trainingApi';
+import type { FlashBatchRecipe, FlashPrepareRequest, FlashTrainRequest } from '../../../server/src/contracts/flashTraining';
+import type { AbcScoresRequest } from '../../../server/src/contracts/abcScores';
 import type { HeartmulaPrepareRequest, HeartmulaTrainRequest } from '../../../server/src/contracts/heartmulaTraining';
-import * as preparationApi from '../services/trainingPreparationApi';
-import type { Yue2PreparationPayload } from '../services/trainingPreparationApi';
-import { snapshotFor, type TrainingWorkerRef } from '../services/trainingOperations';
-import { queryClient } from '../queries/client';
-import { ACTIVE_POLL_MS } from '../queries/contract';
-import { resourceKey } from '../queries/keys';
-import { queryManager } from '../queries/invalidation';
-import { keysPlan, writeAndInvalidate } from '../queries/writes';
-import { cancelWorkerReads, TD, trainingQueries as tq, workerReads } from '../queries/training-data/queries';
-import { runQueries } from '../queries/training-runs/queries';
+import * as preparationApi from '@/services/trainingPreparationApi';
+import type { Yue2PreparationPayload } from '@/services/trainingPreparationApi';
+import { snapshotFor, type TrainingWorkerRef } from '@/services/trainingOperations';
+import { queryClient } from '@/queries/client';
+import { ACTIVE_POLL_MS } from '@/queries/contract';
+import { resourceKey } from '@/queries/keys';
+import { queryManager } from '@/queries/invalidation';
+import { keysPlan, writeAndInvalidate } from '@/queries/writes';
+import { cancelWorkerReads, TD, trainingQueries as tq, workerReads } from '@/queries/training-data/queries';
+import { runQueries } from '@/queries/training-runs/queries';
 import { TRAINING_RECIPE_VERSION } from '../../../server/src/contracts/trainingRecipes';
-import { computeTrainingEta, type TrainingEta } from '../utils/trainingEta';
+import { computeTrainingEta, type TrainingEta } from '@/utils/training/trainingEta';
 import type {
-  AuditionOptions,
-  AuditionPreview,
   BulkSetInput,
   CaptionOptions,
   CreateDatasetInput,
@@ -51,7 +51,10 @@ import type {
   TrainingPreview,
   TrainingSample,
   TrainingStreamEvent,
-} from '../services/trainingApi';
+} from '@/services/trainingApi';
+import { errorMessage } from '@/utils/format/errorMessage';
+import { newId } from '@/utils/id';
+import { byText, byNumber } from '@/utils/sort';
 
 /** A preview plus the run it belongs to — the run name is what the audio
  *  URL needs, and it lives on the event rather than on the preview. */
@@ -152,6 +155,8 @@ export function blankTrainSeries(): {
   trainMilestones: TrainMilestonePoint[];
   trainTargetLoss: number;
   trainMaxEpochs: number;
+  /** Epochs of the run a resumed job continues from (0 = fresh). */
+  trainPriorEpochs: number;
   trainStepsPerEpoch: number;
   trainPreviews: TrainingPreviewRow[];
 } {
@@ -162,6 +167,7 @@ export function blankTrainSeries(): {
     trainMilestones: [],
     trainTargetLoss: 0,
     trainMaxEpochs: 0,
+    trainPriorEpochs: 0,
     trainStepsPerEpoch: 0,
     trainPreviews: [],
   };
@@ -199,7 +205,7 @@ export type TrainingPhase = 'dataset' | 'preprocess' | 'optimise' | 'train' | 'r
 interface TrainingState {
   // navigation
   phase: TrainingPhase;   // 'dataset' and 'preprocess' selectable
-  step: 'label' | 'review' | 'build';
+  step: 'label' | 'scores' | 'review' | 'build';
   selectedDatasetId: string | null;
 
   // data
@@ -309,26 +315,13 @@ interface TrainingState {
   /** Epoch cap of the running job: from the start options, then confirmed by the
    *  `epochs` field the engine stamps on every epoch/step metric. */
   trainMaxEpochs: number;
+  trainPriorEpochs: number;
   /** From the one `data` metric — turns a global step number into an epoch
    *  position so the step and epoch layers share one x-axis. */
   trainStepsPerEpoch: number;
   /** Mid-run audio previews of an MM3 LM run, oldest first. Deduped by id: the
    *  SSE buffer is replayed on every reconnect. */
   trainPreviews: TrainingPreviewRow[];
-
-  // audition (codes preview) — §6.6
-  /** Preview history for the open dataset, newest first. */
-  auditions: AuditionPreview[];
-  /** True from the POST until the job is adopted; the job's own status owns the
-   *  rest of the run, so this is deliberately short-lived. */
-  auditionRunning: boolean;
-  auditionError: string | null;
-  /** Sample-drawer previews, keyed by sampleId (the sync path). */
-  samplePreviews: Record<string, AuditionPreview>;
-  /** Which stored-codes source each sample preview came from (C12 precedence). */
-  samplePreviewSources: Record<string, 'lm_codes' | 'label'>;
-  samplePreviewPending: Record<string, boolean>;
-  samplePreviewErrors: Record<string, string>;
 
   // batch pipeline (monitor phase)
   pipelines: PipelineSummary[];
@@ -385,6 +378,14 @@ interface TrainingState {
   loadTrainLmStatus(q?: { variantKey?: string; adapterName?: string; lmSize?: LmSize }): Promise<void>;
   startTrainLm(opts: TrainLmOptions): Promise<void>;
   startSa3Train(opts: trainingApi.StartSa3TrainingRequest): Promise<void>;
+  /** The dataset's ABC scores step: a lead sheet beside each track. */
+  startAbcScores(opts?: AbcScoresRequest): Promise<void>;
+  /** Flash LM: labelled album -> music tokens (ace-train flash-prepare). */
+  startFlashPrepare(opts?: FlashPrepareRequest): Promise<void>;
+  /** Flash LM: a new adapter run, or `resumeRun` to continue a stopped one. */
+  startFlashTrain(opts: FlashTrainRequest): Promise<void>;
+  /** Flash: which of a run's saved steps still follow the written score. */
+  startFlashFollow(run: string): Promise<void>;
   /** HeartMuLa: audio -> HeartCodec codes + prompt ids. */
   startHeartmulaPrepare(opts?: HeartmulaPrepareRequest): Promise<void>;
   /** HeartMuLa: a new backbone-LoRA run, or `resumeRun` to continue one. */
@@ -409,7 +410,6 @@ interface TrainingState {
   /** YuE2 cache stage — lead sheets: the manifest's sources -> abc/abc_error,
    *  which `abcDropout` on both trainers reads. Independent of codes/stems/
    *  align: reads a source's own audio, not its codes or cursor spans. */
-  startYue2Sheet(opts?: trainingApi.Yue2SheetRequest): Promise<void>;
   /** YuE2 cache stage 3: lyrics forced-aligned against vocal stems ->
    *  cursor_words, which is what `cursorWeight` reads. */
   startYue2Stems(opts?: trainingApi.Yue2StemsRequest): Promise<void>;
@@ -426,9 +426,6 @@ interface TrainingState {
   runYue2JointStages(datasetId: string, lyricTiming: boolean, jointOverrides?: Record<string, unknown>): Promise<void>;
   loadTrainDitStatus(q?: { variantKey?: string; adapterName?: string }): Promise<void>;
   startTrainDit(opts: TrainDitOptions): Promise<void>;
-  loadAuditions(): Promise<void>;
-  startAudition(opts: AuditionOptions): Promise<void>;
-  auditionSample(sampleId: string): Promise<void>;
   cancelJob(): Promise<void>;
   /** Post-job refresh, called once per terminal job by the projection
    *  (replayed terminal frames dedupe on the job id). */
@@ -445,6 +442,8 @@ interface TrainingState {
   startYue2Batch(input: { datasetIds: string[]; lyricTiming: boolean; clearCache?: boolean; recipe: Partial<trainingApi.Yue2JointTrainRequest> }): Promise<trainingApi.Yue2BatchSummary>;
   /** MM3: the same server-side queue, one recipe for every ticked dataset. */
   startMm3Batch(datasetIds: string[], recipe: trainingApi.Mm3TrainLmRequest, clearCache?: boolean): Promise<trainingApi.Yue2BatchSummary>;
+  /** Flash: the same server-side queue, prepare then train, one recipe for every ticked dataset. */
+  startFlashBatch(datasetIds: string[], recipe: FlashBatchRecipe): Promise<trainingApi.Yue2BatchSummary>;
   pauseYue2Batch(id: string): Promise<void>;
   resumeYue2Batch(id: string): Promise<void>;
   cancelYue2Batch(id: string): Promise<void>;
@@ -453,6 +452,9 @@ interface TrainingState {
   cancelPipeline(id: string): Promise<void>;
   pausePipeline(id: string): Promise<void>;
   resumePipeline(id: string): Promise<void>;
+  deletePipelineRecord(id: string, withDatasets: boolean): Promise<void>;
+  clearFailedPipelines(ids: string[]): Promise<void>;
+  clonePipeline(id: string): Promise<void>;
 }
 
 /** Split a detail payload into the row map + display order. */
@@ -460,13 +462,13 @@ function indexSamples(samples: TrainingSample[]): { byId: Record<string, Trainin
   const byId: Record<string, TrainingSample> = {};
   for (const s of samples) byId[s.sampleId] = s;
   const order = [...samples]
-    .sort((a, b) => a.relPath.localeCompare(b.relPath))
+    .sort(byText(x => x.relPath))
     .map(s => s.sampleId);
   return { byId, order };
 }
 
 function errMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  return errorMessage(err);
 }
 
 export const useTrainingStore = create<TrainingState>((set, get) => ({
@@ -513,16 +515,9 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   trainMilestones: [],
   trainTargetLoss: 0,
   trainMaxEpochs: 0,
+  trainPriorEpochs: 0,
   trainStepsPerEpoch: 0,
   trainPreviews: [],
-
-  auditions: [],
-  auditionRunning: false,
-  auditionError: null,
-  samplePreviews: {},
-  samplePreviewSources: {},
-  samplePreviewPending: {},
-  samplePreviewErrors: {},
 
   pipelines: [],
   pipelinesLoading: false,
@@ -886,6 +881,24 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     }));
   },
 
+  startAbcScores: async (opts) => {
+    await startJob(set, get, (id, target) => trainingApi.startAbcScores(id, opts, target));
+  },
+
+  startFlashPrepare: async (opts) => {
+    await startJob(set, get, (id, target) => trainingApi.startFlashPrepare(id, opts, target));
+  },
+
+  startFlashTrain: async (opts) => {
+    await startJob(set, get, (id, target) => trainingApi.startFlashTraining(id, opts, target), () => ({
+      ...blankTrainSeries(), trainMaxEpochs: 0, trainTargetLoss: 0,
+    }));
+  },
+
+  startFlashFollow: async (run) => {
+    await startJob(set, get, id => trainingApi.startFlashFollow(id, run));
+  },
+
   startHeartmulaPrepare: async (opts) => {
     await startJob(set, get, (id, target) => trainingApi.startHeartmulaPrepare(id, opts, target));
   },
@@ -938,7 +951,6 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   },
 
   startYue2Tokenize: async (opts) => { await startJob(set, get, (id, t) => trainingApi.startYue2Tokenize(id, opts ?? {}, t)); },
-  startYue2Sheet: async (opts) => { await startJob(set, get, (id, t) => trainingApi.startYue2Sheet(id, opts ?? {}, t)); },
   startYue2Stems: async (opts) => { await startJob(set, get, (id, t) => trainingApi.startYue2Stems(id, opts ?? {}, t)); },
   startYue2Align: async (opts) => { await startJob(set, get, (id, t) => trainingApi.startYue2Align(id, opts ?? {}, t)); },
 
@@ -1008,59 +1020,6 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
       return { trainDitEpochs: [], trainDitLast: null, ...blankTrainSeries(),
         trainTargetLoss: opts.targetLoss ?? 0, trainMaxEpochs: opts.epochs ?? 0 };
     });
-  },
-
-  loadAuditions: async () => {
-    const { trainingWorker: worker, selectedDatasetId: id } = get();
-    if (!id) { set({ auditions: [] }); return; }
-    try {
-      const res = await queryClient.query(tq.auditions(worker, id));
-      // A slow read must not attribute one dataset's previews to the next.
-      if (!isCurrent(get, worker, id)) return;
-      set({ auditions: res.previews });
-    } catch (err) {
-      // Advisory — the history list is not worth blanking the card for. The
-      // route does not exist until the server workstream lands, and a 404 here
-      // must leave the Run button perfectly usable.
-      console.warn('[Training] audition list failed:', errMessage(err));
-      if (isCurrent(get, worker, id)) set({ auditions: [] });
-    }
-  },
-
-  // The audition's own errors belong on the audition card — `error` is the
-  // panel-wide banner and would outlive the card the user is looking at.
-  startAudition: async (opts) => {
-    if (!get().selectedDatasetId) return;
-    set({ auditionRunning: true, auditionError: null });
-    try {
-      await startJob(set, get, (id, t) => trainingApi.startAudition(id, opts, t), undefined, 'auditionError');
-    } finally {
-      set({ auditionRunning: false });
-    }
-  },
-
-  auditionSample: async (sampleId) => {
-    const { trainingWorker: worker, selectedDatasetId: id } = get();
-    if (!id) return;
-    set({
-      samplePreviewPending: { ...get().samplePreviewPending, [sampleId]: true },
-      samplePreviewErrors: { ...get().samplePreviewErrors, [sampleId]: '' },
-    });
-    try {
-      const res = await trainingApi.auditionSample(id, sampleId, undefined, { worker });
-      if (!isCurrent(get, worker, id)) return;
-      set({
-        samplePreviews: { ...get().samplePreviews, [sampleId]: res.preview },
-        samplePreviewSources: { ...get().samplePreviewSources, [sampleId]: res.source },
-      });
-    } catch (err) {
-      if (!isCurrent(get, worker, id)) return;
-      set({ samplePreviewErrors: { ...get().samplePreviewErrors, [sampleId]: errMessage(err) } });
-    } finally {
-      const pending = { ...get().samplePreviewPending };
-      delete pending[sampleId];
-      set({ samplePreviewPending: pending });
-    }
   },
 
   cancelJob: async () => {
@@ -1144,6 +1103,16 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     }
     return batch;
   },
+  startFlashBatch: async (datasetIds, recipe) => {
+    const worker = get().trainingWorker;
+    const batch = await writeAndInvalidate(queryClient, () => trainingApi.startFlashBatch(datasetIds, recipe, { worker }),
+      keysPlan(resourceKey(TD.yue2Batches, { worker })));
+    if (get().trainingWorker === worker) {
+      set({ yue2BatchDraft: null });
+      await get().loadYue2Batches();
+    }
+    return batch;
+  },
   pauseYue2Batch: (id) => workerCommand(set, get, t => trainingApi.pauseYue2Batch(id, t), 'loadYue2Batches'),
   resumeYue2Batch: (id) => workerCommand(set, get, t => trainingApi.resumeYue2Batch(id, t), 'loadYue2Batches'),
   addToYue2Batch: async (id, datasetIds) => {
@@ -1164,6 +1133,9 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   cancelPipeline: (id) => workerCommand(set, get, t => trainingApi.cancelPipeline(id, t), 'loadPipelines'),
   pausePipeline: (id) => workerCommand(set, get, t => trainingApi.pausePipeline(id, t), 'loadPipelines'),
   resumePipeline: (id) => workerCommand(set, get, t => trainingApi.resumePipeline(id, t), 'loadPipelines'),
+  deletePipelineRecord: (id, withDatasets) => workerCommand(set, get, t => trainingApi.deletePipelineRecord(id, withDatasets, t), 'loadPipelines'),
+  clearFailedPipelines: (ids) => workerCommand(set, get, t => trainingApi.clearFailedPipelines(ids, t), 'loadPipelines'),
+  clonePipeline: (id) => workerCommand(set, get, t => trainingApi.clonePipeline(id, t), 'loadPipelines'),
 
   applyStreamEvent: (ev) => {
     switch (ev.type) {
@@ -1243,7 +1215,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         // yue2-ar-train's relay parses a different log line into the same
         // vocabulary (services/training/yue2ArTrainRunner.ts), so it too draws
         // on the shared chart.
-        if (chartKind === 'train-lm' || chartKind === 'train-dit' || chartKind === 'sa3-train' || chartKind === 'heartmula-train' || chartKind === 'mm3-train-lm'
+        if (chartKind === 'train-lm' || chartKind === 'train-dit' || chartKind === 'sa3-train' || chartKind === 'heartmula-train' || chartKind === 'flash-train' || chartKind === 'mm3-train-lm'
           || chartKind === 'yue2-nar-train' || chartKind === 'yue2-ar-train') {
           if (ev.metric === 'data' && typeof ev.stepsPerEpoch === 'number' && ev.stepsPerEpoch > 0) {
             set({ trainStepsPerEpoch: ev.stepsPerEpoch });
@@ -1286,6 +1258,11 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
                 totalMb: typeof ev.totalMb === 'number' ? ev.totalMb : base.totalMb,
               } });
             }
+          }
+          // Flash reports its held-out cross-entropy as `eval`, like MM3: the same replace-by-step series.
+          if (chartKind === 'flash-train' && ev.metric === 'eval' && typeof ev.loss === 'number' && typeof ev.step === 'number') {
+            set({ trainEvalSeries: [...get().trainEvalSeries.filter(e => e.step !== ev.step),
+              { step: ev.step, loss: ev.loss, ep: ev.step }].sort((x, y) => x.step - y.step) });
           }
           // YuE2's live tiles. Unlike MM3 there is no separate `vram` frame:
           // the trainer prints used/total VRAM on the step line itself, so the
@@ -1345,6 +1322,9 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
             && typeof ev.epochs === 'number' && ev.epochs > 0
             && ev.epochs !== get().trainMaxEpochs) {
             set({ trainMaxEpochs: ev.epochs });
+          }
+          if (ev.metric === 'epoch' && typeof ev.priorEpochs === 'number' && ev.priorEpochs !== get().trainPriorEpochs) {
+            set({ trainPriorEpochs: ev.priorEpochs });
           }
           // Elapsed time is measured from the first metric frame the job emits
           // (the vram/data frames arrive before step 1), on the SERVER clock, so
@@ -1418,7 +1398,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
             const next = [...get().trainDitEpochs.filter(e => e.epoch !== epoch), {
               epoch, loss: ev.loss, lr: ev.lr ?? 0,
               gradNorm: ev.gradNorm ?? 0, ms: ev.ms ?? 0,
-            }].sort((a, b) => a.epoch - b.epoch);
+            }].sort(byNumber(x => x.epoch));
             set({
               trainDitEpochs: next,
               trainDitLast: {
@@ -1464,7 +1444,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
           const next = [...get().trainLmEpochs.filter(e => e.epoch !== epoch), {
             epoch, loss: ev.loss, lr: ev.lr ?? 0,
             gradNorm: ev.gradNorm ?? 0, ms: ev.ms ?? 0,
-          }].sort((a, b) => a.epoch - b.epoch);
+          }].sort(byNumber(x => x.epoch));
           set({
             trainLmEpochs: next,
             trainLmLast: {
@@ -1536,9 +1516,6 @@ function blankDatasetRuns() {
     trainLmSkippedLong: 0, trainLmVram: null,
     trainDitStatus: null, trainDitLoading: false, trainDitEpochs: [], trainDitLast: null,
     ...blankTrainSeries(),
-    // Previews are per-dataset (and their URLs point at that dataset's files).
-    auditions: [], auditionRunning: false, auditionError: null,
-    samplePreviews: {}, samplePreviewSources: {}, samplePreviewPending: {}, samplePreviewErrors: {},
   } satisfies Partial<TrainingState>;
 }
 
@@ -1561,7 +1538,6 @@ async function startJob<R extends { jobId: string }>(
   set: SetState, get: GetState,
   call: (datasetId: string, target: TrainingTarget) => Promise<R>,
   reset?: () => Partial<TrainingState>,
-  errorField: 'error' | 'auditionError' = 'error',
 ): Promise<R | undefined> {
   const { trainingWorker: worker, selectedDatasetId: id } = get();
   if (!id) return undefined;
@@ -1575,7 +1551,7 @@ async function startJob<R extends { jobId: string }>(
     await adoptJob(set, get, worker, id, res.jobId);
     return res;
   } catch (err) {
-    if (isCurrent(get, worker, id)) set({ [errorField]: errMessage(err) });
+    if (isCurrent(get, worker, id)) set({ error: errMessage(err) });
     return undefined;
   }
 }
@@ -1620,17 +1596,13 @@ function refreshAfterJob(get: GetState, jobId: string): void {
   // run usually leaves one on disk, so this refresh matters on every terminal
   // status, not just 'done'.
   if (kind === 'train-dit') void get().loadTrainDitStatus();
-  // The published HeartMuLa adapter appears in the generation picker.
-  if (kind === 'heartmula-train' && get().trainingWorker === null) {
+  // The published HeartMuLa adapter, and every saved Flash rung, appear in the generation picker.
+  if ((kind === 'heartmula-train' || kind === 'flash-train') && get().trainingWorker === null) {
     void queryManager.invalidate(queryClient, resourceKey('global-models/backend-models'));
   }
   if (kind === 'sa3-train' && get().trainingWorker === null) {
     void queryManager.invalidate(queryClient, resourceKey('global-models/sa3-adapters'));
   }
-  // A finished audition wrote data/training/previews/<id>/ — the card renders
-  // its players from the list, so re-read it. Placed here rather than inline in
-  // applyStreamEvent's `status` case so a cancelled job refreshes too (§6.6).
-  if (kind === 'audition') void get().loadAuditions();
 }
 
 /**
@@ -1667,7 +1639,7 @@ async function runPreparation(
     // other store write here.
     const pipeline = await writeAndInvalidate(queryClient,
       () => preparationApi.startYue2Preparation(snapshotFor({
-        kind: 'yue2-preparation', idempotencyKey: crypto.randomUUID(), worker: workerRef(worker),
+        kind: 'yue2-preparation', idempotencyKey: newId(), worker: workerRef(worker),
         dataset: context.dataset, sources: [context.source], payload: payload(),
       })),
       keysPlan(runQueries.preparations(datasetId).queryKey));

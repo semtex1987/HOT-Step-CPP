@@ -4,36 +4,39 @@
 // have been moved to the GlobalParamBar. This panel now only handles
 // per-song content and metadata.
 
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Zap, ListPlus, Sparkles } from 'lucide-react';
+import { toast } from 'react-toastify';
+import { Zap, ListPlus, Sparkles, Music2, Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { usePersistedState } from '../../hooks/usePersistedState';
-import { useGlobalParams, useGlobalParamsStore } from '../../context/GlobalParamsContext';
-import { useAuth } from '../../context/AuthContext';
-import { generateApi } from '../../services/api';
+import { usePersistedState } from '@/hooks/usePersistedState';
+import { useGlobalParamsStore } from '@/context/GlobalParamsContext';
+import { useAuth } from '@/context/AuthContext';
+import { generateApi } from '@/services/api';
 import { Yue2ScorePreviewModal, type Yue2ScorePreviewData } from './Yue2ScorePreviewModal';
+import { requestedScoreKey } from './scoreTransforms';
 import { ContentSection } from './ContentSection';
 import { Yue2Continuation } from './Yue2Continuation';
+import { FlashCodesChip } from './FlashCodesChip';
 import type { Yue2Continuation as ContinuationSection } from '../../../../server/src/contracts/yue2Continuation';
-import { Fold } from '../shared/Fold';
+import { Fold } from '@/components/shared/controls/Fold';
 import { MetadataSection } from './MetadataSection';
-import { LatentImport } from '../shared/LatentImport';
-import { CoverArtSubjectSection } from '../shared/CoverArtSubjectSection';
+import { useSongInfo, yue2Mismatch } from './abcMismatch';
+import { LatentImport } from '@/components/shared/songs/LatentImport';
+import { CoverArtSubjectSection } from '@/components/shared/songs/CoverArtSubjectSection';
 import { AiGenerateModal, type AiGenerateResult } from './AiGenerateModal';
 import { Mm3ComposeButton } from './Mm3ComposeButton';
-import { TrainingDraftBar } from './TrainingDraftBar';
-import { applyCreateDraft, createContentParams, createYue2Replay, liveBackendRefusal } from './createContent';
-import { useStudioDraftMirror } from '../../services/studioDraftMirror';
-import { StudioDraftPicker } from '../shared/StudioDraftPicker';
-import { useBackendStore } from '../../stores/backendStore';
-import { setBackendParamFor } from '../../stores/globalParamsStore';
-import { expandWildcards, hasWildcards, randomWildcardSeed } from '../../utils/wildcardUtils';
+import { applyCreateDraft, createContentParams, createYue2AdapterSelection, createYue2Replay, liveBackendRefusal, missingYue2AdapterFolder } from './createContent';
+import { useStudioDraftMirror } from '@/services/studioDraftMirror';
+import { StudioDraftPicker } from '@/components/shared/overlays/StudioDraftPicker';
+import { useBackendStore } from '@/stores/backendStore';
+import { setBackendParamFor, setYue2ScoreInputs } from '@/stores/globalParamsStore';
+import { expandWildcards, hasWildcards, randomWildcardSeed } from '@/utils/wildcardUtils';
 import {
   MM3_CAPTION_SOURCES_KEY, clearMm3CaptionSources, pickNearestBpmTrack,
   readMm3CaptionSources, resolveMm3Caption,
   type Mm3CaptionSourcesHandoff,
-} from '../../utils/mm3CaptionSource';
+} from '@/utils/lyrics/mm3CaptionSource';
 import {
   YUE2_BACKEND_ID, YUE2_CAPTION_DATASET_KEY, YUE2_CAPTION_SOURCES_KEY,
   ensureYue2CaptionSource, pickNearestBpmTrack as pickNearestYue2Track,
@@ -42,28 +45,37 @@ import {
   writeYue2CaptionSelection, yue2CaptionAdapterPath,
   yue2TrackBpm,
   type Yue2CaptionSelection, type Yue2SourceTrack,
-} from '../../utils/yue2CaptionSource';
-import { type TrainingDatasetSummary } from '../../services/trainingApi';
-import { useTrainingStore } from '../../stores/trainingStore';
+} from '@/utils/lyrics/yue2CaptionSource';
+import { type TrainingDatasetSummary } from '@/services/trainingApi';
+import { useTrainingStore } from '@/stores/trainingStore';
 // training-data's worker-scoped dataset list, read through its options so
 // Create and Training Studio share one cache entry per worker.
-import { trainingQueries } from '../../queries/training-data/queries';
-import { extractCaptionTags } from '../../utils/captionTags';
-import { StyledSelect } from '../shared/StyledSelect';
-import { ParamLabel } from '../shared/ParamLabel';
-import { writePersistedState } from '../../hooks/usePersistedState';
-import type { GenerationParams, Song } from '../../types';
+import { trainingQueries } from '@/queries/training-data/queries';
+import { extractCaptionTags } from '@/utils/lyrics/captionTags';
+import { StyledSelect } from '@/components/shared/controls/StyledSelect';
+import { ParamLabel } from '@/components/shared/controls/ParamLabel';
+import { writePersistedState } from '@/hooks/usePersistedState';
+import type { GenerationParams, Song } from '@/types';
 import type { CreateIntent } from '../../../../server/src/contracts/resolution';
+import { errorMessage } from '@/utils/format/errorMessage';
+import { readJson, writeJson } from '@/utils/storage/storageJson';
 
 const NO_DATASETS: TrainingDatasetSummary[] = [];
+// Keep the last draft when Create unmounts. Other studios can write these
+// fields before navigating back to Create.
+let scoreDraft = { caption: readJson('hs-caption', ''), lyrics: readJson('hs-lyrics', '') };
 
 interface CreatePanelProps {
   onGenerate: (params: Partial<GenerationParams>, intent?: CreateIntent) => void;
   activeJobCount: number;
-  reuseData?: { song: Song; timestamp: number; scoreOnly?: boolean } | null;
+  reuseData?: { song: Song; timestamp: number; scoreOnly?: boolean; flashAbc?: string; flashCodes?: boolean } | null;
   /** Filled with a function returning the content params Generate would send, for the Build by section tab. */
   paramsRef?: React.MutableRefObject<(() => Partial<GenerationParams>) | null>;
 }
+
+// The parent can retain the handoff after navigating away. Apply it once so a
+// later visit cannot restore a score the user already cleared.
+const appliedHandoffs = new WeakSet<NonNullable<CreatePanelProps['reuseData']>>();
 
 export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobCount, reuseData, paramsRef }) => {
   const { t } = useTranslation();
@@ -75,7 +87,13 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
 
   // ── Content (per-song) ──
   const [caption, setCaption] = usePersistedState('hs-caption', '');
+  const [mm3Composition, setMm3Composition] = usePersistedState<{ brief: string; caption: string } | null>('hs-mm3Composition', null);
   const [lyrics, setLyrics] = usePersistedState('hs-lyrics', '');
+  useLayoutEffect(() => {
+    if (scoreDraft.caption === caption && scoreDraft.lyrics === lyrics) return;
+    scoreDraft = { caption, lyrics };
+    setYue2ScoreInputs();
+  }, [caption, lyrics]);
   const [negativePrompt, setNegativePrompt] = usePersistedState('hs-negative-prompt', '');
   const [instrumental, setInstrumental] = usePersistedState('hs-instrumental', false);
   const [continuation, setContinuation] = useState<ContinuationSection>();
@@ -122,6 +140,10 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
     ? resolveMm3Caption({ bpm, caption_mm3: mm3Sources!.customCaption }, mm3Sources!.tracks, mm3Sources!)
     : null;
   const mm3CaptionLocked = !!mm3Resolved && mm3Resolved.mode !== 'custom';
+  const matchingMm3Composition = mm3Composition?.brief === caption && typeof mm3Composition.caption === 'string'
+    ? mm3Composition : null;
+  const composedCaption = mm3Mode && !mm3CaptionLocked ? matchingMm3Composition?.caption : undefined;
+  const effectiveCaption = composedCaption?.trim() ? composedCaption : caption;
 
   // The resolved caption IS the caption: the request path sends `caption`
   // unchanged, so nothing server-side needs to know a source was picked. Also
@@ -135,7 +157,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
     const next: Mm3CaptionSourcesHandoff = value === 'auto' || value === 'custom'
       ? { ...mm3Sources, mode: value, selectedTitle: undefined }
       : { ...mm3Sources, mode: 'track', selectedTitle: value.slice('track:'.length) };
-    try { localStorage.setItem(MM3_CAPTION_SOURCES_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+    try { writeJson(MM3_CAPTION_SOURCES_KEY, next); } catch { /* ignore */ }
     setMm3Sources(next);
     // Switching to Custom hands the box back with the song's own caption in it —
     // otherwise it would be left holding the dataset track's.
@@ -151,7 +173,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
   // Keyed by training DATASET id, not by adapter path: a run folder can be
   // moved by hand and the cleanup job can sweep a run's prepared cache, and
   // neither has anything to do with the dataset the captions actually belong
-  // to (see utils/yue2CaptionSource.ts header). `hs-yue2CaptionDataset` is the
+  // to (see utils/lyrics/yue2CaptionSource.ts header). `hs-yue2CaptionDataset` is the
   // dataset in force here — set by a Send-to-Create handoff or by the Dataset
   // dropdown below — and when it is empty this falls back to whatever dataset
   // the engine's resident adapter was trained on, without writing that guess
@@ -171,6 +193,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
   const yue2DatasetsQuery = useQuery({ ...trainingQueries.datasets(trainingWorker), enabled: yue2Mode });
   const yue2DatasetOptions: TrainingDatasetSummary[] = yue2DatasetsQuery.data ?? NO_DATASETS;
   const [yue2Selection, setYue2Selection] = useState<Yue2CaptionSelection>({ mode: 'custom' });
+  const pendingReplayCaption = useRef<string | null>(null);
   const yue2ResolveSeq = useRef(0);
   // The caption as it stands right now, for the effect below — which must not
   // re-run on every keystroke, and so cannot have it as a dependency. Synced in
@@ -240,6 +263,13 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
     const datasetId = yue2Ds.datasetId;
     if (!yue2Mode || !datasetId) {
       setYue2Selection({ mode: 'custom' });
+      return;
+    }
+    if (pendingReplayCaption.current !== null) {
+      const selection = { mode: 'custom' as const, customCaption: pendingReplayCaption.current };
+      pendingReplayCaption.current = null;
+      writeYue2CaptionSelection(datasetId, selection);
+      setYue2Selection(selection);
       return;
     }
     // Automatic is the default, so resolving a captioned dataset can take over
@@ -334,7 +364,10 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
   }, []);
 
   // Global params context — for reuse data
-  const gp = useGlobalParams();
+  // Actions are stable; only the two seed values need live subscriptions.
+  const gp = useGlobalParamsStore.getState();
+  const gpRandomSeed = useGlobalParamsStore(s => s.randomSeed);
+  const gpSeed = useGlobalParamsStore(s => s.seed);
 
   // ── YuE2 score preview ──
   // The "Preview the score first" toggle is a YuE2 backend extension, so it
@@ -345,7 +378,8 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
   // The form and its caption choices, mirrored into this browser's server draft.
   const activeBackendId = useBackendStore(s => s.activeBackendId);
   const draft = useStudioDraftMirror('create', token, {
-    'hs-caption': caption, 'hs-lyrics': lyrics, 'hs-negative-prompt': negativePrompt, 'hs-instrumental': instrumental,
+    'hs-caption': caption, 'hs-mm3Composition': matchingMm3Composition,
+    'hs-lyrics': lyrics, 'hs-negative-prompt': negativePrompt, 'hs-instrumental': instrumental,
     'hs-lora-trigger': loraTrigger, 'hs-beat-intro': beatIntro, 'hs-intro-bars': introBars,
     'hs-title': title, 'hs-artist': artist, 'hs-subject': subject, 'hs-bpm': bpm, 'hs-keyScale': keyScale,
     'hs-timeSignature': timeSignature, 'hs-duration': duration, 'hs-vocalLanguage': vocalLanguage,
@@ -359,43 +393,95 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
   const refuseDraft = useMemo(() => liveBackendRefusal(() => useBackendStore.getState().activeBackendId,
     id => useBackendStore.getState().backends.find(b => b.id === id)?.displayName ?? id), []);
   const applyDraft = useCallback((body: { fields: Record<string, unknown> }) => {
+    if (!Object.hasOwn(body.fields, 'hs-mm3Composition')) setMm3Composition(null);
     applyCreateDraft(body, writePersistedState);
     const selection = yue2Ds.datasetId ? body.fields[`hs-yue2CaptionSource:ds:${yue2Ds.datasetId}`] : undefined;
     if (selection && typeof selection === 'object') setYue2Selection(selection as Yue2CaptionSelection);
-  }, [yue2Ds.datasetId]);
+  }, [yue2Ds.datasetId, setMm3Composition]);
   const yue2PreviewScore = useGlobalParamsStore((s: any) => !!s.backendParams?.yue2PreviewScore);
   const yue2AbcSupplied = useGlobalParamsStore((s: any) => typeof s.backendParams?.yue2Abc === 'string' && !!s.backendParams.yue2Abc.trim());
+  const yue2Abc = useGlobalParamsStore((s: any) => typeof s.backendParams?.yue2Abc === 'string' ? s.backendParams.yue2Abc as string : '');
+  const yue2IncludeTail = useGlobalParamsStore((s: any) => s.backendParams?.yue2CaptionBpmKey !== false);
+  const yue2ScoreTempo = useGlobalParamsStore((s: any) => s.backendParams?.yue2TempoSource === 'score');
+  const yue2CotOff = useGlobalParamsStore((s: any) => s.backendParams?.yue2Cot === 'off');
+  const yue2FlashCodes = useGlobalParamsStore((s: any) => typeof s.backendParams?.yue2FlashCodes === 'string' ? s.backendParams.yue2FlashCodes as string : '');
   const [scorePreview, setScorePreview] = useState<{ open: boolean; params: Partial<GenerationParams> | null; data: Yue2ScorePreviewData | null; error: string | null }>(
     { open: false, params: null, data: null, error: null });
-  const planScore = useCallback(async (params: Partial<GenerationParams>, freshSeed: boolean) => {
+  // Minimised: the sheet is hidden but the plan stays until Continue, Retry or Cancel.
+  const [scoreMin, setScoreMin] = useState(false);
+  const planScore = useCallback(async (params: Partial<GenerationParams>, freshSeed: boolean, typedSeed?: number) => {
     if (!token) return;
+    setScoreMin(false);
     setScorePreview({ open: true, params, data: null, error: null });
     try {
       // The plan and the render must share a seed for the render to be
       // reproducible from the sheet the user approved. Retry asks for a new
       // draw; the first attempt honours the global seed control.
-      const seedParams = freshSeed
+      const seedParams = typedSeed !== undefined
+        ? { ...params, randomSeed: false, seed: typedSeed }
+        : freshSeed
         ? { ...params, randomSeed: true, seed: -1 }
-        : { ...params, randomSeed: gp.randomSeed, seed: gp.seed };
+        : { ...params, randomSeed: gpRandomSeed, seed: gpSeed };
       const data = await generateApi.yue2Plan(seedParams);
       setScorePreview(prev => (prev.open ? { ...prev, data } : prev));
     } catch (err) {
-      setScorePreview(prev => (prev.open ? { ...prev, error: err instanceof Error ? err.message : String(err) } : prev));
+      setScorePreview(prev => (prev.open ? { ...prev, error: errorMessage(err) } : prev));
     }
-  }, [token, gp.randomSeed, gp.seed]);
+  }, [token, gpRandomSeed, gpSeed]);
 
   // ── Reuse data (Edit) — restores ALL generation params for full reproducibility ──
   useEffect(() => {
-    if (!reuseData) return;
+    if (!reuseData || appliedHandoffs.has(reuseData)) return;
+    appliedHandoffs.add(reuseData);
+    pendingReplayCaption.current = null;
+    const loadYue2Draft = (style: string, words: string) => {
+      // The sheet or seed set below belongs to the incoming text.
+      scoreDraft = { caption: style, lyrics: words };
+      const selection = { mode: 'custom' as const, customCaption: style };
+      if (yue2Ds.datasetId) writeYue2CaptionSelection(yue2Ds.datasetId, selection);
+      else pendingReplayCaption.current = style;
+      setYue2Selection(selection);
+    };
+    if (reuseData.flashAbc || reuseData.flashCodes) {
+      const { song, flashAbc } = reuseData;
+      const saved = song.generationParams ?? song.generation_params;
+      const style = song.style || song.caption || (typeof saved?.caption === 'string' ? saved.caption : '');
+      const words = song.lyrics ?? (typeof saved?.lyrics === 'string' ? saved.lyrics : '');
+      loadYue2Draft(style, words);
+      setCaption(style);
+      setLyrics(words);
+      setInstrumental(!words.trim());
+      setTitle(song.title);
+      setContinuation(undefined);
+      // Same music: the Flash song's own tokens, rendered by YuE2 as they are.
+      setBackendParamFor(YUE2_BACKEND_ID, 'yue2FlashCodes', reuseData.flashCodes ? song.id : '');
+      setYue2ScoreInputs(flashAbc);
+      if (!flashAbc) return;
+      if (useGlobalParamsStore.getState().backendParams.yue2Cot === 'off') {
+        setBackendParamFor(YUE2_BACKEND_ID, 'yue2Cot', 'full');
+      }
+      setBackendParamFor(YUE2_BACKEND_ID, 'yue2ScoreOrigin', 'supplied');
+      return;
+    }
     const gpData = reuseData.song.generationParams;
     if (!gpData) return;
-    const yue2Reuse = (reuseData.song.backend ?? gpData.backend) === YUE2_BACKEND_ID;
+    const reuseBackend = reuseData.song.backend ?? gpData.backend;
+    const yue2Reuse = reuseBackend === YUE2_BACKEND_ID;
+    if (reuseBackend === 'flash') {
+      const saved = Object.fromEntries(Object.entries(gpData));
+      for (const key of ['flashPlanBpm', 'flashPlanKey', 'flashPlanTimeSignature', 'flashPlanLanguage', 'flashPlanCaption', 'flashPlanCaptionPrompt']) {
+        setBackendParamFor('flash', key, saved[key]);
+      }
+    }
 
     // Style Description field ← user's original style input from generation_params
     // Priority: gpData.caption (original user input) → song.style (DB column)
-    setCaption(gpData.caption || reuseData.song.style || '');
+    const style = gpData.caption || reuseData.song.style || '';
+    const words = gpData.lyrics || reuseData.song.lyrics || '';
+    if (yue2Reuse) loadYue2Draft(style, words);
+    setCaption(style);
     // Lyrics
-    setLyrics(gpData.lyrics || reuseData.song.lyrics || '');
+    setLyrics(words);
     if (yue2Reuse && gpData.instrumental !== undefined) setInstrumental(gpData.instrumental);
     // Song info metadata
     if (gpData.title || reuseData.song.title) setTitle(gpData.title || reuseData.song.title || '');
@@ -435,7 +521,9 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
       setContinuation(replay.continuation);
       // Planning and composing share an engine RNG. Replay the same path:
       // an engine-planned track must plan again before composing.
+      setBackendParamFor(YUE2_BACKEND_ID, 'yue2FlashCodes', '');
       for (const [key, value] of Object.entries(replay.shared)) {
+        if (key === 'yue2Abc' || key === 'yue2NoiseSeed') continue;
         setBackendParamFor(YUE2_BACKEND_ID, key, value);
       }
       // Older rows have these provenance flags but no explicit origin.
@@ -445,11 +533,41 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
         ?? (gpData.yue2?.abc_supplied || gpData.yue2?.abc_planned ? 'supplied' : 'engine');
       setBackendParamFor(YUE2_BACKEND_ID, 'yue2ScoreOrigin', scoreOrigin);
       setBackendParamFor(YUE2_BACKEND_ID, 'yue2AutoReplan', gpData.yue2AutoReplan !== false);
-      setBackendParamFor(YUE2_BACKEND_ID, 'yue2Abc', scoreOrigin === 'supplied'
-        ? gpData.yue2Abc ?? gpData.yue2Request?.abc ?? '' : '');
-      setBackendParamFor(YUE2_BACKEND_ID, 'yue2NoiseSeed', gpData.yue2NoiseSeed ?? gpData.yue2Request?.noise_seed ?? gpData.seed);
+      // The saved choice, else what the planner did: songs from before the
+      // toggle planned freely.
+      setBackendParamFor(YUE2_BACKEND_ID, 'yue2FollowLyricTags',
+        gpData.yue2FollowLyricTags ?? gpData.yue2Request?.plan_follow_tags === true);
+      setYue2ScoreInputs(scoreOrigin === 'supplied' ? gpData.yue2Abc ?? gpData.yue2Request?.abc : undefined,
+        gpData.yue2NoiseSeed ?? gpData.yue2Request?.noise_seed ?? gpData.seed);
       setBackendParamFor(YUE2_BACKEND_ID, 'yue2BatchSize', 1);
       setBackendParamFor(YUE2_BACKEND_ID, 'yue2Variations', 1);
+      // The adapter picks and Planner/Composer/NAR strengths live in the global
+      // bar, not in the replay: put the saved ones back so the reuse renders
+      // with the adapter it was made with.
+      const adapterSelection = createYue2AdapterSelection(gpData);
+      if (adapterSelection) {
+        void useBackendStore.getState().selectModels(adapterSelection, YUE2_BACKEND_ID).then(ok => {
+          // The picker lists adapters from the training index and the one scan
+          // folder. A saved adapter from another folder renders fine but is
+          // missing from the list; offer the folder, never switch it silently.
+          if (!ok) return;
+          const known = useBackendStore.getState().models[YUE2_BACKEND_ID]?.lmAdapters ?? [];
+          const folder = missingYue2AdapterFolder(adapterSelection, known);
+          if (!folder) return;
+          toast.info(
+            <div className="flex flex-col gap-1">
+              <span className="break-all">{t('createPanel.yue2AdapterOutsideFolder', 'The adapter of this song is outside the scanned adapter folder, so the picker does not list it: {{folder}}', { folder })}</span>
+              <button
+                className="self-start text-sm font-medium text-pink-500 hover:text-pink-400 underline"
+                onClick={() => { void useBackendStore.getState().selectModels({ lmAdapterFolder: folder }, YUE2_BACKEND_ID); }}
+              >
+                {t('createPanel.yue2AdapterUseFolder', 'Scan this folder')}
+              </button>
+            </div>,
+            { autoClose: false },
+          );
+        });
+      }
       gp.setBatchSize(1);
     } else if (gpData.batchSize) gp.setBatchSize(gpData.batchSize);
     if (gpData.useCotCaption !== undefined) gp.setUseCotCaption(gpData.useCotCaption);
@@ -494,44 +612,84 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
   // YuE2 hides auto-expand, the LoRA trigger and Beat I/O (its adapters
   // carry their trigger), so stored values must not ride along unseen.
   const yue2Ui = activeBackendId === YUE2_BACKEND_ID;
+  const [allowedMismatch, setAllowedMismatch] = useState('');
+  const [scoreResolution, setScoreResolution] = useState<{ abc: string; key: string; bpm: number; side: string; semitones: number } | null>(null);
+  const checkedCaption = yue2Resolved?.caption ?? effectiveCaption;
+  const resolutionCurrent = !!scoreResolution && scoreResolution.abc === yue2Abc && scoreResolution.key === keyScale && scoreResolution.bpm === bpm;
+  const mismatch = yue2Mismatch(yue2Abc, keyScale, bpm, checkedCaption, yue2IncludeTail, yue2ScoreTempo, resolutionCurrent);
+  const mismatchActive = yue2Ui && !yue2CotOff && !yue2FlashCodes && !!yue2Abc.trim() && mismatch.differs;
+  const mismatchFingerprint = JSON.stringify([yue2Abc, keyScale, bpm, checkedCaption, yue2IncludeTail, yue2ScoreTempo]);
+  const mismatchAllowed = mismatchActive && allowedMismatch === mismatchFingerprint;
+  const modeChange = !!mismatch.scoreKey && !!keyScale && mismatch.scoreKey.toLowerCase().endsWith('minor') !== keyScale.toLowerCase().endsWith('minor');
+  const songUnavailable = (mismatch.styleKeyDiffers && !keyScale) || (mismatch.styleBpmDiffers && bpm <= 0);
+  const useAbcValues = () => {
+    const nextKey = mismatch.scoreKey || keyScale;
+    const nextBpm = mismatch.scoreBpm || bpm;
+    // Automatic dataset captions can change with BPM. That automatic change
+    // belongs to this resolution, so it must not clear the supplied score.
+    if (yue2CaptionLocked && yue2SourcesActive) {
+      const next = resolveYue2Caption(yue2Selection.customCaption ?? caption, nextBpm, yue2Tracks, yue2Selection);
+      scoreDraft = { caption: next.caption, lyrics };
+    }
+    setKeyScale(nextKey); setBpm(nextBpm);
+    setScoreResolution({ abc: yue2Abc, key: nextKey, bpm: nextBpm, side: 'ABC', semitones: 0 });
+  };
+  const useSongValues = () => {
+    try {
+      const result = useSongInfo(yue2Abc, keyScale, bpm);
+      setYue2ScoreInputs(result.abc);
+      setKeyScale(result.key);
+      setScoreResolution({ abc: result.abc, key: result.key, bpm, side: 'Song Info', semitones: result.semitones });
+    } catch (error) { toast.error(errorMessage(error)); }
+  };
+  const coreCaps = useBackendStore(s => s.capabilities[s.activeBackendId]?.core);
+  const vocalsAvailable = coreCaps?.vocals !== false;
   const compose = yue2Ui || activeBackendId === 'heartmula'
     ? { autoExpand: false, loraTrigger: '', beatIntro: false, introBars }
-    : { autoExpand, loraTrigger, beatIntro, introBars };
+    : { autoExpand, loraTrigger: coreCaps?.loraTrigger === false ? '' : loraTrigger, beatIntro, introBars };
 
   /** The content params a render would send, as Generate assembles them. */
   const assembleParams = () => {
     // Wildcard auto-expand: reproducible from the DiT seed when it's locked,
     // fresh randomness when the seed is random anyway
-    const wcSeed = gp.randomSeed ? randomWildcardSeed() : Number(gp.seed);
-    const resolvedCaption = compose.autoExpand && hasWildcards(caption)
-      ? expandWildcards(caption, wcSeed, 0) : caption;
+    const wcSeed = gpRandomSeed ? randomWildcardSeed() : Number(gpSeed);
+    const resolvedCaption = compose.autoExpand && hasWildcards(effectiveCaption)
+      ? expandWildcards(effectiveCaption, wcSeed, 0) : effectiveCaption;
     const resolvedLyrics = compose.autoExpand && hasWildcards(lyrics)
       ? expandWildcards(lyrics, wcSeed, 0) : lyrics;
 
     const params = createContentParams({
-      caption, lyrics, negativePrompt, instrumental, loraTrigger: compose.loraTrigger, beatIntro: compose.beatIntro, introBars,
+      caption: effectiveCaption, lyrics, negativePrompt, instrumental, loraTrigger: compose.loraTrigger, beatIntro: compose.beatIntro, introBars,
       title, artist, subject, bpm, keyScale, timeSignature, duration, vocalLanguage, sourceLatentUrl, yue2Continuation: continuation,
     }, { mm3Mode, yue2Active: activeBackendId === YUE2_BACKEND_ID,
       durationMax: useBackendStore.getState().capabilities[activeBackendId]?.core.duration.max,
       resolvedCaption, resolvedLyrics });
+    if (yue2Ui && !yue2CotOff && yue2Abc.trim()) {
+      const choice = mismatchAllowed ? { side: 'mismatch allowed', semitones: 0 }
+        : scoreResolution && scoreResolution.abc === yue2Abc && scoreResolution.key === keyScale
+          && scoreResolution.bpm === bpm ? scoreResolution : undefined;
+      if (choice) Object.assign(params, { yue2MismatchResolution: { side: choice.side, semitones: choice.semitones,
+        abcKey: mismatch.scoreKey, abcBpm: mismatch.scoreBpm, styleKey: mismatch.styleKey, styleBpm: mismatch.styleBpm } });
+    }
     return params;
   };
   if (paramsRef) paramsRef.current = assembleParams;
 
   const handleGenerate = () => {
+    if (mismatchActive && !mismatchAllowed) return;
     const params = assembleParams();
     // A pasted lead sheet (#181) is the score; previewing would plan a new one
     // and throw it away.
-    if (yue2Mode && !continuation && yue2PreviewScore && !yue2AbcSupplied) {
+    if (yue2Mode && !continuation && !yue2FlashCodes && yue2PreviewScore && !yue2AbcSupplied) {
       void planScore(params, false);
       return;
     }
     onGenerate(params, createIntent(params));
   };
 
-  const createIntent = (legacyParams: Partial<GenerationParams>): CreateIntent => ({
+  const createIntent = (legacyParams: Partial<GenerationParams>, intentLyrics = lyrics): CreateIntent => ({
     kind: 'create',
-    params: { ...legacyParams, caption, lyrics },
+    params: { ...legacyParams, caption: effectiveCaption, lyrics: intentLyrics },
     compose,
     ...(mm3SourcesActive ? { captionSource: {
       engine: 'minimax-m3' as const,
@@ -650,7 +808,6 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
 
   return (
     <div className="h-full min-w-0 flex flex-col bg-zinc-50 dark:bg-suno">
-      <TrainingDraftBar />
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-zinc-200 dark:border-white/5">
         <h2 className="text-lg font-bold text-zinc-900 dark:text-white">{t('createPanel.title')}</h2>
@@ -674,7 +831,10 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
         onScroll={(e) => { if (e.currentTarget.scrollLeft !== 0) e.currentTarget.scrollLeft = 0; }}
       >
         <ContentSection
-          caption={caption} onCaptionChange={setCaption}
+          caption={caption} onCaptionChange={value => {
+            setCaption(value);
+            setMm3Composition(null);
+          }}
           lyrics={lyrics} onLyricsChange={setLyrics}
           instrumental={instrumental} onInstrumentalChange={setInstrumental}
           title={title} onTitleChange={setTitle}
@@ -685,7 +845,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
           beatIntro={beatIntro} onBeatIntroChange={setBeatIntro}
           introBars={introBars} onIntroBarsChange={setIntroBars}
           autoExpand={autoExpand} onAutoExpandChange={setAutoExpand}
-          wildcardSeed={gp.randomSeed ? undefined : Number(gp.seed)}
+          wildcardSeed={gpRandomSeed ? undefined : Number(gpSeed)}
           captionReadOnly={mm3CaptionLocked || yue2CaptionLocked}
           yue2Mode={yue2Ui}
           afterStyle={yue2DatasetFold}
@@ -752,15 +912,15 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
             The Dataset row is always reachable in YuE2 mode, even before any
             dataset is chosen, so switching backends never hides the control
             below the fold the way #163 did for the caption source itself. */}
-        {/* MM3 only: turn the plain-English caption into a Structured Caption.
-            Hidden while a dataset caption is locked in — composing would only
-            overwrite a box the user cannot edit. */}
+        {/* A locked dataset caption takes precedence over the composer. */}
         {mm3Mode && !mm3CaptionLocked && (
           <div className="pt-2">
             <Mm3ComposeButton
+              key={caption}
               brief={caption}
               controls={{ bpm, keyScale, timeSignature, duration, vocalLanguage, vocalGender }}
-              onComposed={setCaption}
+              composedCaption={composedCaption}
+              onComposed={value => setMm3Composition(value === null ? null : { brief: caption, caption: value })}
             />
           </div>
         )}
@@ -772,6 +932,9 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
           duration={duration} onDurationChange={setDuration}
           vocalLanguage={vocalLanguage} onVocalLanguageChange={setVocalLanguage}
           vocalGender={vocalGender} onVocalGenderChange={setVocalGender}
+          vocalGenderAvailable={mm3Mode && !mm3CaptionLocked}
+          mismatch={{ differs: mismatchActive, modeChange, songUnavailable, allowed: mismatchAllowed,
+            onAllow: v => setAllowedMismatch(v ? mismatchFingerprint : ''), onAbc: useAbcValues, onSong: useSongValues }}
         />
 
         {/* Latent import — only ACE-Step reads a source latent */}
@@ -792,15 +955,37 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
       </div>
 
       {/* Generate button */}
-      {yue2Ui && <div className="px-4 pb-3"><Yue2Continuation value={continuation} onChange={setContinuation} /></div>}
+      {yue2Ui && yue2FlashCodes && <div className="px-4 pb-3"><FlashCodesChip songId={yue2FlashCodes}
+        onClear={() => setBackendParamFor(YUE2_BACKEND_ID, 'yue2FlashCodes', '')} /></div>}
+      {yue2Ui && !yue2FlashCodes && <div className="px-4 pb-3"><Yue2Continuation value={continuation} onChange={setContinuation} /></div>}
       <div className="px-4 py-3 border-t border-zinc-200 dark:border-white/5 space-y-2">
+        {yue2Ui && yue2AbcSupplied && !yue2CotOff && !yue2FlashCodes && (
+          <div className="flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+            <Music2 size={14} className="shrink-0" aria-hidden="true" />
+            <span role="status">{t('createPanel.yue2SuppliedScore', 'Using a supplied lead sheet. Planner skipped.')}</span>
+            <button type="button" className="ml-auto shrink-0 rounded px-2 py-1 font-semibold hover:bg-amber-500/20"
+              aria-label={t('createPanel.yue2ClearSuppliedScoreLabel', 'Clear supplied lead sheet and noise seed')}
+              onClick={() => setYue2ScoreInputs()}>
+              {t('createPanel.yue2ClearSuppliedScore', 'Clear')}
+            </button>
+          </div>
+        )}
+        {scorePreview.open && scoreMin && (
+          <button onClick={() => setScoreMin(false)}
+            className="w-full flex items-center justify-center gap-2 py-1.5 rounded-lg text-xs font-semibold border border-amber-500/50 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10">
+            {scorePreview.data ? <Music2 size={12} /> : <Loader2 size={12} className="animate-spin" />}
+            {scorePreview.error ? t('createPanel.yue2ScoreChipError', 'Lead sheet failed — reopen')
+              : scorePreview.data ? t('createPanel.yue2ScoreChipReady', 'Lead sheet ready — reopen')
+              : t('createPanel.yue2ScoreChipPlanning', 'Planning the lead sheet…')}
+          </button>
+        )}
         <button
           className="w-full flex items-center justify-center gap-2 py-3 rounded-xl font-semibold text-sm transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed bg-gradient-to-r from-pink-600 to-purple-600 hover:from-pink-500 hover:to-purple-500 hover:shadow-lg hover:shadow-pink-500/20 text-white"
           onClick={handleGenerate}
-          disabled={yue2Ui ? !!continuation && (!continuation.sourceAudioUrl || !Number.isFinite(continuation.start)
+          disabled={mismatchActive && !mismatchAllowed || (yue2Ui ? !!continuation && (!continuation.sourceAudioUrl || !Number.isFinite(continuation.start)
             || !Number.isFinite(continuation.end) || continuation.start < 0 || continuation.end <= continuation.start
             || continuation.end - continuation.start > 30 || Math.floor(continuation.end * 25) <= Math.floor(continuation.start * 25))
-            : !caption.trim() && !lyrics.trim() && !instrumental}
+            : !caption.trim() && (!vocalsAvailable || (!lyrics.trim() && !instrumental)))}
         >
           {activeJobCount > 0 ? (
             <>
@@ -832,17 +1017,37 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
       {/* YuE2 lead-sheet preview: continue renders the approved score with
           its seed pinned; retry plans again with a fresh seed. */}
       <Yue2ScorePreviewModal
-        open={scorePreview.open}
+        open={scorePreview.open && !scoreMin}
         data={scorePreview.data}
         error={scorePreview.error}
-        onCancel={() => setScorePreview({ open: false, params: null, data: null, error: null })}
-        onRetry={() => { if (scorePreview.params) void planScore(scorePreview.params, true); }}
+        requestedKey={requestedScoreKey(scorePreview.params?.keyScale, scorePreview.params?.caption)}
+        onAbcChange={abc => setScorePreview(prev => (prev.data ? { ...prev, data: { ...prev.data, abc } } : prev))}
+        lyrics={scorePreview.params?.lyrics ?? ''}
+        onLyricsChange={lyrics => setScorePreview(prev => (prev.params ? { ...prev, params: { ...prev.params, lyrics } } : prev))}
+        onMinimize={() => setScoreMin(true)}
+        onCancel={() => { setScoreMin(false); setScorePreview({ open: false, params: null, data: null, error: null }); }}
+        onRetry={seed => { if (scorePreview.params) void planScore(scorePreview.params, true, seed); }}
         onContinue={() => {
           const { params, data } = scorePreview;
+          if (params && data && yue2Mismatch(data.abc, keyScale, bpm, checkedCaption, yue2IncludeTail, yue2ScoreTempo).differs) {
+            const approvedLyrics = params.lyrics ?? '';
+            scoreDraft = { caption, lyrics: approvedLyrics };
+            setLyrics(approvedLyrics);
+            setYue2ScoreInputs(data.abc);
+            useGlobalParamsStore.getState().setSeed(data.seed);
+            useGlobalParamsStore.getState().setRandomSeed(false);
+            setScoreMin(false);
+            setScorePreview({ open: false, params: null, data: null, error: null });
+            toast.info(t('createPanel.resolveScoreMismatch', 'Choose how to resolve the lead sheet mismatch before generating.'));
+            return;
+          }
+          setScoreMin(false);
           setScorePreview({ open: false, params: null, data: null, error: null });
           if (!params || !data) return;
           const approved = { ...params, yue2Abc: data.abc, seed: data.seed, randomSeed: false } as Partial<GenerationParams>;
-          onGenerate(approved, createIntent(approved));
+          const approvedLyrics = params.lyrics ?? '';
+          setLyrics(approvedLyrics);
+          onGenerate(approved, createIntent(approved, approvedLyrics));
         }}
       />
     </div>

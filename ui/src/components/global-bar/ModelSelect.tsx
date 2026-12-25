@@ -8,6 +8,7 @@ import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { ChevronDown, Check, Search } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { splitModel } from './modelLabels';
+import { useClickOutside } from '@/hooks/useClickOutside';
 
 /** Detect model format from the raw model name/path.
  *  ONNX detection: .onnx extension OR known ONNX directory name patterns
@@ -113,16 +114,7 @@ export const ModelSelect: React.FC<ModelSelectProps> = ({
     : options;
 
   // Close on click outside
-  useEffect(() => {
-    if (!open) return;
-    const handler = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handler);
-    return () => document.removeEventListener('mousedown', handler);
-  }, [open]);
+  useClickOutside([containerRef], () => setOpen(false), open);
 
   // On open: reset the query and focus the filter input. On close: clear query.
   useEffect(() => {
@@ -318,24 +310,27 @@ export const ModelSelect: React.FC<ModelSelectProps> = ({
 export const VariantModelSelect: React.FC<ModelSelectProps & {
   variantLabel?: (variant: string) => string;
   quantLabel?: (name: string) => string;
-}> = ({ variantLabel, quantLabel, ...props }) => {
+  /** A catalogue with explicit model and quant labels always uses both controls. */
+  splitOption?: typeof splitModel;
+}> = ({ variantLabel, quantLabel, splitOption, ...props }) => {
   const { t } = useTranslation();
+  const split = splitOption ?? splitModel;
   const groups = new Map<string, string[]>();
   for (const o of props.options) {
-    const v = splitModel(o).variant;
+    const v = split(o).variant;
     groups.set(v, [...(groups.get(v) ?? []), o]);
   }
   // Nothing to group when every option is its own variant (or all share one).
-  if (groups.size < 2 || groups.size === props.options.length) return <ModelSelect {...props} />;
+  if (!splitOption && (groups.size < 2 || groups.size === props.options.length)) return <ModelSelect {...props} />;
 
   const formatLabel = props.formatLabel ?? ((n: string) => n);
   const labelVariant = variantLabel ?? formatLabel;
-  const current = splitModel(props.value);
+  const current = split(props.value);
   const pick = (variant: string) => {
     const quants = groups.get(variant) ?? [];
     const usable = quants.filter(o => !props.disabledReason?.(o));
     // Keep the quant you had when the new variant has it.
-    return usable.find(o => splitModel(o).quant.toLowerCase() === current.quant.toLowerCase())
+    return usable.find(o => split(o).quant.toLowerCase() === current.quant.toLowerCase())
       ?? usable[0] ?? quants[0];
   };
   return (
@@ -360,7 +355,7 @@ export const VariantModelSelect: React.FC<ModelSelectProps & {
           {...props}
           id={props.id && `${props.id}-quant`}
           options={groups.get(current.variant) ?? []}
-          formatLabel={quantLabel ?? ((o) => splitModel(o).quant || formatLabel(o))}
+          formatLabel={quantLabel ?? ((o) => split(o).quant || formatLabel(o))}
           filterable={false}
         />
       </div>

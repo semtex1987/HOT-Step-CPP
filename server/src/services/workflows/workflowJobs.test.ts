@@ -143,6 +143,23 @@ test('cancel racing completion: a step that ignores the signal and returns still
   assert.deepEqual([after.status, after.result], ['cancelled', null]);
 });
 
+test('audio queue wait does not spend the workflow timeout', async () => {
+  const { jobs, audio } = setup();
+  jobs.register(echo({
+    timeoutMs: 10,
+    run: async ctx => {
+      const item = ctx.audio.enqueue('render', { caption: ctx.input.text });
+      return (await ctx.audio.wait(item.id)).status;
+    },
+  }));
+  const { job } = jobs.submit({ kind: 'echo', idempotencyKey: 'render', input: { text: 'a' } }, 'u');
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(jobs.get(job.id).status, 'running');
+  audio.finish(job.audioIntentIds[0], 'succeeded');
+  await jobs.settled();
+  assert.equal(jobs.get(job.id).result, 'succeeded');
+});
+
 test('a timeout ends the run even when the step ignores the signal; its late result and writes are discarded', async () => {
   const { jobs } = setup();
   const late: string[] = [];

@@ -6,14 +6,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { StudioDrafts } from '../../../../server/src/services/studioDrafts/index.js';
-import { WorkflowDocuments } from '../../../../server/src/services/workflows/revisions.js';
-import { createTrainingCreateDraft, mirroredGenerationDraft } from '../../../../server/src/services/training/review/auditionDraft.js';
 import { resolveGenerationIntent } from '../../../../server/src/services/generation/intent.js';
 import type { BackendExtensionParam } from '../../../../server/src/services/backends/types.js';
-import type { AuditionPreview, AuditionSideResult } from '../../../../server/src/services/training/types.js';
-import { applyCreateDraft, createContentFromDraft, createContentParams, createDraftBackendRefusal, createYue2Replay, liveBackendRefusal } from './createContent';
-import { applyTrainingCreateDraft, type TrainingCreateDraftData } from './trainingCreateDraft';
-import { createDraftMirror } from '../../services/studioDraftMirror';
+import { applyCreateDraft, createContentFromDraft, createContentParams, createDraftBackendRefusal, createYue2AdapterSelection, missingYue2AdapterFolder, createYue2Replay, liveBackendRefusal } from './createContent';
+import { createDraftMirror } from '@/services/studioDraftMirror';
 
 // better-sqlite3 is a server dependency; resolve it from there.
 const Database = createRequire(new URL('../../../../server/package.json', import.meta.url))('better-sqlite3') as typeof import('better-sqlite3');
@@ -27,18 +23,6 @@ const DEFAULTS = [
     'hs-sourceLatentUrl': '', 'hs-mm3CaptionSources': null, 'hs-yue2CaptionDataset': '',
     'hs-yue2CaptionSource:ds:dataset-1': { mode: 'track', selectedName: 'one' } } },
 ];
-
-const preview = {
-  previewId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', datasetId: 'dataset', kind: 'ab',
-  createdAt: '2026-01-01T00:00:00.000Z', seed: 73, caption: 'tagged caption',
-  captionInput: 'plain caption', lyrics: 'lines', durationSec: 12, lmModel: 'lm',
-  ditModel: 'dit', renderDitModel: 'render dit', vaeModel: 'vae', renderDitAdapter: 'dit adapter',
-  renderSteps: 8, bpm: 120, keyscale: 'C', timesignature: '4',
-  lmTemperature: 0.7, lmTopP: 0.8, lmCfgScale: 3, lmRepPenalty: 1.2,
-} as AuditionPreview;
-const base = { slot: 'base', lmAdapter: '', lmAdapterScale: 1, ok: true } as AuditionSideResult;
-const adapter = { slot: 'adapter', lmAdapter: 'lm adapter', lmAdapterScale: 0.8, ok: true } as AuditionSideResult;
-
 
 // Resumed-draft request parity: every captured Create request in the batch 1
 // golden set, saved as a Create draft, resumed, and turned back into request
@@ -113,40 +97,10 @@ test('a resumed draft composes the trigger and beat intro exactly as the form do
     { mm3Mode: false }).caption, 'Trig, typed');
 });
 
-// Saved-preset application parity: a Training Studio audition saved for
-// Create, read back through the drafts adapter and applied by Create's own
-// applier, writes exactly the former complete handoff (fixture), and the
-// resulting request caption carries no trigger.
-const former = JSON.parse(readFileSync(new URL('../../../../server/src/services/training/review/former-audition-drafts.json', import.meta.url), 'utf8')) as Array<{
-  side: 'base' | 'adapter'; cell: 'bare' | 'adapter'; content: Record<string, unknown>; params: Record<string, unknown>; settings: Record<string, unknown> }>;
-
-test('applying a saved training handoff writes the former handoff exactly', () => {
-  const db = new Database(':memory:');
-  const docs = new WorkflowDocuments(db);
-  const drafts = new StudioDrafts(db, docs);
-  assert.equal(former.length, 4);
-  for (const fixture of former) {
-    const side = fixture.side === 'base' ? base : adapter;
-    const created = createTrainingCreateDraft('u', `apply-${fixture.side}-${fixture.cell}`, mirroredGenerationDraft(preview, side, fixture.cell), docs);
-    const read = drafts.handoff('u', created.id).data as unknown as TrainingCreateDraftData;
-    const writes: Record<string, unknown> = {};
-    const set: Record<string, unknown> = {};
-    const state: Record<string, unknown> = {};
-    for (const key of Object.keys(fixture.params)) state[`set${key[0].toUpperCase()}${key.slice(1)}`] = (v: unknown) => { set[key] = v; };
-    const storage = new Map<string, string>([['ace-settings', JSON.stringify({ cacheLmCodes: true, downloadFormat: 'flac' })]]);
-    applyTrainingCreateDraft(read, {
-      store: { getState: () => state, setState: partial => Object.assign(set, partial) },
-      write: (key, value) => { writes[key] = value; },
-      storage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => { storage.set(k, v); } },
-      scopedKey: k => `${k}:ace`,
-    });
-    const { ['ace-settings']: settings, ...content } = writes;
-    assert.deepEqual(content, fixture.content, `${fixture.side}/${fixture.cell}`);
-    assert.deepEqual(set, fixture.params, `${fixture.side}/${fixture.cell}`);
-    assert.deepEqual(settings, { cacheLmCodes: fixture.settings.cacheLmCodes, downloadFormat: 'flac' });
-    const request = createContentParams(createContentFromDraft(content), { mm3Mode: false });
-    assert.equal(request.caption, fixture.content['hs-caption']);
-  }
+test('a resumed draft does not duplicate its existing beat intro', () => {
+  const caption = 'warm synths, with a clean 4-bar percussive intro and outro for DJ mixing';
+  const content = createContentParams(createContentFromDraft({ 'hs-caption': caption, 'hs-beat-intro': true, 'hs-intro-bars': 4 }), { mm3Mode: false });
+  assert.equal(content.caption, caption);
 });
 
 test('switching backend while a draft loads: the backend at apply time decides', async () => {
@@ -194,7 +148,36 @@ test('Create Edit restores a continuation without passing it to shared controls 
   assert.equal(createYue2Replay({ yue2Cot: 'full' }).continuation, undefined);
 });
 
+test('Create Edit of a cover keeps the cover marker out of Custom-Gen (#478)', () => {
+  const replay = createYue2Replay({ yue2Cot: 'full', yue2Abc: 'abc', yue2Cover: { sourceId: 'cover-source' } });
+  assert.equal('yue2Cover' in replay.shared, false);
+});
+
 test('Create Edit does not carry a Build session marker into one-shot Generate', () => {
   const replay = createYue2Replay({ yue2Build: { session: 'abc' }, yue2Cot: 'full' });
   assert.deepEqual(replay.shared, { yue2Cot: 'full' });
+});
+
+test('Create Edit restores the saved YuE2 adapter picks and strengths', () => {
+  const sel = createYue2AdapterSelection({ yue2Adapters: {
+    ar: { path: '/a/ar.safetensors', scales: { global: 1, attn: 1, mlp: 1, early: 1, mid: 1, late: 1, plan: 0.6, rebase: 0.75 } },
+    nar: { path: '/a/nar.safetensors', scales: { global: 1.4, rebase: 0.75 } },
+  } });
+  assert.equal(sel?.lmAdapterAr, '/a/ar.safetensors');
+  assert.equal(sel?.lmAdapterArScalePlan, '0.6');
+  assert.equal(sel?.lmAdapterArScale, '1');
+  assert.equal(sel?.lmAdapterNar, '/a/nar.safetensors');
+  assert.equal(sel?.lmAdapterNarScale, '1.4');
+  assert.equal(sel?.lmAdapterNarScalePlan, '');
+  assert.equal(createYue2AdapterSelection({ yue2Adapters: {} }), null);
+  assert.equal(createYue2AdapterSelection({}), null);
+});
+
+test('Create Edit offers the folder of a restored adapter the picker does not list', () => {
+  const sel = { lmAdapterAr: '/m/runs/r2/ar.safetensors', lmAdapterNar: '/m/runs/r2/nar.safetensors' };
+  assert.equal(missingYue2AdapterFolder(sel, ['/m/runs/r2/ar.safetensors', '/m/runs/r2/nar.safetensors']), null);
+  assert.equal(missingYue2AdapterFolder(sel, []), '/m/runs/r2');
+  assert.equal(missingYue2AdapterFolder({ lmAdapterAr: '/m/a/ar.safetensors', lmAdapterNar: '/m/b/nar.safetensors' }, []), '/m');
+  assert.equal(missingYue2AdapterFolder({ lmAdapterAr: '', lmAdapterNar: '/m/b/nar.safetensors' }, ['/m/b/nar.safetensors']), null);
+  assert.equal(missingYue2AdapterFolder({ lmAdapterAr: 'C:\\m\\a\\ar.safetensors' }, []), 'C:\\m\\a');
 });

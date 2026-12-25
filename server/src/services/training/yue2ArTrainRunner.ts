@@ -659,39 +659,18 @@ export async function runYue2SheetJob(job: TrainingJob,
     finishJob(job, 'failed', 'yue2-sheet job is missing its manifest path');
     return;
   }
-  // Re-checked here as well as at the route: the route's answer can be stale by
-  // the time the job reaches the head of the GPU lane.
-  const missing = deps.missingModels();
-  if (missing.length) {
-    finishJob(job, 'failed', `The SheetSage2 transcriber is missing: ${missing.join(', ')}`);
-    return;
-  }
   if (!fs.existsSync(opts.manifest)) {
     finishJob(job, 'failed',
       `The latent cache manifest is gone (${opts.manifest}) — run the YuE2 preprocess stage again`);
     return;
   }
-
-  const st: SheetState = { fatalMessage: '', doneSeen: false, lastStep: 0, totalSteps: 0 };
-  let sidecarsSaved = false;
   try {
-    seedAbcManifestFromSidecars(opts.manifest);
     log(job, 'info',
       'Transcribing every source in the latent cache to a SheetSage2 lead sheet. Roughly 4% of real '
       + 'tracks decode fine but fail to render (abc_error) — that is expected, not a job failure; those '
       + 'sources train cot=off on every draw. The manifest is rewritten in place after every source.');
-
-    await deps.run(job, 'yue2-sheet', buildYue2SheetArgs(opts), YUE2_IDLE_MS, () => {
-      const s = readYue2AbcStatus(opts.manifest);
-      if (!s) return 'yue2-sheet finished but the manifest could not be read back';
-      return (s.sourcesWithAbc + s.sourcesWithError) > 0
-        ? null
-        : 'yue2-sheet exited cleanly but no source carries abc or abc_error';
-    }, (line, state) => relaySheetLine(job, line, state), st);
-
+    await transcribeSheetManifest(job, opts, deps);
     if (!isCancelled(job)) {
-      saveAbcManifestSidecars(opts.manifest);
-      sidecarsSaved = true;
       const s = readYue2AbcStatus(opts.manifest);
       if (s) {
         log(job, 'info',
@@ -702,11 +681,41 @@ export async function runYue2SheetJob(job: TrainingJob,
       finishJob(job, 'done');
     }
   } catch (err: any) {
-    if (!isCancelled(job)) finishJob(job, 'failed', err?.message || String(err));
-  } finally {
-    // A partial run may have transcribed useful tracks before cancellation.
-    if (!sidecarsSaved) try { saveAbcManifestSidecars(opts.manifest); } catch { /* keep original job outcome */ }
+    if (!isCancelled(job) && job.status !== 'failed') finishJob(job, 'failed', err?.message || String(err));
   }
+}
+
+/** One yue2-sheet pass over `opts.manifest`: scores already beside the audio
+ *  seed it, and each new one is saved beside its audio by `save` when the pass
+ *  ends, stopped or not (a partial run may have transcribed useful tracks).
+ *  Throws the failure; the caller finishes the job. Shared by the YuE2 sheet
+ *  stage, the dataset's ABC scores step and the check before YuE2 training. */
+export async function transcribeSheetManifest(job: TrainingJob, opts: ResolvedYue2SheetOptions,
+  deps = { missingModels: missingYue2SheetModels, run: runYue2AceTrain },
+  save: (manifest: string) => number = saveAbcManifestSidecars,
+  stopEngine: boolean = true): Promise<number> {
+  // Re-checked here as well as at the route: the route's answer can be stale by
+  // the time the job reaches the head of the GPU lane.
+  const missing = deps.missingModels();
+  if (missing.length) throw new Error(`The SheetSage2 transcriber is missing: ${missing.join(', ')}`);
+  const st: SheetState = { fatalMessage: '', doneSeen: false, lastStep: 0, totalSteps: 0 };
+  let saved = -1;
+  try {
+    seedAbcManifestFromSidecars(opts.manifest);
+    await deps.run(job, 'yue2-sheet', buildYue2SheetArgs(opts), YUE2_IDLE_MS, () => {
+      const s = readYue2AbcStatus(opts.manifest);
+      if (!s) return 'yue2-sheet finished but the manifest could not be read back';
+      return (s.sourcesWithAbc + s.sourcesWithError) > 0
+        ? null
+        : 'yue2-sheet exited cleanly but no source carries abc or abc_error';
+    }, (line, state) => relaySheetLine(job, line, state), st, undefined, stopEngine);
+    // runYue2AceTrain fails the job itself when ace-train is not in the build.
+    if (job.status === 'failed') throw new Error(job.error || 'Lead-sheet transcription failed');
+    if (!isCancelled(job)) saved = save(opts.manifest);
+  } finally {
+    if (saved < 0) try { saved = save(opts.manifest); } catch { /* keep the pass's own outcome */ }
+  }
+  return saved;
 }
 
 /** Transcribe one cover source through the same queued job relay as dataset sheets. */

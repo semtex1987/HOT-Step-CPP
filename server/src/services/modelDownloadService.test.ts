@@ -11,16 +11,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { describeDownloadError, modelDownloadService } from './modelDownloadService.js';
+import { describeDownloadError, detectCudaMajorVersion, detectEngineVariant, modelDownloadService } from './modelDownloadService.js';
 
 const svc = modelDownloadService as any;
 
 const catalogue = JSON.parse(fs.readFileSync(new URL('../data/model-registry.json', import.meta.url), 'utf8'));
 
-test('all five generation backends have complete packs referencing real catalogue entries', () => {
+test('all six generation backends have complete packs referencing real catalogue entries', () => {
   const ids = catalogue.files.map((f: any) => f.id);
   assert.equal(new Set(ids).size, ids.length, 'file ids must be unique');
-  for (const family of ['as1.5', 'mm3', 'yue2', 'sa3', 'heartmula']) {
+  for (const family of ['as1.5', 'mm3', 'yue2', 'sa3', 'heartmula', 'flash']) {
     assert.ok(catalogue.files.some((f: any) => f.family === family), family);
     assert.ok(catalogue.packs.some((p: any) => p.family === family && p.fileIds.length > 0), family);
   }
@@ -334,5 +334,74 @@ test('background hashing waits for registered jobs, then resumes', async () => {
     busy = false;
     registerBusyCheck('model-hash-test', () => []);
     cleanup();
+  }
+});
+
+const managedSoundFonts = [
+  ['GeneralUser-GS.sf2', 'LICENSE.txt'],
+  ['FluidR3_GM.sf2', 'FluidR3_COPYING.txt'],
+  ['FluidR3Mono_GM.sf3', 'FluidR3Mono_License.md'],
+] as const;
+
+test('only the registered SoundFont path counts as installed', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'model-soundfont-'));
+  t.mock.getter(modelDownloadService, 'modelsDir', () => root);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, 'soundfonts');
+  fs.mkdirSync(dir);
+  for (const [filename, license] of managedSoundFonts) {
+    fs.writeFileSync(path.join(root, filename), 'elsewhere');
+    assert.equal(modelDownloadService.getInstalledFiles().has(filename), false);
+    fs.writeFileSync(path.join(dir, filename), 'bank');
+    assert.equal(modelDownloadService.getInstalledFiles().has(filename), false);
+    fs.writeFileSync(path.join(dir, license), 'licence');
+    assert.equal(modelDownloadService.getInstalledFiles().has(filename), true);
+  }
+});
+
+test('removing each registered SoundFont leaves custom and same-name banks elsewhere alone', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'model-soundfont-'));
+  t.mock.getter(modelDownloadService, 'modelsDir', () => root);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, 'soundfonts');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'custom.sf2'), 'custom');
+  fs.writeFileSync(path.join(dir, 'custom.sf3'), 'custom');
+  assert.throws(() => modelDownloadService.deleteFile('custom.sf2'));
+  assert.throws(() => modelDownloadService.deleteFile('custom.sf3'));
+  for (const [filename, license] of managedSoundFonts) {
+    const bank = path.join(dir, filename);
+    fs.writeFileSync(bank, 'bank');
+    fs.writeFileSync(path.join(dir, license), 'licence');
+    fs.writeFileSync(path.join(root, filename), 'elsewhere');
+    assert.throws(() => modelDownloadService.deleteFile('../' + filename));
+    assert.equal(modelDownloadService.deleteFile(filename), true);
+    assert.equal(modelDownloadService.deleteFile(filename), false);
+    assert.equal(fs.existsSync(bank), false);
+    assert.equal(fs.readFileSync(path.join(root, filename), 'utf8'), 'elsewhere');
+  }
+  assert.equal(fs.readFileSync(path.join(dir, 'custom.sf2'), 'utf8'), 'custom');
+  assert.equal(fs.readFileSync(path.join(dir, 'custom.sf3'), 'utf8'), 'custom');
+});
+
+test('engine markers: torn or unknown values fall back loudly, missing ones quietly', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hs-markers-'));
+  try {
+    assert.equal(detectEngineVariant(dir), 'cuda');
+    assert.equal(detectCudaMajorVersion(dir), 13);
+    fs.writeFileSync(path.join(dir, '.variant'), 'Vulkan\n');
+    fs.writeFileSync(path.join(dir, '.cuda-version'), '12\n');
+    assert.equal(detectEngineVariant(dir), 'vulkan');
+    assert.equal(detectCudaMajorVersion(dir), 12);
+    fs.writeFileSync(path.join(dir, '.variant'), 'rocm');
+    assert.equal(detectEngineVariant(dir), 'rocm', 'shipped Linux ROCm marker stays non-CUDA');
+    fs.writeFileSync(path.join(dir, '.variant'), 'vulkn');
+    fs.writeFileSync(path.join(dir, '.cuda-version'), '');
+    assert.notEqual(detectEngineVariant(dir), 'cuda', 'a damaged marker must not start CUDA downloads');
+    assert.equal(detectCudaMajorVersion(dir), 13, 'a torn marker must not parse as NaN');
+    fs.writeFileSync(path.join(dir, '.cuda-version'), '12oops');
+    assert.equal(detectCudaMajorVersion(dir), 13, 'the whole marker must be a number');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -4,7 +4,7 @@
 // Sources, which these must keep matching:
 //   expandWildcards, hasWildcards, randomWildcardSeed  ui/src/utils/wildcardUtils.ts
 //   composeCreateCaption                               ui/src/components/create/CreatePanel.tsx (buildCaption)
-//   estimateDuration, resolveDuration                  ui/src/utils/estimateDuration.ts
+//   estimateDuration, resolveDuration                  ui/src/utils/format/estimateDuration.ts
 
 import { randomInt } from 'node:crypto';
 
@@ -81,7 +81,8 @@ export function composeCreateCaption(
     && start.slice(0, trigger.length).toLowerCase() === trigger.toLowerCase()
     && (start.length === trigger.length || /[,\s]/.test(start[trigger.length]));
   const loraText = trigger && !hasTrigger ? `${trigger}, ` : '';
-  const beatText = opts.beatIntro ? `, with a clean ${opts.introBars ?? 2}-bar percussive intro and outro for DJ mixing` : '';
+  const beat = `with a clean ${opts.introBars ?? 2}-bar percussive intro and outro for DJ mixing`;
+  const beatText = opts.beatIntro && !base.toLowerCase().includes(beat.toLowerCase()) ? `, ${beat}` : '';
   return `${loraText}${base}${beatText}`;
 }
 

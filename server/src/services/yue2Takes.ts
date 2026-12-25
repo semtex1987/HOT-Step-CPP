@@ -22,6 +22,7 @@
 // Every preview and Save song still decode the whole stream through NAR under
 // one caption: the take's own for its preview, the session's for Save song.
 
+import { generationTimeoutMinutes } from './generation/timeout.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomInt, randomUUID } from 'node:crypto';
@@ -326,7 +327,7 @@ async function alignStarts(lyrics: string, spans: Spans, wav: Buffer, frames: nu
 }
 
 async function waitJob(jobId: string, run: BuildRun, lease: LaneLease,
-  progress: (phase: string, progress: number) => void): Promise<Yue2TrackDetail[]> {
+  progress: (phase: string, progress: number) => void, timeoutMinutes = 15): Promise<Yue2TrackDetail[]> {
   const started = Date.now();
   let cancelSent = false;
   for (;;) {
@@ -343,9 +344,9 @@ async function waitJob(jobId: string, run: BuildRun, lease: LaneLease,
     if (status.status === 'failed' || status.status === 'cancelled') {
       throw new Error(`YuE2 take ${status.status}${(status as { error?: string }).error ? `: ${(status as { error?: string }).error}` : ''}`);
     }
-    if (Date.now() - started > 15 * 60_000) {
+    if (Date.now() - started > timeoutMinutes * 60_000) {
       await aceClient.cancelJob(jobId).catch(() => {});
-      throw new Error('YuE2 take timed out after 15 minutes');
+      throw new Error(`Generation timed out (${timeoutMinutes} min limit)`);
     }
     progress(status.phase ?? 'rendering', status.phase_total ? Math.round(100 * (status.phase_step ?? 0) / status.phase_total) : 0);
     await new Promise(r => setTimeout(r, 750));
@@ -433,8 +434,9 @@ export function getBuildSession(id: string, userId: string): Yue2BuildSession {
  *  follows the score. */
 export function generateBuildTakes(id: string, userId: string, to: number, count: number, revision: unknown,
   caption?: unknown, toStyle?: (params: Record<string, unknown>) => string, newChords?: unknown,
-  planAdapter?: (params: Record<string, unknown>) => Yue2SynthRequest['lm_adapter']): Yue2BuildSession {
+  planAdapter?: (params: Record<string, unknown>) => Yue2SynthRequest['lm_adapter'], timeout?: unknown): Yue2BuildSession {
   const stored = load(id, userId);
+  const timeoutMinutes = generationTimeoutMinutes(timeout ?? stored.params.generationTimeoutMinutes, 15);
   checkRevision(stored, revision);
   if (caption !== undefined && caption !== null && typeof caption !== 'string') throw new TakesError('caption must be text.');
   if (typeof caption === 'string' && caption.length > MAX_CAPTION) throw new TakesError(`A caption is limited to ${MAX_CAPTION.toLocaleString('en-US')} characters.`);
@@ -534,7 +536,7 @@ export function generateBuildTakes(id: string, userId: string, to: number, count
           if (planning) {
             update('plan', 0);
             const plans = await planTakeScores({ run, lease, checkCancelled, base: baseScore, sourceLyrics, lyrics, plan: planPlan, own: planOwn,
-              request, todo, seeds, planAdapter: planWire });
+              request, todo, seeds, planAdapter: planWire, timeoutMinutes });
             scores = plans.map(p => p.abc);
             notes = plans.map(p => p.note);
             planned = plans.map(p => p.planned);
@@ -560,7 +562,7 @@ export function generateBuildTakes(id: string, userId: string, to: number, count
           const sub = await yue2Synth(req);
           run.jobId = sub.job_id;
           try {
-            const tracks = await waitJob(sub.job_id, run, lease, update);
+            const tracks = await waitJob(sub.job_id, run, lease, update, timeoutMinutes);
             checkCancelled();
             const body = await aceClient.getJobResult(sub.job_id);
             if (!body.ok) throw new Error(`YuE2 take result fetch failed (${body.status})`);
@@ -623,6 +625,7 @@ interface PlanTakes {
   todo: Array<{ k: number; s: number; name: string }>;
   seeds: number[];
   planAdapter?: Yue2SynthRequest['lm_adapter'];
+  timeoutMinutes?: number;
 }
 
 /** The most tokens one planned section may take: a section is a few hundred. */
@@ -657,7 +660,7 @@ export async function planTakeScores(job: PlanTakes): Promise<Array<{ abc: strin
       try {
         const sub = await yue2Synth(req);
         job.run.jobId = sub.job_id;
-        try { tracks = await waitJob(sub.job_id, job.run, job.lease, () => {}); }
+        try { tracks = await waitJob(sub.job_id, job.run, job.lease, () => {}, job.timeoutMinutes); }
         catch (err) { await aceClient.cancelJob(sub.job_id).catch(() => {}); throw err; }
         finally { job.run.jobId = undefined; }
       } catch (err) {
@@ -954,8 +957,9 @@ export function buildSessionRender(id: string, userId: string):
  *  spine's whole codec stream prefilled under the arranged prompt, as Save
  *  song renders it but without post-processing or a library song. Returns at
  *  once; the session's `preview` tracks it. */
-export function renderBuildPreview(id: string, userId: string): Yue2BuildSession {
+export function renderBuildPreview(id: string, userId: string, timeout?: unknown): Yue2BuildSession {
   const stored = load(id, userId);
+  const timeoutMinutes = generationTimeoutMinutes(timeout ?? stored.params.generationTimeoutMinutes, 15);
   const spine = stored.kept.at(-1);
   if (!spine) throw new TakesError('Keep a take before rendering the build.');
   if (stored.pending.length) throw new TakesError('Wait for the pending takes or cancel them first.', 409);
@@ -989,7 +993,7 @@ export function renderBuildPreview(id: string, userId: string): Yue2BuildSession
           await waitJob(sub.job_id, run, lease, (_phase, progress) => {
             const fresh = load(id, userId);
             if (fresh.preview?.status === 'rendering') { fresh.preview.progress = progress; save(fresh); }
-          });
+          }, timeoutMinutes);
           const body = await aceClient.getJobResult(sub.job_id);
           if (!body.ok) throw new Error(`YuE2 build render result fetch failed (${body.status})`);
           const audio = Buffer.from(await body.arrayBuffer());

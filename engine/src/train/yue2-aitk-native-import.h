@@ -46,7 +46,7 @@ inline bool fail(std::string * e, const std::string & s) { if (e) *e = s; return
 
 inline bool read_manifest(const std::filesystem::path & p, std::string * text, std::string * e) {
     std::error_code ec; const auto n = std::filesystem::file_size(p, ec);
-    if (ec || n > 16u * 1024u * 1024u) return fail(e, "Legacy YuE2 manifest is missing or exceeds 16 MiB");
+    if (ec || n > (std::uintmax_t) 1024u * 1024u * 1024u) return fail(e, "Legacy YuE2 manifest is missing or exceeds 1 GiB");
     std::ifstream f(p, std::ios::binary);
     if (!f) return fail(e, "cannot open Legacy YuE2 manifest");
     text->assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
@@ -198,7 +198,7 @@ inline bool prepare_from_legacy(const Request & request, std::string * error = n
         return fail(error, "Legacy YuE2 manifest has no sources[] array");
     if (!dataset_detail::unique_keys(root)) return fail(error, "Legacy YuE2 manifest contains duplicate keys or embedded NUL");
     std::string format, layout, index, dtype;
-    const auto format_ok = str(yyjson_obj_get(root, "format"), &format) && format == "yue2-preprocess-v1";
+    const auto format_ok = str(yyjson_obj_get(root, "format"), &format) && (format == "yue2-preprocess-v1" || format == "yue2-preprocess-v2");
     const auto layout_ok = str(yyjson_obj_get(root, "latent_layout"), &layout) && layout == "frame_major";
     const auto index_ok = str(yyjson_obj_get(root, "latent_index"), &index) && index == "t * latent_dim + c";
     const auto dtype_ok = str(yyjson_obj_get(root, "latent_dtype"), &dtype) && dtype == "f32";

@@ -23,7 +23,7 @@ Media identity: a song is its `id`. Its audio is the relative URL in `audio_url`
 | `GET /api/songs/recent[?source=&limit=50]` (token) | `{ songs }` in the normalised [`RecentSong`](../../server/src/contracts/songs.ts) shape: newest first, at most `limit`. `source=all` or none means every source. Adds `source`, `artist_name`, `artist_image`, `album` and `generation_id` from Lyric Studio where known. |
 | `GET /api/songs/:id` | `{ song }`; 404 when not found. This route does not check the token. |
 | `POST /api/songs` (token) | `{ song }`. Creates a row from the given fields (`id` optional). |
-| `PATCH /api/songs/:id` (token) | `{ song }`. Writes only [`SONG_EDITABLE_FIELDS`](../../server/src/contracts/songs.ts), plus `tags` (an array) and `metadata_overrides` (an object; `null` or `''` clears it). Any other field is ignored. 404 for a song that is not the user's. There is no revision check: the last write wins. |
+| `PATCH /api/songs/:id` (token) | `{ song }`. Writes only [`SONG_EDITABLE_FIELDS`](../../server/src/contracts/songs.ts), plus `tags` (an array) and `metadata_overrides` (an object; `null` or `''` clears it) and `rating` (integer 1-5, `null` clears it; anything else is a 400). Any other field is ignored. 404 for a song that is not the user's. There is no revision check: the last write wins. |
 | `DELETE /api/songs/:id` (token) | `{ success: true }`; also deletes the song's files. 404 when not found. |
 | `DELETE /api/songs` (token) | `{ success: true, deletedCount }`: deletes every one of the user's songs and their audio files. |
 | `POST /api/songs/bulk-delete` (token) | Takes `{ ids }` and returns `{ success: true, deletedCount }`. An empty `ids` answers 400. |
@@ -65,7 +65,7 @@ A draft saves a studio's form so another client, or the same one later, can pick
 
 A draft body is `{ studio, fields, backendId?, sourceAssetId?, sourceSongId?, sourceRevision? }`, plus any extra top-level fields a client keeps. These are stored as given.
 
-**Fields.** `fields` keeps the browser storage names the bundled UI uses, so every client reads the same draft. [`STUDIO_DRAFT_FIELDS`](../../server/src/contracts/studioDraftFields.ts) lists every key by studio, with the value type the server accepts: `string`, `boolean`, finite `number`, `number|null`, `string|null`, `object|null` or `array`. Cover includes the YuE2 score, the Prepare document (`cover-studio-prepareV2`), the Build page's mode, session and lyrics draft, render settings (Follow source and the lyric schedule among them), adapter and artist selections, caption controls, and optional `draftName`. Create also accepts the caption-source keys matching `CREATE_CAPTION_SOURCE_KEY`.
+**Fields.** `fields` keeps the browser storage names the bundled UI uses, so every client reads the same draft. [`STUDIO_DRAFT_FIELDS`](../../server/src/contracts/studioDraftFields.ts) lists every key by studio, with the value type the server accepts: `string`, `boolean`, finite `number`, `number|null`, `string|null`, `object|null` or `array`. Cover includes the YuE2 score, the Prepare document (`cover-studio-prepareV2`), the Build page's mode, session and lyrics draft, render settings (Follow source and the lyric schedule among them), adapter and artist selections, caption controls, and optional `draftName`. Cover's optional `cover-studio-prepareStep` accepts `structure`, `lyrics` or `ready`. The UI infers the step from the confirmed score and lyrics in older drafts. Create also accepts the caption-source keys matching `CREATE_CAPTION_SOURCE_KEY`.
 
 A save answers 400 when:
 
@@ -98,7 +98,7 @@ The user's own text and settings are kept.
 - A new draft import needs `expectedRevision: 0`.
 - The playlist key `lireek-playQueue` needs `replace` when a playlist already exists.
 
-**Handoffs between studios.** `GET /api/studio-drafts/handoffs/:id` reads a Cover draft or a training audition sent to Create, by the id the sending studio returned. The original revisioned document stays the workflow's input. Any other document id answers 404.
+**Handoffs between studios.** `GET /api/studio-drafts/handoffs/:id` reads a Cover draft by the id the sending studio returned. The original revisioned document stays the workflow's input. Any other document id answers 404.
 
 ## Song Builder
 

@@ -35,6 +35,8 @@ export interface PrepareV2 {
   version: typeof PREPARE_V2_VERSION;
   /** Which source this preparation belongs to; a different source starts a new one. */
   sourceKey: string;
+  /** The source score as received, before edits. Older drafts may lack it. */
+  sourceAbc?: string;
   abc: string;
   /** One id per section marker of `abc`, in score order. */
   sectionIds: string[];
@@ -93,6 +95,7 @@ export function prepareV2Problem(value: unknown): string | null {
   const p = value;
   if (p.version !== PREPARE_V2_VERSION) return 'Unsupported Prepare data version.';
   if (typeof p.sourceKey !== 'string' || typeof p.abc !== 'string' || typeof p.paste !== 'string') return 'Prepare data is missing its source, score or paste.';
+  if (p.sourceAbc !== undefined && typeof p.sourceAbc !== 'string') return 'The source score must be text.';
   if (!strings(p.sectionIds) || !strings(p.excluded) || !strings(p.flagged)) return 'Prepare section, excluded and flagged lists must be text.';
   if (!isCount(p.lyricRevision) || !isCount(p.nextId)) return 'Prepare revisions must be whole numbers.';
   if (new Set(p.sectionIds).size !== p.sectionIds.length) return 'Two sections share an id.';

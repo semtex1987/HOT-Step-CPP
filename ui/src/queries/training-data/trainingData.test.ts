@@ -3,11 +3,11 @@
 // Run with the ui suite: node --import ../server/node_modules/tsx/dist/loader.mjs --test "src/**/*.test.ts"
 import assert from 'node:assert/strict';
 import test, { afterEach } from 'node:test';
-import { queryClient } from '../client';
-import { scopeOf, sharedKeys } from '../keys';
+import { queryClient } from '@/queries/client';
+import { scopeOf, sharedKeys } from '@/queries/keys';
 import { trainingQueries } from './queries';
-import { useTrainingStore } from '../../stores/trainingStore';
-import { setTrainingWorker } from '../../services/trainingApi';
+import { useTrainingStore } from '@/stores/trainingStore';
+import { setTrainingWorker } from '@/services/trainingApi';
 
 const initial = useTrainingStore.getState();
 const realFetch = globalThis.fetch;
@@ -183,8 +183,8 @@ test('a terminal stream event invalidates the worker scope once, replay included
   const srv = fakeServer({
     [`${A}/datasets/d`]: { body: ds('d') },
     [`${A}/datasets`]: { body: { datasets: [ds('d')] } },
-    [`${A}/datasets/d/ls-generations`]: { body: { lyricsSetId: 0, artist: '', album: '', generations: [] } },
-    [`${B}/datasets/d/ls-generations`]: { body: { lyricsSetId: 0, artist: '', album: '', generations: [] } },
+    [`${A}/datasets/d/prepared-data`]: { body: { slug: 'd', caches: [], busy: false } },
+    [`${B}/datasets/d/prepared-data`]: { body: { slug: 'd', caches: [], busy: false } },
   });
   setTrainingWorker('A');
   useTrainingStore.setState({
@@ -192,13 +192,13 @@ test('a terminal stream event invalidates the worker scope once, replay included
   });
   queryClient.setQueryData(trainingQueries.job('A', 'job-term').queryKey,
     { id: 'job-term', kind: 'label', status: 'done' } as never);
-  await queryClient.query(trainingQueries.lsGenerations('A', 'd'));
-  await queryClient.query(trainingQueries.lsGenerations('B', 'd'));
+  await queryClient.query(trainingQueries.preparedData('A', 'd'));
+  await queryClient.query(trainingQueries.preparedData('B', 'd'));
   const terminal = useTrainingStore.getState().jobTerminal;
   terminal('job-term');
   terminal('job-term'); // replayed on reconnect
   await tick(); await tick();
-  const stateOf = (w: string) => queryClient.getQueryState(trainingQueries.lsGenerations(w, 'd').queryKey);
+  const stateOf = (w: string) => queryClient.getQueryState(trainingQueries.preparedData(w, 'd').queryKey);
   assert.equal(stateOf('A')?.isInvalidated, true);
   assert.equal(stateOf('B')?.isInvalidated, false, 'another worker is untouched');
   assert.equal(srv.calls.filter(u => u === `${A}/datasets/d`).length, 1, 'one refresh per job');
@@ -364,4 +364,14 @@ test('a scan preview goes to the worker captured when it was asked for', async (
   setTrainingWorker('B');
   assert.equal((await read).audioFiles, 3);
   assert.deepEqual(server.calls, [`${A}/scan-preview?path=x&recursive=1`]);
+});
+
+test('the Flash status keeps polling while a cancelled trainer is still saving (activeRun set), then stops', () => {
+  const interval = trainingQueries.flashStatus(null, 'ds1', false).refetchInterval as (q: { state: { data: unknown; status: string; errorUpdateCount: number } }) => number | false;
+  const at = (data: unknown) => interval({ state: { data, status: 'success', errorUpdateCount: 0 } });
+  assert.equal(at({ activeRun: null }), false, 'idle: no polling');
+  assert.notEqual(at({ activeRun: 'run-1' }), false, 'the job reads cancelled but the server still holds the run');
+  assert.equal(at(undefined), false);
+  const busy = trainingQueries.flashStatus(null, 'ds1', true).refetchInterval as typeof interval;
+  assert.notEqual(busy({ state: { data: { activeRun: null }, status: 'success', errorUpdateCount: 0 } }), false, 'a live job polls');
 });

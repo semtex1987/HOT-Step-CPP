@@ -10,8 +10,14 @@ import { readMedia } from '../../services/mediaTransport';
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import type { AbPair } from './abPair';
 import { dbToLinear, levelMatchGainsDb } from './levelMatch';
-import { pauseGlobalPlayback, registerExternalPlayer } from '../../stores/playbackStore';
+import { pauseGlobalPlayback, registerExternalPlayer } from '@/stores/playbackStore';
+import { errorMessage } from '@/utils/format/errorMessage';
+import { useGlobalEvent } from '@/hooks/useGlobalEvent';
+import {
+  MAX_DECODED, RAMP_SEC, START_LEAD_SEC, stopVoiceIn, stopVoicesIn, voiceLoopPlan, wrapPosition,
+} from './abEngine/voiceGraph';
 
 export interface AbTake {
   id: string;
@@ -25,13 +31,15 @@ export interface LoopRegion { start: number; end: number; }
 export interface AbEngine {
   /** Call from a click/tap handler before play on mobile. */
   unlock: () => Promise<void>;
+  loadBuffer: (id: string) => Promise<AudioBuffer | null>;
+  /** Tap a running take before its audition gain. */
+  getAnalyser: (id: string) => AnalyserNode | null;
   play: () => Promise<void>;
   pause: () => void;
   toggle: () => Promise<void>;
   seek: (sec: number) => void;
   setActive: (id: string) => void;
   setLoop: (loop: LoopRegion | null) => void;
-  setLevelMatch: (on: boolean) => void;
   /** rAF-friendly playhead: subscribe + getter, no React re-render per frame. */
   subscribeTime: (cb: (t: number) => void) => () => void;
   getCurrentTime: () => number;
@@ -48,40 +56,13 @@ export interface AbEngine {
   gainsDb: Record<string, number>;
 }
 
-export const MAX_DECODED = 4;
-const RAMP_SEC = 0.01;
-const START_LEAD_SEC = 0.03;
+export { MAX_DECODED } from './abEngine/voiceGraph';
+interface Voice { src: AudioBufferSourceNode; analyser?: AnalyserNode; }
 
-interface Voice { src: AudioBufferSourceNode; gain: GainNode; }
-
-/**
- * Loop plan for one take. Every take must loop on the same cycle
- * (loop.end - loop.start), so loopEnd is never clamped to the take length.
- * A take shorter than loop.end is padded with silence up to padTo, so it
- * goes quiet until the shared loop restarts instead of running its own cycle.
- */
-export function voiceLoopPlan(loop: LoopRegion, bufDuration: number): { loopStart: number; loopEnd: number; padTo: number } {
-  return { loopStart: loop.start, loopEnd: loop.end, padTo: Math.max(bufDuration, loop.end) };
-}
-
-/** Position of a native looping source after `elapsed` seconds from `offset`. */
-export function loopedSourcePosition(offset: number, elapsed: number, loopStart: number, loopEnd: number): number {
-  const pos = offset + elapsed;
-  if (loopEnd <= loopStart || pos < loopEnd) return pos;
-  return loopStart + ((pos - loopStart) % (loopEnd - loopStart));
-}
-
-/** Map an elapsed play time to a position, wrapping inside the loop region. */
-export function wrapPosition(pos: number, loop: LoopRegion | null): number {
-  if (!loop || loop.end <= loop.start) return pos;
-  if (pos < loop.end) return pos;
-  const len = loop.end - loop.start;
-  return loop.start + ((pos - loop.start) % len);
-}
-
-export function useAbEngine(takes: AbTake[]): AbEngine {
+export function useAbEngine(takes: AbTake[], pair: AbPair, levelMatch = false): AbEngine {
   const ctxRef = useRef<AudioContext | null>(null);
   const masterRef = useRef<GainNode | null>(null);
+  const mediaRequests = useRef<AbortController | null>(null);
   const buffers = useRef(new Map<string, AudioBuffer>());
   const lru = useRef<string[]>([]);
   const pending = useRef(new Map<string, Promise<AudioBuffer | null>>());
@@ -95,14 +76,16 @@ export function useAbEngine(takes: AbTake[]): AbEngine {
   const playingRef = useRef(false);
   const activeRef = useRef<string | null>(null);
   const loopRef = useRef<LoopRegion | null>(null);
-  const levelMatchRef = useRef(false);
+  const levelMatchRef = useRef(levelMatch);
+  levelMatchRef.current = levelMatch;
   const takesRef = useRef(takes);
   takesRef.current = takes;
+  const pairRef = useRef(pair);
+  pairRef.current = pair;
 
   const [activeId, setActiveId] = useState<string | null>(takes[0]?.id ?? null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [loop, setLoopState] = useState<LoopRegion | null>(null);
-  const [levelMatch, setLevelMatchState] = useState(false);
   const [decoded, setDecoded] = useState<string[]>([]);
   const [loading, setLoading] = useState<string[]>([]);
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -183,6 +166,7 @@ export function useAbEngine(takes: AbTake[]): AbEngine {
       const master = ctx.createGain();
       master.connect(ctx.destination);
       ctxRef.current = ctx;
+      mediaRequests.current = new AbortController();
       masterRef.current = master;
     }
     return ctxRef.current;
@@ -223,17 +207,23 @@ export function useAbEngine(takes: AbTake[]): AbEngine {
     });
   }, [targetGain]);
 
+  const getAnalyser = useCallback((id: string): AnalyserNode | null => {
+    const voice = voices.current.get(id);
+    if (!voice) return null;
+    if (!voice.analyser) {
+      // Match the FFT size used for Average.
+      const analyser = voice.src.context.createAnalyser();
+      analyser.fftSize = 8192;
+      analyser.smoothingTimeConstant = 0.8;
+      voice.src.connect(analyser);
+      voice.analyser = analyser;
+    }
+    return voice.analyser;
+  }, []);
+
   // ── Voices ──────────────────────────────────────────────────────────────
-  function stopVoice(id: string) {
-    const v = voices.current.get(id);
-    if (!v) return;
-    try { v.src.onended = null; v.src.stop(); } catch { /* already stopped */ }
-    v.src.disconnect();
-    voices.current.delete(id);
-  }
-  function stopVoices() {
-    for (const id of [...voices.current.keys()]) stopVoice(id);
-  }
+  const stopVoice = (id: string) => stopVoiceIn(voices.current, id);
+  const stopVoices = () => stopVoicesIn(voices.current);
 
   /** Start one take's source at context time `when` and buffer position `offset`. */
   const startVoice = useCallback((id: string, when: number, offset: number) => {
@@ -257,10 +247,10 @@ export function useAbEngine(takes: AbTake[]): AbEngine {
       src.loopEnd = plan.loopEnd;
     }
     src.buffer = playBuf;
-    const gain = takeGain(id);
-    src.connect(gain);
-    if (offset < playBuf.duration) src.start(when, offset);
-    voices.current.set(id, { src, gain });
+    if (offset >= playBuf.duration) return;
+    src.connect(takeGain(id));
+    src.start(when, offset);
+    voices.current.set(id, { src });
   }, [takeGain]);
 
   /** (Re)start all decoded takes at a shared future context time. */
@@ -290,7 +280,9 @@ export function useAbEngine(takes: AbTake[]): AbEngine {
 
   const evict = useCallback(() => {
     while (buffers.current.size > MAX_DECODED) {
-      const victim = [...lru.current].reverse().find(id => id !== activeRef.current && buffers.current.has(id));
+      const { a, b } = pairRef.current;
+      const victim = [...lru.current].reverse().find(id =>
+        id !== activeRef.current && id !== a && id !== b && buffers.current.has(id));
       if (!victim) break;
       stopVoice(victim);
       buffers.current.delete(victim);
@@ -313,12 +305,18 @@ export function useAbEngine(takes: AbTake[]): AbEngine {
     const take = takesRef.current.find(t => t.id === id);
     if (!take) return Promise.resolve(null);
     const ctx = ensureCtx();
-    setLoading(l => [...l, id]);
-    const p = readMedia(take.url)
+    setLoading(l => l.includes(id) ? l : [...l, id]);
+    setErrors(previous => {
+      if (!(id in previous)) return previous;
+      const next = { ...previous };
+      delete next[id];
+      return next;
+    });
+    const p = readMedia(take.url, mediaRequests.current?.signal)
       .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.arrayBuffer(); })
       .then(ab => new Promise<AudioBuffer>((res, rej) => { ctx.decodeAudioData(ab, res, rej); }))
       .then(buf => {
-        if (!takesRef.current.some(t => t.id === id)) return null;
+        if (ctxRef.current !== ctx || !takesRef.current.some(t => t.id === id && t.url === take.url)) return null;
         buffers.current.set(id, buf);
         touch(id);
         evict();
@@ -327,10 +325,11 @@ export function useAbEngine(takes: AbTake[]): AbEngine {
         return buf;
       })
       .catch((e: unknown) => {
-        setErrors(er => ({ ...er, [id]: e instanceof Error ? e.message : String(e) }));
+        if (ctxRef.current === ctx) setErrors(er => ({ ...er, [id]: errorMessage(e) }));
         return null;
       })
       .finally(() => {
+        if (pending.current.get(id) !== p) return;
         pending.current.delete(id);
         setLoading(l => l.filter(x => x !== id));
       });
@@ -341,7 +340,8 @@ export function useAbEngine(takes: AbTake[]): AbEngine {
   // Preload the first few takes (decode needs a context; creating one is fine,
   // it just stays suspended until a gesture resumes it).
   useEffect(() => {
-    for (const t of takes.slice(0, MAX_DECODED)) void decode(t.id);
+    const warmIds = new Set([pair.a, pair.b, ...takes.map(t => t.id)].filter(id => id !== null));
+    for (const id of [...warmIds].slice(0, MAX_DECODED)) void decode(id);
     // Drop buffers for takes that are gone.
     for (const id of [...buffers.current.keys()]) {
       if (!takes.some(t => t.id === id)) {
@@ -354,7 +354,7 @@ export function useAbEngine(takes: AbTake[]): AbEngine {
     }
     setDecoded([...buffers.current.keys()]);
     recomputeDuration();
-  }, [takes, decode, recomputeDuration]);
+  }, [takes, pair.a, pair.b, decode, recomputeDuration]);
 
   // ── Transport ───────────────────────────────────────────────────────────
   const play = useCallback(async () => {
@@ -408,33 +408,22 @@ export function useAbEngine(takes: AbTake[]): AbEngine {
     emitTime();
   }, [getCurrentTime, startAll, emitTime]);
 
-  const setLevelMatch = useCallback((on: boolean) => {
-    levelMatchRef.current = on;
-    setLevelMatchState(on);
-    rampGains();
-  }, [rampGains]);
-
   // Global playback starting pauses this engine (and vice versa in play()).
   useEffect(() => registerExternalPlayer(() => { if (playingRef.current) pause(); }), [pause]);
 
-  // Re-apply gains when analysis loudness arrives.
-  useEffect(() => { rampGains(); }, [gainsDb, rampGains]);
+  useEffect(() => { rampGains(); }, [gainsDb, levelMatch, rampGains]);
 
   // Tab background: the browser may suspend the context. Pause cleanly so the
   // playhead stays correct, and resume the context on return.
-  useEffect(() => {
-    const onVis = () => {
-      const ctx = ctxRef.current;
-      if (!ctx) return;
-      if (document.hidden) {
-        if (playingRef.current) pause();
-      } else if (ctx.state === 'suspended') {
-        void ctx.resume().catch(() => { /* needs a gesture */ });
-      }
-    };
-    document.addEventListener('visibilitychange', onVis);
-    return () => document.removeEventListener('visibilitychange', onVis);
-  }, [pause]);
+  useGlobalEvent('visibilitychange', () => {
+    const ctx = ctxRef.current;
+    if (!ctx) return;
+    if (document.hidden) {
+      if (playingRef.current) pause();
+    } else if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => { /* needs a gesture */ });
+    }
+  }, { target: 'document' });
 
   // Cleanup on unmount.
   useEffect(() => () => {
@@ -449,6 +438,9 @@ export function useAbEngine(takes: AbTake[]): AbEngine {
     const ctx = ctxRef.current;
     ctxRef.current = null;
     masterRef.current = null;
+    mediaRequests.current?.abort();
+    mediaRequests.current = null;
+    pending.current.clear();
     if (ctx) void ctx.close().catch(() => { /* already closed */ });
   }, []);
 
@@ -465,7 +457,7 @@ export function useAbEngine(takes: AbTake[]): AbEngine {
   );
 
   return {
-    unlock, play, pause, toggle, seek, setActive, setLoop, setLevelMatch,
+    unlock, loadBuffer: decode, getAnalyser, play, pause, toggle, seek, setActive, setLoop,
     subscribeTime, getCurrentTime, useCurrentTime,
     activeId, isPlaying, loop, levelMatch, duration, decoded, loading, errors, gainsDb,
   };

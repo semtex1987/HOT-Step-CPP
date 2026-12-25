@@ -68,6 +68,9 @@
 #include "train/sa3-train-run.h"   // Stable Audio 3 DoRA-rows trainer
 #include "train/heartmula-prepare.h"  // HeartMuLa: audio + text -> codes + prompt ids
 #include "train/heartmula-train-run.h"  // HeartMuLa backbone LoRA trainer
+#include "train/flash-lm-train-run.h"   // ACE Music Flash LM LoRA trainer
+#include "train/flash-dit-train-run.h"  // ACE Music Flash DiT LoRA trainer
+#include "flash/flash-prepare-run.h"     // ACE Music Flash: album folder -> LM/DiT training songs
 
 #include <chrono>
 #include <cstdarg>
@@ -258,7 +261,7 @@ static void print_usage(void) {
             "                [--pissa-fold on|off] default off. With --weights bf16 on a\n"
             "                q8_0 base (CUDA) and --pissa/--hot-pizza: each layer's BF16\n"
             "                weights are built as W - s B0 A0, so the frozen branch\n"
-            "                leaves the graph (~11 % per step). Not bit-identical.\n"
+            "                leaves the graph (~11 %% per step). Not bit-identical.\n"
             "                [--ckpt-offload on|off] default off. The per-layer\n"
             "                activation checkpoints live in pinned host RAM, two on\n"
             "                the GPU: less VRAM for PCIe copies. Bit-identical.\n"
@@ -404,6 +407,12 @@ static void print_usage(void) {
             "                attention V + to_out. No q,k (ablation-proven structure poison),\n"
             "                no proj heads (seed-dependent fuzz). Concentrates the whole delta\n"
             "                budget in what survives, instead of filtering at export.\n"
+            "                [--attn exact|flash|flash-f32] default exact. flash swaps the\n"
+            "                manual attention chain for the fused FLASH_ATTN_TRAIN/_BACK ops\n"
+            "                (no mask, bidirectional); flash-f32 pins strict F32 kernels.\n"
+            "                [--attn-verify] run one micro-batch on exact and flash arms and\n"
+            "                report loss/gradient drift, then exit (GGML_BACKEND=CPU for the\n"
+            "                f32 parity rung).\n"
             "                [--sign-check] measure the velocity target's sign, train nothing\n"
             "                [--bwd outprod] restore the slow CPU mul_mat backward (510x slower)\n"
             "                [--tf32 on|off] default off\n"
@@ -426,6 +435,33 @@ static void print_usage(void) {
             "                      [--dtype f32|bf16] [--vae-chunk 384] [--vae-overlap 48]\n"
             "                yue2: [--vae standard|legacy] [--loudness-lufs 0 = off, or a target]\n"
             "                mm3:  [--enc <mm3-enc-*.gguf>]   heartmula: [--seed 42]\n"
+            "  flash-prepare  A labelled album folder -> tokens, top-k labels and optional DiT latents.\n"
+            "                --dataset <dataset.json or its folder> --out <dir> --mert <yue2-tok-*.gguf>\n"
+            "                --head <flash-token-head-*.gguf> [--ffmpeg <path>]\n"
+            "                [--latent-encoder <id> --model-registry <json> --models <dir>\n"
+            "                 [--decoder <flash-decoder.gguf>: required by MS2] [--no-bass-patch: MS2 trunk only]]\n"
+            "                [--plan-lm <flash-lm.gguf> [--plan-depth 2]: the base LM writes each plan].\n"
+            "  flash-plan-sample  Debugging: write Flash plans as compose() does, with an optional LM adapter,\n"
+            "                and print every attempt write_plan rejects. --lm <lm.gguf> --caption <text> [--lora]\n"
+            "                [--lyrics] [--bpm] [--duration] [--keyscale] [--timesignature] [--seed] [--takes].\n"
+            "  flash-lm-train  ACE Music Flash LM LoRA on flash-corpus songs (exact music tokens).\n"
+            "                --lm <lm.gguf> --corpus <dir> --out <dir> [--match <caption text>] [--holdout 3]\n"
+            "                [--rank 16] [--alpha 16] [--lr 1e-4] [--steps 2000] [--save-every 250]\n"
+            "                [--window 512] [--chunk 1024] [--depth 2] [--soft: the manifest's top-k as labels]\n"
+            "                [--device CUDA0|CPU|...] [--pause-at N: save at N, exit 0]\n"
+            "                [--resume <out>/state-stepN.bin: continue exactly; same recipe and songs].\n"
+            "                <out>/STOP or Ctrl+C saves after the current step and exits 130.\n"
+            "                Held-out loss prints at every save. Notes: train/flash-lm-train-run.h.\n"
+            "                [--dit <dit.gguf> --dit-out <dir> [--dit-resume <dit-out>/state-stepN.bin]:\n"
+            "                 train a flash-dit-train adapter in the same process, one DiT step per LM step].\n"
+            "  flash-dit-train  ACE Music Flash DiT LoRA on songs with exact tokens and latents (flash-corpus or an album).\n"
+            "                --dit <dit.gguf> --lm <lm.gguf, for the tokenizer> --corpus <dir> --out <dir>\n"
+            "                [--match <caption text>] [--rank 16] [--alpha 16] [--lr 1e-4] [--steps 2000]\n"
+            "                [--save-every 250] [--window 768] [--accum 1] [--seed 1]\n"
+            "                [--device CUDA0|CPU|...] [--pause-at N: save at N, exit 0]\n"
+            "                [--resume <out>/state-stepN.bin: continue exactly; same recipe, DiT and songs].\n"
+            "                <out>/STOP or Ctrl+C saves after the current step and exits 130.\n"
+            "                Notes: train/flash-dit-train-run.h.\n"
             "  heartmula-train  HeartMuLa backbone LoRA (global q/k/v/o[, mlp]) on a heartmula-prepare\n"
             "                cache. Contract: engine/docs/HEARTMULA_TRAINING_CONTRACT.md.\n"
             "                --data <dir>      the heartmula-prepare --out directory\n"
@@ -512,6 +548,8 @@ static void print_usage(void) {
             "                [--force]  re-encode sources whose codes are already cached\n"
             "                [--dump-mert]  also write codes/<stem>.mert.f16, the head's instance-normed\n"
             "                [T25, 1024] input (fp16), for tokenizer-head training\n"
+            "                [--dump-mert-blocks 4,8,12]  also write codes/<stem>.mert.bNN.f16 per\n"
+            "                Conformer block NN (0..20), same treatment (implies --dump-mert)\n"
             "                Codes are RAW, in [0, 32768). The + codec_offset (151853) is\n"
             "                added once, at conditioning time, by the trainer.\n"
             "                TF32 is forced off, same rule as yue2-preprocess.\n"
@@ -1288,6 +1326,17 @@ static void print_usage(void) {
             "                                tolerant: uncovered sites start at zero delta. mirror\n"
             "                                and --bwd may differ (measured ~7e-5 loss drift).\n"
             "\n"
+            "  Checkpoint previews (dit-pause.h):\n"
+            "    --pause-at <step>           0           at the first window boundary at or past this\n"
+            "                                            optimizer step: write <out>/checkpoints/step-N and\n"
+            "                                            <out>/pause-state.bin, print a pause event, exit 3\n"
+            "    --resume-state <file>                   continue a paused run exactly (weights, moments,\n"
+            "                                            RNG, position, and its resolved crop/depth/batch)\n"
+            "    --checkpoint-every <n>      0           write <out>/checkpoints/step-N every n steps and\n"
+            "                                            keep training (previews rendered alongside)\n"
+            "    --params-file <json>                    live {rev, pause_at, checkpoint_every}, re-read\n"
+            "    --params-rev <n>            0           between windows; only a rev above this applies\n"
+            "\n"
             "  Crop / memory:\n"
             "    --crop <n>                  0           latent frames; 0 = auto-fit\n"
             "    --crop-min <n>              375\n"
@@ -1995,12 +2044,53 @@ static int cmd_preprocess(int argc, char ** argv) {
 //
 // `outprod` deliberately does NOT clear the variable. The self-test battery is
 // A/B'd by exporting GGML_BACKWARD_MM in the environment, and clearing it here
-// would make the default `--bwd outprod` silently defeat that.
+// would make the default `--bwd outprod` silently defeat that. The exception is
+// a Metal GPU where mm is not verified for the trainer: bwd_apply turns it off.
 static bool bwd_valid(const std::string & v) {
     return v == "outprod" || v == "mm";
 }
 
-static void bwd_apply(const std::string & v) {
+// True when this Metal GPU runs a training graph's F32 mul_mat in float tiles. ggml-metal does
+// that on GPUs without the tensor API, which it turns on from M5. ggml has no public query for
+// it, so this lists the chips we know; a new or unknown one gets outprod. The two switches put
+// the half-tile paths back.
+static bool metal_mm_f32_is_float(ggml_backend_dev_t gpu) {
+    if (getenv("GGML_METAL_TENSOR_ENABLE") || getenv("GGML_METAL_MM_F32_HALF")) {
+        return false;
+    }
+    const char * d = ggml_backend_dev_description(gpu);  // "Apple M2 Max"
+    return !strncmp(d, "Apple M", 7) && d[7] >= '1' && d[7] <= '4' && (d[8] == ' ' || d[8] == '\0');
+}
+
+// On Metal, mm needs those float tiles. Half tiles do not hurt the forward, but they lose the
+// small backward gradients: train-dit --bwd mm on an M2 Max was -43% to +6% off CUDA in gradient
+// norm, while outprod (true F32 on Metal) stayed within 0.3% (GH #396). So M5 and later, whose
+// tensor-API mul_mat narrows the weight to half and which we have not measured, stay on outprod.
+// So does every trainer that has not been checked against CUDA with mm on Metal (metal_mm false):
+// train-lm, whose self-test cannot run its low-VRAM ladder under mm. Both trainers hold F32
+// weights off CUDA, so outprod runs there. v is rewritten so the run logs the formulation it
+// really used. Same device pick as the trainers' ggml_backend_init_best: the first GPU.
+static void bwd_apply(std::string & v, bool metal_mm) {
+    const char * env    = getenv("GGML_BACKWARD_MM");  // ggml.c reads it the same way
+    const bool   env_mm = env && env[0] && strcmp(env, "0") != 0;
+    if (v != "mm" && !env_mm) {
+        return;
+    }
+    ggml_backend_dev_t gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (gpu && !strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(gpu)), "MTL") &&
+        !(metal_mm && metal_mm_f32_is_float(gpu))) {
+        // An inherited GGML_BACKWARD_MM=1 would latch mm whatever --bwd says; "0" is off.
+#ifdef _WIN32
+        _putenv("GGML_BACKWARD_MM=0");
+#else
+        setenv("GGML_BACKWARD_MM", "0", 1);
+#endif
+        fprintf(stderr, "[ace-train] %s: using outprod on %s (%s), mm gradients are not verified there for "
+                        "this trainer\n", v == "mm" ? "--bwd mm" : "GGML_BACKWARD_MM", ggml_backend_dev_name(gpu),
+                ggml_backend_dev_description(gpu));
+        v = "outprod";
+        return;
+    }
     if (v != "mm") {
         return;
     }
@@ -4663,6 +4753,13 @@ static int cmd_mm3_train_dit(int argc, char ** argv) {
                 fprintf(stderr, "ace-train: --target must be all or mlpv\n"); return 2;
             }
         }
+        else if (!strcmp(argv[i], "--attn")) {
+            a.attn = next("--attn");
+            if (a.attn != "exact" && a.attn != "flash" && a.attn != "flash-f32") {
+                fprintf(stderr, "ace-train mm3-train-dit: --attn must be exact|flash|flash-f32\n"); return 2;
+            }
+        }
+        else if (!strcmp(argv[i], "--attn-verify")) a.attn_verify = true;
         else if (!strcmp(argv[i], "--sign-check")) a.sign_check = true;
         else if (!strcmp(argv[i], "--tf32"))       tf32         = !strcmp(next("--tf32"), "on");
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { print_usage(); return 0; }
@@ -4912,6 +5009,120 @@ static int cmd_heartmula_prepare(int argc, char ** argv) {
     }
 }
 
+// ─── flash-plan-sample ──────────────────────────────────────────────────────
+//
+// Debugging: the plan stage as compose() runs it (chat prompt with use_abc on, write_plan with the
+// given fields), with an optional LM adapter; prints every attempt write_plan rejects and why, then
+// the plan it accepts.
+static int cmd_flash_plan_sample(int argc, char ** argv) {
+    std::string lm_path, lora, caption, lyrics, bpm, duration, keyscale, timesig;
+    uint64_t    seed = 1;
+    int         depth = 2, takes = 1;
+    for (int i = 1; i < argc; i++) {
+        const char * k = argv[i];
+        const char * v = i + 1 < argc ? argv[i + 1] : nullptr;
+        if (!v) { fprintf(stderr, "ace-train flash-plan-sample: %s needs a value\n", k); return 2; }
+        if (!strcmp(k, "--lm")) lm_path = v;
+        else if (!strcmp(k, "--lora")) lora = v;
+        else if (!strcmp(k, "--caption")) caption = v;
+        else if (!strcmp(k, "--lyrics")) lyrics = v;
+        else if (!strcmp(k, "--bpm")) bpm = v;
+        else if (!strcmp(k, "--duration")) duration = v;
+        else if (!strcmp(k, "--keyscale")) keyscale = v;
+        else if (!strcmp(k, "--timesignature")) timesig = v;
+        else if (!strcmp(k, "--seed")) seed = strtoull(v, nullptr, 10);
+        else if (!strcmp(k, "--depth")) depth = atoi(v);
+        else if (!strcmp(k, "--takes")) takes = atoi(v);
+        else { fprintf(stderr, "ace-train flash-plan-sample: unknown option %s\n", k); return 2; }
+        i++;
+    }
+    if (lm_path.empty() || caption.empty()) {
+        fprintf(stderr, "usage: ace-train flash-plan-sample --lm <lm.gguf> --caption <text> [--lyrics <text>] [--lora <adapter>]\n"
+                        "         [--bpm N] [--duration S] [--keyscale K] [--timesignature T] [--seed 1] [--takes 1] [--depth 2]\n");
+        return 2;
+    }
+    FlashTokenizer tokenizer;
+    if (!flash_tokenizer_load(&tokenizer, lm_path.c_str())) { fprintf(stderr, "cannot read the tokenizer\n"); return 1; }
+    FlashLM lm{};
+    if (!flash_lm_load(&lm, lm_path.c_str(), (int) GGML_PAD(flash::plan_limit + 4608, 256), depth) ||
+        (!lora.empty() && !flash_lm_load_lora(&lm, lora.c_str(), 1.0f))) {
+        fprintf(stderr, "cannot load the LM or the adapter\n");
+        return 1;
+    }
+    std::atomic<bool>   cancel{ false };
+    flash::SongPipeline pipeline(tokenizer, cancel, [](flash::Stage, int, int) {});
+    pipeline.on_plan_reject = [](int attempt, const std::string & plan, const char * why) {
+        printf("--- attempt %d rejected: %s\n%s\n", attempt, why, plan.c_str());
+    };
+    std::map<std::string, std::string> given;
+    if (!bpm.empty()) given["bpm"] = bpm;
+    if (!duration.empty()) given["duration"] = duration;
+    if (!keyscale.empty()) given["keyscale"] = flash::quoted_plan_text(keyscale);
+    if (!timesig.empty()) given["timesignature"] = flash::quoted_plan_text(timesig);
+    const bool compose_rule = given.size() == (duration.empty() ? 0u : 1u);
+    const std::string chat = flash::chat_prompt(caption, lyrics, true);
+    int ok = 0;
+    for (int t = 0; t < takes; t++) {
+        std::map<std::string, flash::PlanField> fields;
+        flash::Plan plan;
+        try {
+            const std::string text = pipeline.write_plan(lm, chat, pipeline.plan_recipe(flash::Request{}.plan_sampling), given,
+                                                         seed + t, fields, plan, compose_rule);
+            printf("=== take %d accepted (bpm %s, key %s, metre %s, duration %g):\n%s\n", t, plan.bpm.c_str(), plan.key.c_str(),
+                   plan.metre.c_str(), plan.duration, text.c_str());
+            ok++;
+        } catch (const std::exception & e) {
+            printf("=== take %d failed: %s\n", t, e.what());
+        }
+    }
+    printf("plans: %d of %d complete\n", ok, takes);
+    flash_lm_free(&lm);
+    return ok == takes ? 0 : 1;
+}
+
+// ─── flash-prepare ──────────────────────────────────────────────────────────
+//
+// Album folder -> Flash LM/DiT training songs (flash/flash-prepare-run.h). TF32 off first, before any
+// CUDA context: the driver reads it at creation.
+static int cmd_flash_prepare(int argc, char ** argv) {
+#ifdef _WIN32
+    _putenv_s("NVIDIA_TF32_OVERRIDE", "0");
+#else
+    setenv("NVIDIA_TF32_OVERRIDE", "0", 1);
+#endif
+    FlashPrepareArgs a;
+    for (int i = 1; i < argc; i++) {
+        auto next = [&](const char * w) -> const char * {
+            if (i + 1 >= argc) { fprintf(stderr, "ace-train: %s needs a value\n", w); exit(2); }
+            return argv[++i];
+        };
+        if      (!strcmp(argv[i], "--dataset")) a.dataset = next("--dataset");
+        else if (!strcmp(argv[i], "--out"))     a.out     = next("--out");
+        else if (!strcmp(argv[i], "--mert"))    a.mert    = next("--mert");
+        else if (!strcmp(argv[i], "--head"))    a.head    = next("--head");
+        else if (!strcmp(argv[i], "--ffmpeg"))  a.ffmpeg  = next("--ffmpeg");
+        else if (!strcmp(argv[i], "--latent-encoder")) a.latent_encoder = next("--latent-encoder");
+        else if (!strcmp(argv[i], "--model-registry")) a.model_registry = next("--model-registry");
+        else if (!strcmp(argv[i], "--models")) a.models = next("--models");
+        else if (!strcmp(argv[i], "--decoder")) a.decoder = next("--decoder");
+        else if (!strcmp(argv[i], "--no-bass-patch")) a.no_bass_patch = true;
+        else if (!strcmp(argv[i], "--plan-lm")) a.plan_lm = next("--plan-lm");
+        else if (!strcmp(argv[i], "--plan-depth")) a.plan_depth = atoi(next("--plan-depth"));
+        else { fprintf(stderr, "ace-train flash-prepare: unknown option %s\n", argv[i]); return 2; }
+    }
+    if (a.dataset.empty() || a.out.empty() || a.mert.empty() || a.head.empty()) {
+        fprintf(stderr, "ace-train flash-prepare: --dataset, --out, --mert and --head are required\n");
+        return 2;
+    }
+    if ((!a.latent_encoder.empty() || !a.model_registry.empty() || !a.models.empty()) &&
+        (a.latent_encoder.empty() || a.model_registry.empty() || a.models.empty())) {
+        fprintf(stderr, "ace-train flash-prepare: --latent-encoder, --model-registry and --models must be set together\n");
+        return 2;
+    }
+    ggml_time_init();
+    return flash_prepare_run(a);
+}
+
 // ─── heartmula-train ────────────────────────────────────────────────────────
 //
 // HeartMuLa backbone LoRA (train/heartmula-train-run.h). TF32 off and the
@@ -5093,6 +5304,18 @@ static int cmd_yue2_tokenize(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--limit"))    a.limit      = atoi(next("--limit"));
         else if (!strcmp(argv[i], "--force"))    a.force      = true;
         else if (!strcmp(argv[i], "--dump-mert")) a.dump_mert = true;
+        else if (!strcmp(argv[i], "--dump-mert-blocks")) {
+            a.dump_mert = true;
+            // Comma-separated block numbers; empty entries ("4,", "4,,8") and out-of-range values are errors.
+            for (const char * p = next("--dump-mert-blocks");; ) {
+                char *     e;
+                const long v = strtol(p, &e, 10);
+                if (e == p || v < 0 || v > 255 || (*e && *e != ',')) { fprintf(stderr, "ace-train: --dump-mert-blocks wants e.g. 4,8,12\n"); return 2; }
+                a.dump_mert_blocks.push_back((int) v);
+                if (!*e) break;
+                p = e + 1;
+            }
+        }
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { print_usage(); return 0; }
         else { fprintf(stderr, "ace-train: unknown option %s\n", argv[i]); return 2; }
     }
@@ -5497,6 +5720,8 @@ static int cmd_train_lm(int argc, char ** argv) {
                 "[train-lm] resuming %s (%s, saved_loss %.4f @ epoch %d) — identity adopted from its log\n",
                 a.init_adapter.c_str(), resume_src.adapter_type.c_str(), resume_src.saved_loss,
                 resume_src.saved_epoch);
+        fprintf(stderr, "[train-lm] --epochs %d is ADDITIONAL: this run's epoch 1 is cumulative epoch %d, cap = cumulative %d\n",
+                a.epochs, resume_src.saved_epoch + 1, resume_src.saved_epoch + a.epochs);
     }
 
     // ── parameterization exclusivity (the train-dit block, dit-train-run.h) ─
@@ -5891,7 +6116,7 @@ static int cmd_train_lm(int argc, char ** argv) {
 
     // MUST precede every model load and graph build — the ggml patch latches
     // GGML_BACKWARD_MM on the first backward it emits.
-    bwd_apply(a.bwd);
+    bwd_apply(a.bwd, /*metal_mm=*/false);
 
     // MANDATORY: ggml_time_ms() divides by an uninitialised frequency otherwise.
     ggml_time_init();
@@ -5913,6 +6138,11 @@ static int cmd_train_dit(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--models") && i + 1 < argc) a.models_dir = argv[++i];
         else if (!strcmp(argv[i], "--dit") && i + 1 < argc) dit_arg = argv[++i];
         else if (!strcmp(argv[i], "--init-adapter") && i + 1 < argc) a.init_adapter = argv[++i];
+        else if (!strcmp(argv[i], "--pause-at") && i + 1 < argc) a.pause_at = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--checkpoint-every") && i + 1 < argc) a.checkpoint_every = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--resume-state") && i + 1 < argc) a.resume_state = argv[++i];
+        else if (!strcmp(argv[i], "--params-file") && i + 1 < argc) a.params_file = argv[++i];
+        else if (!strcmp(argv[i], "--params-rev") && i + 1 < argc) a.params_rev = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--adapter-type") && i + 1 < argc) { a.adapter_type = argv[++i]; saw.adapter_type = true; }
         else if (!strcmp(argv[i], "--rank") && i + 1 < argc) { a.rank = atoi(argv[++i]); saw.rank = true; }
         else if (!strcmp(argv[i], "--alpha") && i + 1 < argc) { a.alpha = atoi(argv[++i]); saw.alpha = true; }
@@ -6027,6 +6257,47 @@ static int cmd_train_dit(int argc, char ** argv) {
         fprintf(stderr, "[train-dit] resuming %s (%s, saved ma5 %.4f @ epoch %d) — identity adopted from its log\n",
                 a.init_adapter.c_str(), resume_src.adapter_type.c_str(), resume_src.saved_ma5,
                 resume_src.saved_epoch);
+        fprintf(stderr, "[train-dit] --epochs %d is ADDITIONAL: this run's epoch 1 is cumulative epoch %d, cap = cumulative %d\n",
+                a.epochs, resume_src.saved_epoch + 1, resume_src.saved_epoch + a.epochs);
+    }
+
+    // ── resume a paused run: adopt its resolved fit (dit-pause.h) ────────
+    // The auto-fit reads free VRAM, which is not what it was when the run
+    // paused (a render just ran), so the crop, depth, batch and segment plan
+    // come from the state and are checked again after the fit.
+    if (!a.resume_state.empty()) {
+        DitPauseState hdr;
+        std::string   err;
+        if (!dit_pause_read_header(a.resume_state, &hdr, &err)) {
+            fprintf(stderr, "ace-train train-dit: %s\n", err.c_str());
+            return 2;
+        }
+        a.crop             = hdr.crop;
+        a.layers           = hdr.layers;
+        a.batch            = hdr.batch;
+        a.ckpt             = hdr.ckpt <= 1 ? 0 : hdr.ckpt;
+        a.resume_pinned    = true;
+        a.resume_crop      = hdr.crop;
+        a.resume_layers    = hdr.layers;
+        a.resume_batch     = hdr.batch;
+        a.resume_plan_segs = hdr.ckpt;
+        // This exact configuration already trained on this card. The reserve
+        // and the safety margin exist to protect a first GUESS; keeping them
+        // here refused resumes over a few hundred MB of drift while the
+        // preview rendered (another app growing, driver caches), which ended
+        // the run. Without them the fit still refuses a card that truly
+        // cannot hold the pinned configuration.
+        a.vram_reserve_mb = 0;
+        a.vram_safety     = 0.0f;
+        safety_user       = true;
+        if (a.overwrite) {
+            fprintf(stderr, "ace-train train-dit: --overwrite would delete the adapter the paused run already saved\n");
+            return 2;
+        }
+    }
+    if (a.pause_at < 0 || a.checkpoint_every < 0) {
+        fprintf(stderr, "ace-train train-dit: --pause-at and --checkpoint-every must be >= 0\n");
+        return 2;
     }
 
     // ── numeric sanity (the server clamps these too; be defensive) ───────
@@ -6187,7 +6458,7 @@ static int cmd_train_dit(int argc, char ** argv) {
 
     // MUST precede every model load and graph build — the ggml patch latches
     // GGML_BACKWARD_MM on the first backward it emits.
-    bwd_apply(a.bwd);
+    bwd_apply(a.bwd, /*metal_mm=*/true);
 
     // MANDATORY: ggml_time_ms() divides by an uninitialised frequency otherwise.
     ggml_time_init();
@@ -6483,6 +6754,7 @@ static int cmd_mm3_launder(int argc, char ** argv) {
         greq.cached_hiddens      = cond.data();
         greq.cached_frames       = T;
         greq.keep_window_latents = true;
+        greq.reference_stitch    = true;  // step 6's crops and the RVQ timeline assume it
         MM3GenResult gres;
         // A real no-op, not an empty std::function: two stage-1 progress calls
         // are unguarded, and "stage 1 is always skipped here" is one refactor
@@ -6956,6 +7228,18 @@ static int ace_train_main(int argc, char ** argv) {
     }
     if (!strcmp(argv[1], "heartmula-prepare")) {
         return cmd_heartmula_prepare(argc - 1, argv + 1);
+    }
+    if (!strcmp(argv[1], "flash-prepare")) {
+        return cmd_flash_prepare(argc - 1, argv + 1);
+    }
+    if (!strcmp(argv[1], "flash-plan-sample")) {
+        return cmd_flash_plan_sample(argc - 1, argv + 1);
+    }
+    if (!strcmp(argv[1], "flash-lm-train")) {
+        return cmd_flash_lm_train(argc - 1, argv + 1);
+    }
+    if (!strcmp(argv[1], "flash-dit-train")) {
+        return cmd_flash_dit_train(argc - 1, argv + 1);
     }
     if (!strcmp(argv[1], "heartmula-train")) {
         return cmd_heartmula_train(argc - 1, argv + 1);

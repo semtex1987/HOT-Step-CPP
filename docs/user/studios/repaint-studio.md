@@ -29,7 +29,7 @@ become **Source** and **Lyrics** tabs at the top of the studio.
    browse, or click Pick from Library and choose a song. The library list
    searches titles, artists and styles. Picking a song also fills the lyrics
    and the Style Description from it.
-   The studio's fields also save to a server draft about a second after each
+   The studio's fields also autosave to a server draft about a second after each
    change. This browser's copy is still the one you edit. The draft belongs
    to this browser: another browser or tool that edits the same draft never
    overwrites your fields. If that happens, your next change is saved as a

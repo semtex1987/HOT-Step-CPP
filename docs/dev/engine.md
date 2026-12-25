@@ -11,6 +11,497 @@ This page is the map. For the request JSON and every CLI flag, see
 tiers fit together, see [architecture.md](architecture.md). For build scripts and
 toolchains, see [building.md](building.md).
 
+## ACE Music Flash
+
+The three `engine/tools/convert-flash-*.py` scripts preserve the upstream
+converters at ACE Music v1 Flash commit `dd00bae43af42eac3c458f260ebafca70b1c1e94`
+(Apache-2.0). First convert the LM checkpoint with the pinned upstream
+llama.cpp `convert_hf_to_gguf.py`, then run the Flash LM converter on that
+GGUF and the checkpoint's LM directory. The upstream LM script imports
+`convert_dit`; because the local copy has a different filename, load it
+under that name before running the unmodified script:
+
+```powershell
+python -c "import importlib.util,runpy,sys; p='engine/tools/'; s=importlib.util.spec_from_file_location('convert_dit',p+'convert-flash-dit.py'); m=importlib.util.module_from_spec(s); sys.modules[s.name]=m; s.loader.exec_module(m); sys.argv=['convert-flash-lm.py']+sys.argv[1:]; runpy.run_path(p+'convert-flash-lm.py',run_name='__main__')" --gguf LM-24.gguf --lm LM_DIR --out LM.gguf
+python engine/tools/convert-flash-dit.py --dit DIT_DIR --out DIT.gguf
+python engine/tools/convert-flash-decoder.py --decoder DECODER_DIR --f16 --out DECODER.gguf
+```
+
+These tools need the upstream converter's Python dependencies. The LM GGUF
+provides the BPE vocabulary, merges and control-token types. The engine
+classifies Flash files separately from ACE-Step files. Put the looped
+LM, refiner DiT and audio decoder GGUFs in the models directory or its
+`flash/` subdirectory, then restart the engine. The 24-layer LM intermediate
+cannot render a song.
+
+`GET /flash/props` lists the three model buckets and reports `synth_ready`
+when all three are present. `POST /flash/synth` accepts a caption, lyrics,
+an optional LM adapter path `lora` and `lora_scale` (0 to 2, default 1),
+optional duration in seconds, depth 1 to 3 (default 2), a seed and optional
+`lm`, `dit` and `decoder` file names from `/flash/props`. The engine lists each
+bucket largest file first and renders with the first when no name is given,
+except that a Q8_0 LM (by its `general.file_type`, not its file name) moves to the
+front of the LM list when one is installed
+(faster and smaller than full precision, measured below). The server keeps the
+Model picker's choice in the `flash_models` setting. The finished job's `flash_plan` adds `music_end`:
+the stop token the LM wrote, or `length` or `context` when a limit ended the music, and
+`music_codes`, the music tokens that rendered it. The server saves those beside the song as
+`<name>.flash-codes.json`; a YuE2 job with `yue2FlashCodes` (the song id) sends them as
+`codec_ids` with `cot` off, so YuE2 renders the same music without composing. A Flash job
+with `flashRenderer: 'yue2'` sends `compose_only: true` (Flash stops after the music tokens) and
+then renders the tokens the same way in one job (`server/src/services/backends/flash/yue2Render.ts`).
+
+Optional fields set what upstream's API exposes, with upstream's ranges. Missing
+fields use these defaults:
+
+| Field | Default | Accepted |
+|---|---|---|
+| `sampling.plan`, `sampling.abc`, `sampling.music` | plan 1.0 / 30 / 0.9 / 1.0 / 0, abc 0.7 / 30 / 0.9 / 1.005 / 100, music 1.0 / 100 / 0.95 / 1.2 / 50 | per stage, any of `temperature` 0.05-2, `top_k` 1-1000, `top_p` 0.01-1, `penalty` 1-2, `window` 0-100 (window 0 turns the penalty off) |
+| `abc` | `true` | `false` skips the score and tells the LM `use_abc: false` throughout, as upstream does |
+| `sampler` | `midpoint` | `ab3`, `midpoint`, `euler` |
+| `steps` | 15 for AB3, 16 otherwise | 1-100 solver intervals. DiT passes: AB3 steps + 1, midpoint 2 x steps, Euler steps |
+| `redo` | 16 | 12, 16 or 32 overlap frames denoised again per streaming window |
+
+BPM, key, metre and language overrides use the planner's given-field corrections.
+After the plan closes, a replacement caption updates the plan text and the DiT condition.
+When `plan_caption_prompt` is enabled, the replacement also goes into the score and music
+chat prompts. The original caption still starts the planning stage.
+
+Flash supports Lua step and full-loop solvers and scheduler plugins in both
+render modes. A selected Lua solver replaces `sampler`. A scheduler can also
+supply the time grid for a native solver. Each streaming window starts a
+fresh solve, so step history resets at its first step.
+
+The shipped Flash GGUF omits the learned null embeddings for caption and
+lyrics. Upstream's MLX backend uses them in a second DiT pass for CFG or APG.
+HOT-Step's Flash build runs at guidance scale 1.
+
+The music stage runs under a guard, `guarded_music` in `flash-contract.h`. It
+holds the newest 250 tokens (10 seconds) back from the DiT and the song, so
+nothing it drops is ever heard, streamed or not. A run of one token at the end
+counts as one of the 250 until a different token follows. A streamed render starts
+sounding later by the time the LM takes to write those 250 tokens. A song that
+never trips the guard keeps the tokens it had without it. Two things trip it,
+and the stage then goes on with the next seed:
+
+- **A stuck token**, ported from upstream's `5498bfe`: a run of 16 (music
+  penalty above 1 with a window), or 10 seconds of one token without a penalty.
+  Only the run is dropped.
+- **A phrase loop**: more than 150 of the last 250 pairs of neighbouring tokens
+  came earlier in the song. A pair of the same token twice doesn't count. All
+  250 held tokens are dropped, and the rest of the song samples with a penalty
+  window of 250, or the request's if that is larger. A window of 0 stays 0.
+
+`loop_guard: false` on `/flash/synth`, the "Loop Guard" toggle in the UI, turns the
+phrase rule off for music that repeats on purpose. Only the run of one token at the
+end is then held back, so a streamed render starts sooner, and stuck tokens are
+handled as above. Training previews don't send the field, so they keep the rule.
+
+A song gets three recoveries, counted over both kinds. After that a stuck token
+fails the render, while a phrase loop only adds a last warning and the song
+goes on as sampled. Each warning logs `[Flash] WARNING` with the number of music
+tokens the song keeps, and adds a line to the job's `warnings` in `/job` status
+as it fires, kept after a failure or cancel. A finished job also lists them in
+`flash_plan.warnings`. The server writes them to the generation log, whether
+the render succeeds or fails, and a saved song keeps them in its `flashPlan`.
+A recovery reads the prompt, the score and the kept music again: the
+`[Flash] Music prefill` line gives the seconds, once for the first pass and once
+per recovery.
+
+Input hygiene is ported from the same upstream commit. Lyric lines split as Python's `splitlines` does (bare CR,
+U+2028 and U+0085 included), and Unicode whitespace, byte-order, zero-width and
+BiDi marks at a line's ends no longer stop an empty-looking lyric from counting
+as instrumental, for the LM prompt and the DiT language alike. A leading
+byte-order mark and Unicode whitespace are removed from the caption, and a
+leading byte-order mark from the lyrics.
+
+The shared `/job` endpoints report progress, return a 48 kHz stereo WAV and
+handle cancellation. The completed status contains the plan (with the LM, DiT
+and decoder file names that rendered it under `models`) and the ABC score
+when the planner produced playable bars. In the classic UI, select ACE Music
+Flash and open the finished song's details to see its plan and score.
+The whole-song path renders the DiT after the LM finishes.
+
+`score_guidance` on `/flash/synth` (engine API only, default 1) pushes the music towards its
+score, for an LM adapter that plays from memory instead. Above 1, `compose()` loads the LM and
+its adapter a second time, and the copy reads the prompt without the score. `sample()` then
+picks each music token from `u + w * (c - u)`, `c` being the logits with the score and `u`
+those without; a guard recovery reads the prompt again in both. On an RTX 5090 with the BF16
+LM and no adapter, a 172 s song at 2 took 32 s in the music stage instead of 16 s, and peak
+GPU memory rose by 3.4 GB.
+
+### Flash sources and probes
+
+Everything lives in `engine/src/flash/`. The model code is ported from upstream
+at `dd00bae` (Apache-2.0); each header names its reference file.
+
+| Header | Role |
+|---|---|
+| `gguf.h` | Tells a Flash GGUF from other Qwen3.5 files by its 32,768 music tokens, even in the unlooped `lm-24` intermediate. The model registry files these as `Flash ...` and keeps them out of the ACE-Step lists |
+| `tokenizer.h` | Qwen BPE from the vocabulary, merges and token types stored in the LM GGUF. The same ids feed the DiT's text tower |
+| `lm.h` | The looped Qwen3.5 LM. A prelude of `loop_start` layers, a core of `loop_length` layers visited 1 to `FLASH_LM_MAX_VISITS` (8) times, then a coda; three of every four layers are gated delta nets. The GGUF stores `loop.depth` (3) visits; more reuse the same weights, past what the model was trained on. Each executed layer keeps its own cache slot (KV, or conv and delta state), so later visits of the core do not share state; visits past `loop.depth` take slots after the coda, allocated by `flash_lm_set_visits` for that depth only. One sequence per `FlashLM`; `flash_lm_share` opens another on the same weights and adapter, with its own caches and CUDA stream, for a second thread (0.5 GB of cache each at the full context). The head scores only the rows of the current stage's token range. `flash_lm_load_lora` adds an adapter from `ace-train flash-lm-train` (LoRA, DoRA or LoKr) beside the weights rather than merging it, because bf16 weights would round away most of a LoRA delta; with no adapter the graph is unchanged. A second call replaces the loaded adapter (`flash_lm_unload_lora` runs first), and a failed load leaves none loaded |
+| `sampler.h` | `distribution()` and `pick()` from upstream's `acemusic-lm.cpp`, reading a logits window that starts at the stage's first token. The uniform draw comes from `mt19937_64` bits, so one seed gives one song on every standard library |
+| `flash-contract.h` | The stage protocol: plan, optional ABC score, then music tokens, with the conditioning text and the token ranges of each stage |
+| `dit.h`, `dit-generate.h` | The 2B DiT (a Qwen3.5-style tower plus a text tower) and its flow solver: 16 midpoint steps by default, 32 evaluations per window. AB3 and Euler are also available. Conditional only (no APG or CFG). `dit_load_lora` runs a backbone adapter from `ace-train flash-dit-train` beside the weights (a merge would round away most of the delta in F16 or quantized weights). `dit_frame_condition` and `dit_encode_condition` build the source, mask, time marks and text encodings that inference, the trainer and `flash-dit-base-loss` all use |
+| `audio-decoder.h`, `istft.h` | The convolutional decoder, which predicts a spectrum, and the inverse STFT (FFT 4096, hop 480) to 48 kHz stereo. 1920 samples per latent frame |
+| `flash-pipeline.h` | Plan, score, music, DiT, decode as one job with progress and cancel checks between steps. `Request::lora` (and `lora_scale`) loads an LM adapter for the job, `dit_lora` (and `dit_lora_scale`) a DiT adapter |
+| `flash-stream.h` | The streaming render, below |
+| `flash-server.h` | `/flash/props`, `/flash/synth` and `/flash/stream` |
+| `flash-adapter-sites.h` | One adapted matrix, LoRA, DoRA or LoKr, for inference and both trainers: the file keys, the loader's site reader, the in-graph apply (LoRA node for node as before), DoRA's load-time norm pass and its expanded per-step refresh, and the order every trainer walks a site's factors in |
+| `flash-lm-train-graph.h` | LoRA training graph for one LM layer, the loop boundary and the head, built only from ops with a backward pass: the causal conv as shifted views, exact attention with the KV heads expanded, `GATED_DELTA_NET_BACK` for the delta rule |
+| `flash-lm-train-stack.h` | The stack walker: per-layer recompute, LoRA gradients summed over both core visits, the prelude's gradient through the loop write only, a detached prefix that leaves conv and delta state and K/V for the window, and a `supports_op` probe that fails before a step if any node cannot run on the backend |
+| `flash-dit-train-graph.h` | DiT LoRA training: the 24 backbone layers from ops with a backward pass (the conv's padding and the refiner's concat become ACC, exact unmasked attention, reversed delta layers as GET_ROWS around the causal scan), the refiner read with its gradient into the query, the flow loss, the per-layer walker and its `supports_op` probe. Text towers and the backbone input stay frozen. Matmuls run strict F32: F16 compute underflows the flow loss's gradients |
+| `flash-token-head.h` | The Flash token head: MERT features to music tokens. `yue2-tok-head.h`'s graph and loader with the exact GELU, a learned softmax mix over several MERT blocks (done on the host) and `train_head.py`'s windows (stride 384, each window's middle kept, no padding). Weights from `tools/flash-head/convert_head.py` |
+| `flash-prepare-run.h` | `ace-train flash-prepare`, below |
+| `train/flash-dit-train-run.h` | `ace-train flash-dit-train`: one song window, flow time and noise per accumulated step, AdamW, adapters saved every `--save-every` steps ([Flash DiT LoRA training](#flash-dit-lora-training)) |
+
+Streaming (`stream: true` on `/flash/synth`, the "Play While Rendering" toggle in
+the UI, on by default) runs DiT windows while the LM is still writing music
+tokens, so all three models stay loaded at once. Windows are 768 latent frames
+(30.72 s): the last 256 frames of the previous window plus 512 new ones. Of the
+256 overlap frames, the last 16 (`redo`) are denoised again and the rest are held.
+Audio up to 256 frames before a window's end is final and is published at once;
+the unstable tail waits for the next window and is crossfaded into it.
+`GET /flash/stream?id=` serves the live audio as concatenated WAVs through MM3's
+stream queue. With streaming off, the DiT renders the whole song after the LM
+finishes; the two modes give slightly different audio for the same seed.
+
+Probes, each of which exits 1 when a gate misses or a graph node runs on the CPU:
+
+- `flash-lm-probe <lm.gguf> <fixtures dir> [--ctx N] [--skip-logits]`: sampler
+  replay, teacher-forced logits at depths 2, 1 and 3, greedy stage prefixes,
+  music-stage speed and op placement (at depth 2 and at the depth cap), against the oracle fixtures in
+  `engine/tools/flash-fixtures`.
+- `flash-audio-probe --fixtures DIR --dit dit.gguf --decoder decoder.gguf [--out DIR] [--expected DIR] [--stage all|dit|decoder|stream]`:
+  the first velocity, both windows, the full-context latent and the decoder,
+  each scored as SNR against the oracle. `--stage stream` renders
+  `full_music_tokens.npy` one token at a time as the streaming pipeline does;
+  with `--expected` every window must reach 40 dB against the oracle's.
+  `GGML_BACKEND` picks the device (`CUDA0`, `MTL0`).
+- `flash-lm-train-gate <lm.gguf> <fixtures dir> --gate 2|3|4 [--backend NAME] [--native] [--fixture-prefix] [--adapter-type lora|dora|lokr] [--lokr-dim 8]`:
+  LoRA gradient parity against the PyTorch oracle in `engine/tools/flash-train-oracle`.
+  Gate 2 is one delta layer with its MLP on the CPU; gate 3 is the whole model at
+  depth 2 after a detached prefix, on `CUDA0`. Weights load as F32 unless `--native`.
+  Gate 4 loads the fixture adapter into the inference LM (`lm.h`) and checks its
+  next-token logits against the training graph's: cosine at least 0.999 and a gap
+  at most a tenth of the adapter's own effect, so a misplaced pair fails.
+- `flash-dit-train-gate <dit.gguf> <dit-oracle dir> --gate 2|3|4 [--backend NAME] [--native] [--tf32] [--adapter-type lora|dora|lokr] [--lokr-dim 8]`:
+  DiT LoRA gradient parity against the same oracle. Gate 2 is backbone layers 16,
+  17, 21 and 23 (forward delta, reversed delta, both refiner kinds) alone on the
+  CPU; gate 3 is the whole backbone on one corpus window, on `CUDA0`. `--tf32`
+  drops strict F32 matmuls, for comparison. Gate 4 loads the fixture adapter into the
+  inference DiT (`dit.h`) after the trainer has written and re-read it, and checks the
+  velocity against the training graph's: a gap of at most a tenth of the adapter's own
+  effect, so a rendered adapter does what the trainer trained.
+- Both gates take `--adapter-type dora|lokr` (the oracle is LoRA only). DoRA reads the
+  fixture's A and B with its magnitude at the norm, which makes it exactly the LoRA, and
+  compares against the oracle as LoRA does; LoKr draws its factors at random, and gate 3
+  checks a finite loss and live gradients. For both, gate 2 adds a central-difference check
+  per factor kind (relative error at most 1e-2) and gate 4 runs with the magnitude moved
+  off the norm or the drawn factors. `--lokr-dim 128` covers the sites where w2 stays whole.
+
+### Flash album preparation
+
+`ace-train flash-prepare` turns a labelled album folder (a Training Studio dataset: `dataset.json`
+and its audio) into songs `flash-lm-train` reads, with the token head instead of exact tokens:
+
+```
+ace-train flash-prepare --dataset <dataset.json or its folder> --out DIR
+    --mert <yue2-tok-*.gguf> --head <flash-token-head-*.gguf> [--ffmpeg <path>]
+    [--latent-encoder <registry-id> --model-registry <registry.json> --models <models-dir>
+     [--decoder <flash-decoder.gguf>] [--no-bass-patch]]
+    [--plan-lm <flash-lm.gguf> [--plan-depth 2]]
+```
+
+Samples are taken in order, skipping excluded ones and ones with no caption; ids are `a01`, `a02`,
+and so on. Each song is decoded to 48 kHz stereo (WAV and MP3 natively, the rest through ffmpeg),
+cut to whole 1920-sample frames and rounded to 16 bits, then mixed to mono at 24 kHz for MERT, whose
+blocks the head reads are tapped as `yue2-tokenize --dump-mert-blocks` taps them. The head writes one
+token per latent frame to `tokens/<id>.npy`, and its 8 best tokens per frame with their
+probabilities to `topk/<id>.ids.npy` and `topk/<id>.probs.npy` for `flash-lm-train --soft` (column 0
+is the hard token). `manifest.jsonl` names both and carries the caption, lyrics and plan fields the
+trainer rebuilds the prompt from, and the row's `abc` score when the dataset gives one. A missing or undecodable file stops the run, since a
+skipped song would move the held-out split. A relative `audio_path` is resolved against the
+dataset's folder, `--out` must not exist yet, and ffmpeg is started without a shell. There is no cache: an album of 40 minutes takes under a
+minute on an RTX 4090.
+
+`--plan-lm` has the base Flash LM write each song's plan, so the adapter trains under the kind of
+plan it meets at generation (the model's own paragraph caption, yaml-style wrapping) instead of the
+dataset caption on one line. It runs the planner generation uses (`SongPipeline::write_plan` in
+`flash-pipeline.h`) under the chat prompt the trainer rebuilds (`use_abc: false`), with plan
+sampling at generation's defaults, no adapter and the song's manifest seed. The dataset's bpm,
+duration, key and time signature are given as upstream's `given_plan_prefix` gives them: bpm is
+written before the model starts, and each other given field it leaves out or writes otherwise is cut
+there and written as given, in field order. A blank one is not given. Caption and language are the
+model's. The manifest keeps the plan verbatim as `plan_text`, which `flash-lm-train` puts in front
+of the music, and its parsed fields as `plan_*` (the DiT trainer reads `plan_caption`). All plans
+are written and the LM freed before MERT and the head load; a song with no complete plan in five
+attempts stops the run. Off by default until a listening test settles it.
+
+For DiT training, pass all three encoder flags. The registry selects the installed encoder by ID,
+and the GGUF's architecture picks the port. Either one writes contiguous float32 `[frames, 128]`
+rows of the same stereo PCM16 audio to `latents/<id>.npy`. The manifest records the encoder ID and
+the relative latent path for `flash-dit-train`. Each latent row aligns with one music token at 25 Hz.
+
+- `flash-latent-encoder-ms2-f16`, the default, is the port of the
+  [MS2 latent encoder](https://huggingface.co/mcnameface/ACE-Music-v1-Flash-MS2-Latent-Encoder) by
+  mcnameface (`flash/flash-ms2-encoder.h`). It needs `--decoder`, the Flash decoder GGUF, and
+  refuses to run without it before `--out` is claimed. It encodes windows of 96 frames with 16 frames
+  of context on each side, hard cut, as the reference's `encode()` does. A trunk (STFT planes of mid,
+  side and their cross-spectrum, four strided conv blocks, twelve gated time blocks with dilated
+  depthwise convolutions) gives the latent. A bass patch then renders the trunk's latent through the
+  decoder's low corner below 375 Hz, compares that with the input's low mid spectrum and adds a
+  correction inside a 16-direction subspace. The decoder is borrowed, not copied: the encoder's graph
+  reads the loaded decoder's weight tensors, and only the bottleneck, the pre-split block and the
+  lowest 8 to 24 input bins of each stream block run. STFT features, the render's iSTFT and re-STFT
+  and the subspace projection run on the CPU in f32. `--no-bass-patch` writes the trunk alone, for
+  parity checks. Convert with `engine/tools/convert-flash-ms2.py` (F16 kernels and linear weights,
+  F32 norms, `mean`, `std` and `subspace`, 82 MB).
+- `flash-latent-encoder-roman-v2-f16` is the AceSpecEncoder V2 port (`flash/flash-spec-encoder.h`).
+  It runs one forward pass per overlapping 128-frame window and cross-fades the 32-frame overlaps.
+
+Against the PyTorch MS2 on the CPU in f32, on 12 Flash holdouts of 32 s each with true latents,
+the MS2 port's trunk cosine is at least .9999999 per clip (the reference's own CUDA bf16 run:
+.99998), its bass patch delta matches to at least 46 dB (bf16: 23 dB), and its latent error
+(.0306), bass error (0 semitones) and decoded SNR (13.25 dB mean) equal the reference's.
+Preparing the 12 songs with MS2 peaks about 0.7 GB above tokens only and 0.8 GB below Roman V2 on
+an RTX 5090, and its encode costs about 1.3 s per 32 s song, against 0.4 s for Roman V2: most of
+it is the CPU feature work. `engine/tools/flash-encoder/ms2-parity.py` runs the comparison.
+
+The native token path replaces `engine/tools/flash-encoder/prepare_album.py` for the LM. On two albums its manifests
+match the script's field for field and 97.7% of its tokens equal the script's. The rest are near
+ties between bf16 and FP32: the script runs the head in bf16 autocast, and the same PyTorch head run
+in FP32 on the same features also agrees with it on 97.7%, while this port agrees with that FP32 run
+on 99.95%; nearly every token that differs had its two best logits within 0.1 of each other. On the
+corpus hold-out, from audio, its top-1 is the script's 19.7%.
+
+### Flash LM LoRA training
+
+`ace-train flash-lm-train` trains a LoRA on the Flash LM from songs that
+`flash-corpus` rendered, whose music tokens are exact:
+
+```
+ace-train flash-lm-train --lm lm.gguf --corpus DIR --out DIR [--match <caption text>]
+    [--holdout 3] [--rank 16] [--alpha 16] [--lr 1e-4] [--steps 2000] [--save-every 250]
+    [--window 512] [--chunk 1024] [--depth 2] [--soft] [--abc-dropout 0.5]
+    [--score-every 5] [--score-window 256] [--score-only] [--plan-every N]
+    [--history-dropout 0] [--device CUDA0] [--pause-at N] [--resume DIR/state-stepNNNNNN.bin]
+```
+
+Each step trains one window of `--window` music tokens at a random offset in one
+song. Everything before the window (prompt, plan, score and earlier music) runs
+forward only, in chunks of `--chunk` tokens, as its detached prefix. The loss is
+the mean cross-entropy over the rows the music stage samples from: the 32,768
+music rows and both stop tokens. A song whose music ended on a stop token gets
+that token as its last target, so an adapter learns when songs end, not only what
+they play. `flash-corpus` records how each song's music ended in `music_end` (the
+stop token, `length` or `context`). Older rows lack it: a song shorter than its
+requested length counts as ended on `<|im_end|>` (the base model gives it about
+-0.3 log-probability there, `<|endoftext|>` about -25), unless it came within 512
+tokens of where the LM's context would run out, in which case it gets no stop
+label. AdamW with a linear warm-up. The trainer rebuilds each song's
+music prefix from `manifest.jsonl`. The corpus keeps the plan's fields but not its
+text, so the plan is written back in the model's field order; a long caption may
+wrap differently from what the model wrote. `--match` keeps the songs whose
+caption contains the text; the last `--holdout` of them by id stay out of
+training and are listed in `songs.json`. `--out` must not exist yet: the trainer
+claims it with one directory create, so two runs cannot share it, and writes `adapter-stepNNNNNN.safetensors` files and `train_log.jsonl` there.
+Each save also writes `state-stepNNNNNN.bin`, and `--resume <state>` continues the run
+exactly; `--pause-at N` and a `STOP` file in `--out` (or Ctrl+C) end a run at a saved,
+resumable step. `--device` picks the ggml device. Events and exit codes:
+[ARCHITECTURE.md](../../engine/docs/ARCHITECTURE.md#ace-train-reference) and
+[training-internals.md](training-internals.md#flash-lm-run-control).
+
+The held-out songs' cross-entropy prints before the first step and at every save,
+beside the training loss, and goes into `train_log.jsonl`: every music token once,
+forward only. `--soft` trains on soft labels: each manifest line names `topk_ids`
+and `topk_probs` (`[tokens, k]` NPY, C order, from `prepare_album.py tokens`), and a
+target's label row is those probabilities over their sum. The input tokens stay the
+hard ones and the stop row stays one-hot. A song the hard run would train on with a
+missing or malformed top-k pair stops the run before the split, so hard and soft
+runs hold out the same songs.
+
+A manifest line with an `abc` score (`flash-corpus` writes the model's own; `flash-prepare`
+copies the dataset's ABC sidecar) trains both ways, as YuE2's `--abc-dropout` does. On a music
+step such a song goes without its score with `--abc-dropout`'s chance (default 0.5), otherwise
+the score sits in its prefix as compose() lays it out; a song without one always goes without.
+Every `--score-every`-th step (default 5, 0 is off) trains a score instead: `--score-window`
+tokens of one song's score at a random offset, after the prefix through `<abc>` and its newline, which is
+tokenised apart from the score as the score stage samples it. The targets run through the last
+token of `</abc>`, never into the music, and the loss covers the whole vocabulary. A score over
+the score stage's 8,192 tokens, or one that takes the song past the context, is dropped and the
+song trains without it. The run's generator draws only the music windows (song, then offset);
+the coin and the score steps' song and offset are hashes of the seed and that step's own count,
+so at one seed, runs that differ only in these flags train the same music windows in the same
+order, and a resume needs no extra state. Score steps print and log as their own event (`score`, `score_loss`), so
+the loss average stays music only. Held-out songs with a score also print their music
+cross-entropy without and with it, and their score's own. A corpus with no scores draws and
+trains as before, byte for byte, and its older states still resume.
+
+`--score-only` makes every step a score step (no music steps; only songs with a score are drawn,
+and the loss average follows the score loss). A `--score-window` at least as long as a score
+trains it whole from its first token. `--plan-every N` (0 is off, 1 is refused) makes every Nth
+step a plan step, ahead of a score step on the same step: one training song's plan, as compose()
+writes it after the chat prompt (`use_abc` on, as the plan stage samples it), cross-entropy over
+the whole vocabulary through `</think>`, every token trained, the `caption:` line the base LM
+wrote at prepare time included. (Leaving the caption out with zero label rows broke plan writing
+from the first rung: the cross-entropy backward is softmax minus the labels, so a zero row pushes
+that position's whole distribution down, and the adapter wrote noise after `bpm:`.) Plan steps
+draw their song from their own hash stream and print and log as `plan` / `plan_loss`;
+held-out songs add `plan_ce`. Neither flag changes a run that does not set it, and both enter
+the state's identity line only when set.
+
+`--history-dropout p` (0 to below 1, default 0) is an experiment to make an adapter read its
+score. In training the true earlier music is in the context and already says what comes next, so
+the score adds little. With the flag, a music step replaces the fraction p of its window's input
+tokens with random music tokens, in spans of 25 to 200 (1 to 8 s) with at least one clean token
+between them, which caps the share at 25/26; inside a span the lyrics and the score are the guide
+that is left. The targets, the detached prefix (earlier music included),
+score and plan steps and the held-out loss stay clean. The spans come from their own hash stream,
+so runs that differ only in p train the same music windows in the same order. The training loss
+is higher with it, since part of the input is noise: compare runs on the held-out numbers. A
+run without the flag is unchanged, and a state resumes only with the p it was saved with.
+
+`flash-corpus` takes an optional `lora` path and `lora_scale` per prompt line, so
+one prompt list renders the base model and every saved adapter with the same
+seeds. A base render is bit-identical across runs. The corpus tool uses AB3 at 15 steps
+and records the solver and step count in the manifest recipe.
+A DiT adapter renders the same way through `dit_lora` and `dit_lora_scale`; with the LM adapter
+left off, the LM writes the same tokens, so the base and every DiT rung differ only in the DiT.
+
+A Flash render request can carry a second LM adapter for the plan and score: `plan_lora`, at
+`plan_lora_scale` (0 to 2, the group and third dials at 1). compose() loads it for the plan and
+score stages, then unloads it and loads `lora` (or nothing) before the music stage, so one
+adapter is resident at a time. Every stage starts from a reset, so the music adapter prefills
+the plan and score itself, as `flash-lm-train` runs the prefix under the adapter it trains.
+With `plan_lora` set, `lora_plan_scale` is ignored; a saved 0 must not switch the plan adapter
+off. LoRA, DoRA and LoKr mix freely across the two. Without `plan_lora`, renders are
+byte-identical to the single-adapter path, and the same file in both slots gives the same
+music tokens as that file alone. Field reference: [ARCHITECTURE.md](../../engine/docs/ARCHITECTURE.md).
+
+### Flash DiT LoRA training
+
+`ace-train flash-dit-train` trains a LoRA on the Flash DiT backbone from songs
+that carry exact music tokens and DiT latents: `flash-corpus` renders, or a real
+album prepared by `engine/tools/flash-encoder/prepare_album.py` (same
+`manifest.jsonl` layout; latents come from the encoder, then per-song refinement
+through the frozen decoder, see the [encoder runbook](../../engine/tools/flash-encoder/README.md)).
+
+```
+ace-train flash-dit-train --dit dit.gguf --lm lm.gguf --corpus DIR --out DIR [--match <caption text>]
+    [--rank 16] [--alpha 16] [--lr 1e-4] [--steps 2000] [--save-every 250]
+    [--window 768] [--accum 1] [--seed 1] [--device CUDA0]
+    [--pause-at N] [--resume DIR/state-stepNNNNNN.bin]
+```
+
+Each step takes `--accum` windows of `--window` frames at random offsets in random
+songs. A window gets a flow time drawn uniformly and the seeded noise inference
+uses, and trains the flow loss of `flash-dit-train-graph.h`: x_t = (1 - t) x0 + t eps,
+target eps - x0, one conditional evaluation. The conditions (silence source, mask,
+time marks, caption and lyric text) come from the code inference runs. The text
+towers run once per song before training. `--out` must not exist yet, except with
+`--resume`, where it defaults to the state's folder; the trainer writes `songs.json`,
+`train_log.jsonl`, `adapter-stepNNNNNN.safetensors` and `state-stepNNNNNN.bin`.
+Run control is `flash-lm-train`'s: `--resume <state>` continues the run exactly
+(songs, offsets, flow times, noise, losses and adapter bytes), and is refused when
+the recipe, the DiT weights or the songs changed. The songs' text encodings are
+compared as the device computed them, so resume on the device that wrote the state:
+another backend can refuse the same inputs. `--pause-at N` saves and exits 0; a
+`STOP` file in `--out` or Ctrl+C saves after the current step and exits 130.
+`--device` picks the ggml device (`--backend` is the old name). The per-step event
+is `dit`, not `lm`; events and exit codes:
+[ARCHITECTURE.md](../../engine/docs/ARCHITECTURE.md#ace-train-reference). Matmuls
+run strict F32 (see the graph header).
+
+`flash-tokenizer-test` takes the converted LM, oracle tokenizer JSON, the
+24-layer intermediate, DiT and decoder GGUF paths, in that order. It checks
+family detection, tokenizer caching and exact IDs for every fixture case.
+
+### Flash audio-to-latent encoder
+
+The Flash synth request accepts `dit_lora` and `dit_lora_scale` alongside the
+LM's `lora` and `lora_scale`; the two adapter paths select independent models.
+
+The experiment trains a PyTorch encoder on the audio and latents from
+`flash-corpus`. The evaluation measures paired flow loss with
+`flash-dit-base-loss` and compares real recordings with reconstructions
+from encoder and refined latents. See the [encoder runbook](../../engine/tools/flash-encoder/README.md)
+for training, refinement and the blind listening test.
+
+### Hissyfilter
+
+`engine/src/post/hissyfilter.h` ports the Hissyfilter post-filter
+(mcnameface/ACE-Music-v1-Flash-hissyfilter: code Apache-2.0, weights under the
+Flash Community License). It removes the high-frequency hiss of the Flash
+decoder. It is a generic post-processing stage: `POST /hissyfilter` takes any
+WAV, and the server chain runs it first, on any backend. The weights GGUF
+declares its sample rate (48 kHz), FFT size (4096), hop (480) and dilations;
+other rates are resampled to 48 kHz and back. The STFT pair (pocketfft,
+matching `torch.stft`/`torch.istft` with reflect padding and the Nyquist bin),
+the features, the complex gain with polar strength and the 10 s chunk loop
+run on the CPU in f32. Only the dilated conv stack runs in ggml, with F16
+kernels, and the graph fails if a convolution, norm or GELU lands on the CPU.
+One deliberate difference from the reference: when the last chunk is
+extended backwards, its start is rounded down to the 480-sample grid, so
+chunked output equals a single pass.
+
+```powershell
+python engine/tools/convert-flash-hissy.py --weights hissyfilter.safetensors --out flash-hissyfilter-f16.gguf
+engine/build/Release/hissy-filter IN.wav OUT.wav --model flash-hissyfilter-f16.gguf [--strength 1.0] [--chunk 10]
+python engine/tools/hissy-parity.py --ref HISSY_REPO --tool engine/build/Release/hissy-filter --model flash-hissyfilter-f16.gguf --work OUT_DIR clip.wav clip.wav@0.5 --seam long.wav --offset clip.wav
+```
+
+`hissy-filter` and the route share `hissy_run()`. The parity script needs
+PyTorch and soundfile; it gates on residual SNR, energy(reference minus
+input) over energy(ours minus reference), against the reference on the CPU in
+f32, and prints the reference's own CUDA bf16 figure beside it.
+
+### Flash quant ladder
+
+`quantize` has a Flash policy: only the layers' big matmuls are quantized. The LM
+keeps its tied embedding and head, the loop projection, decay and initial state,
+and each delta net's conv kernel and beta/alpha projection. The DiT keeps its
+text tables (read raw from the file as F16), its input, output and timestep
+projections, the refiner and each delta net's conv and a/b projections. The
+decoder is never quantized. That leaves a floor of about 1.35 GB in the LM and
+1 GB in the DiT.
+
+Every rung is built with an importance matrix:
+
+```
+flash-quant --mode collect --lm lm.gguf --dit dit.gguf --decoder decoder.gguf   --prompts engine/tools/flash-quant-prompts.json --out flash.imatrix.gguf
+node tools/flash-quant-ladder.mjs build --src <dir with lm.gguf, dit.gguf>   --imatrix flash.imatrix.gguf --out-dir <dir>
+node tools/flash-quant-ladder.mjs eval --src <dir> --out-dir <dir> --fixtures <oracle fixtures>
+```
+
+`collect` renders the 16 `calib` prompts (genres, vocal and instrumental, five
+languages, depths 1 to 3) through the song pipeline with an eval callback on
+both schedulers, so each visit of the looped core counts and generated tokens
+count as well as prompts. One file serves both models. `--mode render` writes
+the `heldout` prompts as WAVs for listening. `eval` scores the LM on the
+oracle's teacher-forced logits (top-1 and KL against the oracle) and the DiT on
+the oracle's conditioning and seed against the F16 DiT's own outputs, so the
+SNR is the quantization error alone.
+
+Measured 2026-12-11 on an RTX 5090. LM speed is the probe's music stage with the
+GPU otherwise idle. The DiT takes about 0.04 s per evaluation at every rung: it is
+compute-bound, so quantizing it saves memory, not time.
+
+| Rung | LM GB | LM top-1 d2 | LM KL d2 | LM music tok/s | DiT GB | DiT SNR window 1 / full |
+|---|---|---|---|---|---|---|
+| F16 | 4.12 | 100% | 5.6e-7 | 273 | 5.93 | reference |
+| Q8_0 | 2.83 | 98.2% | 6.7e-4 | 368 | 3.71 | 32.7 / 33.2 dB |
+| Q6_K | 2.50 | 97.2% | 1.5e-3 | 403 | 3.14 | 27.5 / 25.5 dB |
+| Q5_K_M | 2.34 | 96.8% | 2.3e-3 | 425 | 2.86 | 25.4 / 19.7 dB |
+| Q4_K_M | 2.19 | 94.1% | 6.8e-3 | 442 | 2.59 | 21.5 / 17.3 dB |
+| Q4_K_S | 2.15 | 94.0% | 7.7e-3 | 448 | 2.54 | 21.4 / 15.9 dB |
+| IQ4_XS | 2.10 | 92.7% | 1.1e-2 | 449 | 2.46 | 20.1 / 15.8 dB |
+| Q3_K_M | 2.01 | 83.6% | 6.3e-2 | 434 | 2.27 | 13.1 / 11.3 dB |
+
+The packs use Q8_0 (`flash-balanced`, ~6.9 GB with the decoder) and Q4_K_M
+(`flash-compact`, ~5.1 GB). IQ4_XS loses to Q4_K_S on both models, and Q3_K_M's
+LM divergence is ten times Q4's.
+
 ## ACE-Step parity controls
 
 `AceRequest` parses and serializes `cfg_interval_start`/`cfg_interval_end`
@@ -70,14 +561,14 @@ All targets are defined in `engine/CMakeLists.txt`.
 | `ace-lm` | `tools/ace-lm.cpp` | ACE-Step 5 Hz LM from the command line: request JSON in, `request0.json`..`requestN-1.json` out |
 | `ace-synth` | `tools/ace-synth.cpp` | ACE-Step text encoder, DiT and VAE from the command line: request JSONs in, MP3 or WAV out |
 | `ace-understand` | `tools/ace-understand.cpp` | Reverse pipeline: audio in, caption, lyrics and metadata out |
-| `ace-caption` | `tools/ace-caption.cpp` | Local captioning with MOSS-Music or Music Flamingo (`--family`, else picked by the files in `--models`): audio in, prose caption, MM3-format caption, YuE2 fields or section-tagged lyrics out. `--hint` (or a third `--src-list` column) is appended to every non-lyrics prompt. Decoding is greedy unless `--temperature` > 0, then nucleus sampling (`--top-p`, `--seed`). Weights come from `tools/convert-moss.py` / `tools/convert-flamingo.py` |
+| `ace-caption` | `tools/ace-caption.cpp` | Local captioning with MOSS-Music or Music Flamingo (`--family`, else picked by the files in `--models`): audio in, prose caption, MM3-format caption, YuE2 fields or section-tagged lyrics out. FLAC and other inputs besides WAV and MP3 require `--ffmpeg <path>`. On single-track failures, the server reports the last 400 characters of stderr. `--hint` (or a third `--src-list` column) is appended to every non-lyrics prompt. Decoding is greedy unless `--temperature` > 0, then nucleus sampling (`--top-p`, `--seed`). Weights come from `tools/convert-moss.py` / `tools/convert-flamingo.py` |
 | `ace-midi` | `tools/ace-midi.cpp` | MuScriptor audio-to-MIDI transcription (`--transcribe`), plus parity modes against a Python oracle. With `--beat-model` it also runs Beat This! (see below). `--chords` runs ChordNet chord recognition on the CPU (see [ace-midi chords](#ace-midi-chords-chordnet)). `--lead-sheet` runs YourMT3+, ChordNet and the BPM estimate for the native lead-sheet source; `--validate-yourmt3` and `--yourmt3-encode` check and time YourMT3+ (see [ace-midi YourMT3+](#ace-midi-yourmt3)) |
 | `ace-train` | `tools/ace-train.cpp` | Training toolchain, one subcommand per job (see [Training subcommands](#training-subcommands)) |
 | `neural-codec` | `tools/neural-codec.cpp` | ACE-Step VAE encode and decode, with optional Q8/Q4 latent compression |
 | `mp3-codec` | `tools/mp3-codec.cpp` | Standalone MP3 encoder and decoder |
 | `quantize` | `tools/quantize.cpp` | GGUF requantizer for ACE-Step, MM3, YuE2, SheetSage2 and SA3 DiT files, with optional `--imatrix` |
-| `mastering` | `tools/mastering.cpp` | Reference-based mastering (the matchering algorithm) |
-| `vst-host` | `tools/vst-host.cpp` | VST3 host: `--scan`, `--gui`, `--process`, `--process-chain`, `--monitor`. Each plugin gets a 10 s warm-up pre-roll of the track's opening, fed time-reversed so plugin buffers hold the song's own start when the real pass begins. `--monitor` (Windows, WASAPI) plays a track through the chain live, driven by a control file the server rewrites atomically with an increasing `seq`; see the note below |
+| `mastering` | `tools/mastering.cpp` | Reference-based mastering, an independent implementation of matchering 2.0 (`src/mastering.h`). On the same 44.1 kHz input it matches matchering 2.0.6 to float32 rounding (about -128 dBFS). Two deliberate differences: it works at the target's own rate instead of resampling to 44.1 kHz, and after the matchering limiter it applies a second peak limiter at `--ceiling` (default -0.3 dBFS; `--no-limiter` turns it off) |
+| `vst-host` | `tools/vst-host.cpp` | VST3 host: `--list-modules`, `--scan [--plugin <module>]` (the server scans each module in its own process, so one crashing plugin fails alone), `--gui` (Windows: Win32 window; macOS: an NSWindow from `tools/vst-host-gui-mac.mm`), `--process`, `--process-chain`, `--monitor`. Each plugin gets a 10 s warm-up pre-roll of the track's opening, fed time-reversed so plugin buffers hold the song's own start when the real pass begins. `--monitor` (Windows: WASAPI; macOS: CoreAudio) plays a track through the chain live, driven by a control file the server rewrites atomically with an increasing `seq`; see the note below |
 | `yue2-probe` | `tools/yue2-probe.cpp` | YuE2 bring-up and parity CLI (`--info`, `--load`, `--tokenize`, `--ar-parity` and more) |
 | `heartmula-generate` | `tools/heartmula-generate.cpp` | HeartMuLa text-to-music CLI using the same pipeline as `/heartmula/synth`, with seed, cancellation and audio checks |
 | `mulacover-check` | `tools/mulacover-check.cpp` | MuLaCover port checks: Qwen style vector against capture-layout fixtures, the converted pair through discovery and load, refusals of bad cover tensors, and conditioning, GACA and prefill/decode parity against the 2c captures ([MuLaCover](#mulacover-cover-model)) |
@@ -90,10 +581,12 @@ All targets are defined in `engine/CMakeLists.txt`.
 | `yue2-vae-lifetime-test` | `tests/test-yue2-vae-lifetime.cpp` | YuE2 VAE decoder cache lifetime (see [YuE2](#yue2-plan-compose-render)) |
 | `convrot-graph-probe` | `tools/convrot-graph-probe.cpp` | ConvRot8 under repeated CUDA graph capture and replay (CUDA only, see [ggml-fork.md](ggml-fork.md)) |
 
+For multi-mode `ace-caption` output, the extension is taken from the filename only; an extensionless base gets `.<mode>.txt`, even when a parent directory contains dots.
+
 `-DBUILD_TESTING=ON` adds CTest targets the default build leaves out: `test-monitor-chain`,
 the DoRA fixtures (`dora-common-test`, `dora-runtime-test`, `mm3-dit-dora-test`,
 `sa3-dora-load-test`, `yue2-aitk-dora-test`), the SA3 training gates (`sa3-train-grad-test`
-and an `ace-train sa3-train-check` run) and `yue2-recompose-test`. The two SA3 training
+and an `ace-train sa3-train-check` run), `yue2-recompose-test` and `yue2-semantic-draw-test`. The two SA3 training
 gates exit 77, which CTest counts as skipped, when their fixtures or the base DiT are absent.
 
 `fattn-train-test --backend cpu\|cuda\|vulkan\|metal` (default `cpu`, both arms on CPU) resolves
@@ -106,20 +599,76 @@ same 1e-4 tolerance as CPU. The timing and check modes (`--bench`, `--bench-lm`,
 question), or Metal with `--backend metal` for the Metal FA-train checks, and reject any other
 `--backend` rather than silently ignoring it.
 
-`vst-host --monitor` first asks WASAPI's shared mode to take the track's own rate. If the
+On Windows, `vst-host --monitor` first asks WASAPI's shared mode to take the track's own rate. If the
 device refuses, it renders at the device rate through a linear resampler
 (`tools/monitor-resampler.h`). The resampler keeps every processed source frame it has not
 yet passed, plus the fractional phase, across device callbacks, so the track advances by
 exactly `n * track_rate / device_rate` frames per `n` device frames whatever the callback
 sizes are. Seek, track change and stop drop the buffered frames; pause leaves them for the
 resume. A track at a new rate re-prepares every plugin at that rate.
+
+On macOS the monitor is a different shell around the same core. A default output
+AudioUnit takes the track's rate on its input and converts to the device rate itself, so
+the linear resampler is not used. CoreAudio's render thread is the processing thread: it
+runs every `process()` call. The Cocoa main thread runs the editors and a 50 ms timer for
+control, latency, save and status. The two share one lock, which the main thread holds only
+to apply a changed control file or a latency restart. The render callback only try-locks
+it: when the lock is held, that callback outputs silence and is counted, so it never waits
+on the main thread. No file I/O happens under the lock. A new track is decoded before the
+lock is taken; if that fails, the old track keeps playing and the next control write tries
+again. A track at another rate stops the unit first, so no callback plays it at the
+old rate; the unit restarts at the new rate after the apply. The status reads the position
+and levels from atomics the callback updates. A save asks the render callback for the
+VST3 parameter flush, which also runs while paused, and waits up to 1 s for it; then
+`getState` and the file writes run on the main thread. `process()` never runs on the main
+thread: with no answer, or the output stopped, the save fails, keeps the previous presets
+and is reported. The exit save does the same before the unit stops.
+The editors open in one NSWindow each (`tools/vst-host-gui-mac.mm`), and closing the last
+one stops the monitor, as on Windows. The log line `[monitor] CoreAudio: N callback(s)
+silenced while the control side held the lock, M device overload(s)` is the glitch record.
+For tests only, `VST_HOST_TEST_EDIT=stage,paramIndex,value,seconds` makes one edit the way
+an editor does, that many seconds after start, so a save after it can be checked without
+clicking a window.
 `engine/tests/test-monitor-resampler.cpp` checks continuity and frame accounting with
-irregular block sizes (compile line in the file). The plugin chain loop itself lives in
-`tools/monitor-chain.h` (`monitor_run_chain`): each block is cut into chunks of at most
-`MAX_CHUNK` frames and every chunk runs the plugins in order, ping-ponging between two
-scratch buffers, so a non-commutative chain keeps its order and the output may alias the
-input. `engine/tests/test-monitor-chain.cpp` checks order, in-place output and multi-chunk
-blocks without any plugin; it is opt-in (`-DBUILD_TESTING=ON`). On the Node side
+irregular block sizes (compile line in the file). The monitor's DSP lives in
+`tools/monitor-chain.h` (`MonitorChainDsp`), free of VST3 and platform types: each block is
+cut into chunks of at most `MAX_CHUNK` frames, and every plugin runs on every chunk, in
+order, bypassed or not. Each stage's output is its bypass blend, the plugin's output or
+its input delayed by that plugin's reported latency (`getLatencySamples()`, read after
+`setActive(true)`), with a 10 ms linear ramp between them, and the blend feeds the next
+stage. "Raw" for A/B is the chain input delayed by the latency sum, so bypass and A/B
+never move the music in time. The start-up log prints the chain latency
+(`[monitor] Chain latency: N frames (x ms) = a + b`). A plugin's
+`restartComponent(kLatencyChanged)` sets a flag that the main loop answers at the next
+block boundary: every plugin is deactivated and reactivated, latencies are read again and
+the delays rebuilt. The same flush, plus clearing the delay, level and resampler history,
+runs on every jump (seek, entry into a new loop range, track switch), never at the loop
+wrap, where tails carry over as in a DAW. A plugin that fails to reactivate stops the
+monitor, as a rejected rate change does, so `process()` never reaches an inactive plugin.
+
+The control file takes these audition keys besides `action`, `track` and `seek`. The file
+is merged, so each write carries the whole state and a missing key means its default:
+
+| Key | Meaning |
+|---|---|
+| `loopIn`, `loopOut` | Loop range in seconds. Either one missing or `null`, or both equal, means the whole track. Ordered, clamped to the track and widened to at least 0.1 s. A position outside a new range jumps to In with a flush. A track switch resets the range, but keys still in the file are applied again, so the server sets them to `null` on a switch |
+| `ab` | `"raw"` or `"chain"` (default) |
+| `bypass` | Bools indexed by position in the monitor's chain file. Session only |
+| `wetGainDb` | Fixed gain on the chain path, clamped to ±24 dB; level match, no AGC |
+| `save`, `saveSeq` | `true` plus a new `saveSeq` writes every plugin's state file once, without stopping. Queued editor edits are first handed to each plugin with a zero-sample `process()` (the VST3 parameter flush), so a save while paused keeps them; if the plugin rejects the flush, the edits stay queued and that file counts as failed. Each file goes to a sibling temp file named per process and per save (two writers of one preset never share it) and replaces the old preset only after a clean close |
+
+A seek is clamped into the effective loop range. The status file adds `loopIn` and
+`loopOut` (the effective range, seconds), `ab`, `dryDb` and `wetDb` (mean-square level of
+raw and of the chain before `wetGainDb`, over one loop pass capped at 10 s; `null` until a
+window completes, and again from a bypass change until a full window measured after its ramp
+and the latency of the stages after it; a jump during that wait does not shorten it), `latency` (seconds), `savedSeq` (advances only when every state file
+was written) and `saveError` (the paths that failed, or `null`). A plugin whose chain
+entry has an empty `state` is not saved. Exit still saves every state file.
+`engine/tests/test-monitor-chain.cpp` checks, with fake plugins: all-bypassed and A/B raw
+equal the input delayed by the latency sum bit for bit; all 16 bypass masks over four
+stages keep stage order; bypass, A/B and gain changes ramp with no step and land exactly;
+the loop range arithmetic and the wrapping reader; plus order, in-place output and
+odd block sizes. It is opt-in (`-DBUILD_TESTING=ON`). On the Node side
 (`server/src/routes/vst.ts`), monitor start, restart and stop run one at a time, so
 overlapping requests cannot spawn two hosts on the same control and status files. Host
 lifecycle lines go to `logs/<session>/vst_host.log`.
@@ -132,6 +681,83 @@ The Node server starts `ace-server` with `--models`, `--host` and `--port`, and 
 `--vae-overlap` when they are configured, plus `--user-plugins` when the app runs with a
 data folder (`server/src/services/aceEngineProcess.ts`). The app's default port is
 8085; the binary's own default is 8080.
+
+### Dettato drum validation
+
+The native Dettato drum stage in [drums.h](../../engine/src/dettato/drums.h)
+loads the released drum weights and config. It takes mono samples at the
+original source rate and skips sources below 40 kHz. The features are
+computed at 44.1 and 16 kHz. The kit and orchestral models run on the CPU,
+with song-level attention and a per-song router. Drum frame numbers are
+at 50 fps.
+
+The kit network and the three orchestral experts run side by side, each on
+its own GGML CPU backend with a quarter of the threads, and each network's
+512-frame stem tiles run side by side on one-thread backends. No op's
+result depends on its thread count and the experts are summed in their
+fixed order, so the probabilities are bit for bit those of a serial run.
+On a Ryzen 9 9950X3D the drum stage in `ace-midi` takes 4.7 s for a 90 s
+song (16.1 s with the networks run in turn) and 13.5 s for a 260 s song.
+
+Build the standalone dettato-drums-test target and pass a model directory,
+fixture WAV and CPU capture directory from the
+[Dettato reference](../../tools/dettato-reference/README.md).
+
+    dettato-drums-test <model-dir> <fixture.wav> <capture-dir>/cpu [both|fed|audio] [threads]
+
+The default mode checks probabilities from the captured features, then
+repeats the inference from the WAV. Both modes compare the router choice
+and value and match the hits from both branches on key and frame. The
+32 kHz fixture checks the source-rate skip.
+
+### Dettato repairer validation
+
+The evidence repairer in [repairer.h](../../engine/src/dettato/repairer.h)
+edits the transcriber's notes. It drops the notes it judges wrong, moves
+onsets and ends, and adds notes the transcriber missed. Its input is the
+all-window maps and the all-window `hidden` tap. The evidence rows and
+the decode run on the host. The network runs on the ggml CPU backend on
+every platform: it is faster there than on a GPU, and Vulkan's matmuls
+miss the reference by about 1e-3.
+
+Build the standalone dettato-repairer-test target. Pass it the weights
+directory (with `dettato/` and `dettato-evidence/`) and a `cpu-repair`
+capture from the [Dettato reference](../../tools/dettato-reference/README.md).
+
+    dettato-repairer-test <weights-dir> <capture-dir>/cpu-repair
+
+It checks the decoded notes, the sorted input notes and the evidence rows.
+It then checks the network on the captured evidence and the repaired notes,
+from the captured evidence and from the port's own. The gates are under
+`repairer` in `tolerances.json`.
+
+### Dettato grouper validation
+
+The grouper in [grouper.h](../../engine/src/dettato/grouper.h) puts every
+note in an instrument track. It reads 12 numbers per note from the
+transcriber's every-4 s sub-run maps and three 368-number taps quantised to
+int8. Its own front end runs on 25.5 s of audio for each 24 s window. The
+host decode is [grouper-decode.h](../../engine/src/dettato/grouper-decode.h).
+
+Its PCEN filter runs through a float32 FFT, as upstream's does. Where a
+channel's power sits far below its peak, the result is that FFT's rounding
+noise, and the network was trained on it. No FFT reproduces upstream's noise
+(MKL's, on the CPU), so grouping that depends on it differs between any two
+FFTs, upstream's own CPU and CUDA runs included. The network is checked in an
+exact-PCEN mode instead, against
+`tools/dettato-reference/exact_grouper.py`, which runs upstream with the same
+exact filter.
+
+Build the standalone dettato-grouper-test target. Pass it the weights
+directory (with `dettato/` and `dettato-grouper/`) and a fixture folder that
+holds `cpu/` and `cpu-exact/`.
+
+    dettato-grouper-test <weights-dir> <fixture-dir>
+
+It checks the note features against the capture, then the network
+(probabilities and embeddings within 1e-3) and the decode (every note in the
+same track) against `cpu-exact/`. The float32 mode is reported against the
+oracle, not gated.
 
 ### ace-midi speculative decoding
 
@@ -159,8 +785,8 @@ uninitialised already, and graph build plus allocation is about 6% of a decode s
 `ace-midi --beat-model <dir>` runs Beat This! (`tools/beat-this.h`, a GGML port of
 CPJKU's beat and downbeat tracker, MIT weights `final0` as `model.safetensors`) on the
 source audio at its own rate. `tools/midi-grid.h` then fits upstream MuScriptor v0.4's
-grid to the beats: least-squares tempo, meter from downbeat spacing (written as n/4 when
-90% of bars agree), an onset-delay correction, and a tempo map when the beats do not fit
+grid to the beats: least-squares tempo, meter from downbeat spacing (n/4 when
+90% of bars agree, 4/4 when they disagree), an onset-delay correction, and a tempo map when the beats do not fit
 one tempo within 5% of a beat. The MIDI gets a time signature, `set_tempo` in every track,
 and a whole-bar delay so tick 0 is a bar line. Without `--beat-model` the output is the old
 fixed 120 BPM file, byte for byte (`--validate-midi`).
@@ -173,7 +799,8 @@ fixed 120 BPM file, byte for byte (`--validate-midi`).
 | `--beat-scale <2\|0.5\|…>` | Beats per detected beat, a power of two |
 | `--quantize [--grid N] [--quantize-strength x]` | Snap notes to 1/N beat (default: the measured subdivision) |
 | `--fill-gaps <beats>`, `--trim-leading-bars` | Hold notes over short rests; drop empty leading bars |
-| `--export <events.jsonl> --beats-in <beats.json>` | Re-export a transcription with new options; no MuScriptor model loaded |
+| `--export <events.jsonl> [--beats-in <beats.json>]` | Re-export saved notes without loading a transcription model. Supply tracked beats for grid edits. |
+| `--full-velocity` / `--program-override <source:target>` | Write note-ons at velocity 127 or replace a track's program change. Programs are zero-based. Repeat the program flag for multiple tracks. Both options work for re-export and for Dettato's initial MIDI. |
 | `--abc-out <file> [--abc-ins <program>] [--abc-melody-only]` | Also write a YuE2 two-voice ABC lead sheet (`tools/midi-abc.h`) through SheetSage2's notation stage: voice notes → Vocal, one instrument's top line → Ins, a Krumhansl key estimate and half-bar template chords, notes pre-snapped to the 4-per-beat subbeat grid. Prints a `{"type":"abc",...}` summary line |
 | `--track <audio>` | Beats and grid only (needs `--beat-model` and `--beats-out`) |
 | `--self-test-grid` | Grid maths on synthetic beats with known answers |
@@ -494,6 +1121,122 @@ idle dev-stack models resident, two runs: model load 0.4 s; features 0.3 s; pre-
 under 1 ms; BPM 1.0 s; ChordNet 10.1 to 10.3 s (CPU); Beat This! and ABC 0.6 s. That
 totals 28.4 to 28.9 s, against the 300 s Prepare budget.
 
+### ace-midi dettato
+
+`ace-midi --dettato-model <dir>` is a native port of
+[dettato](https://github.com/kobimusic/dettato) 2.0.0 by KobiMusic (Apache-2.0, code and
+weights). `<dir>` holds upstream's four model folders as published, `dettato`,
+`dettato-evidence`, `dettato-grouper` and `dettato-drums`, each with its `config.json` and
+`model.safetensors`, loaded unmodified. It writes instrument-named tracks and a drum
+track. The code is in `engine/src/dettato/`; upstream's `NOTICE` and the licence are
+beside it.
+
+```
+ace-midi --dettato-model <dir> --transcribe <audio> [--out out.mid] [--jsonl] [--device cpu]
+         [--dettato-no-repair]
+ace-midi --dettato-model <dir> --dettato-fed <oracle capture> --dettato-capture <dir>
+```
+
+The stages follow upstream's pipeline: the transcriber, then the evidence repairer, then
+the grouper on the 16 kHz audio, and the drum model on the source audio.
+Audio is read at its own
+rate, averaged to mono and resampled to 16 kHz with libsoxr's HQ setting, as upstream does
+through python-soxr: `engine/vendor/soxr` holds libsoxr 0.1.3-14-ga66f3ee (LGPL-2.1), the
+build python-soxr 1.0.0 bundles, compiled with its options. On the reference fixtures the
+16 kHz input is byte-identical to upstream's. The grouping of a song can hang on single
+rounding steps of that input, so nothing less than the same resampler holds the gates. Upstream's tuning estimate runs on that; a recording at least 10 cents off A440
+with strength 0.12 or more is resampled onto A440 first, by the same soxr call, and every
+note time is mapped back. The network sees 8 s windows every 2 s. Each window's harmonic log-frequency front
+end (two STFTs, 2048 and 512 points) is computed on the host, then two GGML graphs run:
+the stem (three convolutions as im2col plus a matmul) and the trunk (15 lane blocks,
+axial attention across pitch and time, three bidirectional GRUs, two refine blocks and
+the six heads). The window outputs are Hann-weighted and averaged per 20 ms frame in
+upstream's order and precision, and the peak-picking decode gives two voices per key.
+
+At load, BatchNorm folds into the neighbouring convolution except `stem.inorm` and
+`up_norm`, which sit before zero-padded convolutions and stay as a scale and shift.
+PitchMix is a 63-tap depthwise convolution along pitch with the residual folded into the
+centre tap. Each GRU runs as an unrolled graph over the 200 trunk steps with both
+directions in one matmul per step (a block-diagonal `W_hh`); the outputs are written
+with `set_rows`. Every matmul carries `GGML_HINT_STRICT_F32`.
+
+The evidence repairer ([Dettato repairer validation](#dettato-repairer-validation)) then
+drops the notes it judges wrong, moves onsets and ends and adds missed notes, reading the
+all-window maps and `hidden` tap. It is on by default, as upstream ships it;
+`--dettato-no-repair` passes the transcriber's notes straight on, which is the pipeline the
+reference captures used. Every note is then at least 30 ms long.
+
+The grouper ([Dettato grouper validation](#dettato-grouper-validation)) reads the every-4 s
+sub-run's maps and its `hidden` and `stem` taps at each note. It runs its network over
+24 s windows every 12 s and decodes tracks, each named by one of 73 instruments.
+Same-pitch notes within 30 ms in one track become one note, and the velocity is
+upstream's `int(clip(20 + 107 * conf, 1, 127))`. Its graphs run on CUDA when that is the
+compute backend and on the CPU otherwise: Vulkan's matmuls ignore the strict-F32 hint and
+regroup notes. Metal is unmeasured, so it also takes the CPU. The drum model
+([Dettato drum validation](#dettato-drum-validation)) runs on the CPU for sources recorded
+at 40 kHz or more and adds a drum track when it finds hits. Tracks come out largest first,
+with the drums last.
+
+MIDI Studio and Cover Studio run it through `routes/midiStudio.ts`: `--dettato-model` takes the
+shared `<models>/muscriptor` root, so the four registry entries (`muscriptorModel` ids
+`dettato`, `dettato-evidence`, `dettato-grouper`, `dettato-drums`) install beside MuScriptor's
+folders and one `POST /models/dettato/download` fetches all four. The weights are our unmodified
+mirror at `scragnog/dettato` (Hugging Face), with upstream's `NOTICE`. `--jsonl` progress lines carry
+`seconds` (audio done) beside `completed`/`total`; MIDI Studio's live frontier uses it when present
+and falls back to MuScriptor's 5 s chunks. Model card: [dettato-model-card.md](dettato-model-card.md).
+Only CUDA and the CPU were measured; Vulkan runs on NVIDIA cards, and AMD is untested on real hardware.
+
+The MIDI holds one track per instrument and the drums on the drum channel. Programs are
+upstream's General MIDI programs, except the string ensemble: dettato writes 44, which
+becomes 48 (`string_ensemble`). With `--jsonl`, `note_start` lines carry `"instrument"`
+(our instrument names, `program_<n>` for a program without one, `drums`) and `"velocity"`,
+in onset order. Progress counts the transcriber's windows plus one step each for the
+repairer, the grouper and the drums. Before those, after every trunk batch, `--jsonl` sends
+`{"type":"provisional","pitch","time","end","velocity"}` lines: the transcriber's decode of
+the frames every window has already covered, minus the last 0.5 s, which the next batch can
+still change. Times are on the source's clock. They are a preview only: `note_start` and
+`note_end` lines, the MIDI and every later stage are byte-identical to a run without them, and
+MIDI Studio keeps them out of `events.jsonl`. The MIDI normally uses Dettato's note velocities.
+Velocity and program overrides apply in the MIDI writer, after final note events are emitted.
+The tempo, grid, `--export` and ABC options work as for MuScriptor.
+
+`--dettato-capture <dir>` writes, in the layout of `tools/dettato-reference` captures, the
+six maps, the every-4 s sub-run maps, the float16 `hidden` and `stem` taps, both note
+lists, the grouper's note features and predictions, the groups, the tracks and the drum
+router. `compare.py` scores such a capture against the oracle. `--dettato-fed <capture>`
+runs only the transcriber, on that capture's 16 kHz input and tuning, and `--dettato-hidden`
+also keeps the all-window `hidden` tap there.
+`tools/dettato-reference/check_transcriber.py` scores those captures.
+
+Measured 2026-11-25 against the eleven `tools/dettato-reference` fixtures, CPU and CUDA:
+
+- Transcriber, fed and from the WAV: every oracle note matched (F1 1.0), median onset
+  error under 0.001 ms, every offset within 20 ms. Fed maps are within 8.8e-6 of the
+  oracle, maps from the WAV within 6.8e-6. The float16 taps differ by at most two float16
+  steps, on about one element in a million. Vulkan on the 5090 is within 3e-3 on the maps,
+  inside upstream's own CPU/CUDA spread.
+- Grouper note features: bit-identical to the oracle's. Network in exact-PCEN mode: window
+  probabilities within 8e-5 of upstream's exact-PCEN run, and every note in the same
+  track.
+- From the WAV with the repairer off, against the oracle on CUDA: ten fixtures keep 98.5
+  to 100% of notes in the same track, and every large track keeps its name. t1 keeps
+  80.7% (upstream's own CPU/CUDA spread there is 70.7%), the share any FFT but MKL's gives
+  in PCEN. Drums: the same model on every fixture, every hit matched.
+- With the repairer on, against upstream's full pipeline on the jazz trio: 61 notes
+  dropped and 3 inserted, as upstream, every note in the same track.
+
+On the RTX 5090 with nothing else on the card, a 90 s song takes about 21 s. The
+transcriber takes 4.2 s (front end 0.1 s, stem 0.47 s, trunk 3.0 s), the repairer 0.3 s,
+the grouper 0.5 s, and the drums, on the CPU, 15 s. Threads barely help the drums: 18 s
+on 4 threads, 16 s on 32. A 610 s song takes 142 s, 103 s of it drums, and needs 11.7 GB
+of host memory while the three float16 taps are alive (about 10 MB per second of audio).
+Upstream keeps the same three buffers. After the grouper's gather they are freed, and
+the drums then add about 1.1 GB. With `--dettato-skip-gru` (profiling only: the GRUs
+become identities) the transcriber's GRUs measure 10 to 12% of its time. The CPU backend
+takes about 2 minutes for the transcriber and 2.2 s for the grouper. `--dettato-batch`
+(windows per trunk graph, default 8) barely moves the time; the trunk is compute-bound,
+not launch-bound.
+
 ## HeartMuLa
 
 `heartmula/pipeline.h` runs tags and lyrics through the global language model and
@@ -704,6 +1447,14 @@ and number of invalid values instead of letting the WAV writer replace them
 with silence. Node preserves the `[Synth-Finite]` diagnostic in the failed
 generation's error through the engine log subscription.
 
+WAV input (reference audio, `/understand`, training preparation) goes through
+`read_wav_buf` in `engine/src/wav.h`. It reads 16, 24 and 32-bit integer PCM
+and 32-bit float, with a classic or `WAVE_FORMAT_EXTENSIBLE` header, mono or
+stereo, at any rate. Anything else (8-bit PCM, 64-bit float) is refused with
+`[WAV] Unsupported: format=… bits=…`. `engine/tests/test-wav-read.cpp`
+(`wav-read-test`, built with `-DBUILD_TESTING=ON`) covers every accepted
+layout and both refusals.
+
 ## How ace-server is organised
 
 One process, one port, one GPU worker thread. `POST /lm`, `/synth`, `/understand`,
@@ -796,12 +1547,25 @@ build context, run DiT, decode). Task routing (text2music, cover, repaint, lego,
 extract, complete) is described in the
 [generation modes reference](../../engine/docs/ARCHITECTURE.md#generation-modes).
 
+Repaint and lego splice the source back outside the region, both in latent space
+before decode and in the waveform after it. The upstream sync dropped the seam
+controls the pre-sync engine derived from `repaint_strength`; they are back as the
+opt-in request keys `repaint_injection_ratio` and `repaint_crossfade_frames`.
+`ops_build_context` then fills `SynthState::repaint_src` (source latents padded with
+silence) for `sampler_repaint_inject` and `sampler_repaint_blend`
+(`sampler-repaint.h`), and both splices start outside the crossfade band. Without
+the keys `repaint_src` stays empty and the hard splice at the region edge is
+unchanged. Song Builder (`songBuilder/sectionOps.ts`) and the Repaint Layer workflow
+(`workflows/repaintLayerWorkflow.ts`) send them; the TRT sampler ignores them.
+
 On Metal, the matrix-matrix kernel (used when a matmul has more than 8 columns, so
 on every prefill) stages its f32 input as half. The 1.7B LM's SwiGLU output goes past
 half's 65504, which would make `down_proj` return inf and fill the KV cache with NaN.
 `qwen3_build_mlp` therefore takes a `down_scale`: `qw3lm_init_backend` sets it to 1/16
 on Metal and to 1 everywhere else, and the MLP scales the `down_proj` input by it and
-divides the output by it again. If a prefill still produces non-finite logits,
+divides the output by it again. The ACE LM trainer's layer (`lm_train_layer`) applies
+the same scale through `g_lm_train_down_scale`, set from the loaded LM. If a prefill
+still produces non-finite logits,
 `pipeline-lm.cpp` logs `[LM] ERROR: prefill logits are not finite`. On the server
 side, a `/lm` result that comes back without audio codes fails the generation with
 "LM planner returned no audio codes" (`services/backends/ace/generate.ts`) instead of
@@ -822,6 +1586,14 @@ caption + lyrics -> prompt assembly and caption cleaning (mm3-request.h)
   -> overlap stitch -> WAV
 ```
 
+The stitch places window k at latent column `round(k * hop * 3.4453125)`, so the
+advance between windows is 344 or 345 latents at the default hop. The reference
+advances a fixed 345, which runs the audio about 128 ms behind the plan by 100 s
+and repeats a source column every other window at `a2a_strength` 1. Renders of
+one or two windows are unchanged. `ace-train mm3-launder` keeps the fixed advance
+(`MM3GenRequest::reference_stitch`), because the RVQ encoder's frame timeline
+assumes it.
+
 `mm3-model.h` owns loading and residency; the weights come as five role files
 (`mm3-{lm,depth,cond,dit,voc}-<quant>.gguf`) and older `mm3-synth-*` bundles still
 load. `mm3-plugins.h` lets the same Lua solvers, schedulers and guidance run on the
@@ -831,8 +1603,12 @@ hard pin), the planning loop is skipped too: `mm3_lm_replay_frames` re-derives t
 LM hiddens as a chunked teacher-forced prefill and `mm3_depth_replay_run` the seven
 depth hiddens as one 8-token forward per frame, in batches of 128 frames. The result
 matches the frame loop to rounding, not to the bit; `MM3_FORCED_REPLAY=0` runs the
-loop instead. Deeper notes, including the trap list, are in
-`.claude/skills/mm3-backend/SKILL.md`.
+loop instead. With `forced_continue` the forced span ends at the last pinned code
+(a code `>= 0`; trailing `-1` frames are free), and the loop then samples on with EOS
+allowed up to `duration`. The request is refused when the cap leaves no free frame
+after that last pin. Without the flag, EOS stays masked across the whole forced
+array, so its length is the song's length. Deeper notes, including the trap list,
+are in `.claude/skills/mm3-backend/SKILL.md`.
 
 ### MM3 latent refiner: audio in, audio out
 
@@ -928,10 +1704,21 @@ style + lyrics (+ optional ABC) -> tokenizer and prompt assembly (yue2-tokenizer
      prompt in the 24576-token context
   -> NAR stage: mixture-of-transformers flow matching with a midpoint ODE solver
      (yue2-nar-graph.h), optionally chunked (nar_chunk_frames)
-  -> Oobleck VAE decode, "standard", "legacy", "rs-x3" or local "dec2x" variant (yue2-vae-graph.h)
+  -> Oobleck VAE decode, "standard", "legacy", "rs-x3", "rs-x3-v2", "rs-x3-v3.1", "rs-x3-v3.2" or local "dec2x" variant (yue2-vae-graph.h)
   -> stitch; a track that peaks past full scale is scaled to -0.3 dBFS (yue2_peak_scale)
   -> 16-bit WAV (yue2-pipeline.h, yue2-job.h)
 ```
+
+Each AR stage samples from a window of lm_head rows: the plan from ids 0 to 151848, the
+semantic stage from `MUSIC_END` (151852) through the 32768 codec ids. The window's first id
+is the sampler's base: a drawn row index plus the base is the token id. A ConvRot head,
+and any head under imatrix collection, is never sliced, so its logits cover the whole
+vocabulary from id 0 and its base must be 0. `yue2_ar_set_head()` (`yue2-lm-graph.h`) is the
+only place a stage sets its window, and it enforces that. Before it did (GH #367), ConvRot
+drew codec ids from text-token logits and every semantic draw ran to its cap. A semantic
+draw outside the codec range, which includes the sampler's index-0 fallback for a row with
+no survivors on a full head, ends the stream as `MUSIC_END` (`yue2_semantic_draw_id`,
+checked by `yue2-semantic-draw-test`).
 
 `codec_ids` on a `/yue2/synth` request supplies the composer's codec stream (raw ids,
 0..32767), which is prefilled instead of sampled. With `continue_codec_ids: true` the
@@ -947,6 +1734,14 @@ Matching prompts share the prefix prefill by copying KV rows and logits, includi
 the negative CFG rows; scheduled lyrics replay the prefix as a batch. Every row's
 output must begin with the exact prefix, or the whole job fails. Reproduction by
 seed requires the same batch width.
+
+`cfg_lyrics` on the request turns on dual guidance for the music tokens (negative or
+equal to `cfg_scale` keeps the two-set blend). Each song then gets a third set,
+`lyr_set`, prefilled with the prompt built with empty lyrics, and the row mixes
+`U + cfg_scale * (S - U) + cfg_lyrics * (C - S)` through BF16 like the single blend
+(`yue2_cfg_blend_dual_into`). The score stage is unguided as before. The engine refuses
+`cfg_lyrics` together with `lyric_schedule` or the `cfg_min_p` / `cfg_logprob` /
+`cfg_rescale` refinements; the server leaves those out when Lyrics CFG is set.
 A lyric schedule also runs under guidance: the negative prompt hides the same score lines
 at the same times (`yue2-lyric-schedule.h`), though the server's Lyric Timing still skips
 itself at a CFG other than 1. The stage fails if the output does not begin with the exact
@@ -1023,7 +1818,10 @@ decoder's own unit list; the encoder keeps `res_dilations`) and a 40-frame decod
 because the extra units widen the receptive field to 29 frames. Build one with
 `tools/yue2-vae-train` (train, then `export.py`, then `convert-yue2.py --src-vae-dec2x`);
 `yue2-probe --vae-roundtrip <in.f32> <out.f32> --vae <variant>` measures what any VAE
-loses on real audio.
+loses on real audio. `yue2-probe --decode-latent <latents/<stem>.f32> <out.wav> --models
+<dir> [--vae <variant>] [--gain-file <file>]` decodes one cached training latent to a
+16-bit WAV so a prepared dataset can be listened to; it undoes the gain in the `.gain`
+file beside the latent.
 
 `rs-x3` (`yue2-vae-rs-x3-f32.gguf`, on Hugging Face) is Ruach Studio's YuE2-VAE-RS x3
 decoder (goldhub/YuE2-VAE-RS-x3) with Standard's encoder. Its decoder adds three
@@ -1039,7 +1837,17 @@ fixture (`04_vae/input_latents.bin`, `04_vae/rs-x3/output_audio{,_full}_planar.b
 upstream kit's stride-5 transposed conv carries `output_padding=1`, so its output is
 1920·T samples against our 1920·T − 64; zero that padding when making the fixture. The
 release ships F32 only: weight-only F16 and BF16 copies miss its 1e-4 verify tolerance
-(5.9e-3 and 5.1e-2). `GET /yue2/props` header-probes any VAE slot that has no file
+(5.9e-3 and 5.1e-2). `rs-x3-v2` (`yue2-vae-rs-x3-v2-f32.gguf`) is the same release's
+second checkpoint (training step 155030, branch x3-hf1), same architecture; build it with
+`--src-vae-rs-x3-v2 YuE2-VAE-RS-x3_v2.safetensors`. The converter checks each file's
+training step, so v1 and v2 cannot land in each other's slot, and VAE discovery accepts
+only a known quant after the stem, so the `rs-x3` slot never picks up the v2 file.
+`rs-x3-v3.1` and `rs-x3-v3.2` (steps 4344 and 59956, `--src-vae-rs-x3-v3.1` /
+`--src-vae-rs-x3-v3.2`) are v1 trained further, with the same architecture. v3.2's
+polyphase-balanced transposed convs are baked into its weights, so it needs no graph
+change. Their props keys turn the dot into an underscore (`vae_rs_x3_v3_1`). The kit's
+reference holds no v3 excerpts, so their fixtures come from a PyTorch decode of each
+release. `GET /yue2/props` header-probes any VAE slot that has no file
 yet, so a VAE downloaded after startup appears without an engine restart. The
 NAR stage can use Lua solvers and schedulers through `infer_method` and
 `scheduler`. A song's composer (semantic stage) stops at `plan_cutoff` (default 1.5)
@@ -1071,9 +1879,20 @@ per-song string and `yue2_plan_section_cut` (`yue2-request.h`) looks for a newli
 bytes, the prefix's last newline included; a hit cuts the text there, even inside a token,
 and ends the row as `section_end`. The returned score is that text, never a re-decode, so
 the prefix comes back byte-for-byte. `engine/tests/test-yue2-plan-continue.cpp` covers the
-parse, the stop rule and the tokenizer prefix property (`YUE2_TOKENIZER_DIR`). During the semantic stage, `GET /job` carries `songs_done`, a bitmask
+parse, the stop rule and the tokenizer prefix property (`YUE2_TOKENIZER_DIR`). With
+`plan_follow_tags`, each planning song reads its lyric tags (`yue2_lyric_tags`) and decodes its
+text token by token. A sampled token that opens a line with `%` is replaced by its bytes before
+the `%` plus `% <kind>\n` for the next tag (`yue2_plan_label_kind` maps "Verse 1" to `verse`,
+since the planner learned SheetSage's structure labels and wrote runaways on raw tag text in a
+probe), or by `ABC_END` once every tag has a section; an `ABC_END` drawn early becomes the next
+tag's label line instead. The replacement ids are queued and fed one per step, so the lockstep
+batch keeps its shape. After the loop the label lines are rewritten to the tags' own text and
+the score is re-encoded, so the result and the composer's `abc_ids` both carry `% Verse 1`. The
+same test covers the tag reader, the kind map and the label detector. During the semantic stage, `GET /job` carries `songs_done`, a bitmask
 of the batch's songs that have ended and are waiting on the rest (0 in every other stage and
-family). `POST /job?id=N&drop_songs=MASK` takes songs out of a running batch
+family). Once composing ends it also carries `nar_render`: `lane` when the render went to the NAR lane,
+`inline` when `yue2_overlap_ok` kept it on the work thread. The server hands its GPU lane to the
+next YuE2 job only on `lane` (`releaseYue2RenderLane`). `POST /job?id=N&drop_songs=MASK` takes songs out of a running batch
 (`Job::songs_dropped`, read through `Yue2Request::songs_dropped`): the plan and semantic
 loops end a dropped song at once (end reason `dropped`), the recompose retry ignores it, and
 it is erased from `songs` before `yue2_seal_chunks`, so it costs no NAR or VAE time. Tracks
@@ -1087,6 +1906,17 @@ tokenizer head (`yue2-mert.h`, `yue2-tok-head.h`), MMS_FA forced alignment
 (`yue2-mmsfa.h`, `yue2-ctc-align.h`, also behind `POST /yue2/align`), and
 SheetSage2 (`sheetsage-*.h`).
 
+MMS_FA reads only its 28 labels (blank `-`, a-z, `'`), so `yue2_cursor_words_of`
+romanises the CTC targets and leaves the word spans as codepoint offsets into
+the original lyrics. Cyrillic (`yue2_romanize_cyrillic`) and Arabic script
+(`yue2_romanize_arabic`: Arabic, Persian and the Urdu letters ٹ ڈ ڑ ں ھ ہ ے) are
+covered. Arabic gets a consonant skeleton in the style of uroman: alef, waw and
+ya keep a letter, short-vowel marks and tatweel drop out, and ayn and hamza
+become an apostrophe, which keeps a word such as `على` as a word of its own. Other scripts
+(Hebrew, Devanagari, CJK and so on) still fail with "no alignable characters".
+`yue2-arabic-align-test` pins the spans and romanised text, including the GH #369
+sample.
+
 YuE2 Cover Studio uses SheetSage2 for inference transcription through
 `ace-train yue2-sheet --melody-only`, not through a `/yue2/` engine route.
 The Node cover boundary creates a private one-source manifest and runs the
@@ -1097,6 +1927,14 @@ GGUF. YuE2 generation captures the approved score as `yue2Abc` and source
 identity as `yue2Cover`; the engine composes from the score rather than
 conditioning its audio renderer on the recording. Without `--melody-only`,
 `yue2-sheet` retains its full-score training default.
+
+By default, `yue2-sheet` keeps consecutive overflow beats when the run starts
+at a downbeat and reaches the next downbeat on the same beat grid. The ABC
+writer uses that full beat count for the meter, as it already does for shorter
+bars. Ambiguous overflow and off-grid rows are dropped. Both kinds of repair
+are recorded in `abc_repaired` and counted in `abc_sources_repaired`. A song
+whose rhythm rows are all bad still fails. `--no-repair` keeps the strict failure
+(`Eighth position N is outside meter (...)`). Regression: `yue2-sheet-rhythm-test`.
 
 The merged `sheetsage2` GGUF can be requantized with
 `quantize sheetsage2-f16.gguf sheetsage2-q8_0.gguf Q8_0`.
@@ -1129,6 +1967,19 @@ the top-64 went from 1.4% unguided to 37%, 83%, 96% and 100% at scales 0.25,
 0.5, 0.75 and 1.0. The idea comes from comfyui_acetricks'
 TokenizerGuideLogitsProcessor; its log-space blend was replaced by the mixture
 because the log-space version barely moved at 0.5.
+
+A tokenizer GGUF that carries `yue2tok.level.band_low`/`band_high`
+(WannabeTokenizer V3, written by `convert-yue2-wannabe.py` from the checkpoint's
+`head.level_band`) levels the 24 kHz mono input inside `yue2_mert_encode()`, so
+`yue2-guide` and `yue2-tokenize` both get it. It ports the reference's
+`fit_level` in `band` mode: gated RMS over 40 ms frames within 40 dB of the
+loudest, one gain to the nearer band edge (none within 0.5 dB), then a limiter
+to 0.98 if the gained signal peaks past it. Both tools print the gain. A file
+without the keys (v9, Wannabe V1/V2) is read unchanged and its codes are
+bit-identical to before. On five 90 s test tracks (gains from -3.5 to +20.9
+dB, two through the limiter) the port's codes matched the reference's fp32 run
+on 98.9% to 99.5% of frames and its shipped bf16 run on about 91%, which is the
+reference's own fp32-to-bf16 agreement.
 
 The post-render cover drift check matches sung lyric blocks to like-labelled
 score sections in order, skipping instrumental tags and listing unmatched sung
@@ -1405,9 +2256,9 @@ Other adapter paths:
 - VRAM fit (`mm3-vram-fit.h`, `mm3_vram_admit` in `mm3_synth_worker` after the AR cache lookup;
   a valid hit as sent is admitted unfitted, a changed KV type is looked up again): stage-1
   weights (LM + depth when staged, every role file under keep-loaded) + this request's KV +
-  0.5 GiB against CUDA free + evictable ACE bytes + reused MM3 parts and KV. If it does not
+  0.5 GiB against free VRAM (`backend_gpu_memory`, CUDA or ROCm) + evictable ACE bytes + reused MM3 parts and KV. If it does not
   fit, the KV goes to Q8_0, then with `stop_after_first_eos` candidates per round drop to 1;
-  otherwise the job fails before `mm3_load_parts`. Frames are never capped. No CUDA
+  otherwise the job fails before `mm3_load_parts`. Frames are never capped. No
   measurement (Metal, Vulkan, CPU) or a valid AR hit means no gate; a saved plan the worker
   ignores or rejects plans fresh and is gated.
   `MM3_VRAM_BUDGET_GB` replaces the measured budget for tests. `mm3_vram_need` stays the
@@ -1430,7 +2281,26 @@ Other adapter paths:
 - YuE2 adapters merge at load (`yue2-adapter.h`): AR (composer) and NAR files in
   LoRA, LoKr or DoRA form (`yue2-{ar,nar}-{lora,lokr,dora}-v1`), chosen with
   `POST /yue2/select-model`. On a ConvRot INT8 base the LoRA factors are applied at
-  runtime instead (`yue2-convrot-adapter.h`).
+  runtime instead (`yue2-convrot-adapter.h`). ConvRot checkpoint depth comes from
+  its validated AR and NAR tensor inventories; split adapters must match that depth.
+  The 28-layer base has 229 quantized records and 196 sites per adapter; a
+  38-layer base has 309 records and 266 sites. Every
+  `yue2_<name>_int8_convrot.safetensors` in the models folder is an LM type:
+  `convrot` for `yue2_3b_...`, otherwise `<name>-convrot` with underscores as
+  dashes (`rs-ftw-4.6b-convrot`). ConvRot generation still reads tokenizer and
+  architecture settings from a YuE2 GGUF: the same variant's
+  (`yue2-lm-<name>-*.gguf`) when installed, else the best-first one.
+- Native yue2.cpp GGUFs (`yue2.config_json`, HF tensor names, no
+  `latent_pos_embed`; the YuE2-RS-FTW-4.6B release ships these) load as they are,
+  named `yue2-lm-<variant>-<quant>.gguf` like any LM file.
+  `yue2_gguf_adopt_native` (`yue2-native-gguf.h`) runs after `gf_load`: it sets the
+  `yue2.*` keys from the JSON (protocol ids and sampling defaults are the 3B
+  conversion's) and renames the tensors in memory. `latent_pos_embed` is rebuilt
+  at load from the sinusoid formula in fp32 and rounded to BF16, as yue2.cpp
+  does; about 1.7% of entries differ from the shipped buffer by one BF16 ulp.
+  The GGUF-base joint trainer (`Yue2AitkModel::load_gguf`) runs the same
+  adoption and rebuilds the same table, so a joint adapter trains on a native
+  file (any backend, Metal included) against the positions it renders with.
 - SA3 `dora-rows-v1` adapters from `models/sa3-adapters` merge at load
   (`sa3-dit-ggml.h`).
 
@@ -1551,7 +2421,7 @@ for the tensor format, generation warning and CPU regression check.
 |---|---|
 | `preprocess` | Build per-song tensor caches from an ACE-Step dataset |
 | `train-lm` | Train an ACE-Step planner-LM adapter: LoRA or LoKr, with DoRA, HRA, HiRA, LoHa and PiSSA as options |
-| `train-dit` | Train an ACE-Step DiT adapter: LoRA or LoKr, with DoRA, HRA, HiRA, LoHa and PiSSA as options |
+| `train-dit` | Train an ACE-Step DiT adapter: LoRA or LoKr, with DoRA, HRA, HiRA, LoHa and PiSSA as options. Pauses for checkpoint previews and resumes exactly (`--pause-at`, `--resume-state`, `--checkpoint-every`; [flags](../../engine/docs/ARCHITECTURE.md#ace-train-reference)) |
 | `detok-table` | Dump the FSQ detokenizer output for every code |
 | `mm3-encode` | MM3 DAV encode: raw audio to flow latents |
 | `mm3-codes` | MM3 dataset to RVQ codes (LM training input) |
@@ -1561,12 +2431,12 @@ for the tensor format, generation warning and CPU regression check.
 | `mm3-lm-loss`, `mm3-lm-probe` | MM3 LM trainer diagnostics and wiring gate |
 | `mm3-preprocess` | MM3 dataset to flow-DiT target latents |
 | `mm3-condition` | MM3 AR rollout to a flow-DiT conditioning cache |
-| `mm3-train-dit` | Train an MM3 flow-DiT LoRA, or DoRA with `--dora`; CLI-only |
+| `mm3-train-dit` | Train an MM3 flow-DiT LoRA, or DoRA with `--dora`; `--attn flash` trades step time for VRAM; CLI-only |
 | `rec7-selftest` | Parity gate for the rec7 state encoder |
 | `sa3-train` | Train a Stable Audio 3 Medium DoRA-rows adapter on CUDA or CPU (see [Stable Audio 3 training](#stable-audio-3-training)) |
 | `sa3-train-check` | Replay the official SA3 trainer capture; exits 77 when the fixtures or the base DiT are absent |
 | `yue2-preprocess` | Audio folder to cached YuE2 VAE latents and a manifest. Skips `*.engine.wav` (old server conversion-cache leftovers, duplicates of real tracks), as the dataset scanner does |
-| `yue2-tokenize` | Fill a YuE2 manifest's codec ids. `--dump-mert` also writes `codes/<stem>.mert.f16`, the tokenizer head's exact instance-normed `[T25, 1024]` MERT input, for head-training experiments |
+| `yue2-tokenize` | Fill a YuE2 manifest's codec ids. `--dump-mert` also writes `codes/<stem>.mert.f16`, the tokenizer head's exact instance-normed `[T25, 1024]` MERT input, for head-training experiments. `--dump-mert-blocks 8,12,16` adds `codes/<stem>.mert.bNN.f16` per Conformer block, same interpolation and instance norm (block 20 is the plain file) |
 | `yue2-align` | Fill word timings for the AR lyric-cursor loss |
 | `yue2-guide` | One audio file to a source guide (`--audio`, `--out`, `--topk 64`, `--lufs -14`): the real-audio tokenizer's top-K codes per 25 Hz frame, read by the YuE2 semantic stage through `guide_path` (`yue2/yue2-guide.h`) |
 | `yue2-sheet` | Fill the ABC lead sheet with SheetSage2; `--melody-only` serves cover inference, while training keeps full score by default |
@@ -1577,6 +2447,9 @@ for the tensor format, generation warning and CPU regression check.
 | `yue2-optim-check` | Optimizer self-check |
 | `yue2-batch-check` | CPU self-check of the AR sequence layouts the joint trainer builds, no model needed |
 | `heartmula-prepare` | Sample list (audio, tags, lyrics) to HeartCodec codes and prompt ids, one sample per track, none cut ([HeartMuLa training](#heartmula-training)) |
+| `flash-prepare` | Labelled album folder to Flash LM training tokens and optional DiT latents ([Flash album preparation](#flash-album-preparation), [flags](../../engine/docs/ARCHITECTURE.md#ace-train-reference)) |
+| `flash-lm-train` | Train an ACE Music Flash LM LoRA on `flash-corpus` songs ([Flash LM LoRA training](#flash-lm-lora-training); [flags](../../engine/docs/ARCHITECTURE.md#ace-train-reference)) |
+| `flash-dit-train` | Train an ACE Music Flash DiT LoRA on songs with exact tokens and latents ([Flash DiT LoRA training](#flash-dit-lora-training); [flags](../../engine/docs/ARCHITECTURE.md#ace-train-reference)) |
 | `heartmula-train` | Train a HeartMuLa backbone LoRA from a prepared cache; `--stop-after` and `--resume` drive checkpoint previews; `--eval` scores the base or adapters on held-out samples instead ([HeartMuLa training](#heartmula-training)) |
 | `roundtrip` | One track through a backend's training encode and straight back to audio, to hear what an adapter can learn from it ([Training roundtrip](#training-roundtrip)) |
 | `spike` | Phase-0 evidence runs |
@@ -1589,6 +2462,8 @@ Preparation tokenizes these prefixes; `yue2-joint-train --caption-dropout <p>`
 selects them during training. HOT-Approved uses this preparation flag with the
 trigger, falling back to the dataset slug. Older prepared datasets need
 re-preparing; the server invalidates the old Fixed recipe preparation cache.
+
+The engine prepared dataset reader accepts manifests up to 1 GiB and 16 GiB of latent payload; it holds all latents in RAM. The server limits YuE2 manifests to 256 MiB; split larger datasets. `ace-train yue2-preprocess` writes `format: "yue2-preprocess-v2"`, where each clip names its source row by `source_index` instead of repeating the source's caption, lyrics, path, genre, bpm and key; a clip row drops from about 1.9 KB to about 0.4 KB, so the 256 MiB limit moves from roughly 300 hours of 10 s clips to over 1,000. Readers still accept v1 manifests, whose clips carry the text inline. The prepared `dataset.json` still stores prefix token arrays per item.
 
 Every prepared track must fit the 24,576-token context in full, because the
 planner trains on the whole song: the longer prompt prefix, plus the ABC sheet,
@@ -1659,14 +2534,15 @@ response details are in [the endpoint reference](../../engine/docs/ARCHITECTURE.
 
 | Route | Purpose |
 |---|---|
-| `POST /codes-decode` | Render LM audio codes to audio (training audition) |
+| `POST /codes-decode` | Render LM audio codes to audio (no server caller) |
 | `POST /warm` | Preload a DiT, VAE and adapter |
 | `GET /jobs` | List every job in the table |
 | `GET /plugins` | Lua plugin registry |
-| `GET /vram` | GPU memory use (CUDA builds) |
+| `GET /vram` | GPU memory use (CUDA and ROCm; zeros elsewhere) |
 | `GET /models/loaded` | Modules resident in the model store |
 | `POST /models/unload` | Evict one module by label |
 | `POST /models/restore-policy` | Undo a `?keep_loaded=1` switch |
+| `POST /hissyfilter` | Hissyfilter post-filter (see [Hissyfilter](#hissyfilter)) |
 | `POST /pp-vae-reencode` | Round-trip audio through the post-processing VAE |
 | `POST /sa3-refine` | Stable Audio 3 SDEdit refine of a finished track |
 | `POST /sa3-synth` | Stable Audio 3 generation from noise (see [Stable Audio 3 sampling](#stable-audio-3-sampling)) |
@@ -1678,7 +2554,8 @@ response details are in [the endpoint reference](../../engine/docs/ARCHITECTURE.
 | `POST /mm3/synth`, `GET /mm3/job`, `GET /mm3/take`, `GET /mm3/stream` | MM3 generation, progress, ensemble takes, live audio |
 | `POST /mm3/refine` | MM3 latent refiner on any audio (progress and result through `/job`; see [MM3 latent refiner](#mm3-latent-refiner-audio-in-audio-out)) |
 | `POST /mm3/tokenize-check`, `POST /mm3/imatrix` | MM3 prompt token count, imatrix collection for `quantize` |
-| `POST /mm3/voc-decode`, `/mm3/dit-forward`, `/mm3/flow-sample`, `/mm3/depth-frame`, `/mm3/cond-encode`, `/mm3/lm-plan`, `/mm3/synth-e2e` | MM3 bring-up and parity endpoints. They run GPU work outside the job queue; do not build features on them |
+| `POST /mm3/preflight`, `POST /heartmula/preflight` | Dry-run VRAM admission for a synth body: `fits`, `passes`, `refused` or `unknown`, with the bytes. They run on the HTTP thread, never load, and answer `unknown` while the GPU worker runs a job. Behind `POST /api/generate/preflight` ([API contracts](api-contracts.md#vram-preflight)) |
+| `POST /mm3/voc-decode`, `/mm3/dit-forward`, `/mm3/flow-sample`, `/mm3/depth-frame`, `/mm3/cond-encode`, `/mm3/lm-plan`, `/mm3/synth-e2e` | MM3 bring-up and parity endpoints. They run GPU work outside the job queue; do not build features on them. `/mm3/lm-plan` with `"eos_trace": true` returns per-take EOS statistics; add `"eos_watch": [codes]` for `watch_p`, the per-iteration probability summed over those semantic codes (repeats count once) |
 | `GET /yue2/props`, `POST /yue2/warm`, `POST /yue2/unload`, `POST /yue2/select-model` | YuE2 status, residency, quant and adapter selection |
 | `POST /yue2/synth` | YuE2 generation (progress and result through `/job`) |
 | `POST /yue2/tokenize-check`, `POST /yue2/imatrix`, `POST /yue2/align` | YuE2 prompt check, imatrix collection, lyric forced alignment |

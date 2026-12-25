@@ -237,6 +237,22 @@ export function selectedGpuMemoryMB(gpuUuid?: string, gpus: NvidiaGpu[] = listGp
   return gpu ? gpu.memoryMB : null;
 }
 
+/** Free VRAM (MB) on the card a job would use, read now; null when nvidia-smi cannot say
+ *  or the card is ambiguous. A training UUID overrides the Settings selection. */
+export async function selectedGpuFreeMB(gpuUuid?: string): Promise<number | null> {
+  const gpus = await listGpus();
+  const pick = resolveJobGpuSelection(config.aceServer.cudaVisibleDevices, gpuUuid, gpus).visibleDevices?.split(',')[0].trim().toLowerCase();
+  try {
+    const { stdout } = await execFileAsync('nvidia-smi', ['--query-gpu=index,uuid,memory.free', '--format=csv,noheader,nounits'], { timeout: 5000, windowsHide: true });
+    const rows = stdout.trim().split(/\r?\n/).map(line => line.split(',').map(part => part.trim()));
+    const row = pick ? rows.find(r => r[0] === pick || r[1]?.toLowerCase() === pick) : rows.length === 1 ? rows[0] : undefined;
+    const mb = row ? Number(row[2]) : NaN;
+    return Number.isFinite(mb) ? mb : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * A child env with the GPU decision applied: CUDA_VISIBLE_DEVICES unset (in
  * any letter case Windows stored it) and then set only when the decision

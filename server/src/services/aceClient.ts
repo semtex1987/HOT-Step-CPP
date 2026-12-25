@@ -8,7 +8,14 @@
 // requests. All fetch calls need generous timeouts to survive these stalls.
 
 import { config } from '../config.js';
-import { engineCrashSeq } from './aceEngineProcess.js';
+import { engineCrashSeq, isEngineSuspended, enginePausedError, engineShuttingDown, engineShutdownError } from './aceEngineProcess.js';
+
+/** SA3 adapter wire entry: name:scale, plus :attn:mlp group dials when either is off 1
+ *  (sa3-dit-ggml.h). Leaving them off at 1/1 keeps the engine cache key unchanged. */
+function sa3AdapterEntry(a: { name: string; scale: number; attn?: number; mlp?: number }): string {
+  const attn = a.attn ?? 1, mlp = a.mlp ?? 1;
+  return attn === 1 && mlp === 1 ? `${a.name}:${a.scale}` : `${a.name}:${a.scale}:${attn}:${mlp}`;
+}
 
 /** Engine base URL, read per call: the worker the caller is bound to
  *  (engineWorkers.runWithWorker), the primary everywhere else. */
@@ -142,6 +149,8 @@ export interface AceRequest {
   timbre_reference_strength?: number;  // 1 by default; 0 = no reference, above 1 pulls past it
   repainting_start?: number;
   repainting_end?: number;
+  repaint_injection_ratio?: number;   // 0-1; unset = no per-step source injection
+  repaint_crossfade_frames?: number;  // latent frames; unset = hard splice at the region edge
   seed_strength?: number;
   evict_lm?: boolean;
   vae_chunk?: number;
@@ -258,6 +267,9 @@ export interface AceJobStatus {
   /** YuE2 batches: bit b set = song b finished the running stage and waits
    *  on the rest. Semantic stage only; 0 otherwise and on other families. */
   songs_done?: number;
+  /** YuE2: where the render half runs once composing ends, the NAR lane or
+   *  inline on the shared worker. Absent before that and on older engines. */
+  nar_render?: 'lane' | 'inline';
 }
 
 /** Fine-grained engine phase — matches JobPhase in hot-step-server.cpp.
@@ -352,6 +364,9 @@ export interface PluginRegistry {
  *  retried for GET, where a duplicate is harmless. */
 async function aceFetch(url: string, init?: RequestInit): Promise<Response> {
   const method = (init?.method ?? 'GET').toUpperCase();
+  // Shutting down: polls and probes stop at once, so nothing hammers the
+  // closing port (#485). POSTs still go: shutdown sends job cancels.
+  if (engineShuttingDown() && method === 'GET') throw engineShutdownError();
   for (let attempt = 1; ; attempt++) {
     try {
       return await fetch(url, init);
@@ -359,6 +374,9 @@ async function aceFetch(url: string, init?: RequestInit): Promise<Response> {
       const code = String(err?.cause?.code ?? err?.code ?? '');
       const refused = code === 'ECONNREFUSED' || code === 'UND_ERR_CONNECT_TIMEOUT';
       const reset = code === 'ECONNRESET' || code === 'UND_ERR_SOCKET';
+      // Engine stopped on purpose (training pause): nothing will answer, so no retry and no warn.
+      if (isEngineSuspended()) throw enginePausedError();
+      if (engineShuttingDown()) throw engineShutdownError();
       if (!(refused || (reset && method === 'GET')) || attempt >= 3) throw err;
       console.warn(`[aceClient] ${method} ${url}: ${code} (attempt ${attempt}/3, retrying)`);
       await new Promise(r => setTimeout(r, 500 * attempt));
@@ -393,7 +411,7 @@ async function drainWorker(crashSeqAtStart: number, retryMs = 1000): Promise<voi
       // Any other status (a 404 from an engine older than the route included)
       // proves nothing about the render, so keep holding.
     } catch { /* unreachable or timed out: not proof that it stopped */ }
-    if (engineCrashSeq() !== crashSeqAtStart) return;
+    if (engineCrashSeq() !== crashSeqAtStart || engineShuttingDown()) return;
     await new Promise(r => setTimeout(r, retryMs));
   }
 }
@@ -649,7 +667,7 @@ export const aceClient = {
   /** GET /job?id=N&result=1 — fetch completed job result.
    *  Uses TIMEOUT_RESULT because the response contains the full MP3/WAV audio. */
   async getJobResult(jobId: string): Promise<Response> {
-    return fetch(`${base()}/job?id=${jobId}&result=1`, {
+    return aceFetch(`${base()}/job?id=${jobId}&result=1`, {
       signal: AbortSignal.timeout(TIMEOUT_RESULT),
     });
   },
@@ -765,6 +783,22 @@ export const aceClient = {
   /** POST /pp-vae-reencode — synchronous PP-VAE re-encode processing.
    *  Sends WAV audio body. Returns processed WAV buffer with RMS-matched gain.
    *  blend: 0.0 = fully PP-VAE, 1.0 = fully original (wet/dry mix). */
+  /** POST /hissyfilter — Hissyfilter post-filter (engine/src/post/hissyfilter.h).
+   *  Returns the filtered WAV at the input's rate and length. 501 means the
+   *  weights file is not installed. */
+  async submitHissyfilter(wavBuffer: Buffer, strength: number, outFmt?: WavOutFormat): Promise<{ status: number; body: Buffer | string }> {
+    const params = new URLSearchParams({ strength: strength.toFixed(3) });
+    if (outFmt) params.set('out_fmt', outFmt);
+    const res = await aceFetch(`${base()}/hissyfilter?${params}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav' },
+      body: wavBuffer,
+      signal: AbortSignal.timeout(TIMEOUT_RESULT),
+    });
+    if (!res.ok) return { status: res.status, body: await res.text().catch(() => 'Unknown error') };
+    return { status: res.status, body: Buffer.from(await res.arrayBuffer()) };
+  },
+
   async submitPpVaeReencode(wavBuffer: Buffer, blend = 0.0,
                             outFmt?: WavOutFormat): Promise<Buffer> {
     const params = new URLSearchParams();
@@ -809,7 +843,7 @@ export const aceClient = {
       backend?: 'auto' | 'gguf';
       /** StableStep DoRA adapters (models/sa3-adapters/<name>.gguf), merged
        *  into the SA3 DiT at load. Forces the GGUF backend engine-side. */
-      adapters?: Array<{ name: string; scale: number }>;
+      adapters?: Array<{ name: string; scale: number; attn?: number; mlp?: number }>;
       /** Windowed envelope match: output follows the source's short-term RMS
        *  envelope (timbre from the refine, dynamics from the source). */
       envMatch?: boolean;
@@ -839,6 +873,7 @@ export const aceClient = {
       outFmt?: WavOutFormat;
       /** Queue cancellation, combined with the 30-minute timeout. */
       signal?: AbortSignal;
+      timeoutMs?: number;
     },
   ): Promise<Buffer> {
     const params = new URLSearchParams();
@@ -846,7 +881,7 @@ export const aceClient = {
     params.set('n_tokens', String(opts.nTokens));
     if (opts.backend && opts.backend !== 'auto') params.set('backend', opts.backend);
     if (opts.adapters && opts.adapters.length > 0) {
-      params.set('adapters', opts.adapters.map(a => `${a.name}:${a.scale}`).join(','));
+      params.set('adapters', opts.adapters.map(sa3AdapterEntry).join(','));
     }
     if (opts.envMatch) params.set('env_match', '1');
     if (opts.mix !== undefined) params.set('mix', String(opts.mix));
@@ -880,7 +915,7 @@ export const aceClient = {
       method: 'POST',
       headers: { 'Content-Type': 'audio/wav' },
       body: wavBuffer,
-      signal: withTimeout(opts.signal, TIMEOUT_SA3),
+      signal: withTimeout(opts.signal, opts.timeoutMs ?? TIMEOUT_SA3),
     });
     if (!res.ok) {
       const errBody = await res.text().catch(() => 'Unknown error');
@@ -927,7 +962,7 @@ export const aceClient = {
       seedBlend?: number;
       outSr?: number;
       backend?: 'auto' | 'onnx' | 'gguf';
-      adapters?: Array<{ name: string; scale: number }>;
+      adapters?: Array<{ name: string; scale: number; attn?: number; mlp?: number }>;
       solver?: string;
       scheduler?: string;
       guidanceMode?: string;
@@ -940,10 +975,9 @@ export const aceClient = {
       /** Diagnostic: bare filename; engine writes the final latent (flat f32,
        *  [256][L]) to models/sa3-latents/<name> and logs its RMS. */
       dumpLatent?: string;
-      /** Cancellation: combined with the TIMEOUT_SA3 timeout signal. Aborting
-       *  stops the engine at its next sampling step; the call settles only
-       *  after the engine has stopped (see workerPost). */
+      /** Aborting stops the engine at its next sampling step (see workerPost). */
       signal?: AbortSignal;
+      timeoutMs?: number;
     },
   ): Promise<Buffer> {
     const params = new URLSearchParams();
@@ -954,7 +988,7 @@ export const aceClient = {
     if (opts.dumpLatent) params.set('dump_latent', opts.dumpLatent);
     if (opts.backend && opts.backend !== 'auto') params.set('backend', opts.backend);
     if (opts.adapters && opts.adapters.length > 0) {
-      params.set('adapters', opts.adapters.map(a => `${a.name}:${a.scale}`).join(','));
+      params.set('adapters', opts.adapters.map(sa3AdapterEntry).join(','));
     }
     if (opts.steps !== undefined) params.set('steps', String(opts.steps));
     if (opts.sampler) params.set('sampler', opts.sampler);
@@ -978,7 +1012,7 @@ export const aceClient = {
 
     const res = await workerPost(`${base()}/sa3-synth?${params.toString()}`, {
       method: 'POST',
-      signal: withTimeout(opts.signal, TIMEOUT_SA3),
+      signal: withTimeout(opts.signal, opts.timeoutMs ?? TIMEOUT_SA3),
     });
     if (!res.ok) {
       const errBody = await res.text().catch(() => 'Unknown error');
@@ -1124,54 +1158,8 @@ export const aceClient = {
     return Buffer.from(arrayBuf);
   },
 
-  /** POST /codes-decode — 5 Hz FSQ codes straight to audio through the
-   *  detokenizer + VAE. No DiT, no sampler, no adapter: this is the LM's plan
-   *  rendered literally. Polls the engine job and returns the encoded audio.
-   *
-   *  The request is built FRESH by the caller from {audio_codes, synth_model,
-   *  vae, output_format, peak_clip} — never from an AceRequest that /lm echoed
-   *  back. Server-only sideband fields do not survive that round trip, and
-   *  forwarding the echo is the known way to lose them. */
-  async codesDecode(
-    request: {
-      audio_codes: string; synth_model?: string; vae?: string;
-      output_format?: string; peak_clip?: number;
-    },
-    timeoutMs = 90_000,
-    isCancelled?: () => boolean,
-  ): Promise<Buffer> {
-    const started = Date.now();
-    const res = await acePost('/codes-decode', request);
-    const data = await res.json() as { id: string };
-    const jobId = data.id;
-
-    for (;;) {
-      // Both exits cancel the ENGINE job. Throwing without cancelling leaves the
-      // GPU decoding a result nobody will fetch, and the finished WAV then sits
-      // in the engine's in-memory job ring until a restart.
-      if (isCancelled?.()) {
-        await this.cancelJob(jobId).catch(() => { /* engine may already be gone */ });
-        throw new Error('codes-decode cancelled');
-      }
-      if (Date.now() - started > timeoutMs) {
-        await this.cancelJob(jobId).catch(() => { /* best effort */ });
-        throw new Error('codes-decode timed out');
-      }
-      const status = await this.pollJob(jobId);
-      if (status.status === 'done') break;
-      if (status.status === 'failed') throw new Error('codes-decode failed');
-      if (status.status === 'cancelled') throw new Error('codes-decode cancelled');
-      await new Promise(r => setTimeout(r, 200));
-    }
-
-    const resultRes = await this.getJobResult(jobId);
-    if (!resultRes.ok) throw new Error(`codes-decode result fetch failed (${resultRes.status})`);
-    const arrayBuf = await resultRes.arrayBuffer();
-    return Buffer.from(arrayBuf);
-  },
-
   /** POST /models/restore-policy — full eviction pass + back to EVICT_STRICT
-   *  after a ?keep_loaded=1 latch (codes audition). Best-effort; false when
+   *  after a ?keep_loaded=1 latch. Best-effort; false when
    *  the engine refused (CLI --keep-loaded), something was still in use, or
    *  the call failed. */
   async restoreEvictPolicy(): Promise<boolean> {

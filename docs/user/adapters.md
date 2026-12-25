@@ -33,10 +33,11 @@ The **Adapters** section of the generation bar. Its contents follow the active b
 | ACE-Step 1.5 | A DiT adapter picker or stack, loading mode and VRAM options, basin re-base, group scales, and a planner (LM) adapter |
 | MiniMax-Music3 | One LM adapter picker with strength dials |
 | YuE2 | Two LM adapter slots, NAR (renderer) and AR (composer), each with its own dials |
+| ACE Music Flash | Separate LM and DiT adapter pickers, folder selectors and strength dials |
 
 A backend without adapter support shows a "not yet" panel instead.
 
-All three read from one adapters directory. By default that is the `adapters` folder in
+These backends read from a shared adapters directory by default. By default that is the `adapters` folder in
 the data folder (see [Release data paths](#release-data-paths)). Change it under Settings >
 Environment > **Adapters directory**; the new folder takes effect after a restart.
 
@@ -302,6 +303,10 @@ The loader's fingerprint mismatch means it needs that run's exact residual;
 re-downloading a different residual cannot repair the pairing. Keep a copy
 with your adapters. Older adapters cannot detect this mismatch.
 
+LM adapters need the q8_0 language model. On the f16 LM an adapter renders garbled
+audio, so a render with an adapter on f16 stops before it starts and asks you to set
+the LM quant to q8_0 in the model picker.
+
 1. Put adapters in `adapters/mm3-lm-adapters/`, up to two folder levels deep. The Training
    Studio already writes there. The list is read when the panel opens, so reopen it after
    adding files.
@@ -354,6 +359,85 @@ nothing extra.
 
 An adapter that fails to load fails the job. It never renders the base model silently.
 
+## ACE Music Flash
+
+Open **Adapters** in the generation bar to pick one LM adapter and one DiT
+adapter. **None, base model** uses the base weights for that slot. Flash lists
+`.safetensors` files from the corresponding directory under `<adapters>`
+(`flash-lm-adapters/` or `flash-dit-adapters/`) and scans up to three levels
+of subfolders. To add copied adapters, use **Adapter folder** in the
+corresponding slot. Browse for the folder or enter its full path and click
+**Scan folder**. To remove that extra folder from the list, clear the path and
+scan again.
+
+Each selected adapter has a master **Strength** dial, three group dials
+(**Attention**, **Delta-net**, **MLP**), and three **Depth thirds** dials.
+The master, layer group and layer third multiply together. The thirds refer to
+the first, middle and last thirds of the model's layers. All seven dials run
+from 0 to 2 and default to 1. Set the master to 0 to disable the adapter for
+that slot.
+
+The **Plan adapter** writes the plan and ABC score at its own strength. Choosing
+the LM checkpoint from a two-phase Flash run fills the slot from that run. You
+can also select a file or clear the slot yourself. The LM adapter writes the
+music. With a Plan adapter selected, its own strength controls both stages and
+the LM adapter's **Plan scale** has no effect.
+
+The Plan picker shows each run's **kept** Plan checkpoint first, followed by
+other Plan saves. The LM picker starts with Music checkpoints. Both pickers
+also have sections for combined adapters from single-phase training and
+unclassified files from custom folders. Trained checkpoints show the dataset,
+run date and step. You can also search by full path. Saved selections keep
+working as long as the adapter is still installed.
+
+#### Plan adapter copy guard
+
+With a Plan adapter above strength 0 and score writing on, Flash checks the
+score it writes before rendering. A supplied score bypasses these checks.
+
+- **Copied melody.** Flash checks the longest run of melody note steps
+  shared with a training score. It rewrites the score if more than 30 steps
+  match. This check uses `training-scores.json` beside the Plan adapter.
+- **Late vocals.** When the lyrics contain words, Flash looks for three
+  consecutive sung bars. It rewrites the score if the first note of that run
+  comes after 40 seconds or if the run is missing. This check also works
+  without training scores. Empty or section-tag-only lyrics skip it. If
+  Flash can't read the score, it skips the vocal check for that attempt.
+
+Both checks share up to three rewrites on new seeds. Flash renders at the
+first clean seed. If every score fails, Flash prefers a score that passed the
+copy check, then the earliest vocal start, then the fewest copied steps. The
+song keeps the seed Flash chose. A clean first attempt keeps the requested
+seed and renders the same song. Each check pass takes about 15 to 30 seconds.
+The `[Copy guard]` lines in the generation log show the vocal timing and any
+reason for retrying.
+
+With an LM adapter selected and the Plan adapter slot empty, **Plan scale** multiplies the LM adapter strength
+while it writes the plan and ABC score. At 0 these stages use the base LM. At
+1 they use the full effect of the LM strength, group and depth settings. Music
+composition uses the master, group and depth settings directly.
+
+When a Flash LM adapter carries a run manifest, the picker checks its training
+LM against the selected generation LM. A different family shows a warning and
+generation can still run. F16, BF16, Q8 and Q4 variants of the same family match.
+
+Flash reads embedded trigger words from both selected adapters. It adds missing
+words at the start of the prompt and the plan caption, including a plan the LM
+writes. If both adapters carry the same word, Flash adds it once. The generation
+log records the words under `[Trigger]`.
+
+An adapter at strength 0 still adds its trigger word, so it does not give the same
+song as an empty slot. This lets you hear what each adapter does to one planned song:
+
+1. Fix the seed and select the LM, Plan and DiT adapters you want to test.
+2. Set all of them to strength 0 and render the reference.
+3. Keep the Plan adapter at 0 (or, with no Plan adapter, set **Plan scale** to 0)
+   and turn up the LM adapter, the DiT adapter or both.
+
+Every render then has the same plan and score. The LM adapter changes the music written
+from them; the DiT adapter alone changes only how the same music sounds. Swapping in an
+adapter with a different trigger word changes the prompt, so render a new reference for it.
+
 ## YuE2
 
 YuE2's language model has two halves that share no weights, so it has two slots:
@@ -374,6 +458,9 @@ A picked adapter shows the trigger word it was trained with. One that carries no
 trigger in the file, its run or its dataset) shows a **LoRA trigger word** box instead: type the
 word if you know it and it is put at the start of the style prompt for every render with that
 adapter file. It saves when you leave the box or press Enter; clear it to stop.
+
+In Create, the default AR Composer Strength is 0.6 and the default NAR Strength is 1.0.
+Saved and reused settings keep their strength values.
 
 The AR slot splits Strength in two. **Planner Strength** applies while the AR writes the
 score (melody, chords and sections); **Composer Strength** applies while it turns that
@@ -407,6 +494,12 @@ is "Merged into the resident model now" or waiting for the next load.
 The trigger is written into the style prompt for you. With both slots filled only the NAR
 adapter's trigger goes in; if the AR adapter was trained under a different trigger, add
 that one to the caption yourself.
+
+The generation log notes when an older adapter has no recorded style template. In that
+case the app uses the legacy trigger-and-caption format; re-export the adapter with the
+current trainer to record its template. It also warns when an adapter trained with
+caption dropout 1.0 receives a full Style Description, which it did not see during
+training. Clear the description to render from the trigger alone.
 
 ### Importing ComfyUI adapters
 
@@ -492,3 +585,5 @@ For reading the logs, see [Troubleshooting](troubleshooting.md#where-the-logs-ar
 Release adapters default to the shared data folder's `adapters/`. A managed-folder move updates saved adapter paths inside transferred folders. An adapter directory override outside that folder remains external. See [Data folder and upgrades](data-folder.md).
 
 YuE2 adapter strength changes take effect when the model next loads. The next generation may need to reload the model. Create’s Build by section captures the current picker when planning and starting a build; an existing build keeps its captured settings. Cover Studio uses the same picker settings with its chosen adapter pair and cover AR strength.
+
+The Lyric Studio **Use LM Adapter** toggle also controls the MiniMax-Music3 and YuE2 album presets when generating or sending a song to Create. MiniMax-Music3 soft-prompt `artist_token.safetensors` files are not LM adapters and do not appear in the adapter picker.

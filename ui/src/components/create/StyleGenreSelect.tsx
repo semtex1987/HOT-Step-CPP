@@ -7,10 +7,17 @@
 
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { StyledSelect } from '../shared/StyledSelect';
+import { StyledSelect } from '@/components/shared/controls/StyledSelect';
 import { GENRE_TAXONOMY } from '../../data/genres';
 
-const OPTIONS = GENRE_TAXONOMY.flatMap(c => c.genres.map(g => ({ value: g, label: g, hint: c.name })));
+/** One row per genre: the taxonomy lists some under two categories, which would
+ *  render duplicate keys. The first category wins; search still reaches every genre. */
+const OPTIONS = (() => {
+  const seen = new Set<string>();
+  return GENRE_TAXONOMY.flatMap(c => c.genres
+    .filter(g => !seen.has(g) && !!seen.add(g))
+    .map(g => ({ value: g, label: g, hint: c.name })));
+})();
 
 interface Props {
   caption: string;
@@ -23,7 +30,7 @@ export const StyleGenreSelect: React.FC<Props> = ({ caption, onCaptionChange }) 
   const add = (genre: string) => {
     const has = caption.split(',').some(s => s.trim().toLowerCase() === genre.toLowerCase());
     if (has) return;
-    const base = caption.replace(/[\s,]+$/, '');
+    const base = caption.replace(/[\s,.;]+$/, '');
     onCaptionChange(base ? `${base}, ${genre}` : genre);
   };
 
