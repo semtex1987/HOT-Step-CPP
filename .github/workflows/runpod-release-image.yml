@@ -2,6 +2,8 @@ name: RunPod release image
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '23 */6 * * *'
   push:
     branches: [master]
     paths:
@@ -14,13 +16,37 @@ permissions:
 
 concurrency:
   group: runpod-release-image-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
+      - name: Resolve the latest upstream release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          release=$(gh api repos/scragnog/HOT-Step-CPP/releases/latest)
+          tag=$(jq -er '.tag_name' <<< "$release")
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected an upstream release tag of the form vX.Y.Z."
+            exit 1
+          fi
+          archive="HOT-Step-CPP-${tag}-linux-x64-cuda12.8.tar.gz"
+          digest=$(jq -r --arg archive "$archive" '.assets[] | select(.name == $archive and .state == "uploaded") | .digest // empty' <<< "$release")
+          if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::The upstream release $tag needs an uploaded $archive with a SHA-256 digest."
+            exit 1
+          fi
+          {
+            echo "version=${tag#v}"
+            echo "sha256=${digest#sha256:}"
+            echo "image_tag=runpod-release-${tag}-cuda12.8"
+          } >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v4
 
       - uses: docker/setup-buildx-action@v4
@@ -32,18 +58,36 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Check for a published image
+        id: published
+        if: github.event_name == 'schedule'
+        env:
+          RELEASE_IMAGE_TAG: ${{ steps.release.outputs.image_tag }}
+        shell: bash
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if versioned=$(docker buildx imagetools inspect --raw "$image:$RELEASE_IMAGE_TAG" 2>/dev/null) &&
+             latest=$(docker buildx imagetools inspect --raw "$image:runpod-release-latest" 2>/dev/null) &&
+             [[ "$versioned" == "$latest" ]]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "$image:$RELEASE_IMAGE_TAG is already published as runpod-release-latest."
+          fi
+
       - name: Generate image tags
         id: meta
+        if: steps.published.outputs.exists != 'true'
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=raw,value=runpod-release-v1.5.2-cuda12.8
-            type=sha,format=long,prefix=runpod-release-sha-
+            type=raw,value=${{ steps.release.outputs.image_tag }}
+            type=sha,format=long,prefix=${{ steps.release.outputs.image_tag }}-sha-
+            type=raw,value=runpod-release-latest,enable={{is_default_branch}}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
 
       - name: Wrap and publish the upstream release
+        if: steps.published.outputs.exists != 'true'
         uses: docker/build-push-action@v7
         with:
           context: docker/runpod-release
@@ -52,5 +96,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            RELEASE_VERSION=${{ steps.release.outputs.version }}
+            RELEASE_SHA256=${{ steps.release.outputs.sha256 }}
           cache-from: type=gha,scope=runpod-release
           cache-to: type=gha,mode=max,scope=runpod-release

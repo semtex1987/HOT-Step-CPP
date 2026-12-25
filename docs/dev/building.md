@@ -10,8 +10,7 @@ package a portable release.
 
 For a GPU Pod deployment, see the [RunPod template guide](runpod.md). It covers
 building the `runpod` Docker target and publishing it to your own registry.
-`.github/workflows/runpod-release-image.yml` is the other image: it wraps a
-pinned portable Linux CUDA 12.8 archive instead of compiling this tree.
+`.github/workflows/runpod-release-image.yml` is the other image: it wraps the latest stable upstream Linux CUDA 12.8 release.
 
 ## Prerequisites
 

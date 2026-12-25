@@ -20,8 +20,9 @@ release jobs, so inspect its result separately; neither workflow gates the other
 Ordinary `master` pushes do not build images. See the [RunPod guide](runpod.md)
 for pulling the image or building your own.
 The [RunPod release image workflow](../../.github/workflows/runpod-release-image.yml)
-wraps the published Linux CUDA 12.8 archive. It does not compile this tree.
-Update its version pin and SHA256 together. The guide covers that image too.
+checks upstream every six hours and packages the latest stable Linux CUDA 12.8
+archive. See the [RunPod guide](runpod.md#portable-release-image) for image tags
+and the manual trigger.
 
 Manual `RunPod image` dispatch must select an existing `v*` release tag; branch
 dispatches fail before checkout or publishing, and the same `:latest` rule applies

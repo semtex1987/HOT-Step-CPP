@@ -170,10 +170,13 @@ Node server answers, with or without a running engine.
 This repository also publishes an image that wraps upstream's portable Linux
 CUDA 12.8 archive. The workflow is
 [`.github/workflows/runpod-release-image.yml`](../../.github/workflows/runpod-release-image.yml).
-It downloads the pinned release, checks the SHA256 in
-`docker/runpod-release/Dockerfile`, and does not compile the engine or install
-npm packages. The current pin is v1.5.2, published as
-`ghcr.io/<owner>/hot-step-cpp:runpod-release-v1.5.2-cuda12.8`.
+Every six hours, it checks the latest stable upstream release and verifies
+the SHA-256 digest of its Linux x86_64 CUDA 12.8 archive before packaging it.
+A missing archive or digest fails the run.
+
+The workflow publishes `ghcr.io/<owner>/hot-step-cpp:runpod-release-vX.Y.Z-cuda12.8` and a tag that includes both the release version and the wrapper commit SHA. Builds from `master` also update `ghcr.io/<owner>/hot-step-cpp:runpod-release-latest`. A scheduled run skips the build when both tags already point to the same image.
+
+To check immediately, open **Actions → RunPod release image → Run workflow** on `master`. GitHub reruns use the original workflow revision, so start a new run to pick up workflow changes. Check that the schedule is enabled on the fork. GitHub can disable scheduled workflows on inactive public repositories. See [Enabling a workflow](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows).
 
 The source-built target above must leave `HOT_STEP_ROOT` unset. This image sets
 `HOT_STEP_ROOT=/app` because the archive is a portable release, and its

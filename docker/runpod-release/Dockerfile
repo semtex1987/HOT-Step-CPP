@@ -1,8 +1,8 @@
 FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu22.04
 
-# Pin the upstream portable archive and checksum together. Update both for a new release.
-ARG RELEASE_VERSION=1.5.2
-ARG RELEASE_SHA256=16a2955dbc429e56258ac6529fe028ae6aae8f4163000f6ee974aec9460285fa
+# The release workflow supplies the version and checksum from the same release.
+ARG RELEASE_VERSION
+ARG RELEASE_SHA256
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl libgomp1 \
@@ -10,6 +10,8 @@ RUN apt-get update \
 
 WORKDIR /app
 RUN set -eu; \
+    : "${RELEASE_VERSION:?Pass RELEASE_VERSION as a build argument}"; \
+    : "${RELEASE_SHA256:?Pass RELEASE_SHA256 as a build argument}"; \
     archive="HOT-Step-CPP-v${RELEASE_VERSION}-linux-x64-cuda12.8.tar.gz"; \
     curl -fL --retry 5 --retry-delay 2 \
       "https://github.com/scragnog/HOT-Step-CPP/releases/download/v${RELEASE_VERSION}/${archive}" \
