@@ -162,6 +162,15 @@ jobs:
           cp "$VULKAN_SDK/Bin/glslc.exe" /tmp/glslc-save/glslc.exe
           echo "Saved glslc from $VULKAN_SDK/Bin"
 
+      - name: Ensure unzip is available for Vulkan SDK setup
+        if: matrix.variant == 'vulkan'
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null; then
+            choco install unzip --yes --no-progress
+          fi
+          unzip -v
+
       - name: Install Vulkan SDK (headers + loader)
         if: matrix.variant == 'vulkan'
         uses: humbletim/setup-vulkan-sdk@v1.2.1

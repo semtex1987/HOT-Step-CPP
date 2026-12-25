@@ -349,6 +349,7 @@ itself, for that one matrix entry only.
   version before its `config.json` exists, and `latest` then 404s in
   `setup-vulkan-sdk`. To bump it, check
   `https://vulkan.lunarg.com/sdk/config/<ver>/windows/config.json` returns 200.
+  The Windows jobs ensure `unzip` is on PATH before running `setup-vulkan-sdk`.
   Linux installs LunarG's `vulkan-sdk` apt package, which is not pinned.
 - **Any pushed `v*` tag triggers the Release pipeline.** Use `vX.Y.Z` for
   releases and `-CI-Test` (or other hyphenated) tags for throwaway checks; delete

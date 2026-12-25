@@ -33,6 +33,9 @@ CMake 3.21 or later is required (`engine/CMakeLists.txt`).
 | Python with pip (optional) | `engine\build.cmd` uses it to fetch cuDNN 9 for CUDA-accelerated SuperSep |
 | Vulkan SDK (optional) | Only for Vulkan builds |
 
+Windows Vulkan jobs in Release and Cache Warm check for `unzip` and install
+it if needed before setting up the SDK headers and loader.
+
 ### macOS (Apple Silicon)
 
 | Requirement | Notes |
